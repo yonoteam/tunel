@@ -1,0 +1,41 @@
+{
+  "tunel-f0ca": {
+    "model_id": "tunel-f0ca",
+    "unit": "resident-tunel-f0ca.service",
+    "dir": "/home/op/Programs/my_projects/tunel",
+    "mandate_path": "/home/op/Programs/my_projects/tunel/agents/mandate.md",
+    "session_id": "add7aca2-9307-4096-9543-abecfed28ec7",
+    "state": "handed-off",
+    "last_trace_ts": 1785697327678,
+    "disk_bytes": 2516155,
+    "reason": null,
+    "created_at": 1785674780525,
+    "declared_at": null
+  },
+  "tunel-f2a9": {
+    "model_id": "tunel-f2a9",
+    "unit": "resident-tunel-f2a9.service",
+    "dir": "/home/op/Programs/my_projects/tunel",
+    "mandate_path": "/home/op/Programs/my_projects/tunel/agents/mandate.md",
+    "session_id": "773e8cb8-158e-44ca-b1f3-fb0e8a1d3d54",
+    "state": "handed-off",
+    "last_trace_ts": 1786124872422,
+    "disk_bytes": 3518537,
+    "reason": null,
+    "created_at": 1786105377905,
+    "declared_at": null
+  },
+  "mid-handoff-0001": {
+    "model_id": "mid-handoff-0001",
+    "unit": "resident-mid-handoff-0001.service",
+    "dir": "/home/op/Programs/example",
+    "mandate_path": "/home/op/Programs/example/agents/mandate.md",
+    "session_id": "b1c2d3e4-0000-0000-0000-000000000001",
+    "state": "handed-off",
+    "last_trace_ts": 1786124000000,
+    "disk_bytes": 100,
+    "reason": null,
+    "created_at": 1786123000000,
+    "declared_at": 1786124500000
+  }
+}

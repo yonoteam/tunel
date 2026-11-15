@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = ["crates/proto", "crates/tunneld", "crates/client-core", "crates/tunnel-cli", "crates/tunel-cp", "crates/tunel-updated", "crates/tunel-wg-helper"]
+
+[workspace.package]
+license = "BSD-3-Clause"
+repository = "https://github.com/yonoteam/tunel"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snow = "0.9"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+libc = "0.2"
+hex = "0.4"
+base64 = "0.22"
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = ["ws"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+clap = { version = "4", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+tempfile = "3"
+web-push = "=0.10.4"
+qrcode = { version = "0.14", default-features = false }
+sha2 = "0.10"
+rcgen = { version = "0.13", features = ["x509-parser"] }
+axum-server = { version = "0.7", features = ["tls-openssl"] }
+p256 = { version = "0.13", features = ["pkcs8"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tar = { version = "0.4", default-features = false }

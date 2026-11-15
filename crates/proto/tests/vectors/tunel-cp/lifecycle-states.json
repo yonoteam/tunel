@@ -1,0 +1,2365 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "tunel-cp.lifecycle-state-word",
+  "generator": "crates/tunel-cp/tests/vectors.rs",
+  "surface": "lifecycle words on the activity map",
+  "subject": "json",
+  "signed": false,
+  "unknown_fields": "tolerated",
+  "sides": [
+    "rust",
+    "ts"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "lifecycle_state_word": {
+      "kinds": [],
+      "note": "a closed execution kind and an open non-empty lifecycle state word"
+    }
+  },
+  "cases": [
+    {
+      "id": "lifecycle_state_word.independent.starting",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "independent",
+          "state": "starting"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.running",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "independent",
+          "state": "running"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.handing-off",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "independent",
+          "state": "handing-off"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.handed-off",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "independent",
+          "state": "handed-off"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.stopped",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "independent",
+          "state": "stopped"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.reconfiguring",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "independent",
+          "state": "reconfiguring"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.unreachable",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "independent",
+          "state": "unreachable"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.discovered",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "native",
+          "state": "discovered"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.running",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "native",
+          "state": "running"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.cancelling",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "native",
+          "state": "cancelling"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.completed",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "native",
+          "state": "completed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.cancelled",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "native",
+          "state": "cancelled"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.failed",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "native",
+          "state": "failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.unknown",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "native",
+          "state": "unknown"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.detached",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "native",
+          "state": "detached"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.future-state",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "independent",
+          "state": "future-state"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.future-state",
+      "shape": "lifecycle_state_word",
+      "note": "a closed execution kind and an open non-empty lifecycle state word",
+      "input": {
+        "json": {
+          "execution_kind": "native",
+          "state": "future-state"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.starting.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.starting",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "starting"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.starting.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.starting",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "starting"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.starting.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.starting",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "starting"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.starting.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.starting",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "starting"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.starting.remove.state",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.starting",
+      "mutation": {
+        "op": "remove",
+        "path": "/state"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "independent"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.starting.retype.state",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.starting",
+      "mutation": {
+        "op": "retype",
+        "path": "/state"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "independent",
+          "state": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.starting.null.state",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.starting",
+      "mutation": {
+        "op": "null",
+        "path": "/state"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "independent",
+          "state": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.starting.empty.state",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.starting",
+      "mutation": {
+        "op": "empty",
+        "path": "/state"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "independent",
+          "state": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.starting.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.starting",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "independent",
+          "state": "starting"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.running.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.running",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "running"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.running.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.running",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "running"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.running.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.running",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "running"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.running.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.running",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "running"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.running.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.running",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "independent",
+          "state": "running"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.handing-off.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.handing-off",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "handing-off"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.handing-off.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.handing-off",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "handing-off"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.handing-off.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.handing-off",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "handing-off"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.handing-off.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.handing-off",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "handing-off"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.handing-off.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.handing-off",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "independent",
+          "state": "handing-off"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.handed-off.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.handed-off",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "handed-off"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.handed-off.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.handed-off",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "handed-off"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.handed-off.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.handed-off",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "handed-off"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.handed-off.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.handed-off",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "handed-off"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.handed-off.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.handed-off",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "independent",
+          "state": "handed-off"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.stopped.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.stopped",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "stopped"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.stopped.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.stopped",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "stopped"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.stopped.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.stopped",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "stopped"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.stopped.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.stopped",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "stopped"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.stopped.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.stopped",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "independent",
+          "state": "stopped"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.reconfiguring.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.reconfiguring",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "reconfiguring"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.reconfiguring.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.reconfiguring",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "reconfiguring"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.reconfiguring.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.reconfiguring",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "reconfiguring"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.reconfiguring.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.reconfiguring",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "reconfiguring"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.reconfiguring.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.reconfiguring",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "independent",
+          "state": "reconfiguring"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.unreachable.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.unreachable",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "unreachable"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.unreachable.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.unreachable",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "unreachable"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.unreachable.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.unreachable",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "unreachable"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.unreachable.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.unreachable",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "unreachable"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.unreachable.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.unreachable",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "independent",
+          "state": "unreachable"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.discovered.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.discovered",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "discovered"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.discovered.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.discovered",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "discovered"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.discovered.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.discovered",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "discovered"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.discovered.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.discovered",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "discovered"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.discovered.remove.state",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.discovered",
+      "mutation": {
+        "op": "remove",
+        "path": "/state"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "native"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.discovered.retype.state",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.discovered",
+      "mutation": {
+        "op": "retype",
+        "path": "/state"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "native",
+          "state": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.discovered.null.state",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.discovered",
+      "mutation": {
+        "op": "null",
+        "path": "/state"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "native",
+          "state": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.discovered.empty.state",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.discovered",
+      "mutation": {
+        "op": "empty",
+        "path": "/state"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "native",
+          "state": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.discovered.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.discovered",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "native",
+          "state": "discovered"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.running.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.running",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "native",
+          "state": "running"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.cancelling.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.cancelling",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "cancelling"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.cancelling.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.cancelling",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "cancelling"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.cancelling.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.cancelling",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "cancelling"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.cancelling.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.cancelling",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "cancelling"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.cancelling.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.cancelling",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "native",
+          "state": "cancelling"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.completed.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.completed",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "completed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.completed.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.completed",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "completed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.completed.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.completed",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "completed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.completed.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.completed",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "completed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.completed.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.completed",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "native",
+          "state": "completed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.cancelled.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.cancelled",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "cancelled"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.cancelled.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.cancelled",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "cancelled"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.cancelled.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.cancelled",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "cancelled"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.cancelled.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.cancelled",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "cancelled"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.cancelled.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.cancelled",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "native",
+          "state": "cancelled"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.failed.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.failed",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.failed.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.failed",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.failed.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.failed",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.failed.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.failed",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.failed.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.failed",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "native",
+          "state": "failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.unknown.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.unknown",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "unknown"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.unknown.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.unknown",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "unknown"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.unknown.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.unknown",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "unknown"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.unknown.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.unknown",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "unknown"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.unknown.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.unknown",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "native",
+          "state": "unknown"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.detached.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.detached",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "detached"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.detached.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.detached",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "detached"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.detached.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.detached",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "detached"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.detached.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.detached",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "detached"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.detached.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.detached",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "native",
+          "state": "detached"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.future-state.remove.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.future-state",
+      "mutation": {
+        "op": "remove",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "state": "future-state"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.future-state.retype.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.future-state",
+      "mutation": {
+        "op": "retype",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": 7,
+          "state": "future-state"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.future-state.null.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.future-state",
+      "mutation": {
+        "op": "null",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": null,
+          "state": "future-state"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.future-state.empty.execution_kind",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.future-state",
+      "mutation": {
+        "op": "empty",
+        "path": "/execution_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": "",
+          "state": "future-state"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.independent.future-state.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.independent.future-state",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "independent",
+          "state": "future-state"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.native.future-state.unknown_field",
+      "shape": "lifecycle_state_word",
+      "from": "lifecycle_state_word.native.future-state",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "execution_kind": "native",
+          "state": "future-state"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.structural.not_an_object",
+      "shape": "lifecycle_state_word",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.structural.independent.positional_array",
+      "shape": "lifecycle_state_word",
+      "mutation": {
+        "op": "structural",
+        "what": "independent.positional_array"
+      },
+      "input": {
+        "json": [
+          "independent",
+          "running"
+        ]
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "lifecycle_state_word.structural.independent.object_kind",
+      "shape": "lifecycle_state_word",
+      "mutation": {
+        "op": "structural",
+        "what": "independent.object_kind"
+      },
+      "input": {
+        "json": {
+          "execution_kind": {
+            "independent": null
+          },
+          "state": "running"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    }
+  ]
+}

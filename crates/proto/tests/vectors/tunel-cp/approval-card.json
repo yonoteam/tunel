@@ -1,0 +1,2024 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "tunel-cp.approval-card",
+  "generator": "crates/tunel-cp/tests/vectors.rs",
+  "surface": "the card the phone draws, as it rides inside an approval request record — the one screen whose text talks a person into granting authority",
+  "subject": "json",
+  "signed": false,
+  "unknown_fields": "tolerated",
+  "sides": [
+    "rust",
+    "ts"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "approval_card": {
+      "kinds": [],
+      "note": "the three words the one screen whose text talks a person into granting authority is drawn from; the app has a branch per word and nothing for a fourth"
+    }
+  },
+  "cases": [
+    {
+      "id": "approval_card.permission",
+      "shape": "approval_card",
+      "note": "the three words the one screen whose text talks a person into granting authority is drawn from; the app has a branch per word and nothing for a fourth",
+      "input": {
+        "json": {
+          "card": "permission",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.plan",
+      "shape": "approval_card",
+      "note": "the three words the one screen whose text talks a person into granting authority is drawn from; the app has a branch per word and nothing for a fourth",
+      "input": {
+        "json": {
+          "card": "plan",
+          "plan": "# Steps\n\n1. do it"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question",
+      "shape": "approval_card",
+      "note": "the three words the one screen whose text talks a person into granting authority is drawn from; the app has a branch per word and nothing for a fourth",
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.remove.card",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.retype.card",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": 7,
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.null.card",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": null,
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.empty.card",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": "",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.remove.input",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/input"
+      },
+      "input": {
+        "json": {
+          "card": "permission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.retype.input",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/input"
+      },
+      "input": {
+        "json": {
+          "card": "permission",
+          "input": "not-an-object"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.null.input",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/input"
+      },
+      "input": {
+        "json": {
+          "card": "permission",
+          "input": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.remove.input.command",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/input/command"
+      },
+      "input": {
+        "json": {
+          "card": "permission",
+          "input": {
+            "description": "Say hi"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.retype.input.command",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/input/command"
+      },
+      "input": {
+        "json": {
+          "card": "permission",
+          "input": {
+            "command": 7,
+            "description": "Say hi"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.null.input.command",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/input/command"
+      },
+      "input": {
+        "json": {
+          "card": "permission",
+          "input": {
+            "command": null,
+            "description": "Say hi"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.empty.input.command",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/input/command"
+      },
+      "input": {
+        "json": {
+          "card": "permission",
+          "input": {
+            "command": "",
+            "description": "Say hi"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.remove.input.description",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/input/description"
+      },
+      "input": {
+        "json": {
+          "card": "permission",
+          "input": {
+            "command": "echo hi"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.retype.input.description",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/input/description"
+      },
+      "input": {
+        "json": {
+          "card": "permission",
+          "input": {
+            "command": "echo hi",
+            "description": 7
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.null.input.description",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/input/description"
+      },
+      "input": {
+        "json": {
+          "card": "permission",
+          "input": {
+            "command": "echo hi",
+            "description": null
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.empty.input.description",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/input/description"
+      },
+      "input": {
+        "json": {
+          "card": "permission",
+          "input": {
+            "command": "echo hi",
+            "description": ""
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.unknown_field",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "card": "permission",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.permission.unknown_field.input",
+      "shape": "approval_card",
+      "from": "approval_card.permission",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/input"
+      },
+      "input": {
+        "json": {
+          "card": "permission",
+          "input": {
+            "a_field_from_a_later_server": "x",
+            "command": "echo hi",
+            "description": "Say hi"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.plan.remove.card",
+      "shape": "approval_card",
+      "from": "approval_card.plan",
+      "mutation": {
+        "op": "remove",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "plan": "# Steps\n\n1. do it"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.plan.retype.card",
+      "shape": "approval_card",
+      "from": "approval_card.plan",
+      "mutation": {
+        "op": "retype",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": 7,
+          "plan": "# Steps\n\n1. do it"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.plan.null.card",
+      "shape": "approval_card",
+      "from": "approval_card.plan",
+      "mutation": {
+        "op": "null",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": null,
+          "plan": "# Steps\n\n1. do it"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.plan.empty.card",
+      "shape": "approval_card",
+      "from": "approval_card.plan",
+      "mutation": {
+        "op": "empty",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": "",
+          "plan": "# Steps\n\n1. do it"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.plan.remove.plan",
+      "shape": "approval_card",
+      "from": "approval_card.plan",
+      "mutation": {
+        "op": "remove",
+        "path": "/plan"
+      },
+      "input": {
+        "json": {
+          "card": "plan"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.plan.retype.plan",
+      "shape": "approval_card",
+      "from": "approval_card.plan",
+      "mutation": {
+        "op": "retype",
+        "path": "/plan"
+      },
+      "input": {
+        "json": {
+          "card": "plan",
+          "plan": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.plan.null.plan",
+      "shape": "approval_card",
+      "from": "approval_card.plan",
+      "mutation": {
+        "op": "null",
+        "path": "/plan"
+      },
+      "input": {
+        "json": {
+          "card": "plan",
+          "plan": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.plan.empty.plan",
+      "shape": "approval_card",
+      "from": "approval_card.plan",
+      "mutation": {
+        "op": "empty",
+        "path": "/plan"
+      },
+      "input": {
+        "json": {
+          "card": "plan",
+          "plan": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.plan.unknown_field",
+      "shape": "approval_card",
+      "from": "approval_card.plan",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "card": "plan",
+          "plan": "# Steps\n\n1. do it"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.remove.card",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "remove",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.retype.card",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "retype",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": 7,
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.null.card",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "null",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": null,
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.empty.card",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "empty",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": "",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.remove.questions",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions"
+      },
+      "input": {
+        "json": {
+          "card": "question"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.retype.questions",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": "not-a-list"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.null.questions",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "null",
+        "path": "/questions"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.remove.questions.0",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": []
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.retype.questions.0",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            "not-an-object"
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.null.questions.0",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            null
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.remove.questions.0.header",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/header"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.retype.questions.0.header",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/header"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": 7,
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.null.questions.0.header",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/header"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": null,
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.empty.questions.0.header",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "empty",
+        "path": "/questions/0/header"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.remove.questions.0.multi_select",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/multi_select"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.retype.questions.0.multi_select",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/multi_select"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": "false",
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.null.questions.0.multi_select",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/multi_select"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": null,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.remove.questions.0.options",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/options"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.retype.questions.0.options",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/options"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": "not-a-list",
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.null.questions.0.options",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/options"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": null,
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.remove.questions.0.options.0",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/options/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.retype.questions.0.options.0",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/options/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                "not-an-object"
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.null.questions.0.options.0",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/options/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                null
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.remove.questions.0.options.0.description",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/options/0/description"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.retype.questions.0.options.0.description",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/options/0/description"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": 7,
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.null.questions.0.options.0.description",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/options/0/description"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": null,
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.empty.questions.0.options.0.description",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "empty",
+        "path": "/questions/0/options/0/description"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.remove.questions.0.options.0.label",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/options/0/label"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.retype.questions.0.options.0.label",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/options/0/label"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": 7
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.null.questions.0.options.0.label",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/options/0/label"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": null
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.empty.questions.0.options.0.label",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "empty",
+        "path": "/questions/0/options/0/label"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": ""
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.remove.questions.0.question",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/question"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.retype.questions.0.question",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/question"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": 7
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.null.questions.0.question",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/question"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": null
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.empty.questions.0.question",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "empty",
+        "path": "/questions/0/question"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": ""
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.unknown_field",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.unknown_field.questions.0",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/questions/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "a_field_from_a_later_server": "x",
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question.unknown_field.questions.0.options.0",
+      "shape": "approval_card",
+      "from": "approval_card.question",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/questions/0/options/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Indentation",
+              "multi_select": true,
+              "options": [
+                {
+                  "a_field_from_a_later_server": "x",
+                  "description": "Tab characters",
+                  "label": "Tabs"
+                }
+              ],
+              "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.structural.not_an_object",
+      "shape": "approval_card",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.structural.a_fourth_card_word",
+      "shape": "approval_card",
+      "mutation": {
+        "op": "structural",
+        "what": "a_fourth_card_word"
+      },
+      "input": {
+        "json": {
+          "card": "diff",
+          "input": {}
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.structural.no_card_word",
+      "shape": "approval_card",
+      "mutation": {
+        "op": "structural",
+        "what": "no_card_word"
+      },
+      "input": {
+        "json": {
+          "input": {}
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,152 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "proto.update.card_sock",
+  "generator": "crates/proto/tests/update_vectors.rs",
+  "surface": "the card.sock protocol between tunneld and the updater daemon",
+  "subject": "json",
+  "unknown_fields": "tolerated",
+  "signed": false,
+  "sides": [
+    "rust"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "tun_to_updater": {
+      "kinds": [],
+      "note": "tunneld speaking to the updater daemon, on card.sock"
+    },
+    "updater_to_tun": {
+      "kinds": [],
+      "note": "the updater daemon speaking to tunneld, on card.sock"
+    }
+  },
+  "cases": [
+    {
+      "id": "updater_to_tun.card",
+      "shape": "updater_to_tun",
+      "note": "a staged build offered to the phone",
+      "input": {
+        "json": {
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "claimed_commit": "f87157dabc1234567890abcdef1234567890abcd",
+          "claimed_summary": "fix: h2 0.4.16, closing a RUSTSEC advisory",
+          "expires_at": 1700000900000,
+          "op": "card",
+          "provenance": "ci-build-1287",
+          "request_id": "dr-a1b2c3",
+          "serial": 42,
+          "short_hash": "9f86d081",
+          "staged_at": 1700000000000,
+          "targets": [
+            {
+              "bytes": 8388608,
+              "name": "tunel-cp"
+            },
+            {
+              "bytes": 6291456,
+              "name": "tunneld"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "updater_to_tun.result",
+      "shape": "updater_to_tun",
+      "note": "the answer to a committed deploy",
+      "input": {
+        "json": {
+          "message": "restarted tunel-cp and tunneld",
+          "op": "result",
+          "outcome": "installed",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "updater_to_tun.fingerprint",
+      "shape": "updater_to_tun",
+      "note": "the updater's identity, for a phone enrolling a deploy-signing key. nonce is the enroll's own token, echoed back, because tunneld's direct-answer path correlates strictly by nonce",
+      "input": {
+        "json": {
+          "device_id": "5f2a",
+          "fingerprint": "SHA256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "nonce": "n-enroll-1",
+          "op": "fingerprint"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "tun_to_updater.response",
+      "shape": "tun_to_updater",
+      "note": "a deploy_response frame forwarded whole; the updater re-verifies the inner signature itself rather than trusting a narrower forward",
+      "input": {
+        "json": {
+          "device_id": "5f2a",
+          "op": "response",
+          "payload": {
+            "action": "deploy_response",
+            "decision": "approve",
+            "request_id": "dr-a1b2c3"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "tun_to_updater.enroll",
+      "shape": "tun_to_updater",
+      "note": "a deploy_enroll frame: register this device's deploy-signing key. Must itself be signed by the device's identity key — see deploy_inner_string's doc comment — or the deploy_pub it registers is not tied to any enrolled device",
+      "input": {
+        "json": {
+          "deploy_pub": "b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9",
+          "device_id": "5f2a",
+          "nonce": "n-enroll-1",
+          "op": "enroll"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "tun_to_updater.commit",
+      "shape": "tun_to_updater",
+      "note": "a deploy_commit frame. Defined now; not yet reachable from any handler",
+      "input": {
+        "json": {
+          "device_id": "5f2a",
+          "op": "commit",
+          "request_id": "dr-a1b2c3"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    }
+  ]
+}

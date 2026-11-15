@@ -1,0 +1,4 @@
+name = "Static fixture"
+
+[static]
+entry = "index.html"

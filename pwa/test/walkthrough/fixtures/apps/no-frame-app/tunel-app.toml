@@ -1,0 +1,6 @@
+# The serve fixture, answering with a header that forbids any frame.
+name = "Unframable fixture"
+
+[serve]
+command = ["node", "../serve-app/server.mjs", "--refuse-framing"]
+writes = ["saved"]

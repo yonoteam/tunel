@@ -1,0 +1,5 @@
+name = "Serve fixture"
+
+[serve]
+command = ["node", "server.mjs"]
+writes = ["saved"]

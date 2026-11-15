@@ -1,0 +1,29 @@
+[Unit]
+Description=tunel local dictation service
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=@MICROMAMBA@ run -p @ENV_PREFIX@ @PYTHON@ -m tunel_asr.service --socket @SOCKET@ --model @MODEL@ --model-lock @MODEL_LOCK@
+Environment=LD_LIBRARY_PATH=@CUBLAS_LIB@:@CUDNN_LIB@
+# `micromamba run` takes a short process lock. Keep that write beneath the
+# already-writable CP store instead of depending on an interactive home cache.
+Environment=XDG_CACHE_HOME=@STORE_DIR@/.asr-mamba-cache
+Restart=on-failure
+RestartSec=2
+UMask=0077
+
+# This service needs the GPU; no untested GPU-device sandbox is claimed.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadOnlyPaths=@ENV_PREFIX@ @MODEL@ @MODEL_LOCK@
+ReadWritePaths=@STORE_DIR@
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,29 @@
+[package]
+name = "proto"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+snow = { workspace = true }
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
+base64 = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+# Only for `proto::testing`, which only test builds enable.
+tokio = { workspace = true, optional = true }
+
+[features]
+# The wait helpers every crate's tests share. Off in every production build;
+# the self dev-dependency below turns it on for this crate's own tests.
+testing = ["dep:tokio"]
+
+[dev-dependencies]
+tempfile = { workspace = true }
+proto = { path = ".", features = ["testing"] }

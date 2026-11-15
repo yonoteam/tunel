@@ -1,0 +1,102 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "proto.update.deploy_fingerprint",
+  "generator": "crates/proto/tests/update_vectors.rs",
+  "surface": "the deploy_fingerprint frame body, read the way crate::payload bodies are",
+  "subject": "json",
+  "unknown_fields": "tolerated",
+  "signed": false,
+  "sides": [
+    "rust",
+    "ts"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "deploy_fingerprint": {
+      "kinds": [
+        "deploy_fingerprint"
+      ],
+      "note": "the updater's own identity, echoed to a phone enrolling a deploy-signing key against it — the exact string the operator compares by eye at the desk"
+    }
+  },
+  "cases": [
+    {
+      "id": "deploy_fingerprint.ordinary",
+      "shape": "deploy_fingerprint",
+      "note": "the shape tunneld actually sends — exactly two fields, no device_id",
+      "input": {
+        "json": {
+          "fingerprint": "SHA256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "nonce": "n-enroll-1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_fingerprint.empty_fingerprint",
+      "shape": "deploy_fingerprint",
+      "note": "an empty fingerprint is not a smaller identity, it is none at all — the one fact the whole enrolment exists to let the operator check by eye",
+      "input": {
+        "json": {
+          "fingerprint": "",
+          "nonce": "n-enroll-1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "deploy_fingerprint.empty_nonce",
+      "shape": "deploy_fingerprint",
+      "note": "an empty nonce matches no enroll a phone's direct-answer path can correlate it against",
+      "input": {
+        "json": {
+          "fingerprint": "SHA256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "nonce": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "deploy_fingerprint.missing_nonce",
+      "shape": "deploy_fingerprint",
+      "note": "nonce is the enroll's own correlation token; there is no default an absent one could safely read through",
+      "input": {
+        "json": {
+          "fingerprint": "SHA256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    }
+  ]
+}

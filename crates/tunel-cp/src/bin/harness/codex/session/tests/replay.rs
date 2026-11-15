@@ -1,0 +1,397 @@
+//! the replay matrix: captured app-server events through the real Session
+
+use super::*;
+//
+// Each fixture is Codex's own notifications for one Step 1 case
+// (`tests/fixtures/subagents/codex/`): unsuffixed names were captured on
+// 0.162.1, `-0.163.0` names on 0.163.0. Both stay, because stored records
+// were written by the older version. `large-child` is a 0.163.0 child whose
+// edits and command output exceed the frame size, cut to the records the
+// tests below use. The expected children are read out
+// of the same records by a separate, simpler reading than the shim's.
+
+fn codex_fixture(name: &str) -> Vec<Value> {
+    let path = format!(
+        "{}/tests/fixtures/subagents/codex/{name}.jsonl",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn owner_thread(records: &[Value]) -> String {
+    records
+        .iter()
+        .find(|r| r["method"] == "thread/started")
+        .and_then(|r| r["params"]["thread"]["id"].as_str())
+        .expect("the capture names its thread")
+        .to_owned()
+}
+
+/// Each announced child, its spawner (`None` the owner) and its last kind.
+fn announced(records: &[Value], owner: &str) -> BTreeMap<String, (Option<String>, String)> {
+    let mut out = BTreeMap::new();
+    for r in records {
+        let item = &r["params"]["item"];
+        if !matches!(
+            r["method"].as_str(),
+            Some("item/started" | "item/completed")
+        ) || item["type"] != "subAgentActivity"
+        {
+            continue;
+        }
+        let child = item["agentThreadId"].as_str().unwrap().to_owned();
+        let spawner = r["params"]["threadId"]
+            .as_str()
+            .filter(|t| *t != owner)
+            .map(str::to_owned);
+        let state = match item["kind"].as_str() {
+            Some("completed") => "Completed",
+            Some("interrupted") => "Cancelled",
+            _ => "Running",
+        };
+        let entry = out.entry(child).or_insert((spawner, String::new()));
+        entry.1 = state.into();
+    }
+    out
+}
+
+struct CodexReplay {
+    traced: Vec<Value>,
+    children: BTreeMap<String, (Option<String>, String)>,
+    records: BTreeMap<String, usize>,
+}
+
+fn codex_replay(records: &[Value], owner: &str) -> CodexReplay {
+    let s = a_session_with_no_running_turn(owner);
+    for r in records {
+        let method = r["method"].as_str().unwrap();
+        if r.get("id").is_some() {
+            s.on_server_request(r["id"].clone(), method, r["params"].clone());
+        } else {
+            s.on_notification(method, r["params"].clone());
+        }
+    }
+    let mut out = CodexReplay {
+        traced: Vec::new(),
+        children: BTreeMap::new(),
+        records: BTreeMap::new(),
+    };
+    for m in s.drain_messages() {
+        match m {
+            ShimToCp::Trace { record, .. } => out.traced.push(record),
+            ShimToCp::NativeEvent { envelope, .. } => match envelope.event {
+                tunel_cp::native::NativeEventKind::Child { parent, state, .. } => {
+                    out.children
+                        .insert(envelope.native_agent_id, (parent, format!("{state:?}")));
+                }
+                tunel_cp::native::NativeEventKind::Record { .. } => {
+                    *out.records.entry(envelope.native_agent_id).or_default() += 1;
+                }
+            },
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Every native record the shim emits for a capture, with the agent it went to.
+fn codex_child_records(records: &[Value], owner: &str) -> Vec<(String, Value)> {
+    let s = a_session_with_no_running_turn(owner);
+    for r in records {
+        let method = r["method"].as_str().unwrap();
+        if r.get("id").is_some() {
+            s.on_server_request(r["id"].clone(), method, r["params"].clone());
+        } else {
+            s.on_notification(method, r["params"].clone());
+        }
+    }
+    s.drain_messages()
+        .into_iter()
+        .filter_map(|m| match m {
+            ShimToCp::NativeEvent { envelope, .. } => match envelope.event {
+                tunel_cp::native::NativeEventKind::Record { record } => {
+                    Some((envelope.native_agent_id, record))
+                }
+                tunel_cp::native::NativeEventKind::Child { .. } => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Messages only a child's thread carried, which must never reach the owner.
+fn codex_child_words(records: &[Value], owner: &str) -> Vec<String> {
+    let owner_text: String = records
+        .iter()
+        .filter(|r| r["params"]["threadId"].as_str() == Some(owner))
+        .map(|r| r.to_string())
+        .collect();
+    records
+        .iter()
+        .filter(|r| r["params"]["threadId"].as_str().is_some_and(|t| t != owner))
+        .filter_map(|r| r["params"]["item"]["text"].as_str().map(str::to_owned))
+        .filter(|t| {
+            let escaped = serde_json::to_string(t).unwrap();
+            t.len() > 8 && !owner_text.contains(&escaped[1..escaped.len() - 1])
+        })
+        .collect()
+}
+
+fn assert_codex_kept_apart(name: &str, records: &[Value], owner: &str, r: &CodexReplay) {
+    for record in &r.traced {
+        let thread = record["threadId"]
+            .as_str()
+            .or(record["params"]["threadId"].as_str());
+        assert!(
+            thread.is_none_or(|t| t == owner),
+            "{name}: a child's record reached the owner: {record}"
+        );
+        let text = record.to_string();
+        for words in codex_child_words(records, owner) {
+            assert!(
+                !text.contains(&words),
+                "{name}: child words {words:?} reached the owner"
+            );
+        }
+    }
+}
+
+const CODEX_CASES: [&str; 15] = [
+    "sequential-background",
+    "concurrent-siblings",
+    "nested-grandchild",
+    "failing-child",
+    "foreground-child",
+    "closed-child",
+    "followup-before-restart",
+    "sequential-background-0.163.0",
+    "concurrent-siblings-0.163.0",
+    "nested-grandchild-0.163.0",
+    "failing-child-0.163.0",
+    "foreground-child-0.163.0",
+    "closed-child-0.163.0",
+    "followup-before-restart-0.163.0",
+    "large-child",
+];
+
+#[test]
+fn every_captured_codex_case_keys_each_child_where_the_harness_said_and_nothing_reaches_the_owner()
+{
+    for name in CODEX_CASES {
+        let records = codex_fixture(name);
+        let owner = owner_thread(&records);
+        let expected = announced(&records, &owner);
+        let r = codex_replay(&records, &owner);
+        assert_codex_kept_apart(name, &records, &owner, &r);
+        assert_eq!(r.children, expected, "{name}");
+        assert!(
+            !r.records.contains_key(tunel_cp::native::UNIDENTIFIED_AGENT),
+            "{name}: a clean capture produced unidentified records: {:?}",
+            r.records
+        );
+        for child in expected.keys() {
+            assert!(
+                r.records.get(child).is_some_and(|n| *n > 0),
+                "{name}: {child} has no conversation"
+            );
+        }
+    }
+    // The one case with no child at all: the model the parent named does
+    // not exist, and the harness says so in the parent's own words.
+    for name in ["failing-child", "failing-child-0.163.0"] {
+        assert!(
+            announced(&codex_fixture(name), &owner_thread(&codex_fixture(name))).is_empty(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_added_codex_field_changes_nothing() {
+    for name in CODEX_CASES {
+        let records = codex_fixture(name);
+        let owner = owner_thread(&records);
+        let mut widened = records.clone();
+        for r in &mut widened {
+            r["params"]["tunelFutureField"] = json!(1);
+            if r["params"]["item"].is_object() {
+                r["params"]["item"]["tunelFutureField"] = json!(1);
+            }
+        }
+        let (a, b) = (
+            codex_replay(&records, &owner),
+            codex_replay(&widened, &owner),
+        );
+        assert_eq!(a.children, b.children, "{name}");
+        assert_eq!(a.records, b.records, "{name}");
+    }
+}
+
+#[test]
+fn a_removed_codex_field_degrades_to_the_unidentified_never_to_the_owner() {
+    for name in CODEX_CASES {
+        let records = codex_fixture(name);
+        let owner = owner_thread(&records);
+        for field in ["agentThreadId", "agentPath", "kind"] {
+            let mut narrowed = records.clone();
+            for r in &mut narrowed {
+                if let Some(item) = r["params"]["item"].as_object_mut() {
+                    item.remove(field);
+                }
+            }
+            let r = codex_replay(&narrowed, &owner);
+            assert_codex_kept_apart(&format!("{name} without {field}"), &records, &owner, &r);
+        }
+    }
+}
+
+#[test]
+fn a_child_event_seen_before_its_announcement_is_unidentified_not_the_owners() {
+    for name in CODEX_CASES {
+        let mut records = codex_fixture(name);
+        let owner = owner_thread(&records);
+        let Some(start) = records
+            .iter()
+            .position(|r| r["params"]["item"]["type"] == "subAgentActivity")
+        else {
+            continue;
+        };
+        let child = records[start]["params"]["item"]["agentThreadId"].clone();
+        let Some(first) = records
+            .iter()
+            .position(|r| r["params"]["threadId"] == child && r["method"] == "item/completed")
+        else {
+            continue;
+        };
+        let event = records.remove(first);
+        records.insert(start, event);
+        let r = codex_replay(&records, &owner);
+        assert_codex_kept_apart(&format!("{name} reordered"), &records, &owner, &r);
+        assert!(
+            r.records
+                .get(tunel_cp::native::UNIDENTIFIED_AGENT)
+                .is_some_and(|n| *n >= 1),
+            "{name}"
+        );
+    }
+}
+
+const LARGE_CHILD: &str = "large-child";
+
+/// Whose thread a captured notification belongs to.
+fn notification_thread(r: &Value) -> Option<&str> {
+    r["params"]["threadId"].as_str()
+}
+
+#[test]
+fn a_codex_child_turn_diff_is_never_forwarded() {
+    let records = codex_fixture(LARGE_CHILD);
+    let owner = owner_thread(&records);
+    assert!(
+        records.iter().any(|r| r["method"] == "turn/diff/updated"
+            && notification_thread(r).is_some_and(|t| t != owner)),
+        "the capture holds a child's turn diff"
+    );
+    for (agent, record) in codex_child_records(&records, &owner) {
+        assert_ne!(
+            record["method"], "turn/diff/updated",
+            "a turn diff reached {agent}"
+        );
+    }
+}
+
+#[test]
+fn every_codex_child_edit_and_command_reaches_its_conversation_whole() {
+    let records = codex_fixture(LARGE_CHILD);
+    let owner = owner_thread(&records);
+    let collected = codex_child_records(&records, &owner);
+    let mut checked = 0;
+    let mut largest = 0;
+    for r in &records {
+        let Some(child) = notification_thread(r).filter(|t| *t != owner) else {
+            continue;
+        };
+        if !matches!(
+            r["method"].as_str(),
+            Some("item/started" | "item/completed")
+        ) || !matches!(
+            r["params"]["item"]["type"].as_str(),
+            Some("commandExecution" | "fileChange")
+        ) {
+            continue;
+        }
+        let matching = collected
+            .iter()
+            .filter(|(agent, record)| agent == child && *record == r["params"])
+            .count();
+        assert_eq!(
+            matching, 1,
+            "{} {} on {child}: expected exactly one equal record",
+            r["method"], r["params"]["item"]["type"]
+        );
+        checked += 1;
+        largest = largest.max(r["params"].to_string().len());
+    }
+    assert_eq!(
+        checked, 4,
+        "two edits and two command records in the capture"
+    );
+    assert!(
+        largest > 2 * proto::frame::MAX_FRAME_BYTES,
+        "one record is larger than the old envelope bound: {largest}"
+    );
+}
+
+#[test]
+fn a_turn_diff_from_a_thread_not_yet_announced_is_not_forwarded() {
+    let mut records = codex_fixture(LARGE_CHILD);
+    let owner = owner_thread(&records);
+    let announcement = records
+        .iter()
+        .position(|r| r["params"]["item"]["type"] == "subAgentActivity")
+        .expect("the capture announces its child");
+    let diff = records
+        .iter()
+        .position(|r| r["method"] == "turn/diff/updated")
+        .expect("the capture holds a turn diff");
+    let event = records.remove(diff);
+    records.insert(announcement, event);
+    for (agent, record) in codex_child_records(&records, &owner) {
+        if agent == tunel_cp::native::UNIDENTIFIED_AGENT {
+            assert_ne!(
+                record["method"], "turn/diff/updated",
+                "an unannounced thread's turn diff reached the unidentified channel"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_owners_own_turn_diff_is_still_traced() {
+    let records = codex_fixture(LARGE_CHILD);
+    let owner = owner_thread(&records);
+    let mut params = records
+        .iter()
+        .find(|r| r["method"] == "turn/diff/updated")
+        .expect("the capture holds a turn diff")["params"]
+        .clone();
+    params["threadId"] = json!(owner);
+    let s = a_session_with_no_running_turn(&owner);
+    s.on_notification("turn/diff/updated", params);
+    let traced: Vec<Value> = s
+        .drain_messages()
+        .into_iter()
+        .filter_map(|m| match m {
+            ShimToCp::Trace { record, .. } => Some(record),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        traced.iter().any(|r| r["method"] == "turn/diff/updated"),
+        "the owner's turn diff is traced: {traced:?}"
+    );
+}

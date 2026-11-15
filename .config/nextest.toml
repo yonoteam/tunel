@@ -1,0 +1,14 @@
+# No retries: a test that passes on a second try is a flake to record, not a
+# pass. The slow timeout is a backstop for a true hang only; a wait that
+# expires inside a test is the mechanism that fails fast and says why.
+[profile.default]
+retries = 0
+fail-fast = false
+failure-output = "immediate-final"
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+# Keep a complete machine-readable failure record even when a controller's
+# terminal capture is clipped. This resolves under target/nextest/default/.
+[profile.default.junit]
+path = "junit.xml"
+store-failure-output = true

@@ -1,0 +1,3862 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "tunel-cp.approval",
+  "generator": "crates/tunel-cp/tests/vectors.rs",
+  "surface": "what a control plane holds while a card waits, and the four answers it can be given; neither shape reaches a phone in these bytes",
+  "subject": "json",
+  "signed": false,
+  "unknown_fields": "tolerated",
+  "sides": [
+    "rust"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "approval_request": {
+      "kinds": [],
+      "note": "the card and everything around it, which is also what a control plane reads back out of the pending store after a restart — a name that only serializes is a card that comes back unanswerable"
+    },
+    "decision": {
+      "kinds": [],
+      "note": "the four answers, as the closed set they are minted from — an expiry is a separate word from a decline because the operator being away is not the operator saying no"
+    }
+  },
+  "cases": [
+    {
+      "id": "approval_request.permission",
+      "shape": "approval_request",
+      "note": "the card and everything around it, which is also what a control plane reads back out of the pending store after a restart — a name that only serializes is a card that comes back unanswerable",
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.card",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.card",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": "not-an-object",
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.card",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": null,
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.card.card",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/card/card"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.card.card",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/card/card"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": 7,
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.card.card",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/card/card"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": null,
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.card.card",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/card/card"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.card.input",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/card/input"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission"
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.card.input",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/card/input"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": "not-an-object"
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.card.input",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/card/input"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": null
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.card.input.command",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/card/input/command"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.card.input.command",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/card/input/command"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": 7,
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.card.input.command",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/card/input/command"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": null,
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.card.input.command",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/card/input/command"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.card.input.description",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/card/input/description"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.card.input.description",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/card/input/description"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": 7
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.card.input.description",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/card/input/description"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": null
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.card.input.description",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/card/input/description"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": ""
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.description",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/description"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.description",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/description"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": 7,
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.description",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/description"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": null,
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.description",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/description"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.display_name",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/display_name"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.display_name",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/display_name"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": 7,
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.display_name",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/display_name"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": null,
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.display_name",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/display_name"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.input",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/input"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.input",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/input"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": "not-an-object",
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.input",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/input"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": null,
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.input.command",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/input/command"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.input.command",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/input/command"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": 7,
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.input.command",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/input/command"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": null,
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.input.command",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/input/command"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.input.description",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/input/description"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.input.description",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/input/description"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": 7
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.input.description",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/input/description"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": null
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.input.description",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/input/description"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": ""
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.reason",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.reason",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": 7,
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.reason",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": null,
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.reason",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.request_id",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.request_id",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": 7,
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.request_id",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": null,
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.request_id",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.suggestions",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/suggestions"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.suggestions",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/suggestions"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": "not-a-list",
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.suggestions",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/suggestions"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": null,
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.suggestions.0",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/suggestions/0"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.suggestions.0",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/suggestions/0"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            "not-an-object"
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.suggestions.0",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/suggestions/0"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            null
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.suggestions.0.rule",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/suggestions/0/rule"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.suggestions.0.rule",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/suggestions/0/rule"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": 7,
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.suggestions.0.rule",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/suggestions/0/rule"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": null,
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.suggestions.0.rule",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/suggestions/0/rule"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.suggestions.0.type",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/suggestions/0/type"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.suggestions.0.type",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/suggestions/0/type"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": 7
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.suggestions.0.type",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/suggestions/0/type"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": null
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.suggestions.0.type",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/suggestions/0/type"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": ""
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.tool_name",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/tool_name"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.tool_name",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/tool_name"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": 7,
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.tool_name",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/tool_name"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": null,
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.tool_name",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/tool_name"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.remove.tool_use_id",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "remove",
+        "path": "/tool_use_id"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.retype.tool_use_id",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "retype",
+        "path": "/tool_use_id"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.null.tool_use_id",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "null",
+        "path": "/tool_use_id"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.empty.tool_use_id",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "empty",
+        "path": "/tool_use_id"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.unknown_field",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.unknown_field.card",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "a_field_from_a_later_server": "x",
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.unknown_field.card.input",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/card/input"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "a_field_from_a_later_server": "x",
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.unknown_field.input",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/input"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "a_field_from_a_later_server": "x",
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.permission.unknown_field.suggestions.0",
+      "shape": "approval_request",
+      "from": "approval_request.permission",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/suggestions/0"
+      },
+      "input": {
+        "json": {
+          "card": {
+            "card": "permission",
+            "input": {
+              "command": "echo hi",
+              "description": "Say hi"
+            }
+          },
+          "description": "Say hi",
+          "display_name": "Bash",
+          "input": {
+            "command": "echo hi",
+            "description": "Say hi"
+          },
+          "reason": "rule",
+          "request_id": "req-1",
+          "suggestions": [
+            {
+              "a_field_from_a_later_server": "x",
+              "rule": "Bash(echo:*)",
+              "type": "rule"
+            }
+          ],
+          "tool_name": "Bash",
+          "tool_use_id": "toolu_1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_request.structural.not_an_object",
+      "shape": "approval_request",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.allow",
+      "shape": "decision",
+      "note": "the four answers, as the closed set they are minted from — an expiry is a separate word from a decline because the operator being away is not the operator saying no",
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer",
+      "shape": "decision",
+      "note": "the four answers, as the closed set they are minted from — an expiry is a separate word from a decline because the operator being away is not the operator saying no",
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": {
+            "rule": "Bash(echo:*)",
+            "type": "rule"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.declined",
+      "shape": "decision",
+      "note": "the four answers, as the closed set they are minted from — an expiry is a separate word from a decline because the operator being away is not the operator saying no",
+      "input": {
+        "json": {
+          "decision": "declined"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.answer",
+      "shape": "decision",
+      "note": "the four answers, as the closed set they are minted from — an expiry is a separate word from a decline because the operator being away is not the operator saying no",
+      "input": {
+        "json": {
+          "decision": "answer",
+          "reply": "the second one"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.expired",
+      "shape": "decision",
+      "note": "the four answers, as the closed set they are minted from — an expiry is a separate word from a decline because the operator being away is not the operator saying no",
+      "input": {
+        "json": {
+          "decision": "expired"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow.remove.decision",
+      "shape": "decision",
+      "from": "decision.allow",
+      "mutation": {
+        "op": "remove",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "suggestion": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.allow.retype.decision",
+      "shape": "decision",
+      "from": "decision.allow",
+      "mutation": {
+        "op": "retype",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "decision": 7,
+          "suggestion": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.allow.null.decision",
+      "shape": "decision",
+      "from": "decision.allow",
+      "mutation": {
+        "op": "null",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "decision": null,
+          "suggestion": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.allow.empty.decision",
+      "shape": "decision",
+      "from": "decision.allow",
+      "mutation": {
+        "op": "empty",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "decision": "",
+          "suggestion": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.allow.remove.suggestion",
+      "shape": "decision",
+      "from": "decision.allow",
+      "mutation": {
+        "op": "remove",
+        "path": "/suggestion"
+      },
+      "input": {
+        "json": {
+          "decision": "allow"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow.retype.suggestion",
+      "shape": "decision",
+      "from": "decision.allow",
+      "mutation": {
+        "op": "retype",
+        "path": "/suggestion"
+      },
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow.unknown_field",
+      "shape": "decision",
+      "from": "decision.allow",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "decision": "allow",
+          "suggestion": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.remove.decision",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "remove",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "suggestion": {
+            "rule": "Bash(echo:*)",
+            "type": "rule"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.retype.decision",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "retype",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "decision": 7,
+          "suggestion": {
+            "rule": "Bash(echo:*)",
+            "type": "rule"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.null.decision",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "null",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "decision": null,
+          "suggestion": {
+            "rule": "Bash(echo:*)",
+            "type": "rule"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.empty.decision",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "empty",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "decision": "",
+          "suggestion": {
+            "rule": "Bash(echo:*)",
+            "type": "rule"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.retype.suggestion",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "retype",
+        "path": "/suggestion"
+      },
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": "not-an-object"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.remove.suggestion.rule",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "remove",
+        "path": "/suggestion/rule"
+      },
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": {
+            "type": "rule"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.retype.suggestion.rule",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "retype",
+        "path": "/suggestion/rule"
+      },
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": {
+            "rule": 7,
+            "type": "rule"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.null.suggestion.rule",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "null",
+        "path": "/suggestion/rule"
+      },
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": {
+            "rule": null,
+            "type": "rule"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.empty.suggestion.rule",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "empty",
+        "path": "/suggestion/rule"
+      },
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": {
+            "rule": "",
+            "type": "rule"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.remove.suggestion.type",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "remove",
+        "path": "/suggestion/type"
+      },
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": {
+            "rule": "Bash(echo:*)"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.retype.suggestion.type",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "retype",
+        "path": "/suggestion/type"
+      },
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": {
+            "rule": "Bash(echo:*)",
+            "type": 7
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.null.suggestion.type",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "null",
+        "path": "/suggestion/type"
+      },
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": {
+            "rule": "Bash(echo:*)",
+            "type": null
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.empty.suggestion.type",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "empty",
+        "path": "/suggestion/type"
+      },
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": {
+            "rule": "Bash(echo:*)",
+            "type": ""
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.unknown_field",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "decision": "allow",
+          "suggestion": {
+            "rule": "Bash(echo:*)",
+            "type": "rule"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.allow_with_the_harness_own_offer.unknown_field.suggestion",
+      "shape": "decision",
+      "from": "decision.allow_with_the_harness_own_offer",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/suggestion"
+      },
+      "input": {
+        "json": {
+          "decision": "allow",
+          "suggestion": {
+            "a_field_from_a_later_server": "x",
+            "rule": "Bash(echo:*)",
+            "type": "rule"
+          }
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.declined.remove.decision",
+      "shape": "decision",
+      "from": "decision.declined",
+      "mutation": {
+        "op": "remove",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {}
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.declined.retype.decision",
+      "shape": "decision",
+      "from": "decision.declined",
+      "mutation": {
+        "op": "retype",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "decision": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.declined.null.decision",
+      "shape": "decision",
+      "from": "decision.declined",
+      "mutation": {
+        "op": "null",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "decision": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.declined.empty.decision",
+      "shape": "decision",
+      "from": "decision.declined",
+      "mutation": {
+        "op": "empty",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "decision": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.declined.unknown_field",
+      "shape": "decision",
+      "from": "decision.declined",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "decision": "declined"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.answer.remove.decision",
+      "shape": "decision",
+      "from": "decision.answer",
+      "mutation": {
+        "op": "remove",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "reply": "the second one"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.answer.retype.decision",
+      "shape": "decision",
+      "from": "decision.answer",
+      "mutation": {
+        "op": "retype",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "decision": 7,
+          "reply": "the second one"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.answer.null.decision",
+      "shape": "decision",
+      "from": "decision.answer",
+      "mutation": {
+        "op": "null",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "decision": null,
+          "reply": "the second one"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.answer.empty.decision",
+      "shape": "decision",
+      "from": "decision.answer",
+      "mutation": {
+        "op": "empty",
+        "path": "/decision"
+      },
+      "input": {
+        "json": {
+          "decision": "",
+          "reply": "the second one"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.answer.remove.reply",
+      "shape": "decision",
+      "from": "decision.answer",
+      "mutation": {
+        "op": "remove",
+        "path": "/reply"
+      },
+      "input": {
+        "json": {
+          "decision": "answer"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.answer.retype.reply",
+      "shape": "decision",
+      "from": "decision.answer",
+      "mutation": {
+        "op": "retype",
+        "path": "/reply"
+      },
+      "input": {
+        "json": {
+          "decision": "answer",
+          "reply": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.answer.null.reply",
+      "shape": "decision",
+      "from": "decision.answer",
+      "mutation": {
+        "op": "null",
+        "path": "/reply"
+      },
+      "input": {
+        "json": {
+          "decision": "answer",
+          "reply": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.answer.empty.reply",
+      "shape": "decision",
+      "from": "decision.answer",
+      "mutation": {
+        "op": "empty",
+        "path": "/reply"
+      },
+      "input": {
+        "json": {
+          "decision": "answer",
+          "reply": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.answer.unknown_field",
+      "shape": "decision",
+      "from": "decision.answer",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "decision": "answer",
+          "reply": "the second one"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.expired.unknown_field",
+      "shape": "decision",
+      "from": "decision.expired",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "decision": "expired"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "decision.structural.not_an_object",
+      "shape": "decision",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.structural.the_action_word_a_device_sends",
+      "shape": "decision",
+      "mutation": {
+        "op": "structural",
+        "what": "the_action_word_a_device_sends"
+      },
+      "input": {
+        "json": {
+          "decision": "decline"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "decision.structural.an_expiry_under_another_spelling",
+      "shape": "decision",
+      "mutation": {
+        "op": "structural",
+        "what": "an_expiry_under_another_spelling"
+      },
+      "input": {
+        "json": {
+          "decision": "expire"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        }
+      }
+    }
+  ]
+}

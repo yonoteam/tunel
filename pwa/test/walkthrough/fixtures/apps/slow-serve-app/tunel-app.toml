@@ -1,0 +1,6 @@
+# The serve fixture, slow to listen: Back lands while it is still starting.
+name = "Slow fixture"
+
+[serve]
+command = ["node", "../serve-app/server.mjs", "--delay-ms", "15000"]
+writes = ["saved"]

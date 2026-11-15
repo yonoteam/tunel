@@ -1,0 +1,235 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "proto.update.deploy_result",
+  "generator": "crates/proto/tests/update_vectors.rs",
+  "surface": "the deploy_result frame body, read the way crate::payload bodies are",
+  "subject": "json",
+  "unknown_fields": "tolerated",
+  "signed": false,
+  "sides": [
+    "rust",
+    "ts"
+  ],
+  "asymmetries": [
+    {
+      "shape": "deploy_result",
+      "path": "/outcome",
+      "rejected_by": [
+        "rust"
+      ],
+      "accepted_by": [
+        "ts"
+      ],
+      "why": "DeployOutcome is a closed Rust enum with no #[serde(other)] fallback, so an unrecognised word fails deserialization before ServerPayload::check ever runs. The TypeScript reader deliberately does not mirror that closedness: outcome is read the same way kind/state are, as open text, so a phone talking to a newer server still shows request_id, serial and message rather than refusing the whole body over one unfamiliar word."
+    }
+  ],
+  "shapes": {
+    "deploy_result": {
+      "kinds": [
+        "deploy_result"
+      ],
+      "note": "what became of an install the phone approved"
+    }
+  },
+  "cases": [
+    {
+      "id": "deploy_result.withdrawn",
+      "shape": "deploy_result",
+      "note": "the staged build was cancelled or expired; a phone ends that card and draws nothing",
+      "input": {
+        "json": {
+          "message": "",
+          "outcome": "withdrawn",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.awaiting_commit",
+      "shape": "deploy_result",
+      "note": "the new build is running under the watchdog and waits for a commit",
+      "input": {
+        "json": {
+          "candidate_build": "tunel-shell-0123abcd",
+          "message": "restarted tunel-cp and tunneld",
+          "outcome": "awaiting_commit",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.rollback_failed",
+      "shape": "deploy_result",
+      "note": "a rollback was attempted and did not restore the previous build",
+      "input": {
+        "json": {
+          "message": "restarted tunel-cp and tunneld",
+          "outcome": "rollback_failed",
+          "outstanding_rollback_failure": true,
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.rolled_back_with_reason",
+      "shape": "deploy_result",
+      "note": "a rollback that says why it happened and which build it undid",
+      "input": {
+        "json": {
+          "candidate_build": "tunel-shell-0123abcd",
+          "message": "the new tunneld failed its own health check",
+          "outcome": "rolled_back",
+          "reason": "no_device_reached",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.installed",
+      "shape": "deploy_result",
+      "note": "the ordinary outcome",
+      "input": {
+        "json": {
+          "message": "restarted tunel-cp and tunneld",
+          "outcome": "installed",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused",
+      "shape": "deploy_result",
+      "note": "a commit named a request the updater does not hold",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.rolled_back",
+      "shape": "deploy_result",
+      "note": "an install that failed its own health check and was reverted",
+      "input": {
+        "json": {
+          "message": "the new tunneld failed its own health check",
+          "outcome": "rolled_back",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.empty_request_id",
+      "shape": "deploy_result",
+      "note": "an empty request_id correlates with nothing the phone asked about",
+      "input": {
+        "json": {
+          "message": "restarted tunel-cp and tunneld",
+          "outcome": "installed",
+          "request_id": "",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.unknown_outcome",
+      "shape": "deploy_result",
+      "mutation": {
+        "op": "retype",
+        "path": "/outcome"
+      },
+      "note": "an outcome word outside DeployOutcome's closed Rust enum — refused here because there is no #[serde(other)] fallback, not because of a considered rule that a fourth outcome must be unreadable. The TypeScript reader treats outcome as open text instead, on `kind`/`state`'s footing, so a newer server's result still shows the operator its own request_id, serial and — above all — its free-text message rather than nothing at all, at the moment they are checking whether their approved install broke the server",
+      "input": {
+        "json": {
+          "message": "restarted tunel-cp and tunneld",
+          "outcome": "pending",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    }
+  ]
+}

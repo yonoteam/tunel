@@ -1,0 +1,913 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use proto::testing::{wait_past, PROCESS_START};
+use tunel_cp::app::launch::{
+    app_run_argv, is_app_unit, resolve_program, unit_for_port, AppLaunch, AppLauncher,
+    ChildAppLauncher, ChildRecord, SystemdAppLauncher, APP_STOP_GRACE,
+};
+use tunel_cp::app::manifest::{AppKind, AppSpec};
+use tunel_cp::app::static_server;
+use tunel_cp::launcher::{Ran, ResidentLimits};
+
+// ------------------------------------------------------------------ fixtures
+
+fn launch(folder: &Path, kind: AppKind) -> AppLaunch {
+    AppLaunch {
+        unit: unit_for_port(8612),
+        spec: AppSpec {
+            name: "yearly".into(),
+            folder: folder.to_path_buf(),
+            kind,
+            from_manifest: true,
+        },
+        loopback_port: proto::app::loopback_port(8612),
+        app_origin: "https://10.7.0.1:8612".into(),
+        tunel_cp_bin: PathBuf::from("/usr/local/bin/tunel-cp"),
+        control_paths: vec![
+            PathBuf::from("/run/tunel/cp.sock"),
+            PathBuf::from("/home/op/.local/state/tunel-cp/adapter.sock"),
+        ],
+        limits: ResidentLimits::default(),
+        home: PathBuf::from("/home/op"),
+        reassigned: false,
+    }
+}
+
+fn static_kind() -> AppKind {
+    AppKind::Static {
+        entry: "index.html".into(),
+    }
+}
+
+fn serve_kind(writes: Vec<PathBuf>) -> AppKind {
+    AppKind::Serve {
+        command: vec!["node".into(), "server.js".into()],
+        writes,
+    }
+}
+
+fn has(argv: &[String], element: &str) -> bool {
+    argv.iter().any(|a| a == element)
+}
+
+fn property<'a>(argv: &'a [String], name: &str) -> Vec<&'a str> {
+    let prefix = format!("--property={name}=");
+    argv.iter()
+        .filter_map(|a| a.strip_prefix(prefix.as_str()))
+        .collect()
+}
+
+/// The command systemd will run: everything after the last `--property=`.
+fn command_of(argv: &[String]) -> Vec<String> {
+    let last_property = argv
+        .iter()
+        .rposition(|a| a.starts_with("--property="))
+        .expect("a property");
+    argv[last_property + 1..].to_vec()
+}
+
+// ------------------------------------------------------------------ argv
+
+#[test]
+fn app_argv_confines_the_unit() {
+    let folder = Path::new("/home/op/Programs/yearly");
+    for (label, kind) in [("static", static_kind()), ("serve", serve_kind(Vec::new()))] {
+        let l = launch(folder, kind);
+        let argv = app_run_argv(&l).unwrap();
+        assert_eq!(argv[0], "systemd-run", "{label}");
+        for element in [
+            "--user",
+            "--unit=tunel-app-8612.service",
+            "--collect",
+            "--no-ask-password",
+            "--working-directory=/home/op/Programs/yearly",
+            "--setenv=HOME=/home/op",
+            "--property=Type=exec",
+            "--property=ProtectSystem=strict",
+            "--property=ProtectHome=read-only",
+            "--property=PrivateTmp=yes",
+            "--property=ProtectControlGroups=yes",
+            "--property=BindReadOnlyPaths=/etc/os-release:/tmp/tunel-resident-canary/os-release",
+            "--property=OOMScoreAdjust=1000",
+            "--property=MemoryMax=8G",
+            "--property=MemorySwapMax=0",
+            "--property=TasksMax=4096",
+            "--property=CPUWeight=50",
+            "--property=KillSignal=SIGTERM",
+        ] {
+            assert!(
+                has(&argv, element),
+                "{label}: {element} missing from {argv:?}"
+            );
+        }
+        assert_eq!(
+            property(&argv, "TimeoutStopSec"),
+            vec![APP_STOP_GRACE.as_secs().to_string().as_str()],
+            "{label}"
+        );
+        assert_eq!(
+            property(&argv, "InaccessiblePaths"),
+            vec!["\"-/run/tunel/cp.sock\" \"-/home/op/.local/state/tunel-cp/adapter.sock\""],
+            "{label}: the adapter socket must be unreachable"
+        );
+        assert!(
+            property(&argv, "ReadWritePaths").is_empty(),
+            "{label}: nothing to write, so no write exception: {argv:?}"
+        );
+        // Never the resident's stop path.
+        assert!(!argv.iter().any(|a| a.contains("SIGKILL")), "{label}");
+    }
+
+    let static_argv = app_run_argv(&launch(folder, static_kind())).unwrap();
+    assert_eq!(
+        command_of(&static_argv),
+        vec![
+            "/usr/local/bin/tunel-cp",
+            "serve-static",
+            "--root",
+            "/home/op/Programs/yearly",
+            "--entry",
+            "index.html",
+            "--port",
+            "18612",
+        ]
+    );
+    let serve_argv = app_run_argv(&launch(
+        folder,
+        serve_kind(vec![folder.join("private"), folder.join("db.sqlite")]),
+    ))
+    .unwrap();
+    assert_eq!(command_of(&serve_argv), vec!["node", "server.js"]);
+    assert_eq!(
+        property(&serve_argv, "ReadWritePaths"),
+        vec!["\"-/home/op/Programs/yearly/private\" \"-/home/op/Programs/yearly/db.sqlite\""]
+    );
+}
+
+#[test]
+fn app_argv_quotes_a_folder_with_a_space() {
+    let folder = Path::new("/home/op/My Apps/yearly");
+    let argv = app_run_argv(&launch(folder, serve_kind(vec![folder.join("data")]))).unwrap();
+    assert_eq!(
+        property(&argv, "ReadWritePaths"),
+        vec!["\"-/home/op/My Apps/yearly/data\""],
+        "one write exception, not two"
+    );
+    assert!(has(&argv, "--working-directory=/home/op/My Apps/yearly"));
+}
+
+#[test]
+fn app_argv_carries_port_and_origin() {
+    let argv = app_run_argv(&launch(Path::new("/srv/a"), serve_kind(Vec::new()))).unwrap();
+    assert!(has(&argv, "--setenv=PORT=18612"), "{argv:?}");
+    // Neither launcher expands variables in the command, so systemd must not.
+    assert!(has(&argv, "--expand-environment=no"), "{argv:?}");
+    let first_property = argv
+        .iter()
+        .position(|a| a.starts_with("--property="))
+        .unwrap();
+    let flag = argv
+        .iter()
+        .position(|a| a == "--expand-environment=no")
+        .unwrap();
+    assert!(
+        flag < first_property,
+        "a systemd-run flag, before the properties"
+    );
+    assert!(
+        has(&argv, "--setenv=TUNEL_APP_ORIGIN=https://10.7.0.1:8612"),
+        "{argv:?}"
+    );
+}
+
+#[test]
+fn unit_for_port_names_the_app() {
+    assert_eq!(unit_for_port(8600), "tunel-app-8600.service");
+    assert!(is_app_unit("tunel-app-8600.service"));
+    assert!(is_app_unit(&unit_for_port(8799)));
+    for not_an_app in [
+        "resident-m1.service",
+        "tunel-app-.service",
+        "tunel-app-86x0.service",
+        "tunel-app-*.service",
+        "tunel-app-8600.scope",
+        "tunel-app-99999.service",
+        "tunel-app-08600.service",
+        "tunel-app-+8600.service",
+    ] {
+        assert!(!is_app_unit(not_an_app), "{not_an_app}");
+    }
+}
+
+// ------------------------------------------------------------------ systemd launcher
+
+fn recording_launcher(
+    answer: impl Fn(&[String]) -> Ran + Send + Sync + 'static,
+) -> (SystemdAppLauncher, Arc<Mutex<Vec<Vec<String>>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let launcher = SystemdAppLauncher::with_runner(move |argv: &[String], _| {
+        log.lock().unwrap().push(argv.to_vec());
+        Ok(answer(argv))
+    });
+    (launcher, seen)
+}
+
+#[test]
+fn systemd_stop_uses_systemctl_stop_not_kill() {
+    let (launcher, seen) = recording_launcher(|_| Ran::exited(0, ""));
+    launcher.stop("tunel-app-8612.service").unwrap();
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen[0][..4],
+        ["systemctl", "--user", "stop", "tunel-app-8612.service"]
+    );
+    for argv in &seen {
+        for forbidden in ["kill", "freeze", "--signal=SIGKILL"] {
+            assert!(!has(argv, forbidden), "{forbidden} in {argv:?}");
+        }
+    }
+
+    // A unit that is not loaded is already stopped.
+    let (launcher, _) = recording_launcher(|argv| {
+        if has(argv, "stop") {
+            Ran::exited(5, "")
+        } else {
+            Ran::exited(
+                0,
+                "LoadState=not-found\nActiveState=inactive\nSubState=dead\n",
+            )
+        }
+    });
+    launcher.stop("tunel-app-8612.service").unwrap();
+
+    // A stop that fails on a unit still running is an error.
+    let (launcher, _) = recording_launcher(|argv| {
+        if has(argv, "stop") {
+            Ran::exited(1, "")
+        } else {
+            Ran::exited(
+                0,
+                "LoadState=loaded\nActiveState=deactivating\nSubState=stop-sigterm\n",
+            )
+        }
+    });
+    assert!(launcher.stop("tunel-app-8612.service").is_err());
+
+    // A name that is not an app's never reaches systemctl.
+    let (launcher, seen) = recording_launcher(|_| Ran::exited(0, ""));
+    assert!(launcher.stop("resident-m1.service").is_err());
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn running_units_lists_app_units() {
+    let (launcher, seen) = recording_launcher(|_| {
+        Ran::exited(
+            0,
+            "tunel-app-8600.service loaded active running yearly\n\
+             tunel-app-8601.service loaded activating start notes\n\
+             tunel-app-8602.service loaded failed failed old\n\
+             resident-m1.service loaded active running stray\n",
+        )
+    });
+    assert_eq!(
+        launcher.running_units(),
+        vec!["tunel-app-8600.service", "tunel-app-8601.service"]
+    );
+    assert_eq!(
+        seen.lock().unwrap()[0],
+        [
+            "systemctl",
+            "--user",
+            "list-units",
+            "--plain",
+            "--no-legend",
+            "tunel-app-*.service"
+        ]
+    );
+}
+
+#[test]
+fn systemd_start_runs_the_app_argv() {
+    let (launcher, seen) = recording_launcher(|_| Ran::exited(0, ""));
+    let l = launch(Path::new("/srv/a"), serve_kind(Vec::new()));
+    launcher.start(&l).unwrap();
+    assert_eq!(seen.lock().unwrap()[0], app_run_argv(&l).unwrap());
+
+    let (launcher, _) = recording_launcher(|_| Ran::exited(1, ""));
+    assert!(launcher.start(&l).is_err());
+}
+
+// ------------------------------------------------------------------ child launcher
+
+fn tempdir() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap();
+    (tmp, path)
+}
+
+/// An app that traps TERM, saves, and exits; `ready` says the trap is set.
+fn saving_app(folder: &Path) -> AppLaunch {
+    let script = "trap 'echo saved > saved; exit 0' TERM; echo $PORT $TUNEL_APP_ORIGIN > ready; \
+                  tail -f /dev/null & wait";
+    launch(
+        folder,
+        AppKind::Serve {
+            command: vec!["sh".into(), "-c".into(), script.into()],
+            writes: Vec::new(),
+        },
+    )
+}
+
+fn wait_for_file(path: &Path) -> String {
+    wait_past(
+        PROCESS_START,
+        &format!("{} to appear", path.display()),
+        || match std::fs::read_to_string(path) {
+            Ok(text) if text.ends_with('\n') => Ok(Some(text)),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        },
+    )
+}
+
+#[test]
+fn child_launcher_sends_sigterm_and_the_app_can_save() {
+    let (_t, dir) = tempdir();
+    let folder = dir.join("app");
+    std::fs::create_dir(&folder).unwrap();
+    let launcher = ChildAppLauncher::new(dir.join("app-children.json"));
+    let l = saving_app(&folder);
+    launcher.start(&l).unwrap();
+    assert_eq!(
+        wait_for_file(&folder.join("ready")),
+        "18612 https://10.7.0.1:8612\n",
+        "the child runs in its folder with the app's env"
+    );
+    assert!(launcher.is_running(&l.unit));
+    assert_eq!(launcher.running_units(), vec![l.unit.clone()]);
+
+    launcher.stop(&l.unit).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(folder.join("saved")).unwrap(),
+        "saved\n"
+    );
+    assert!(!launcher.is_running(&l.unit));
+    assert!(launcher.running_units().is_empty());
+    // Stopping again is not an error.
+    launcher.stop(&l.unit).unwrap();
+}
+
+#[test]
+fn a_second_child_launcher_finds_and_stops_the_first_s_child() {
+    let (_t, dir) = tempdir();
+    let folder = dir.join("app");
+    std::fs::create_dir(&folder).unwrap();
+    let state = dir.join("app-children.json");
+    let first = ChildAppLauncher::new(state.clone());
+    let l = saving_app(&folder);
+    first.start(&l).unwrap();
+    wait_for_file(&folder.join("ready"));
+
+    let second = ChildAppLauncher::new(state);
+    assert_eq!(second.running_units(), vec![l.unit.clone()]);
+    assert!(second.is_running(&l.unit));
+    second.stop(&l.unit).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(folder.join("saved")).unwrap(),
+        "saved\n"
+    );
+    assert!(!first.is_running(&l.unit));
+    assert!(second.running_units().is_empty());
+}
+
+#[test]
+fn a_recorded_pid_with_another_start_time_is_not_signalled() {
+    use std::os::unix::process::CommandExt;
+    let (_t, dir) = tempdir();
+    // A process in a group of its own, standing in for whatever reused the pid.
+    let mut bystander = std::process::Command::new("tail")
+        .args(["-f", "/dev/null"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = bystander.id() as i32;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start_time = tunel_cp::launcher::parse_start_ticks(&stat).unwrap();
+    let state = dir.join("app-children.json");
+    std::fs::write(
+        &state,
+        serde_json::to_string(&vec![ChildRecord {
+            unit: unit_for_port(8612),
+            pgid: pid,
+            start_time: start_time + 1,
+        }])
+        .unwrap(),
+    )
+    .unwrap();
+
+    let launcher = ChildAppLauncher::new(state);
+    assert!(launcher.running_units().is_empty());
+    assert!(!launcher.is_running(&unit_for_port(8612)));
+    launcher.stop(&unit_for_port(8612)).unwrap();
+    assert!(
+        bystander.try_wait().unwrap().is_none(),
+        "a process whose start time differs from the record was signalled"
+    );
+    bystander.kill().unwrap();
+    bystander.wait().unwrap();
+}
+
+// ------------------------------------------------------------------ static server
+
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn request(port: u16, method: &str, target: &str) -> Reply {
+    request_with(port, method, target, "")
+}
+
+/// [`request`] with `extra` header lines, each ending in `\r\n`.
+fn request_with(port: u16, method: &str, target: &str, extra: &str) -> Reply {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        s,
+        "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a header block");
+    let head = String::from_utf8(raw[..split].to_vec()).unwrap();
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .map(|l| {
+            let (k, v) = l.split_once(':').unwrap();
+            (k.trim().to_string(), v.trim().to_string())
+        })
+        .collect();
+    Reply {
+        status,
+        headers,
+        body: raw[split + 4..].to_vec(),
+    }
+}
+
+/// A site under `<tmp>/site`, with a secret beside it, outside.
+fn site() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (t, dir) = tempdir();
+    let root = dir.join("site");
+    std::fs::create_dir_all(root.join("css")).unwrap();
+    std::fs::write(root.join("index.html"), "<h1>yearly</h1>").unwrap();
+    std::fs::write(root.join("css/a.css"), "h1{color:red}").unwrap();
+    let secret = dir.join("secret.txt");
+    std::fs::write(&secret, "the operator's secret").unwrap();
+    (t, root, secret)
+}
+
+fn start_server(root: &Path) -> u16 {
+    start_server_clearing(root, false)
+}
+
+fn start_server_clearing(root: &Path, clear_once: bool) -> u16 {
+    let listener = static_server::bind(0).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = root.to_path_buf();
+    std::thread::spawn(move || {
+        static_server::serve_listener(listener, &root, "index.html", clear_once)
+    });
+    port
+}
+
+#[test]
+fn static_server_serves_the_entry_at_root() {
+    let (_t, root, _) = site();
+    let port = start_server(&root);
+    let r = request(port, "GET", "/");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, b"<h1>yearly</h1>");
+    assert!(r.header("content-type").unwrap().starts_with("text/html"));
+    assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(r.header("x-frame-options"), None);
+    assert_eq!(r.header("content-security-policy"), None);
+
+    let head = request(port, "HEAD", "/");
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-length"), Some("15"));
+    assert!(head.body.is_empty());
+}
+
+#[test]
+fn static_server_serves_a_nested_asset_with_its_type() {
+    let (_t, root, _) = site();
+    let port = start_server(&root);
+    let r = request(port, "GET", "/css/a.css?v=1");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, b"h1{color:red}");
+    assert!(
+        r.header("content-type").unwrap().starts_with("text/css"),
+        "{:?}",
+        r.header("content-type")
+    );
+    let encoded = request(port, "GET", "/css/%61.css");
+    assert_eq!(encoded.status, 200);
+    assert_eq!(encoded.body, b"h1{color:red}");
+    assert_eq!(request(port, "GET", "/missing.js").status, 404);
+    assert_eq!(request(port, "GET", "/css").status, 404, "a directory");
+}
+
+#[test]
+fn static_server_answers_404_outside_the_folder() {
+    let (_t, root, secret) = site();
+    std::os::unix::fs::symlink(&secret, root.join("leak.txt")).unwrap();
+    let port = start_server(&root);
+    for target in [
+        "/../secret.txt",
+        "/%2e%2e/secret.txt",
+        "/css/%2E%2E/%2e%2e/secret.txt",
+        "/leak.txt",
+    ] {
+        let r = request(port, "GET", target);
+        assert_eq!(r.status, 404, "{target}");
+        assert!(
+            !String::from_utf8_lossy(&r.body).contains("secret"),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn static_server_refuses_a_symlink_swapped_after_resolution() {
+    let (_t, root, secret) = site();
+    let listener = static_server::bind(0).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let flag = swapped.clone();
+    let server_root = root.clone();
+    std::thread::spawn(move || {
+        static_server::serve_listener_with_hook(
+            listener,
+            &server_root,
+            "index.html",
+            false,
+            Arc::new(move |resolved: &Path| {
+                // Between the resolve and the open: the name it agreed to now
+                // leads outside.
+                std::fs::remove_file(resolved).unwrap();
+                std::os::unix::fs::symlink(&secret, resolved).unwrap();
+                flag.store(true, Ordering::SeqCst);
+            }),
+        )
+    });
+    let r = request(port, "GET", "/css/a.css");
+    assert!(swapped.load(Ordering::SeqCst), "the hook ran");
+    assert_eq!(r.status, 404);
+    assert!(!String::from_utf8_lossy(&r.body).contains("secret"));
+}
+
+#[test]
+fn static_server_refuses_post_with_405() {
+    let (_t, root, _) = site();
+    let port = start_server(&root);
+    for method in ["POST", "PUT", "DELETE", "OPTIONS"] {
+        let r = request(port, method, "/");
+        assert_eq!(r.status, 405, "{method}");
+        assert_eq!(r.header("allow"), Some("GET, HEAD"), "{method}");
+    }
+}
+
+#[test]
+fn static_server_binds_loopback_only() {
+    let listener: TcpListener = static_server::bind(0).unwrap();
+    let addr = listener.local_addr().unwrap();
+    assert!(addr.ip().is_loopback(), "{addr}");
+    // The address this host would use to reach the outside: no packet is sent.
+    let host_ip = UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("192.0.2.1:9").map(|_| s))
+        .and_then(|s| s.local_addr())
+        .map(|a| a.ip())
+        .ok()
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
+    let Some(host_ip) = host_ip else {
+        println!("skipped: this host has no non-loopback IPv4 address to connect from");
+        return;
+    };
+    let reached = TcpStream::connect((host_ip, addr.port()));
+    assert!(
+        reached.is_err(),
+        "the static server answered on {host_ip}:{}",
+        addr.port()
+    );
+}
+
+#[test]
+fn the_child_launcher_passes_a_literal_dollar_port_unchanged() {
+    let (_t, dir) = tempdir();
+    let folder = dir.join("app");
+    std::fs::create_dir(&folder).unwrap();
+    let launcher = ChildAppLauncher::new(dir.join("app-children.json"));
+    let l = launch(
+        &folder,
+        AppKind::Serve {
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "printf '%s\\n' \"$1\" > argument; exec tail -f /dev/null".into(),
+                "sh".into(),
+                "$PORT".into(),
+            ],
+            writes: Vec::new(),
+        },
+    );
+    launcher.start(&l).unwrap();
+    assert_eq!(wait_for_file(&folder.join("argument")), "$PORT\n");
+    launcher.stop(&l.unit).unwrap();
+}
+
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn serve_command(folder: &Path, program: &str) -> AppLaunch {
+    launch(
+        folder,
+        AppKind::Serve {
+            command: vec![program.into()],
+            writes: Vec::new(),
+        },
+    )
+}
+
+#[test]
+fn a_relative_program_runs_from_the_folder() {
+    let (_t, dir) = tempdir();
+    let folder = dir.join("app");
+    std::fs::create_dir(&folder).unwrap();
+    script(
+        &folder.join("run.sh"),
+        "echo ran > marker; exec tail -f /dev/null",
+    );
+    let l = serve_command(&folder, "./run.sh");
+
+    // The unit is handed the absolute path inside the folder.
+    assert_eq!(
+        command_of(&app_run_argv(&l).unwrap()),
+        vec![folder.join("run.sh").display().to_string()]
+    );
+
+    // The child launcher runs it from somewhere other than the folder too.
+    let launcher = ChildAppLauncher::new(dir.join("app-children.json"));
+    launcher.start(&l).unwrap();
+    assert_eq!(wait_for_file(&folder.join("marker")), "ran\n");
+    launcher.stop(&l.unit).unwrap();
+}
+
+#[test]
+fn a_program_escaping_the_folder_is_refused() {
+    let (_t, dir) = tempdir();
+    let folder = dir.join("app");
+    std::fs::create_dir(&folder).unwrap();
+    script(&dir.join("outside.sh"), "echo escaped > escaped");
+    // A link inside the folder whose target is outside it.
+    std::os::unix::fs::symlink("../outside.sh", folder.join("link.sh")).unwrap();
+    let state = dir.join("app-children.json");
+    for program in ["../outside.sh", "./link.sh", "./missing.sh"] {
+        assert!(resolve_program(&folder, program).is_err(), "{program}");
+        let l = serve_command(&folder, program);
+        assert!(app_run_argv(&l).is_err(), "{program}");
+        let systemd = SystemdAppLauncher::with_runner(|_, _| Ok(Ran::exited(0, "")));
+        assert!(systemd.start(&l).is_err(), "{program}");
+        let child = ChildAppLauncher::new(state.clone());
+        assert!(child.start(&l).is_err(), "{program}");
+        assert!(child.running_units().is_empty(), "{program}");
+    }
+    assert!(!folder.join("escaped").exists() && !dir.join("escaped").exists());
+    // A bare name is left to PATH.
+    assert_eq!(resolve_program(&folder, "sh").unwrap(), PathBuf::from("sh"));
+}
+
+#[test]
+fn an_absolute_program_is_used_as_written() {
+    let (_t, dir) = tempdir();
+    let folder = dir.join("app");
+    std::fs::create_dir(&folder).unwrap();
+    // Outside the folder, as a system program is.
+    script(
+        &dir.join("outside.sh"),
+        "echo absolute > marker; exec tail -f /dev/null",
+    );
+    let outside = dir.join("outside.sh").display().to_string();
+    assert_eq!(
+        resolve_program(&folder, &outside).unwrap(),
+        PathBuf::from(&outside)
+    );
+    assert_eq!(
+        resolve_program(&folder, "/usr/bin/python3").unwrap(),
+        PathBuf::from("/usr/bin/python3")
+    );
+    let l = serve_command(&folder, &outside);
+    assert_eq!(
+        command_of(&app_run_argv(&l).unwrap()),
+        vec![outside.clone()]
+    );
+    let launcher = ChildAppLauncher::new(dir.join("app-children.json"));
+    launcher.start(&l).unwrap();
+    assert_eq!(wait_for_file(&folder.join("marker")), "absolute\n");
+    launcher.stop(&l.unit).unwrap();
+}
+
+// ------------------------------------------------------------------ clearing a reassigned origin
+
+const CLEAR: &str = "\"storage\", \"cache\"";
+
+/// The entry `site()` serves.
+const ENTRY_BODY: &[u8] = b"<h1>yearly</h1>";
+
+/// Whether `reply` is the page that empties a reclaimed origin from script
+/// before loading the entry: WebKit ignores `Clear-Site-Data` on a framed
+/// document, and an app is always framed.
+fn is_clearing_page(reply: &Reply) -> bool {
+    let body = String::from_utf8_lossy(&reply.body);
+    reply.status == 200
+        && reply.header("content-type") == Some("text/html; charset=utf-8")
+        && reply.header("cache-control") == Some("no-store")
+        && reply.header("clear-site-data") == Some(CLEAR)
+        && [
+            "localStorage.clear()",
+            "sessionStorage.clear()",
+            "indexedDB.databases",
+            "indexedDB.deleteDatabase",
+            "caches.keys",
+            "caches.delete",
+            "location.replace(location.href)",
+        ]
+        .iter()
+        .all(|needle| body.contains(needle))
+        && reply.body != ENTRY_BODY
+}
+
+/// Whether `reply` is the real entry, with nothing of the clear on it.
+fn is_plain_entry(reply: &Reply) -> bool {
+    reply.status == 200
+        && reply.body == ENTRY_BODY
+        && reply.header("clear-site-data").is_none()
+        && reply.header("cache-control").is_none()
+}
+
+#[test]
+fn a_reassigned_static_app_serves_the_clearing_page_once() {
+    let (_t, root, _) = site();
+    let port = start_server_clearing(&root, true);
+    let first = request(port, "GET", "/");
+    assert!(
+        is_clearing_page(&first),
+        "{:?} {}",
+        first.headers,
+        String::from_utf8_lossy(&first.body)
+    );
+    let second = request(port, "GET", "/");
+    assert!(is_plain_entry(&second), "{:?}", second.headers);
+}
+
+#[test]
+fn the_entry_by_name_also_gets_the_clearing_page() {
+    let (_t, root, _) = site();
+    let port = start_server_clearing(&root, true);
+    assert!(is_clearing_page(&request(port, "GET", "/index.html?x=1")));
+    assert!(is_plain_entry(&request(port, "GET", "/index.html")));
+}
+
+#[test]
+fn the_probe_does_not_consume_the_clear() {
+    let (_t, root, _) = site();
+    let port = start_server_clearing(&root, true);
+    let probe = request_with(port, "GET", "/", "X-Tunel-Probe: 1\r\n");
+    assert!(is_plain_entry(&probe), "{:?}", probe.headers);
+    assert!(is_clearing_page(&request(port, "GET", "/")));
+}
+
+#[test]
+fn head_assets_and_404s_do_not_consume_the_clear() {
+    let (_t, root, _) = site();
+    let port = start_server_clearing(&root, true);
+    let head = request(port, "HEAD", "/");
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("clear-site-data"), None);
+    assert_eq!(head.header("cache-control"), None);
+    assert!(head.body.is_empty());
+    let asset = request(port, "GET", "/css/a.css");
+    assert_eq!(asset.status, 200);
+    assert_eq!(asset.header("clear-site-data"), None);
+    let missing = request(port, "GET", "/nothing.html");
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.header("clear-site-data"), None);
+    assert!(is_clearing_page(&request(port, "GET", "/")));
+}
+
+/// A reassigned folder whose entry is missing answers 404, and the clear
+/// waits for an entry that is there.
+#[test]
+fn a_missing_entry_does_not_consume_the_clear() {
+    let (_t, root, _) = site();
+    std::fs::remove_file(root.join("index.html")).unwrap();
+    let port = start_server_clearing(&root, true);
+    let missing = request(port, "GET", "/");
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.header("clear-site-data"), None);
+    std::fs::write(root.join("index.html"), ENTRY_BODY).unwrap();
+    assert!(is_clearing_page(&request(port, "GET", "/")));
+}
+
+#[test]
+fn an_ordinary_static_app_never_clears() {
+    let (_t, root, _) = site();
+    let port = start_server(&root);
+    for _ in 0..2 {
+        assert_eq!(request(port, "GET", "/").header("clear-site-data"), None);
+    }
+}
+
+#[test]
+fn app_argv_passes_clear_site_data_only_when_reassigned() {
+    let mut l = launch(Path::new("/srv/a"), static_kind());
+    let plain = command_of(&app_run_argv(&l).unwrap());
+    assert!(!has(&plain, "--clear-site-data"), "{plain:?}");
+    l.reassigned = true;
+    let cleared = command_of(&app_run_argv(&l).unwrap());
+    assert!(has(&cleared, "--clear-site-data"), "{cleared:?}");
+    // A server app has no such flag to be given.
+    let mut serve = launch(Path::new("/srv/a"), serve_kind(Vec::new()));
+    serve.reassigned = true;
+    assert!(!has(
+        &command_of(&app_run_argv(&serve).unwrap()),
+        "--clear-site-data"
+    ));
+}
+
+/// Runs the real `tunel-cp serve-static` and returns its first non-probe
+/// answer's `Clear-Site-Data`.
+fn served_clear_header(flag: Option<&str>) -> Option<String> {
+    let (_t, root, _) = site();
+    let port = {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_tunel-cp"));
+    cmd.args(["serve-static", "--root"])
+        .arg(&root)
+        .args(["--entry", "index.html", "--port"])
+        .arg(port.to_string())
+        .args(flag)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    proto::testing::wait("the static server to listen", || {
+        Ok(TcpStream::connect(("127.0.0.1", port)).ok().map(drop))
+    });
+    let header = request(port, "GET", "/")
+        .header("clear-site-data")
+        .map(str::to_string);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    header
+}
+
+#[test]
+fn serve_static_parses_clear_site_data() {
+    assert_eq!(served_clear_header(None), None);
+    assert_eq!(
+        served_clear_header(Some("--clear-site-data")).as_deref(),
+        Some(CLEAR)
+    );
+}

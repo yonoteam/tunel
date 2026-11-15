@@ -1,0 +1,385 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "proto.update.deploy_card",
+  "generator": "crates/proto/tests/update_vectors.rs",
+  "surface": "the deploy_card frame body, read the way crate::payload bodies are",
+  "subject": "json",
+  "unknown_fields": "tolerated",
+  "signed": false,
+  "sides": [
+    "rust",
+    "ts"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "deploy_card": {
+      "kinds": [
+        "deploy_card"
+      ],
+      "note": "a build staged in quarantine, offered to the phone as something to approve"
+    }
+  },
+  "cases": [
+    {
+      "id": "deploy_card.watchdog",
+      "shape": "deploy_card",
+      "note": "a card whose install will run under the watchdog, after a rollback that failed",
+      "input": {
+        "json": {
+          "bundle_sha256": "3b3b8e37e9d4b7d1c7b8f4e2a1c9d6f5e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3",
+          "expires_at": 1700000900000,
+          "previous_rollback_failed": true,
+          "provenance": "manual-upload",
+          "request_id": "dr-d4e5f6",
+          "serial": 1,
+          "short_hash": "3b3b8e37",
+          "staged_at": 1700000000000,
+          "targets": [
+            {
+              "bytes": 8388608,
+              "name": "tunel-cp"
+            },
+            {
+              "bytes": 6291456,
+              "name": "tunneld"
+            }
+          ],
+          "watchdog": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_card.claimed",
+      "shape": "deploy_card",
+      "note": "a card carrying the staging process's own account of its commit and summary",
+      "input": {
+        "json": {
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "claimed_commit": "f87157dabc1234567890abcdef1234567890abcd",
+          "claimed_summary": "fix: h2 0.4.16, closing a RUSTSEC advisory",
+          "expires_at": 1700000900000,
+          "provenance": "ci-build-1287",
+          "request_id": "dr-a1b2c3",
+          "serial": 42,
+          "short_hash": "9f86d081",
+          "staged_at": 1700000000000,
+          "targets": [
+            {
+              "bytes": 8388608,
+              "name": "tunel-cp"
+            },
+            {
+              "bytes": 6291456,
+              "name": "tunneld"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_card.unclaimed",
+      "shape": "deploy_card",
+      "note": "a card whose staging process offered no git information at all",
+      "input": {
+        "json": {
+          "bundle_sha256": "3b3b8e37e9d4b7d1c7b8f4e2a1c9d6f5e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3",
+          "expires_at": 1700000900000,
+          "provenance": "manual-upload",
+          "request_id": "dr-d4e5f6",
+          "serial": 1,
+          "short_hash": "3b3b8e37",
+          "staged_at": 1700000000000,
+          "targets": [
+            {
+              "bytes": 8388608,
+              "name": "tunel-cp"
+            },
+            {
+              "bytes": 6291456,
+              "name": "tunneld"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_card.empty_request_id",
+      "shape": "deploy_card",
+      "note": "an empty request_id correlates with nothing a phone or updater can match it against",
+      "input": {
+        "json": {
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "claimed_commit": "f87157dabc1234567890abcdef1234567890abcd",
+          "claimed_summary": "fix: h2 0.4.16, closing a RUSTSEC advisory",
+          "expires_at": 1700000900000,
+          "provenance": "ci-build-1287",
+          "request_id": "",
+          "serial": 42,
+          "short_hash": "9f86d081",
+          "staged_at": 1700000000000,
+          "targets": [
+            {
+              "bytes": 8388608,
+              "name": "tunel-cp"
+            },
+            {
+              "bytes": 6291456,
+              "name": "tunneld"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "deploy_card.empty_bundle_sha256",
+      "shape": "deploy_card",
+      "note": "an empty hash is the one field the inner signature binds, so a card without it authorizes nothing nameable",
+      "input": {
+        "json": {
+          "bundle_sha256": "",
+          "claimed_commit": "f87157dabc1234567890abcdef1234567890abcd",
+          "claimed_summary": "fix: h2 0.4.16, closing a RUSTSEC advisory",
+          "expires_at": 1700000900000,
+          "provenance": "ci-build-1287",
+          "request_id": "dr-a1b2c3",
+          "serial": 42,
+          "short_hash": "9f86d081",
+          "staged_at": 1700000000000,
+          "targets": [
+            {
+              "bytes": 8388608,
+              "name": "tunel-cp"
+            },
+            {
+              "bytes": 6291456,
+              "name": "tunneld"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "deploy_card.short_bundle_sha256",
+      "shape": "deploy_card",
+      "note": "a hash one character short of a SHA-256 digest's hex encoding is not a smaller version of the card's account of itself, it is a shape no digest can produce",
+      "input": {
+        "json": {
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a",
+          "claimed_commit": "f87157dabc1234567890abcdef1234567890abcd",
+          "claimed_summary": "fix: h2 0.4.16, closing a RUSTSEC advisory",
+          "expires_at": 1700000900000,
+          "provenance": "ci-build-1287",
+          "request_id": "dr-a1b2c3",
+          "serial": 42,
+          "short_hash": "9f86d081",
+          "staged_at": 1700000000000,
+          "targets": [
+            {
+              "bytes": 8388608,
+              "name": "tunel-cp"
+            },
+            {
+              "bytes": 6291456,
+              "name": "tunneld"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "invalid"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "deploy_card.missing_serial",
+      "shape": "deploy_card",
+      "note": "serial's zero is a real staging attempt, not an absent value, so there is no default an absent serial could safely read through",
+      "input": {
+        "json": {
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "claimed_commit": "f87157dabc1234567890abcdef1234567890abcd",
+          "claimed_summary": "fix: h2 0.4.16, closing a RUSTSEC advisory",
+          "expires_at": 1700000900000,
+          "provenance": "ci-build-1287",
+          "request_id": "dr-a1b2c3",
+          "short_hash": "9f86d081",
+          "staged_at": 1700000000000,
+          "targets": [
+            {
+              "bytes": 8388608,
+              "name": "tunel-cp"
+            },
+            {
+              "bytes": 6291456,
+              "name": "tunneld"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "deploy_card.missing_staged_at",
+      "shape": "deploy_card",
+      "note": "staged_at's zero is the epoch, a real instant, so an absent staged_at cannot default to it without claiming a build was staged at the epoch",
+      "input": {
+        "json": {
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "claimed_commit": "f87157dabc1234567890abcdef1234567890abcd",
+          "claimed_summary": "fix: h2 0.4.16, closing a RUSTSEC advisory",
+          "expires_at": 1700000900000,
+          "provenance": "ci-build-1287",
+          "request_id": "dr-a1b2c3",
+          "serial": 42,
+          "short_hash": "9f86d081",
+          "targets": [
+            {
+              "bytes": 8388608,
+              "name": "tunel-cp"
+            },
+            {
+              "bytes": 6291456,
+              "name": "tunneld"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "deploy_card.missing_expires_at",
+      "shape": "deploy_card",
+      "note": "expires_at's zero is the epoch too, and defaulting it would make an absent expiry silently already expired rather than refused",
+      "input": {
+        "json": {
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "claimed_commit": "f87157dabc1234567890abcdef1234567890abcd",
+          "claimed_summary": "fix: h2 0.4.16, closing a RUSTSEC advisory",
+          "provenance": "ci-build-1287",
+          "request_id": "dr-a1b2c3",
+          "serial": 42,
+          "short_hash": "9f86d081",
+          "staged_at": 1700000000000,
+          "targets": [
+            {
+              "bytes": 8388608,
+              "name": "tunel-cp"
+            },
+            {
+              "bytes": 6291456,
+              "name": "tunneld"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "deploy_card.missing_target_bytes",
+      "shape": "deploy_card",
+      "note": "a target's zero bytes is a real (if strange) size, so an absent one must not default to it and understate what a tap authorizes touching",
+      "input": {
+        "json": {
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "claimed_commit": "f87157dabc1234567890abcdef1234567890abcd",
+          "claimed_summary": "fix: h2 0.4.16, closing a RUSTSEC advisory",
+          "expires_at": 1700000900000,
+          "provenance": "ci-build-1287",
+          "request_id": "dr-a1b2c3",
+          "serial": 42,
+          "short_hash": "9f86d081",
+          "staged_at": 1700000000000,
+          "targets": [
+            {
+              "name": "tunel-cp"
+            },
+            {
+              "bytes": 6291456,
+              "name": "tunneld"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    }
+  ]
+}

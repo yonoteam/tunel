@@ -1,0 +1,36 @@
+name: Quality
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: pwa/package-lock.json
+      - run: npm --prefix pwa ci
+      - run: npm --prefix pwa run install:browser
+      # WebKit won't launch on system libraries alone (measured missing:
+      # libevent-2.1-7t64, libavif16). `install-deps` only installs those
+      # system packages via apt — it does not redownload the browser, which
+      # the line above already fetched. It needs root, which `ubuntu-24.04`
+      # grants passwordlessly; a developer's own machine does not get this
+      # step, only `install:browser`, so nothing here asks for root on a
+      # machine that hasn't opted into it.
+      - run: npm --prefix pwa run install:browser:ci
+      - run: cargo install cargo-audit --version 0.22.2 --locked
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: mamba-org/setup-micromamba@v2
+      - run: micromamba create -y -n tunel python=3.14.6 pip=26.1.2
+      - run: make check-everything

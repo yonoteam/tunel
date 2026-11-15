@@ -1,0 +1,6184 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "tunel-cp.imported",
+  "generator": "crates/tunel-cp/tests/vectors.rs",
+  "surface": "what a keyboard said while the tunnel was not watching, carried across at pick-up out of the harness's own transcript",
+  "subject": "json",
+  "signed": false,
+  "unknown_fields": "tolerated",
+  "sides": [
+    "rust",
+    "ts"
+  ],
+  "asymmetries": [
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "/at",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_record",
+      "why": "the transcript's own time is what the row is stamped with where it is readable, and the frame's time where it is not: a record read back hours after it was said is still drawn, with the worse clock"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "/source",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_record",
+      "why": "`source` is a field rather than an assumption and `terminal` is its one value; nothing on the phone reads it, and the words it draws say terminal whatever it holds"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "/tunel_origin",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_record",
+      "why": "the marker is read by the presence of its one value: anything that is not `operator` means the harness said it, and is collapsed as context rather than drawn as the operator's own words. A malformed marker therefore falls to the safe side instead of costing the record"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "/unanswered",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_record",
+      "why": "read as `=== true` and nothing else, for the same reason: a turn is not claimed to have gone unanswered on the strength of a flag this build cannot read"
+    },
+    {
+      "accepted_by": [
+        "rust"
+      ],
+      "path": "/message",
+      "rejected_by": [
+        "ts"
+      ],
+      "shape": "imported_record",
+      "why": "the message rides here as an opaque `serde_json::Value` and is parsed only on the phone, into the same blocks a witnessed message is drawn from — so a message that is not an object is nothing this side inspects and a raw line there"
+    },
+    {
+      "accepted_by": [
+        "rust"
+      ],
+      "path": "/message/content",
+      "rejected_by": [
+        "ts"
+      ],
+      "shape": "imported_record",
+      "why": "same: the blocks are the phone's to read, and a record whose content is not a list of them falls to the raw line rather than being drawn as somebody's words"
+    },
+    {
+      "accepted_by": [
+        "rust"
+      ],
+      "path": "/message/content/0",
+      "rejected_by": [
+        "ts"
+      ],
+      "shape": "imported_record",
+      "why": "same, one block down"
+    },
+    {
+      "accepted_by": [
+        "rust"
+      ],
+      "path": "/message/content/0/text",
+      "rejected_by": [
+        "ts"
+      ],
+      "shape": "imported_record",
+      "why": "a text block with nothing readable in it is drawn raw rather than as an empty thing somebody said; a block whose text is genuinely the empty string is a different matter and both sides take it"
+    },
+    {
+      "accepted_by": [
+        "rust"
+      ],
+      "path": "/message/content/0/type",
+      "rejected_by": [
+        "ts"
+      ],
+      "shape": "imported_record",
+      "why": "the block's own kind is what decides whether it is words, a tool call or a result, and a block this build cannot place is shown as itself"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "/at",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_boundary",
+      "why": "a boundary's whole content on the phone is its subtype, so an unreadable time costs the clock reading and not the mark over the hole in the conversation"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "/source",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_boundary",
+      "why": "carried and not read, exactly as on the record"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "/reason",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_boundary",
+      "why": "the writer owes an account of why a transcript could not be read; the phone draws the boundary either way, because a hole with no mark over it reads as though nothing had been missed, and that is the failure the record exists to prevent"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "/unreadable_lines",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_boundary",
+      "why": "anything that is not a positive number is silence on the phone and never a claim: the server omits the count where it read every line, and a phone must not manufacture the claim it withheld"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "*",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_boundary",
+      "why": "a boundary claiming to have counted the lines of a transcript it could not open. The type has no field for it, so no site can write one; this side refuses the bytes and the phone draws the boundary — and, because it reads the count wherever it finds one, draws \"3 lines could not be read\" under a period nothing was read of at all. Worth knowing before those bytes are made writable"
+    }
+  ],
+  "shapes": {
+    "imported_boundary": {
+      "kinds": [],
+      "note": "the edge of a held period: the sentence that explains everything under it, or the note that stands where the words would have been — and neither can carry the other's field"
+    },
+    "imported_record": {
+      "kinds": [],
+      "note": "what was said at a keyboard while the tunnel was not watching; `\"type\": \"imported\"` is its own kind, not a witnessed kind with a label added, and the two markers it can carry are omitted rather than written false"
+    }
+  },
+  "cases": [
+    {
+      "id": "imported_record.said",
+      "shape": "imported_record",
+      "note": "what was said at a keyboard while the tunnel was not watching; `\"type\": \"imported\"` is its own kind, not a witnessed kind with a label added, and the two markers it can carry are omitted rather than written false",
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed",
+      "shape": "imported_record",
+      "note": "what was said at a keyboard while the tunnel was not watching; `\"type\": \"imported\"` is its own kind, not a witnessed kind with a label added, and the two markers it can carry are omitted rather than written false",
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling",
+      "shape": "imported_record",
+      "note": "what was said at a keyboard while the tunnel was not watching; `\"type\": \"imported\"` is its own kind, not a witnessed kind with a label added, and the two markers it can carry are omitted rather than written false",
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.remove.at",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.retype.at",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": "7",
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.null.at",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "null",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": null,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.remove.message",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/message"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.retype.message",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/message"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": "not-an-object",
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.null.message",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "null",
+        "path": "/message"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": null,
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.remove.message.content",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/content"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.retype.message.content",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/content"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": "not-a-list",
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.null.message.content",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "null",
+        "path": "/message/content"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": null,
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.remove.message.content.0",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.retype.message.content.0",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              "not-an-object"
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.null.message.content.0",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "null",
+        "path": "/message/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              null
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.remove.message.content.0.text",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.retype.message.content.0.text",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": 7,
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.null.message.content.0.text",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "null",
+        "path": "/message/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": null,
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.empty.message.content.0.text",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "empty",
+        "path": "/message/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.remove.message.content.0.type",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.retype.message.content.0.type",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": 7
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.null.message.content.0.type",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "null",
+        "path": "/message/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": null
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.empty.message.content.0.type",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "empty",
+        "path": "/message/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": ""
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.remove.message.role",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ]
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.retype.message.role",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": 7
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.null.message.role",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "null",
+        "path": "/message/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": null
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.empty.message.role",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "empty",
+        "path": "/message/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": ""
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.remove.role",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.retype.role",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": 7,
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.null.role",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "null",
+        "path": "/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": null,
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.empty.role",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "empty",
+        "path": "/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.remove.source",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.retype.source",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": 7,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.null.source",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "null",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": null,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.empty.source",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "empty",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.remove.type",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.retype.type",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.null.type",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "null",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.empty.type",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "empty",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.unknown_field",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.unknown_field.message",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/message"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "a_field_from_a_later_server": "x",
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.said.unknown_field.message.content.0",
+      "shape": "imported_record",
+      "from": "imported_record.said",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/message/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "a_field_from_a_later_server": "x",
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "role": "assistant",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.remove.at",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.retype.at",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": "7",
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.null.at",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": null,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.remove.message",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/message"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.retype.message",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/message"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": "not-an-object",
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.null.message",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/message"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": null,
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.remove.message.content",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/content"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.retype.message.content",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/content"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": "not-a-list",
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.null.message.content",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/message/content"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": null,
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.remove.message.content.0",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.retype.message.content.0",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              "not-an-object"
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.null.message.content.0",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/message/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              null
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.remove.message.content.0.text",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.retype.message.content.0.text",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": 7,
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.null.message.content.0.text",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/message/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": null,
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.empty.message.content.0.text",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/message/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.remove.message.content.0.type",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.retype.message.content.0.type",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": 7
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.null.message.content.0.type",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/message/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": null
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.empty.message.content.0.type",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/message/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": ""
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.remove.message.role",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ]
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.retype.message.role",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": 7
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.null.message.role",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/message/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": null
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.empty.message.role",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/message/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": ""
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.remove.role",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.retype.role",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": 7,
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.null.role",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": null,
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.empty.role",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.remove.source",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.retype.source",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": 7,
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.null.source",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": null,
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.empty.source",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.remove.tunel_origin",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/tunel_origin"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.retype.tunel_origin",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/tunel_origin"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": 7,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.null.tunel_origin",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/tunel_origin"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": null,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.empty.tunel_origin",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/tunel_origin"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.remove.type",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.retype.type",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.null.type",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.empty.type",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.unknown_field",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.unknown_field.message",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/message"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "a_field_from_a_later_server": "x",
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.typed.unknown_field.message.content.0",
+      "shape": "imported_record",
+      "from": "imported_record.typed",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/message/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "a_field_from_a_later_server": "x",
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.remove.at",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "remove",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.retype.at",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "retype",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": "7",
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.null.at",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "null",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": null,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.remove.message",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "remove",
+        "path": "/message"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.retype.message",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "retype",
+        "path": "/message"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": "not-an-object",
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.null.message",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "null",
+        "path": "/message"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": null,
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.remove.message.content",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/content"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.retype.message.content",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/content"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": "not-a-list",
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.null.message.content",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "null",
+        "path": "/message/content"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": null,
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.remove.message.content.0",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.retype.message.content.0",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              "not-an-object"
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.null.message.content.0",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "null",
+        "path": "/message/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              null
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.remove.message.content.0.text",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.retype.message.content.0.text",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": 7,
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.null.message.content.0.text",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "null",
+        "path": "/message/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": null,
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.empty.message.content.0.text",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "empty",
+        "path": "/message/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.remove.message.content.0.type",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.retype.message.content.0.type",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": 7
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.null.message.content.0.type",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "null",
+        "path": "/message/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": null
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.empty.message.content.0.type",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "empty",
+        "path": "/message/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": ""
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.remove.message.role",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "remove",
+        "path": "/message/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ]
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.retype.message.role",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "retype",
+        "path": "/message/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": 7
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.null.message.role",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "null",
+        "path": "/message/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": null
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.empty.message.role",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "empty",
+        "path": "/message/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": ""
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.remove.role",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "remove",
+        "path": "/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.retype.role",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "retype",
+        "path": "/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": 7,
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.null.role",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "null",
+        "path": "/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": null,
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.empty.role",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "empty",
+        "path": "/role"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.remove.source",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "remove",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.retype.source",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "retype",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": 7,
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.null.source",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "null",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": null,
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.empty.source",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "empty",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.remove.tunel_origin",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "remove",
+        "path": "/tunel_origin"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.retype.tunel_origin",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "retype",
+        "path": "/tunel_origin"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": 7,
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.null.tunel_origin",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "null",
+        "path": "/tunel_origin"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": null,
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.empty.tunel_origin",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "empty",
+        "path": "/tunel_origin"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.remove.type",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "remove",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.retype.type",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "retype",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": 7,
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.null.type",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "null",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": null,
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.empty.type",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "empty",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.retype.unanswered",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "retype",
+        "path": "/unanswered"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": "false"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.null.unanswered",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "null",
+        "path": "/unanswered"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.unknown_field",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.unknown_field.message",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/message"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "a_field_from_a_later_server": "x",
+            "content": [
+              {
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.dangling.unknown_field.message.content.0",
+      "shape": "imported_record",
+      "from": "imported_record.dangling",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/message/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {
+            "content": [
+              {
+                "a_field_from_a_later_server": "x",
+                "text": "said",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "role": "user",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_record.structural.not_an_object",
+      "shape": "imported_record",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.structural.a_witnessed_kind",
+      "shape": "imported_record",
+      "mutation": {
+        "op": "structural",
+        "what": "a_witnessed_kind"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {},
+          "role": "user",
+          "source": "terminal",
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_record.structural.a_source_nothing_declares",
+      "shape": "imported_record",
+      "mutation": {
+        "op": "structural",
+        "what": "a_source_nothing_declares"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "message": {},
+          "role": "user",
+          "source": "phone",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume",
+      "shape": "imported_boundary",
+      "note": "the edge of a held period: the sentence that explains everything under it, or the note that stands where the words would have been — and neither can carry the other's field",
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read",
+      "shape": "imported_boundary",
+      "note": "the edge of a held period: the sentence that explains everything under it, or the note that stands where the words would have been — and neither can carry the other's field",
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable",
+      "shape": "imported_boundary",
+      "note": "the edge of a held period: the sentence that explains everything under it, or the note that stands where the words would have been — and neither can carry the other's field",
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.remove.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "remove",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.retype.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "retype",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": "7",
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.null.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "null",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": null,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.remove.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "remove",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "subtype": "keyboard_resume",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.retype.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "retype",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": 7,
+          "subtype": "keyboard_resume",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.null.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "null",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": null,
+          "subtype": "keyboard_resume",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.empty.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "empty",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "",
+          "subtype": "keyboard_resume",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.remove.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "remove",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.retype.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "retype",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": 7,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.null.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "null",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": null,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.empty.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "empty",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.remove.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "remove",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.retype.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "retype",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.null.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "null",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.empty.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "empty",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume.unknown_field",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.remove.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "remove",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.retype.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "retype",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": "7",
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.null.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "null",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": null,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.remove.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "remove",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "subtype": "keyboard_resume",
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.retype.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "retype",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": 7,
+          "subtype": "keyboard_resume",
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.null.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "null",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": null,
+          "subtype": "keyboard_resume",
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.empty.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "empty",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "",
+          "subtype": "keyboard_resume",
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.remove.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "remove",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.retype.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "retype",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": 7,
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.null.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "null",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": null,
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.empty.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "empty",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "",
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.remove.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "remove",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.retype.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "retype",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": 7,
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.null.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "null",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": null,
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.empty.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "empty",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.retype.unreadable_lines",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "retype",
+        "path": "/unreadable_lines"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported",
+          "unreadable_lines": "7"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.null.unreadable_lines",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "null",
+        "path": "/unreadable_lines"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported",
+          "unreadable_lines": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.keyboard_resume_partly_read.unknown_field",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.keyboard_resume_partly_read",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.remove.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "remove",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.retype.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "retype",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": "7",
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.null.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "null",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": null,
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.remove.reason",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "remove",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.retype.reason",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "retype",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": 7,
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.null.reason",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "null",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": null,
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.empty.reason",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "empty",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.remove.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "remove",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.retype.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "retype",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": 7,
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.null.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "null",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": null,
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.empty.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "empty",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": "",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.remove.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "remove",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.retype.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "retype",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": 7,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.null.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "null",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": null,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.empty.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "empty",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": "",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.remove.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "remove",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": "unreadable"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.retype.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "retype",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.null.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "null",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.empty.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "empty",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable.unknown_field",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.structural.not_an_object",
+      "shape": "imported_boundary",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.structural.a_keyboard_resume_claiming_a_failures_reason",
+      "shape": "imported_boundary",
+      "mutation": {
+        "op": "structural",
+        "what": "a_keyboard_resume_claiming_a_failures_reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be found",
+          "source": "terminal",
+          "subtype": "keyboard_resume",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.structural.an_unreadable_reporting_lines_it_never_read",
+      "shape": "imported_boundary",
+      "mutation": {
+        "op": "structural",
+        "what": "an_unreadable_reporting_lines_it_never_read"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported",
+          "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.structural.a_subtype_from_the_prototype_chain",
+      "shape": "imported_boundary",
+      "mutation": {
+        "op": "structural",
+        "what": "a_subtype_from_the_prototype_chain"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "toString",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.structural.a_subtype_from_the_lifecycle_vocabulary",
+      "shape": "imported_boundary",
+      "mutation": {
+        "op": "structural",
+        "what": "a_subtype_from_the_lifecycle_vocabulary"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "subtype": "picked_up",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    }
+  ]
+}

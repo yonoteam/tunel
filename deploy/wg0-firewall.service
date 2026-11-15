@@ -1,0 +1,18 @@
+# Restrict the tunnel control/PWA ports to the WireGuard interface.
+# install.sh renders __PREFIX__ into the concrete prefix path.
+[Unit]
+Description=Restrict tunel control/PWA ports to WireGuard
+# No PartOf=wg-quick@wg0.service here (unlike tunneld.service): these rules
+# match on the literal interface name "wg0", so they stay correct whether or
+# not the interface is currently up, and never need reapplying when
+# wg-quick@wg0 restarts.
+After=wg-quick@wg0.service
+Wants=wg-quick@wg0.service
+
+[Service]
+Type=oneshot
+ExecStart=__PREFIX__/wg0-firewall.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

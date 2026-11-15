@@ -1,0 +1,104 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "proto.update.root_inner",
+  "generator": "crates/proto/tests/update_vectors.rs",
+  "surface": "the canonical byte string an inner root-command signature covers",
+  "subject": "text",
+  "unknown_fields": "rejected",
+  "signed": true,
+  "sides": [
+    "rust",
+    "ts"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "root_inner": {
+      "kinds": [],
+      "note": "the canonical bytes an inner root-command signature covers"
+    }
+  },
+  "cases": [
+    {
+      "id": "root_inner.ordinary",
+      "shape": "root_inner",
+      "note": "the shape every other case in this file also exercises",
+      "input": {
+        "text": "{\"action\":\"tunel.root.inner/1\",\"argv\":[\"apt-get\",\"install\",\"-y\",\"ollama\"],\"cwd\":\"/home/op/x\",\"request_id\":\"rr-a1b2c3\"}"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "root_inner.awkward_characters",
+      "shape": "root_inner",
+      "note": "every character where the two JSON writers could differ, in every argv element and the folder, with an empty element kept as an element",
+      "input": {
+        "text": "{\"action\":\"tunel.root.inner/1\",\"argv\":[\"a b\",\"say \\\"hi\\\"\",\"back\\\\slash\",\"line\\nbreak\",\"tab\\there\",\"\\u0001ctl\",\"café\",\"rtl‮override\",\"zero​width\",\"$HOME\",\"${X}\",\"%h\",\"\"],\"cwd\":\"/home/op/sp ace\\\"\\\\\\n\\t\\u0001é‮​$HOME/${X}/%h\",\"request_id\":\"rr-\\\"q\\\"\\\\z\"}"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "root_inner.empty_argv",
+      "shape": "root_inner",
+      "note": "an empty list stays an empty list, not an absent field",
+      "input": {
+        "text": "{\"action\":\"tunel.root.inner/1\",\"argv\":[],\"cwd\":\"/\",\"request_id\":\"rr-000000\"}"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "root_inner.surplus_field",
+      "shape": "root_inner",
+      "note": "a fifth field beyond the four the signature covers is not part of what gets signed",
+      "input": {
+        "text": "{\"a_field_neither_side_ever_signs\":true,\"action\":\"tunel.root.inner/1\",\"argv\":[\"true\"],\"cwd\":\"/\",\"request_id\":\"rr-1\"}"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "mismatch"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "root_inner.deploy_action",
+      "shape": "root_inner",
+      "note": "the deploy inner action word never reads as a root command",
+      "input": {
+        "text": "{\"action\":\"tunel.deploy.inner/1\",\"argv\":[\"true\"],\"cwd\":\"/\",\"request_id\":\"rr-1\"}"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "mismatch"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    }
+  ]
+}

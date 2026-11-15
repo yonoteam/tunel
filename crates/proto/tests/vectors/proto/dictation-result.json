@@ -1,0 +1,4685 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "proto.dictation-result",
+  "generator": "crates/proto/tests/vectors.rs",
+  "surface": "direct non-durable dictation results on control at seq zero",
+  "subject": "json",
+  "signed": false,
+  "unknown_fields": "tolerated",
+  "sides": [
+    "rust",
+    "ts"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "dictation_failed": {
+      "kinds": [
+        "dictation_failed"
+      ],
+      "note": "a direct failure uses fixed stage/reason words, never backend error text"
+    },
+    "dictation_final": {
+      "kinds": [
+        "dictation_final"
+      ],
+      "note": "the final hypothesis replaces only the phone's dictated span"
+    },
+    "dictation_partial": {
+      "kinds": [
+        "dictation_partial"
+      ],
+      "note": "a provisional hypothesis with a monotonic revision and consumed audio watermark"
+    },
+    "dictation_ready": {
+      "kinds": [
+        "dictation_ready"
+      ],
+      "note": "one direct, non-durable upload capability for the asking phone"
+    }
+  },
+  "cases": [
+    {
+      "id": "dictation_ready.ready",
+      "shape": "dictation_ready",
+      "note": "one direct, non-durable upload capability for the asking phone",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "token": "0101010101010101010101010101010101010101010101010101010101010101"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.remove.model_id",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "request_id": "dictation-1",
+          "token": "0101010101010101010101010101010101010101010101010101010101010101"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.retype.model_id",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "request_id": "dictation-1",
+          "token": "0101010101010101010101010101010101010101010101010101010101010101"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.null.model_id",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "request_id": "dictation-1",
+          "token": "0101010101010101010101010101010101010101010101010101010101010101"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.empty.model_id",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "request_id": "dictation-1",
+          "token": "0101010101010101010101010101010101010101010101010101010101010101"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.remove.request_id",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "remove",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "token": "0101010101010101010101010101010101010101010101010101010101010101"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.retype.request_id",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "retype",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": 7,
+          "token": "0101010101010101010101010101010101010101010101010101010101010101"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.null.request_id",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "null",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": null,
+          "token": "0101010101010101010101010101010101010101010101010101010101010101"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.empty.request_id",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "empty",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "",
+          "token": "0101010101010101010101010101010101010101010101010101010101010101"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.remove.token",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "remove",
+        "path": "/token"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.retype.token",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "retype",
+        "path": "/token"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "token": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.null.token",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "null",
+        "path": "/token"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "token": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.empty.token",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "empty",
+        "path": "/token"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "token": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.ready.unknown_field",
+      "shape": "dictation_ready",
+      "from": "dictation_ready.ready",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "token": "0101010101010101010101010101010101010101010101010101010101010101"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_ready.structural.not_an_object",
+      "shape": "dictation_ready",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial",
+      "shape": "dictation_partial",
+      "note": "a provisional hypothesis with a monotonic revision and consumed audio watermark",
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.remove.audio_through_ms",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "remove",
+        "path": "/audio_through_ms"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.retype.audio_through_ms",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "retype",
+        "path": "/audio_through_ms"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": "7",
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.null.audio_through_ms",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "null",
+        "path": "/audio_through_ms"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": null,
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.remove.model_id",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "request_id": "dictation-1",
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.retype.model_id",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": 7,
+          "request_id": "dictation-1",
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.null.model_id",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": null,
+          "request_id": "dictation-1",
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.empty.model_id",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "",
+          "request_id": "dictation-1",
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.remove.request_id",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "remove",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.retype.request_id",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "retype",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "request_id": 7,
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.null.request_id",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "null",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "request_id": null,
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.empty.request_id",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "empty",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "request_id": "",
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.remove.revision",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "remove",
+        "path": "/revision"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.retype.revision",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "retype",
+        "path": "/revision"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": "7",
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.null.revision",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "null",
+        "path": "/revision"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": null,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.remove.text",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "remove",
+        "path": "/text"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.retype.text",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "retype",
+        "path": "/text"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 1,
+          "text": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.null.text",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "null",
+        "path": "/text"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 1,
+          "text": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.empty.text",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "empty",
+        "path": "/text"
+      },
+      "input": {
+        "json": {
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 1,
+          "text": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.partial.unknown_field",
+      "shape": "dictation_partial",
+      "from": "dictation_partial.partial",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "audio_through_ms": 2000,
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 1,
+          "text": "spoken words"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_partial.structural.not_an_object",
+      "shape": "dictation_partial",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final",
+      "shape": "dictation_final",
+      "note": "the final hypothesis replaces only the phone's dictated span",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 2,
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.remove.model_id",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "request_id": "dictation-1",
+          "revision": 2,
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.retype.model_id",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "request_id": "dictation-1",
+          "revision": 2,
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.null.model_id",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "request_id": "dictation-1",
+          "revision": 2,
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.empty.model_id",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "request_id": "dictation-1",
+          "revision": 2,
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.remove.request_id",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "remove",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "revision": 2,
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.retype.request_id",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "retype",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": 7,
+          "revision": 2,
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.null.request_id",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "null",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": null,
+          "revision": 2,
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.empty.request_id",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "empty",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "",
+          "revision": 2,
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.remove.revision",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "remove",
+        "path": "/revision"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.retype.revision",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "retype",
+        "path": "/revision"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": "7",
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.null.revision",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "null",
+        "path": "/revision"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": null,
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.remove.text",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "remove",
+        "path": "/text"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 2
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.retype.text",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "retype",
+        "path": "/text"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 2,
+          "text": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.null.text",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "null",
+        "path": "/text"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 2,
+          "text": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.empty.text",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "empty",
+        "path": "/text"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 2,
+          "text": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.final.unknown_field",
+      "shape": "dictation_final",
+      "from": "dictation_final.final",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "revision": 2,
+          "text": "Spoken words."
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_final.structural.not_an_object",
+      "shape": "dictation_final",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy",
+      "shape": "dictation_failed",
+      "note": "a direct failure uses fixed stage/reason words, never backend error text",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "busy",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable",
+      "shape": "dictation_failed",
+      "note": "a direct failure uses fixed stage/reason words, never backend error text",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "unavailable",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired",
+      "shape": "dictation_failed",
+      "note": "a direct failure uses fixed stage/reason words, never backend error text",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "expired",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused",
+      "shape": "dictation_failed",
+      "note": "a direct failure uses fixed stage/reason words, never backend error text",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "refused",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large",
+      "shape": "dictation_failed",
+      "note": "a direct failure uses fixed stage/reason words, never backend error text",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "too_large",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout",
+      "shape": "dictation_failed",
+      "note": "a direct failure uses fixed stage/reason words, never backend error text",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "timeout",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech",
+      "shape": "dictation_failed",
+      "note": "a direct failure uses fixed stage/reason words, never backend error text",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "no_speech",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted",
+      "shape": "dictation_failed",
+      "note": "a direct failure uses fixed stage/reason words, never backend error text",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "interrupted",
+          "request_id": "dictation-1",
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.remove.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "reason": "busy",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.retype.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "reason": "busy",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.null.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "reason": "busy",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.empty.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "reason": "busy",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.remove.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "remove",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.retype.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "retype",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": 7,
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.null.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "null",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": null,
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.empty.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "empty",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.remove.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "remove",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "busy",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.retype.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "retype",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "busy",
+          "request_id": 7,
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.null.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "null",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "busy",
+          "request_id": null,
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.empty.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "empty",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "busy",
+          "request_id": "",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.remove.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "remove",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "busy",
+          "request_id": "dictation-1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.retype.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "retype",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "busy",
+          "request_id": "dictation-1",
+          "stage": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.null.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "null",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "busy",
+          "request_id": "dictation-1",
+          "stage": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.empty.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "empty",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "busy",
+          "request_id": "dictation-1",
+          "stage": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.busy.unknown_field",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.busy",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "reason": "busy",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.remove.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "reason": "unavailable",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.retype.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "reason": "unavailable",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.null.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "reason": "unavailable",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.empty.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "reason": "unavailable",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.remove.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "remove",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "unavailable",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.retype.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "retype",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "unavailable",
+          "request_id": 7,
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.null.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "null",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "unavailable",
+          "request_id": null,
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.empty.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "empty",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "unavailable",
+          "request_id": "",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.remove.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "remove",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "unavailable",
+          "request_id": "dictation-1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.retype.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "retype",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "unavailable",
+          "request_id": "dictation-1",
+          "stage": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.null.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "null",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "unavailable",
+          "request_id": "dictation-1",
+          "stage": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.empty.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "empty",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "unavailable",
+          "request_id": "dictation-1",
+          "stage": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.unavailable.unknown_field",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.unavailable",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "reason": "unavailable",
+          "request_id": "dictation-1",
+          "stage": "admission"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.remove.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "reason": "expired",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.retype.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "reason": "expired",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.null.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "reason": "expired",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.empty.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "reason": "expired",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.remove.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "remove",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.retype.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "retype",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": 7,
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.null.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "null",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": null,
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.empty.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "empty",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.remove.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "remove",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "expired",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.retype.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "retype",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "expired",
+          "request_id": 7,
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.null.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "null",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "expired",
+          "request_id": null,
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.empty.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "empty",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "expired",
+          "request_id": "",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.remove.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "remove",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "expired",
+          "request_id": "dictation-1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.retype.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "retype",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "expired",
+          "request_id": "dictation-1",
+          "stage": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.null.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "null",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "expired",
+          "request_id": "dictation-1",
+          "stage": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.empty.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "empty",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "expired",
+          "request_id": "dictation-1",
+          "stage": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.expired.unknown_field",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.expired",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "reason": "expired",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.remove.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "reason": "refused",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.retype.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "reason": "refused",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.null.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "reason": "refused",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.empty.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "reason": "refused",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.remove.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "remove",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "refused",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.retype.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "retype",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "refused",
+          "request_id": 7,
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.null.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "null",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "refused",
+          "request_id": null,
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.empty.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "empty",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "refused",
+          "request_id": "",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.remove.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "remove",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "refused",
+          "request_id": "dictation-1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.retype.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "retype",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "refused",
+          "request_id": "dictation-1",
+          "stage": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.null.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "null",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "refused",
+          "request_id": "dictation-1",
+          "stage": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.empty.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "empty",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "refused",
+          "request_id": "dictation-1",
+          "stage": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.refused.unknown_field",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.refused",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "reason": "refused",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.remove.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "reason": "too_large",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.retype.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "reason": "too_large",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.null.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "reason": "too_large",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.empty.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "reason": "too_large",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.remove.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "too_large",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.retype.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "too_large",
+          "request_id": 7,
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.null.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "too_large",
+          "request_id": null,
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.empty.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "too_large",
+          "request_id": "",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.remove.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "too_large",
+          "request_id": "dictation-1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.retype.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "too_large",
+          "request_id": "dictation-1",
+          "stage": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.null.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "too_large",
+          "request_id": "dictation-1",
+          "stage": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.empty.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "too_large",
+          "request_id": "dictation-1",
+          "stage": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.too_large.unknown_field",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.too_large",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "reason": "too_large",
+          "request_id": "dictation-1",
+          "stage": "upload"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.remove.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "reason": "timeout",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.retype.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "reason": "timeout",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.null.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "reason": "timeout",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.empty.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "reason": "timeout",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.remove.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "remove",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.retype.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "retype",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": 7,
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.null.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "null",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": null,
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.empty.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "empty",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.remove.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "remove",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "timeout",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.retype.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "retype",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "timeout",
+          "request_id": 7,
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.null.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "null",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "timeout",
+          "request_id": null,
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.empty.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "empty",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "timeout",
+          "request_id": "",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.remove.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "remove",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "timeout",
+          "request_id": "dictation-1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.retype.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "retype",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "timeout",
+          "request_id": "dictation-1",
+          "stage": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.null.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "null",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "timeout",
+          "request_id": "dictation-1",
+          "stage": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.empty.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "empty",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "timeout",
+          "request_id": "dictation-1",
+          "stage": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.timeout.unknown_field",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.timeout",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "reason": "timeout",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.remove.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "reason": "no_speech",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.retype.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "reason": "no_speech",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.null.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "reason": "no_speech",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.empty.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "reason": "no_speech",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.remove.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "remove",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "no_speech",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.retype.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "retype",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "no_speech",
+          "request_id": 7,
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.null.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "null",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "no_speech",
+          "request_id": null,
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.empty.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "empty",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "no_speech",
+          "request_id": "",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.remove.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "remove",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "no_speech",
+          "request_id": "dictation-1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.retype.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "retype",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "no_speech",
+          "request_id": "dictation-1",
+          "stage": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.null.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "null",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "no_speech",
+          "request_id": "dictation-1",
+          "stage": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.empty.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "empty",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "no_speech",
+          "request_id": "dictation-1",
+          "stage": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.no_speech.unknown_field",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.no_speech",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "reason": "no_speech",
+          "request_id": "dictation-1",
+          "stage": "final"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.remove.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "reason": "interrupted",
+          "request_id": "dictation-1",
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.retype.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "reason": "interrupted",
+          "request_id": "dictation-1",
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.null.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "reason": "interrupted",
+          "request_id": "dictation-1",
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.empty.model_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "reason": "interrupted",
+          "request_id": "dictation-1",
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.remove.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "remove",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "request_id": "dictation-1",
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.retype.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "retype",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": 7,
+          "request_id": "dictation-1",
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.null.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "null",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": null,
+          "request_id": "dictation-1",
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.empty.reason",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "empty",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "",
+          "request_id": "dictation-1",
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.remove.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "remove",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "interrupted",
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.retype.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "retype",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "interrupted",
+          "request_id": 7,
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.null.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "null",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "interrupted",
+          "request_id": null,
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.empty.request_id",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "empty",
+        "path": "/request_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "interrupted",
+          "request_id": "",
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.remove.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "remove",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "interrupted",
+          "request_id": "dictation-1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.retype.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "retype",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "interrupted",
+          "request_id": "dictation-1",
+          "stage": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.null.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "null",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "interrupted",
+          "request_id": "dictation-1",
+          "stage": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.empty.stage",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "empty",
+        "path": "/stage"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "reason": "interrupted",
+          "request_id": "dictation-1",
+          "stage": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.interrupted.unknown_field",
+      "shape": "dictation_failed",
+      "from": "dictation_failed.interrupted",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "reason": "interrupted",
+          "request_id": "dictation-1",
+          "stage": "partial"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "dictation_failed.structural.not_an_object",
+      "shape": "dictation_failed",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    }
+  ]
+}

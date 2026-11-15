@@ -1,0 +1,126 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "proto.update.root_result",
+  "generator": "crates/proto/tests/update_vectors.rs",
+  "surface": "the root_result frame body",
+  "subject": "json",
+  "unknown_fields": "tolerated",
+  "signed": false,
+  "sides": [
+    "rust",
+    "ts"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "root_result": {
+      "kinds": [
+        "root_result"
+      ],
+      "note": "what became of a root request"
+    }
+  },
+  "cases": [
+    {
+      "id": "root_result.running",
+      "shape": "root_result",
+      "note": "an approved command that has started and not yet ended",
+      "input": {
+        "json": {
+          "message": "",
+          "outcome": "running",
+          "request_id": "rr-a1b2c3"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "root_result.ran",
+      "shape": "root_result",
+      "note": "a command that ran, with its exit status",
+      "input": {
+        "json": {
+          "exit_code": 0,
+          "message": "",
+          "outcome": "ran",
+          "request_id": "rr-a1b2c3"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "root_result.refused",
+      "shape": "root_result",
+      "note": "a refusal with no exit status and the updater's reason",
+      "input": {
+        "json": {
+          "message": "a deploy is being installed",
+          "outcome": "refused",
+          "request_id": "rr-a1b2c3"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "root_result.unknown_outcome",
+      "shape": "root_result",
+      "note": "an outcome word outside the closed list is refused",
+      "input": {
+        "json": {
+          "outcome": "exploded",
+          "request_id": "rr-1"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "root_result.missing_request_id",
+      "shape": "root_result",
+      "note": "a result correlates with nothing without its request id",
+      "input": {
+        "json": {
+          "exit_code": 0,
+          "message": "",
+          "outcome": "ran"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    }
+  ]
+}

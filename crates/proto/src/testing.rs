@@ -1,0 +1,244 @@
+//! Waiting in tests: one deadline, and no duration at any call site.
+//!
+//! A test that waits says *what* it waits for and *how to tell*, never how
+//! long. A passing wait returns the moment its probe says so, so the deadline
+//! only decides how long a failure takes to report. It is one constant, so
+//! raising it is a reviewed change here rather than a bigger literal at a call
+//! site — and a wait expiring is a symptom to read, not a limit to raise.
+//!
+//! The probe answers `Ok(Some(value))` when ready and `Ok(None)` for "not
+//! yet". `Err` means waiting cannot help — an I/O error, a disconnected
+//! channel, a poisoned lock, a subject process that exited — and fails at
+//! once. A probe holds no lock across the tick; it returns an owned answer.
+
+/// Shared derivation code for conformance vectors. Vector data stays in one
+/// directory per generator; see `crates/proto/tests/vectors/README.md`.
+pub mod vectors;
+
+use std::future::Future;
+use std::time::{Duration, Instant};
+
+/// How long any ordinary condition may take to become true. Passing waits
+/// return in milliseconds; this only bounds how long a failure takes to say so.
+pub const WAIT: Duration = Duration::from_secs(2);
+
+/// Bounds a real binary or script coming up under concurrent tests — a process
+/// start, not a product timing. Used as `wait_past(PROCESS_START, …)`.
+pub const PROCESS_START: Duration = Duration::from_secs(10);
+
+const TICK: Duration = Duration::from_millis(5);
+
+/// Waits up to [`WAIT`] for `probe` to answer, panicking with what was awaited
+/// and why it stopped.
+#[track_caller]
+pub fn wait<T>(what: &str, probe: impl FnMut() -> Result<Option<T>, String>) -> T {
+    match try_wait(what, probe) {
+        Ok(value) => value,
+        Err(failure) => panic!("{failure}"),
+    }
+}
+
+/// For a wait that legitimately outlasts [`WAIT`]: `constant` names the product
+/// constant (or [`PROCESS_START`]) it is slow on, and the deadline is that plus
+/// `WAIT`. Never a literal.
+#[track_caller]
+pub fn wait_past<T>(
+    constant: Duration,
+    what: &str,
+    probe: impl FnMut() -> Result<Option<T>, String>,
+) -> T {
+    match poll(constant + WAIT, what, probe) {
+        Ok(value) => value,
+        Err(failure) => panic!("{failure}"),
+    }
+}
+
+/// [`wait`] returning the failure instead of panicking, for a caller that adds
+/// its own context — the daemon's state, say — before reporting it.
+pub fn try_wait<T>(
+    what: &str,
+    probe: impl FnMut() -> Result<Option<T>, String>,
+) -> Result<T, String> {
+    poll(WAIT, what, probe)
+}
+
+/// [`wait_past`] returning the failure, for a caller that must clean up — kill
+/// a child that would otherwise outlive the test — before reporting it.
+pub fn try_wait_past<T>(
+    constant: Duration,
+    what: &str,
+    probe: impl FnMut() -> Result<Option<T>, String>,
+) -> Result<T, String> {
+    poll(constant + WAIT, what, probe)
+}
+
+/// [`wait`] for a test whose subject runs on the same async runtime, where a
+/// blocking sleep would stall the very thing being waited on.
+pub async fn wait_async<T, F, Fut>(what: &str, mut probe: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<T>, String>>,
+{
+    let start = Instant::now();
+    loop {
+        match judge(what, start, WAIT, probe().await) {
+            Some(answer) => return answer.unwrap_or_else(|failure| panic!("{failure}")),
+            None => tokio::time::sleep(TICK).await,
+        }
+    }
+}
+
+/// The one sanctioned sleep in a test: a deliberate interval in which nothing
+/// should happen. `why` is for the reader; prefer asserting the daemon is idle
+/// where that is the real claim.
+pub fn window(interval: Duration, why: &str) {
+    let _ = why;
+    std::thread::sleep(interval);
+}
+
+/// [`window`] on an async runtime.
+pub async fn window_async(interval: Duration, why: &str) {
+    let _ = why;
+    tokio::time::sleep(interval).await;
+}
+
+fn poll<T>(
+    limit: Duration,
+    what: &str,
+    mut probe: impl FnMut() -> Result<Option<T>, String>,
+) -> Result<T, String> {
+    let start = Instant::now();
+    loop {
+        if let Some(answer) = judge(what, start, limit, probe()) {
+            return answer;
+        }
+        std::thread::sleep(TICK);
+    }
+}
+
+/// `None` means ask again after a tick.
+fn judge<T>(
+    what: &str,
+    start: Instant,
+    limit: Duration,
+    answer: Result<Option<T>, String>,
+) -> Option<Result<T, String>> {
+    let elapsed = start.elapsed();
+    match answer {
+        Ok(Some(value)) => Some(Ok(value)),
+        Err(why) => Some(Err(format!(
+            "gave up waiting for {what} after {elapsed:?}: {why}"
+        ))),
+        Ok(None) if elapsed >= limit => Some(Err(format!(
+            "timed out waiting for {what}: still not true after {elapsed:?} (limit {limit:?})"
+        ))),
+        Ok(None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn returns_the_value_as_soon_as_the_probe_has_one() {
+        let mut turns = 0;
+        let start = Instant::now();
+        let got = wait("the third turn", || {
+            turns += 1;
+            Ok((turns == 3).then_some(turns))
+        });
+        assert_eq!(got, 3);
+        assert!(start.elapsed() < WAIT / 4, "took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn an_error_from_the_probe_fails_at_once_and_says_why() {
+        let start = Instant::now();
+        let failure = try_wait::<()>("a socket", || Err("connection refused".into())).unwrap_err();
+        assert!(start.elapsed() < WAIT / 4, "took {:?}", start.elapsed());
+        assert!(failure.contains("a socket"), "{failure}");
+        assert!(failure.contains("connection refused"), "{failure}");
+    }
+
+    #[test]
+    fn a_subject_that_exits_mid_wait_fails_before_the_deadline_with_its_stderr() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 0.1; echo 'cannot bind' >&2; exit 3"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let start = Instant::now();
+        let failure = try_wait::<()>("the daemon to listen", || match child.try_wait() {
+            Ok(None) => Ok(None),
+            Ok(Some(status)) => {
+                let mut stderr = String::new();
+                let _ = child.stderr.take().unwrap().read_to_string(&mut stderr);
+                Err(format!("exited {status}: {}", stderr.trim()))
+            }
+            Err(e) => Err(e.to_string()),
+        })
+        .unwrap_err();
+        assert!(start.elapsed() < WAIT / 2, "took {:?}", start.elapsed());
+        assert!(failure.contains("the daemon to listen"), "{failure}");
+        assert!(failure.contains("exit status: 3"), "{failure}");
+        assert!(failure.contains("cannot bind"), "{failure}");
+    }
+
+    #[test]
+    fn a_condition_that_never_holds_times_out_at_wait() {
+        let start = Instant::now();
+        let failure = try_wait::<()>("the impossible", || Ok(None)).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(elapsed >= WAIT && elapsed < WAIT * 2, "took {elapsed:?}");
+        assert!(
+            failure.contains("timed out waiting for the impossible"),
+            "{failure}"
+        );
+    }
+
+    #[test]
+    fn wait_past_allows_the_named_constant_on_top_of_wait() {
+        let constant = Duration::from_millis(300);
+        let start = Instant::now();
+        let failure = std::panic::catch_unwind(|| {
+            wait_past::<()>(constant, "a slow expiry", || Ok(None));
+        })
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(elapsed >= constant + WAIT, "took {elapsed:?}");
+        let failure = failure.downcast_ref::<String>().expect("a message");
+        assert!(failure.contains("a slow expiry"), "{failure}");
+    }
+
+    #[test]
+    fn window_waits_the_whole_interval() {
+        let start = Instant::now();
+        window(Duration::from_millis(30), "nothing should arrive");
+        assert!(start.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[tokio::test]
+    async fn wait_async_returns_when_ready_and_fails_at_once_on_an_error() {
+        let mut turns = 0;
+        assert_eq!(
+            wait_async("the second turn", || {
+                turns += 1;
+                let ready = turns == 2;
+                async move { Ok(ready.then_some("ready")) }
+            })
+            .await,
+            "ready"
+        );
+        let start = Instant::now();
+        let failed = tokio::spawn(async {
+            wait_async::<(), _, _>("a channel", || async { Err("disconnected".to_string()) }).await
+        })
+        .await
+        .unwrap_err();
+        assert!(failed.is_panic());
+        assert!(start.elapsed() < WAIT / 4, "took {:?}", start.elapsed());
+    }
+}

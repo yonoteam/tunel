@@ -1,0 +1,9 @@
+{
+  "rows": [
+    { "id": "z-child", "parent_id": "owner", "native_state": "completed", "native_generation": 2 },
+    { "id": "a-child", "parent_id": "owner", "native_state": "failed", "native_generation": 7 },
+    { "id": "m-grandchild", "parent_id": "z-child", "native_state": "cancelled", "native_generation": 0 }
+  ],
+  "encoding": "[[\"a-child\",\"failed\",7],[\"m-grandchild\",\"cancelled\",0],[\"z-child\",\"completed\",2]]",
+  "finished_generation": "f6d5fb11486a88949b4074e13abcb94a"
+}

@@ -1,0 +1,23 @@
+[package]
+name = "tunnel-cli"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tunnel-cli"
+path = "src/main.rs"
+
+[dependencies]
+proto = { path = "../proto" }
+client-core = { path = "../client-core" }
+serde_json = { workspace = true }
+serde = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }

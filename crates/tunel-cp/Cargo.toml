@@ -1,0 +1,54 @@
+[package]
+name = "tunel-cp"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tunel-cp"
+path = "src/bin/tunel-cp.rs"
+
+[[bin]]
+name = "tunel-resident"
+path = "src/bin/tunel-resident.rs"
+
+[dependencies]
+proto = { path = "../proto" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+rand = { workspace = true }
+libc = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+toml = { workspace = true }
+# The Ollama cloud catalogue is read over HTTPS. Already in the tree through
+# `tunneld`, vendored there for the whole graph; no new crate.
+openssl = { version = "0.10", features = ["vendored"] }
+# Only pulled in by the `testing` feature below — never by the daemon or
+# resident binaries, which are inside an open security audit of exactly this
+# dependency graph.
+tempfile = { workspace = true, optional = true }
+
+[features]
+# `crate::testing` is a normal (non-`#[cfg(test)]`) module, because the
+# integration tests under `tests/` are separate crates and cannot see
+# `#[cfg(test)]` items. Gating it behind a feature — rather than compiling it
+# unconditionally — keeps `tempfile` out of the production `tunel-cp` and
+# `tunel-resident` binaries; the self-referential dev-dependency below turns
+# the feature on for every `cargo test`/`cargo build --tests` without it ever
+# being a default feature of the library itself.
+testing = ["dep:tempfile", "proto/testing"]
+
+[dev-dependencies]
+# The daemon's job is to hand the tunnel frames the tunnel will accept, so the
+# tests measure that against the tunnel's own size guard rather than against a
+# copy of its limit that could drift.
+tunneld = { path = "../tunneld" }
+tunel-cp = { path = ".", features = ["testing"] }

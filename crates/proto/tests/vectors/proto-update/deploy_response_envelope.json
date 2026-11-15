@@ -1,0 +1,155 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "proto.update.deploy_response_envelope",
+  "generator": "crates/proto/tests/update_vectors.rs",
+  "surface": "TunToUpdater::Response::payload's shape — field names, the literal action word, and JSON types only, not the verification a real Store applies",
+  "subject": "json",
+  "unknown_fields": "tolerated",
+  "signed": false,
+  "sides": [
+    "rust"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "deploy_response_envelope": {
+      "kinds": [],
+      "note": "TunToUpdater::Response::payload's shape once the outer signature is verified: the phone's claimed values plus the inner deploy_sig, checked against DeployResponseInner (proto::update) for shape only — not the verification crates/tunel-updated/src/verify.rs applies against a real store"
+    }
+  },
+  "cases": [
+    {
+      "id": "deploy_response_envelope.ordinary",
+      "shape": "deploy_response_envelope",
+      "note": "every field present and well-formed — the shape every reject case below removes or retypes one field of",
+      "input": {
+        "json": {
+          "action": "deploy",
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "deploy_sig": "MGludmFsaWQtYnV0LXdlbGwtZm9ybWVkLWJhc2U2NC1zaWduYXR1cmUtcGxhY2Vob2xkZXI=",
+          "request_id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+          "serial": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_response_envelope.missing_action",
+      "shape": "deploy_response_envelope",
+      "note": "action is what a verifier reads before trusting anything else in the payload",
+      "input": {
+        "json": {
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "deploy_sig": "MGludmFsaWQtYnV0LXdlbGwtZm9ybWVkLWJhc2U2NC1zaWduYXR1cmUtcGxhY2Vob2xkZXI=",
+          "request_id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+          "serial": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "deploy_response_envelope.missing_request_id",
+      "shape": "deploy_response_envelope",
+      "note": "the correlation id a verifier matches against its own pending stage",
+      "input": {
+        "json": {
+          "action": "deploy",
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "deploy_sig": "MGludmFsaWQtYnV0LXdlbGwtZm9ybWVkLWJhc2U2NC1zaWduYXR1cmUtcGxhY2Vob2xkZXI=",
+          "serial": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "deploy_response_envelope.missing_bundle_sha256",
+      "shape": "deploy_response_envelope",
+      "note": "the claimed hash a verifier checks against its own quarantined bytes",
+      "input": {
+        "json": {
+          "action": "deploy",
+          "deploy_sig": "MGludmFsaWQtYnV0LXdlbGwtZm9ybWVkLWJhc2U2NC1zaWduYXR1cmUtcGxhY2Vob2xkZXI=",
+          "request_id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+          "serial": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "deploy_response_envelope.missing_serial",
+      "shape": "deploy_response_envelope",
+      "note": "serial 0 is the first staging attempt, a real value — there is no default an absent serial could safely read through, the same reasoning deploy_card's own missing_serial case states",
+      "input": {
+        "json": {
+          "action": "deploy",
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "deploy_sig": "MGludmFsaWQtYnV0LXdlbGwtZm9ybWVkLWJhc2U2NC1zaWduYXR1cmUtcGxhY2Vob2xkZXI=",
+          "request_id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "deploy_response_envelope.missing_deploy_sig",
+      "shape": "deploy_response_envelope",
+      "note": "the field the inner signature itself travels in — without it there is nothing for a verifier to check at all",
+      "input": {
+        "json": {
+          "action": "deploy",
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "request_id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+          "serial": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "deploy_response_envelope.serial_wrong_type",
+      "shape": "deploy_response_envelope",
+      "note": "a serial spelled as a string is not a smaller version of the field, it is the wrong JSON type entirely",
+      "input": {
+        "json": {
+          "action": "deploy",
+          "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "deploy_sig": "MGludmFsaWQtYnV0LXdlbGwtZm9ybWVkLWJhc2U2NC1zaWduYXR1cmUtcGxhY2Vob2xkZXI=",
+          "request_id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+          "serial": "3"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    }
+  ]
+}

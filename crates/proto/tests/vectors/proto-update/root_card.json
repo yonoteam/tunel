@@ -1,0 +1,130 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "proto.update.root_card",
+  "generator": "crates/proto/tests/update_vectors.rs",
+  "surface": "the root_card frame body",
+  "subject": "json",
+  "unknown_fields": "tolerated",
+  "signed": false,
+  "sides": [
+    "rust",
+    "ts"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "root_card": {
+      "kinds": [
+        "root_card"
+      ],
+      "note": "a command a resident asked to run as root, offered to the phone"
+    }
+  },
+  "cases": [
+    {
+      "id": "root_card.named",
+      "shape": "root_card",
+      "note": "a card naming the session that asked",
+      "input": {
+        "json": {
+          "argv": [
+            "apt-get",
+            "install",
+            "-y",
+            "ollama"
+          ],
+          "cwd": "/home/op/x",
+          "expires_at": 1700000900000,
+          "model_id": "tunel-a1b2",
+          "request_id": "rr-a1b2c3",
+          "requested_at": 1700000000000
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "root_card.unnamed",
+      "shape": "root_card",
+      "note": "a card with no session named is read, so the phone can fall back to its generic title",
+      "input": {
+        "json": {
+          "argv": [
+            "apt-get",
+            "install",
+            "-y",
+            "ollama"
+          ],
+          "cwd": "/home/op/x",
+          "expires_at": 1700000900000,
+          "request_id": "rr-a1b2c3",
+          "requested_at": 1700000000000
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "root_card.missing_argv",
+      "shape": "root_card",
+      "note": "an absent command is not an empty one",
+      "input": {
+        "json": {
+          "cwd": "/home/op/x",
+          "expires_at": 1700000900000,
+          "model_id": "tunel-a1b2",
+          "request_id": "rr-a1b2c3",
+          "requested_at": 1700000000000
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "root_card.missing_expires_at",
+      "shape": "root_card",
+      "note": "an absent expiry cannot default to the epoch",
+      "input": {
+        "json": {
+          "argv": [
+            "apt-get",
+            "install",
+            "-y",
+            "ollama"
+          ],
+          "cwd": "/home/op/x",
+          "model_id": "tunel-a1b2",
+          "request_id": "rr-a1b2c3",
+          "requested_at": 1700000000000
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    }
+  ]
+}

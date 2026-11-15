@@ -1,0 +1,103 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "proto.update.deploy_inner",
+  "generator": "crates/proto/tests/update_vectors.rs",
+  "surface": "the canonical byte string an inner deploy signature covers",
+  "subject": "text",
+  "unknown_fields": "rejected",
+  "signed": true,
+  "sides": [
+    "rust",
+    "ts"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "deploy_inner": {
+      "kinds": [],
+      "note": "the canonical bytes an inner deploy signature covers"
+    }
+  },
+  "cases": [
+    {
+      "id": "deploy_inner.ordinary",
+      "shape": "deploy_inner",
+      "note": "the shape every other case in this file also exercises",
+      "input": {
+        "text": "{\"action\":\"tunel.deploy.inner/1\",\"bundle_sha256\":\"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\",\"request_id\":\"dr-a1b2c3\",\"serial\":42}"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_inner.zero_serial",
+      "shape": "deploy_inner",
+      "note": "serial 0 is the first staging attempt, a real value, not an absence — it must canonicalize like any other number, not vanish",
+      "input": {
+        "text": "{\"action\":\"tunel.deploy.inner/1\",\"bundle_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"request_id\":\"dr-000000\",\"serial\":0}"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_inner.large_serial",
+      "shape": "deploy_inner",
+      "note": "a serial past u32 range, to show the field is not silently narrowed",
+      "input": {
+        "text": "{\"action\":\"tunel.deploy.inner/1\",\"bundle_sha256\":\"3b3b8e37e9d4b7d1c7b8f4e2a1c9d6f5e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3\",\"request_id\":\"dr-999999\",\"serial\":4294967296}"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_inner.escaped_request_id",
+      "shape": "deploy_inner",
+      "note": "a request_id containing a quote and a backslash — the case that shows serializing through serde_json rather than concatenating keeps the map from (request_id, bundle_sha256, serial) to output injective",
+      "input": {
+        "text": "{\"action\":\"tunel.deploy.inner/1\",\"bundle_sha256\":\"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\",\"request_id\":\"dr-\\\"a\\\"\\\\b\",\"serial\":7}"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_inner.surplus_field",
+      "shape": "deploy_inner",
+      "note": "a fifth field beyond the four the signature actually covers is not part of what gets signed, on proto/signed-action.json's footing",
+      "input": {
+        "text": "{\"a_field_neither_side_ever_signs\":true,\"action\":\"tunel.deploy.inner/1\",\"bundle_sha256\":\"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\",\"request_id\":\"dr-a1b2c3\",\"serial\":42}"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "mismatch"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    }
+  ]
+}

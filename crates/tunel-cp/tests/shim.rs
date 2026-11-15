@@ -1,0 +1,392 @@
+use proto::testing::{wait_past, window, PROCESS_START, WAIT};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+use tunel_cp::adapter::ShimToCp;
+
+/// The shim is driven against a fake harness so the test is deterministic and
+/// costs nothing: the fixture emits the same record shapes Claude Code emits.
+#[test]
+fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("adapter.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-claude.sh");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tunel-resident"))
+        .args(["--model-id", "m1"])
+        .args(["--socket", sock.to_str().unwrap()])
+        .args(["--dir", dir.path().to_str().unwrap()])
+        .args(["--claude-bin", repo])
+        .args(["--prompt", "do the thing"])
+        .spawn()
+        .expect("spawn shim");
+
+    let (stream, _) = listener.accept().unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut writer = stream;
+    let mut traces: Vec<serde_json::Value> = Vec::new();
+
+    // The shim announces itself before the harness has said anything, so that
+    // a connection is bound to this model — and messages to it deliverable —
+    // from the moment it opens rather than from the harness's first record.
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    match serde_json::from_str::<ShimToCp>(&line).unwrap() {
+        ShimToCp::Hello { model_id } => assert_eq!(model_id, "m1"),
+        other => panic!("expected the shim to announce itself first, got {other:?}"),
+    }
+
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    match serde_json::from_str::<ShimToCp>(&line).unwrap() {
+        ShimToCp::SessionStarted {
+            model_id,
+            session_id,
+            ..
+        } => {
+            assert_eq!(model_id, "m1");
+            assert_eq!(session_id, "fake-session-1");
+        }
+        other => panic!("expected session_started first, got {other:?}"),
+    }
+
+    // One init record is three messages, and this is the second: the models
+    // this harness offers, and the one it says it is running. It rides the
+    // init because that is the only record naming a model, and the phone reads
+    // the answer off the session's row rather than out of the transcript.
+    //
+    // `harness_model` is `None` here because the fixture's init names no model
+    // — which is a real shape, not a gap in the fixture: a harness that does
+    // not say is a different fact from one that says nothing is loaded, and
+    // the screen has a sentence for each.
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    match serde_json::from_str::<ShimToCp>(&line).unwrap() {
+        ShimToCp::HarnessModelState {
+            model_id,
+            available,
+            ..
+        } => {
+            assert_eq!(model_id, "m1");
+            assert!(
+                !available.is_empty(),
+                "a Claude shim offers a list; an empty one is read as no list at all"
+            );
+        }
+        other => panic!("expected the harness model state, got {other:?}"),
+    }
+
+    // The init record itself is still traced verbatim: SessionStarted is a
+    // supplementary event for the registry, not a replacement for tracing it.
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    match serde_json::from_str::<ShimToCp>(&line).unwrap() {
+        ShimToCp::Trace { record, .. } => {
+            assert_eq!(record["type"], "system");
+            assert_eq!(record["subtype"], "init");
+            traces.push(record);
+        }
+        other => panic!("expected a trace of the init record, got {other:?}"),
+    }
+
+    // A line that isn't valid JSON is still forwarded as a trace record that
+    // preserves the raw text, not silently dropped.
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    match serde_json::from_str::<ShimToCp>(&line).unwrap() {
+        ShimToCp::Trace { record, .. } => {
+            assert_eq!(record["type"], "unparsed");
+            assert_eq!(record["raw"], "not json at all");
+            traces.push(record);
+        }
+        other => panic!("expected a trace of the unparsed line, got {other:?}"),
+    }
+
+    // The prompt reaches the harness: the fixture echoes what it read on stdin.
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    match serde_json::from_str::<ShimToCp>(&line).unwrap() {
+        ShimToCp::Trace { record, .. } => {
+            assert_eq!(record["type"], "assistant");
+            assert_eq!(record["saw_stdin"], "do the thing");
+            traces.push(record);
+        }
+        other => panic!("expected a trace record, got {other:?}"),
+    }
+
+    // A user message from the control plane is delivered to the harness.
+    writeln!(
+        writer,
+        "{}",
+        serde_json::to_string(&serde_json::json!({ "op": "user_message", "text": "second turn" }))
+            .unwrap()
+    )
+    .unwrap();
+    writer.flush().unwrap();
+
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    match serde_json::from_str::<ShimToCp>(&line).unwrap() {
+        ShimToCp::Trace { record, .. } => {
+            assert_eq!(record["saw_stdin"], "second turn");
+            traces.push(record);
+        }
+        other => panic!("expected the second turn's trace, got {other:?}"),
+    }
+
+    // The harness's result record — its final output, cost, and duration —
+    // must reach the trace too; only the process exit code is a separate,
+    // later event.
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    match serde_json::from_str::<ShimToCp>(&line).unwrap() {
+        ShimToCp::Trace { record, .. } => {
+            assert_eq!(record["type"], "result");
+            traces.push(record);
+        }
+        other => panic!("expected a trace of the result record, got {other:?}"),
+    }
+
+    // The harness closes its stdin as it exits. The input writer races that
+    // exit and may truthfully report the closed pipe before the process waiter
+    // reports `Exited`; neither event may hide the other. Accept that one
+    // documented trace in either scheduling, while still rejecting any other
+    // unexpected record between the result and the exit.
+    let mut saw_input_unavailable = false;
+    loop {
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        match serde_json::from_str::<ShimToCp>(&line).unwrap() {
+            ShimToCp::Exited { code, .. } => {
+                assert_eq!(code, 0);
+                break;
+            }
+            ShimToCp::Trace { record, .. }
+                if record["type"] == "tunel"
+                    && record["subtype"] == "harness_input_unavailable" =>
+            {
+                assert!(
+                    !saw_input_unavailable,
+                    "the closed harness input was reported twice"
+                );
+                saw_input_unavailable = true;
+                traces.push(record);
+            }
+            other => panic!("expected exited or the closed-input trace, got {other:?}"),
+        }
+    }
+    child.wait().unwrap();
+
+    // No harness record is silently dropped: the result record in particular
+    // carries the turn's final output, cost, and duration, none of which
+    // exists anywhere else in the trace.
+    assert!(
+        traces.iter().any(|record| record["type"] == "result"),
+        "expected a traced record with type == \"result\", got {traces:?}"
+    );
+}
+
+/// Kills the shim however the test ends, including on a panic.
+///
+/// `cargo test` reads the test binary's output to EOF, and a descendant that
+/// inherited it holds it open — so a shim left behind by a failing assertion
+/// does not fail the run, it hangs it, which is a far worse way to find out.
+struct Shim(std::process::Child);
+
+impl Drop for Shim {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Accepts one connection from the shim — a real process, so bounded by
+/// `PROCESS_START` — or fails the test. A plain `accept()` blocks forever,
+/// which is exactly the failure this test is looking for.
+fn accept_within(listener: &UnixListener, what: &str) -> UnixStream {
+    listener.set_nonblocking(true).unwrap();
+    let stream = wait_past(PROCESS_START, what, || match listener.accept() {
+        Ok((stream, _)) => Ok(Some(stream)),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(err) => Err(format!("accept failed: {err}")),
+    });
+    listener.set_nonblocking(false).unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
+}
+
+fn read_line_within(reader: &mut BufReader<UnixStream>) -> Option<String> {
+    reader.get_ref().set_read_timeout(Some(WAIT)).unwrap();
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line),
+    }
+}
+
+/// A resident between turns is the case the redial exists for, and the one no
+/// test covered: it is producing nothing, so nothing it does discovers that the
+/// control plane went away and came back. Every deploy restarts the control
+/// plane, so a resident that cannot be reached afterwards is unreachable until
+/// it happens to speak on its own — which, waiting for its user, it never does.
+#[test]
+fn an_idle_shim_is_reachable_again_after_the_control_plane_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("adapter.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let harness = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/idle-claude.sh");
+    let _shim = Shim(
+        std::process::Command::new(env!("CARGO_BIN_EXE_tunel-resident"))
+            .args(["--model-id", "m1"])
+            .args(["--socket", sock.to_str().unwrap()])
+            .args(["--dir", dir.path().to_str().unwrap()])
+            .args(["--claude-bin", harness])
+            .args(["--spool", dir.path().join("spool").to_str().unwrap()])
+            .spawn()
+            .expect("spawn shim"),
+    );
+
+    // The first control plane: connect, take the announcement, then go away —
+    // both the connection and the socket, which is what a restart looks like
+    // from the resident's side.
+    {
+        let stream = accept_within(&listener, "the shim to connect");
+        let mut reader = BufReader::new(stream);
+        let hello = read_line_within(&mut reader).expect("an announcement");
+        assert!(hello.contains("hello"), "expected a Hello, got {hello:?}");
+    }
+    drop(listener);
+    std::fs::remove_file(&sock).unwrap();
+
+    // The resident is left alone for long enough that anything it had to say
+    // is long since said. Nothing below is prompted by a record: the shim has
+    // to notice on its own that it is holding a connection to a control plane
+    // that is not there any more.
+    window(Duration::from_millis(600), "the shim notices alone");
+
+    let listener = UnixListener::bind(&sock).unwrap();
+    let stream = accept_within(
+        &listener,
+        "the shim to come back to the restarted control plane",
+    );
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut writer = stream;
+    let hello = read_line_within(&mut reader).expect("an announcement");
+    assert!(
+        hello.contains("hello"),
+        "expected the shim to re-announce itself, got {hello:?}"
+    );
+
+    // And the connection is worth having: a message on it reaches the harness.
+    writeln!(
+        writer,
+        "{}",
+        serde_json::to_string(&serde_json::json!({ "op": "user_message", "text": "still there" }))
+            .unwrap()
+    )
+    .unwrap();
+    writer.flush().unwrap();
+
+    let mut saw_reply = false;
+    for _ in 0..8 {
+        let Some(line) = read_line_within(&mut reader) else {
+            break;
+        };
+        if line.contains("still there") {
+            saw_reply = true;
+            break;
+        }
+    }
+    assert!(
+        saw_reply,
+        "the message never reached the harness on the reconnected socket"
+    );
+}
+
+#[test]
+fn the_user_message_line_is_the_shape_the_harness_reads() {
+    let line = tunel_cp::adapter::user_message_line("hello");
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["type"], "user");
+    assert_eq!(v["message"]["role"], "user");
+    assert_eq!(v["message"]["content"][0]["type"], "text");
+    assert_eq!(v["message"]["content"][0]["text"], "hello");
+}
+
+/// The trace marker that says a `user` record is the operator's own must
+/// never reach the harness's stdin — only the trace store's copy.
+#[test]
+fn the_marker_reaches_the_trace_and_never_the_harness() {
+    let line = tunel_cp::adapter::user_message_line("hello");
+    assert!(
+        !line.contains("tunel_origin"),
+        "the harness's stdin takes no field of ours: {line}"
+    );
+
+    let record = tunel_cp::adapter::user_message_trace_value("hello");
+    assert_eq!(record["tunel_origin"], "operator");
+    // Same message either way, so the trace cannot disagree with what was sent.
+    assert_eq!(
+        record["message"],
+        tunel_cp::adapter::user_message_value("hello")["message"]
+    );
+}
+
+/// The control plane identifies a connection by inspecting the process behind
+/// it, and it does that when the connection's first message is read — which
+/// can be after a fast harness has finished. A shim that exited as soon as its
+/// writes returned would already be gone, and everything it sent would be
+/// refused: including, in the case below, the record saying why the harness
+/// could not run at all.
+#[test]
+fn a_shim_outlives_its_own_last_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("adapter.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    // A harness path that cannot be executed: the shortest-lived resident
+    // there is, and the one whose trace is most worth having.
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tunel-resident"))
+        .args(["--model-id", "m1"])
+        .args(["--socket", sock.to_str().unwrap()])
+        .args(["--dir", dir.path().to_str().unwrap()])
+        .args(["--claude-bin", "/nonexistent/harness"])
+        .args(["--spool", dir.path().join("spool").to_str().unwrap()])
+        .spawn()
+        .expect("spawn shim");
+
+    // Accept, then deliberately read nothing for a while — standing in for a
+    // control plane that has not yet got to this connection's first message.
+    let (stream, _) = listener.accept().unwrap();
+    window(Duration::from_millis(120), "nobody reads the connection");
+
+    // The sending process must still exist. This is the whole point: its
+    // identity is about to be checked, and a process that has exited has none.
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the shim exited before the control plane read anything, so its records \
+         would be refused and the reason the harness failed would be lost"
+    );
+
+    // And what it was holding is intact once somebody does read.
+    let mut reader = BufReader::new(stream);
+    let mut saw_reason = false;
+    for _ in 0..6 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if line.contains("harness_failed") && line.contains("/nonexistent/harness") {
+            saw_reason = true;
+        }
+    }
+    assert!(
+        saw_reason,
+        "the shim never reported why the harness could not run"
+    );
+
+    let _ = child.wait();
+}

@@ -1,0 +1,26 @@
+# Agent working tree — process/workflow files, never published
+agents/
+
+# Agent-tooling directories, kept local
+.claude/
+.agents/
+superpowers/
+.superpowers/
+.worktrees/
+docs/superpowers
+.codex/
+AGENTS.md
+CLAUDE.md
+
+# Build artifacts
+target/
+pwa/node_modules/
+pwa/dist/
+/tmp/
+
+# vitest's on-disk cache, written at the repo root by `npm --prefix pwa test`
+.vite/
+
+# macOS transfer artifacts
+.DS_Store
+._*

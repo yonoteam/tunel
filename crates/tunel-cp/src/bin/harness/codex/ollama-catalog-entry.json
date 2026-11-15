@@ -1,0 +1,13 @@
+{
+  "supported_reasoning_levels": [],
+  "shell_type": "default",
+  "visibility": "list",
+  "supported_in_api": true,
+  "priority": 99,
+  "support_verbosity": false,
+  "truncation_policy": {
+    "mode": "bytes",
+    "limit": 10000
+  },
+  "experimental_supported_tools": []
+}

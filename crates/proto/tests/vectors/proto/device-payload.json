@@ -1,0 +1,1219 @@
+{
+  "format": "tunel-vectors/1",
+  "suite": "proto.device-payload",
+  "generator": "crates/proto/tests/vectors.rs",
+  "surface": "the unsigned bodies a device sends, read by the server",
+  "subject": "json",
+  "signed": false,
+  "unknown_fields": "tolerated",
+  "sides": [
+    "rust"
+  ],
+  "asymmetries": [],
+  "shapes": {
+    "close_app": {
+      "kinds": [
+        "close_app"
+      ],
+      "note": "the phone leaving an app screen: unsigned, since it only takes away what the same device's signed open started, and `screen` keeps a late close of an older screen from stopping a newer one"
+    },
+    "rename_device": {
+      "kinds": [
+        "rename_device"
+      ],
+      "note": "a device naming itself: unsigned, the device is the session's and never the body's, and the registry trims and bounds the name"
+    },
+    "resolve_paths": {
+      "kinds": [
+        "resolve_paths"
+      ],
+      "note": "a device asking which strings in a resident's messages name a file: unsigned, a read like `read`, answered to the asking device alone; bounded so the request and its answer each fit one frame"
+    }
+  },
+  "cases": [
+    {
+      "id": "resolve_paths.ask",
+      "shape": "resolve_paths",
+      "note": "a device asking which strings in a resident's messages name a file: unsigned, a read like `read`, answered to the asking device alone; bounded so the request and its answer each fit one frame",
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.remove.candidates",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "remove",
+        "path": "/candidates"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.retype.candidates",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "retype",
+        "path": "/candidates"
+      },
+      "input": {
+        "json": {
+          "candidates": "not-a-list",
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.null.candidates",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "null",
+        "path": "/candidates"
+      },
+      "input": {
+        "json": {
+          "candidates": null,
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.remove.candidates.0",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "remove",
+        "path": "/candidates/0"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.retype.candidates.0",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "retype",
+        "path": "/candidates/0"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            7,
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.null.candidates.0",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "null",
+        "path": "/candidates/0"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            null,
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.empty.candidates.0",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "empty",
+        "path": "/candidates/0"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "",
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.remove.candidates.1",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "remove",
+        "path": "/candidates/1"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.retype.candidates.1",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "retype",
+        "path": "/candidates/1"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            7,
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.null.candidates.1",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "null",
+        "path": "/candidates/1"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            null,
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.empty.candidates.1",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "empty",
+        "path": "/candidates/1"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "",
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.remove.candidates.2",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "remove",
+        "path": "/candidates/2"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.retype.candidates.2",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "retype",
+        "path": "/candidates/2"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            7
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.null.candidates.2",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "null",
+        "path": "/candidates/2"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            null
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.empty.candidates.2",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "empty",
+        "path": "/candidates/2"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            ""
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.remove.model_id",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.retype.model_id",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": 7,
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.null.model_id",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": null,
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.empty.model_id",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": "",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.remove.nonce",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "remove",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.retype.nonce",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "retype",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.null.nonce",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "null",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.empty.nonce",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "empty",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.ask.unknown_field",
+      "shape": "resolve_paths",
+      "from": "resolve_paths.ask",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "candidates": [
+            "crates/proto/src/payload.rs",
+            "/home/op/work/README.md:12",
+            ".pdf"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.structural.not_an_object",
+      "shape": "resolve_paths",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.structural.too_many_candidates",
+      "shape": "resolve_paths",
+      "mutation": {
+        "op": "structural",
+        "what": "too_many_candidates"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md",
+            "a.md"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "invalid"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.structural.candidate_too_long",
+      "shape": "resolve_paths",
+      "mutation": {
+        "op": "structural",
+        "what": "candidate_too_long"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "0a1b2c3d4e5f6071"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "invalid"
+        }
+      }
+    },
+    {
+      "id": "resolve_paths.structural.nonce_too_wide",
+      "shape": "resolve_paths",
+      "mutation": {
+        "op": "structural",
+        "what": "nonce_too_wide"
+      },
+      "input": {
+        "json": {
+          "candidates": [
+            "a.md"
+          ],
+          "model_id": "tunel-a1b2",
+          "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "invalid"
+        }
+      }
+    },
+    {
+      "id": "rename_device.rename",
+      "shape": "rename_device",
+      "note": "a device naming itself: unsigned, the device is the session's and never the body's, and the registry trims and bounds the name",
+      "input": {
+        "json": {
+          "name": "Kitchen iPad"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "rename_device.rename.remove.name",
+      "shape": "rename_device",
+      "from": "rename_device.rename",
+      "mutation": {
+        "op": "remove",
+        "path": "/name"
+      },
+      "input": {
+        "json": {}
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "rename_device.rename.retype.name",
+      "shape": "rename_device",
+      "from": "rename_device.rename",
+      "mutation": {
+        "op": "retype",
+        "path": "/name"
+      },
+      "input": {
+        "json": {
+          "name": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "rename_device.rename.null.name",
+      "shape": "rename_device",
+      "from": "rename_device.rename",
+      "mutation": {
+        "op": "null",
+        "path": "/name"
+      },
+      "input": {
+        "json": {
+          "name": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "rename_device.rename.empty.name",
+      "shape": "rename_device",
+      "from": "rename_device.rename",
+      "mutation": {
+        "op": "empty",
+        "path": "/name"
+      },
+      "input": {
+        "json": {
+          "name": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "rename_device.rename.unknown_field",
+      "shape": "rename_device",
+      "from": "rename_device.rename",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "name": "Kitchen iPad"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "rename_device.structural.not_an_object",
+      "shape": "rename_device",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "close_app.close",
+      "shape": "close_app",
+      "note": "the phone leaving an app screen: unsigned, since it only takes away what the same device's signed open started, and `screen` keeps a late close of an older screen from stopping a newer one",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "path": "site",
+          "screen": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.remove.model_id",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "path": "site",
+          "screen": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.retype.model_id",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "path": "site",
+          "screen": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.null.model_id",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "path": "site",
+          "screen": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.empty.model_id",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "path": "site",
+          "screen": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.remove.path",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "remove",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "screen": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.retype.path",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "retype",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "path": 7,
+          "screen": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.null.path",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "null",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "path": null,
+          "screen": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.empty.path",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "empty",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "path": "",
+          "screen": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.remove.screen",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "remove",
+        "path": "/screen"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "path": "site"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.retype.screen",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "retype",
+        "path": "/screen"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "path": "site",
+          "screen": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.null.screen",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "null",
+        "path": "/screen"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "path": "site",
+          "screen": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.empty.screen",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "empty",
+        "path": "/screen"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "path": "site",
+          "screen": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        }
+      }
+    },
+    {
+      "id": "close_app.close.unknown_field",
+      "shape": "close_app",
+      "from": "close_app.close",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "path": "site",
+          "screen": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "close_app.structural.not_an_object",
+      "shape": "close_app",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        }
+      }
+    }
+  ]
+}

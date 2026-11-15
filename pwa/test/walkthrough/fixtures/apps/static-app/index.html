@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Static fixture</title>
+<body style="font:16px system-ui;margin:16px">
+<h1 id="heading">STATIC-FIXTURE-HEADING</h1>
+<p id="visits"></p>
+<script>
+  // What the frame stores on its own origin. Each load counts itself, so a
+  // second open that reads 2 is storage that survived the frame going away.
+  var n = Number(localStorage.getItem('visits') || '0') + 1;
+  localStorage.setItem('visits', String(n));
+  document.getElementById('visits').textContent = 'VISITS-' + n;
+</script>
+</body>

@@ -335,7 +335,7 @@ cases=(
     'git-rm:crates/proto/src/x.rs'            "$rust"
     'git-mv:crates/proto/src/y.rs:pwa/src/y.ts' "$rust $pwa"
     'some/unknown/path.txt'                   "$all"
-    'Cargo.toml'                              "$rust"
+    'Cargo.toml'                              "$rust $pwa"
     'Cargo.lock'                              "$rust cargo-audit"
     'rust-toolchain.toml'                     "$rust"
     '.cargo/config.toml'                      "$rust"
@@ -352,6 +352,10 @@ cases=(
     'scripts/check-rust-advisories.mjs'       'cargo-audit pwa-unit stack-build'
     'scripts/rust-advisory-policy.mjs'        'cargo-audit pwa-unit stack-build'
     'scripts/tunel-stage.sh'                  'cargo-test'
+    'scripts/build-bundle.sh'                 'cargo-test'
+    'scripts/release-assets.sh'              'cargo-test'
+    'scripts/sign-release.sh'                'cargo-test'
+    'deploy/desk-parts.env'                   'unit-claims cargo-test'
     '.config/nextest.toml'                    'cargo-test'
     'asr/tunel_asr/service.py'                'asr-unit'
     'asr/tests/test_protocol.py'              'asr-unit'
@@ -736,6 +740,22 @@ if "$real_node" "$repo_root/scripts/check-test-waits.mjs" "$path_only" >"$test_r
     printf 'test-waits passed a test that sets PATH for its whole process\n' >&2
     exit 1
 fi
+
+missing_signer="$test_root/no-minisign"
+mkdir -p "$missing_signer"
+for tool in bash dirname; do
+    ln -s "$(command -v "$tool")" "$missing_signer/$tool"
+done
+printf '#!/bin/bash\nexit 0\n' >"$missing_signer/cargo"
+chmod +x "$missing_signer/cargo"
+out="$test_root/no-minisign.out"
+status=0
+PATH="$missing_signer" CARGO_HOME="$test_root" /bin/bash "$repo_root/scripts/preflight.sh" cargo-test >"$out" 2>&1 || status=$?
+assert_equal "missing minisign exit" 3 "$status"
+assert_contains "missing minisign diagnostic" 'preflight: cargo-test: minisign is not on PATH' "$out"
+assert_contains "missing minisign fix" 'sudo apt-get install minisign' "$out"
+PATH="$missing_signer" CARGO_HOME="$test_root" /bin/bash "$repo_root/scripts/preflight.sh" cargo-fmt >"$out" 2>&1
+assert_equal "minisign unneeded outside cargo-test" '' "$(cat "$out")"
 
 bash "$repo_root/scripts/test-run.sh"
 

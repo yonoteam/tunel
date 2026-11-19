@@ -90,8 +90,8 @@ export interface SettingsView {
   /** How this phone draws a conversation. Kept on the phone; nothing about it
    *  is sent to the server. */
   readonly display: DisplayPrefs;
-  /** The bundle this phone is actually running, from the identity the executing
-   *  bundle carries in its own bytes. */
+  /** The finished version and build label for the bundle this phone is running.
+   *  The app formats it from the identity the executing bundle carries. */
   readonly buildId?: string;
   /** Where this app is talking to. Read off the page's own origin, so it cannot
    *  disagree with where the frames are going. */

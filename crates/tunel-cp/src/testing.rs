@@ -273,6 +273,18 @@ pub fn grant_operation(cp: &Cp, operation_id: &str) -> Option<crate::grant::Gran
     cp.grant_operation_for_test(operation_id)
 }
 
+/// Moves a grant from `from` to `to` in the daemon's own store, as another
+/// writer would, for a test that needs the phase to change under a worker.
+pub fn move_grant_phase(
+    cp: &Cp,
+    operation_id: &str,
+    from: crate::grant::GrantPhase,
+    to: crate::grant::GrantPhase,
+    evidence: crate::grant::GrantTransitionEvidence,
+) -> anyhow::Result<()> {
+    cp.move_grant_phase_for_test(operation_id, from, to, evidence)
+}
+
 pub fn run_write_grant(cp: &Cp, operation_id: &str) {
     cp.run_write_grant_for_test(operation_id);
 }
@@ -1046,6 +1058,9 @@ pub struct CpBuilder {
     /// The projects directory defaults to one under the test's own directory,
     /// so no test reads the operator's real transcripts by accident.
     found_scan: crate::daemon::found::FoundScanConfig,
+    /// The `tunel-sandbox` residents are started through; the production
+    /// path unless a test names its own.
+    sandbox_bin: Option<PathBuf>,
     coordinator_limits: Option<(
         crate::message_journal::MessageJournalLimits,
         crate::exchange::ExchangeRegistryLimits,
@@ -1201,6 +1216,7 @@ impl CpBuilder {
                 trace_cap_bytes: crate::store::DEFAULT_TRACE_CAP_BYTES,
             },
             launcher: Arc::new(ChildLauncher::default()),
+            sandbox_bin: None,
             coordinator_limits: None,
             apps: crate::daemon::AppConfig::new(
                 Arc::new(crate::app::launch::ChildAppLauncher::new(
@@ -1227,7 +1243,16 @@ impl CpBuilder {
 
     fn with_found_scan(&self, cp: Cp) -> Cp {
         *cp.found_scan.lock().expect("found scan") = self.found_scan.clone();
+        if let Some(bin) = &self.sandbox_bin {
+            *cp.sandbox_bin.lock().expect("sandbox bin") = bin.clone();
+        }
         cp
+    }
+
+    /// Starts residents through `bin` instead of the installed sandbox.
+    pub fn sandbox_bin(mut self, bin: PathBuf) -> Self {
+        self.sandbox_bin = Some(bin);
+        self
     }
 
     pub fn resident_bin(mut self, bin: PathBuf) -> Self {

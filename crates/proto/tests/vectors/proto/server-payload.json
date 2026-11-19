@@ -84,7 +84,7 @@
       "kinds": [
         "app_refused"
       ],
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest"
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show"
     },
     "approval_ack": {
       "kinds": [
@@ -59676,7 +59676,7 @@
     {
       "id": "app_refused.not-an-app",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
@@ -59697,7 +59697,7 @@
     {
       "id": "app_refused.bad-manifest",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "detail": "command must not be empty",
@@ -59719,7 +59719,7 @@
     {
       "id": "app_refused.start-failed",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
@@ -59740,7 +59740,7 @@
     {
       "id": "app_refused.resource-safety-unavailable",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
@@ -59761,7 +59761,7 @@
     {
       "id": "app_refused.disk-emergency",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
@@ -59782,7 +59782,7 @@
     {
       "id": "app_refused.disk-safety-unavailable",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
@@ -59803,7 +59803,7 @@
     {
       "id": "app_refused.exited",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
@@ -59824,7 +59824,7 @@
     {
       "id": "app_refused.not-ready",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
@@ -59845,7 +59845,7 @@
     {
       "id": "app_refused.entry-failed",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
@@ -59866,7 +59866,7 @@
     {
       "id": "app_refused.listens-beyond-loopback",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
@@ -59887,7 +59887,7 @@
     {
       "id": "app_refused.refuses-framing",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
@@ -59908,7 +59908,7 @@
     {
       "id": "app_refused.port-unavailable",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
@@ -59929,7 +59929,7 @@
     {
       "id": "app_refused.no-free-port",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
@@ -59950,13 +59950,35 @@
     {
       "id": "app_refused.superseded",
       "shape": "app_refused",
-      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own, and `detail` rides only a bad manifest",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
       "input": {
         "json": {
           "model_id": "tunel-a1b2",
           "nonce": "n1",
           "path": "site",
           "reason": "superseded"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox",
+      "shape": "app_refused",
+      "note": "an app did not open; one exemplar per word of the closed `AppRefusal` vocabulary, because the phone draws each through a sentence table of its own; `detail` rides a bad manifest, and a start the server's sandbox refused, where it is the sentence to show",
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "path": "site",
+          "reason": "start-failed"
         }
       },
       "verdict": {
@@ -64919,6 +64941,537 @@
           "nonce": "n1",
           "path": "site",
           "reason": "superseded"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.retype.detail",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "retype",
+        "path": "/detail"
+      },
+      "input": {
+        "json": {
+          "detail": 7,
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "path": "site",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.null.detail",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "null",
+        "path": "/detail"
+      },
+      "input": {
+        "json": {
+          "detail": null,
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "path": "site",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.empty.detail",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "empty",
+        "path": "/detail"
+      },
+      "input": {
+        "json": {
+          "detail": "",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "path": "site",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.remove.model_id",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "nonce": "n1",
+          "path": "site",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.retype.model_id",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": 7,
+          "nonce": "n1",
+          "path": "site",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.null.model_id",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": null,
+          "nonce": "n1",
+          "path": "site",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.empty.model_id",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "",
+          "nonce": "n1",
+          "path": "site",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.remove.nonce",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "remove",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "path": "site",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.retype.nonce",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "retype",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": 7,
+          "path": "site",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.null.nonce",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "null",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": null,
+          "path": "site",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.empty.nonce",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "empty",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": "",
+          "path": "site",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.remove.path",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "remove",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.retype.path",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "retype",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "path": 7,
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.null.path",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "null",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "path": null,
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.empty.path",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "empty",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "path": "",
+          "reason": "start-failed"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.remove.reason",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "remove",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "path": "site"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.retype.reason",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "retype",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "path": "site",
+          "reason": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.null.reason",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "null",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "path": "site",
+          "reason": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.empty.reason",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "empty",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "path": "site",
+          "reason": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "app_refused.start-failed-sandbox.unknown_field",
+      "shape": "app_refused",
+      "from": "app_refused.start-failed-sandbox",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "detail": "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "path": "site",
+          "reason": "start-failed"
         }
       },
       "verdict": {

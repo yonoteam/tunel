@@ -21,9 +21,21 @@ into a short path such as `~/tunel`, or use a git worktree of such a clone.
 
 - Node 22.19 or newer.
 - A C toolchain and perl.
+- `minisign`, for release signature tests: `sudo apt-get install minisign`.
 - `micromamba`, with an environment named `tunel`. Create it with:
 
       micromamba create -y -n tunel python=3.14.6 pip=26.1.2
+
+On Ubuntu 24.04 the tests that start a real sandbox need the
+system-wide AppArmor restriction turned off for the session, because the
+test build of `tunel-sandbox` has no profile:
+
+    sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+The setting returns to its default at every reboot, so run it again after one.
+A product install does not need it. The installer loads a profile for the
+installed sandbox instead. Those tests fail with a message that names this
+command when the setting is still on.
 
 Run `scripts/preflight.sh` first. It checks the machine for what the gates
 need and prints the command to fix each gap.

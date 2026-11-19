@@ -8,7 +8,8 @@
 # update. Nothing here touches the CA, WireGuard keys, VAPID key, or
 # /etc/tunel/state.
 #
-# Run as root (via prompt_pswd). The tunel-cp user unit is NOT restarted here:
+# Run as root (via prompt_pswd), with OPERATOR naming the account that runs
+# tunel-cp (SUDO_USER when it is not set). The tunel-cp user unit is NOT restarted here:
 # it lives in the operator's own systemd manager and must be restarted from
 # that account, which the caller does afterwards.
 #
@@ -28,6 +29,19 @@ set -uo pipefail
 
 ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 PREFIX="${PREFIX:-/etc/tunel}"
+
+# The account that runs tunel-cp: the installed sandbox is readable by its
+# primary group alone, and is checked by running it as this account. Same rule
+# as install-updater.sh: from the environment, else SUDO_USER, never root.
+OPERATOR="${OPERATOR:-${SUDO_USER:-}}"
+if [ -z "$OPERATOR" ]; then
+    echo "REFUSING: OPERATOR is not set and \$SUDO_USER is empty. Run: sudo OPERATOR=<account> $0" >&2
+    exit 1
+fi
+if [ "$OPERATOR" = "root" ]; then
+    echo "REFUSING: OPERATOR must not be root: it is the account that runs tunel-cp" >&2
+    exit 1
+fi
 
 # The phone-approved updater's state directory (its --store, the unit's
 # StateDirectory). While watchdog.json is there, a phone deploy is still
@@ -51,7 +65,7 @@ fi
 PREVIEW_SOCKET="$PREFIX/state/preview.sock"
 
 if [ -z "${DRY_RUN:-}" ]; then
-    for b in tunneld tunel-cp tunel-resident; do
+    for b in tunneld tunel-cp tunel-resident tunel-sandbox; do
         [ -x "$ROOT/target/release/$b" ] || { echo "REFUSING: $ROOT/target/release/$b is missing; build first"; exit 1; }
     done
     [ -f "$ROOT/pwa/dist/app.js" ] || { echo "REFUSING: pwa/dist/app.js is missing; build the app first"; exit 1; }
@@ -139,10 +153,26 @@ if ! top_level_key_present "$PREFIX/tunneld.toml" preview_socket; then
         die "$PREFIX/tunneld.toml needs preview_socket and carries neither the WireGuard banner nor a [wg] header, so there is no anchor to insert it above. Appending it would put it inside whatever table comes last, where no daemon reads it. Nothing has been changed. Add the key by hand, above the first table header, then re-run."
 fi
 
+# The sandbox goes in first, before the new tunel-cp is on disk and long before
+# anything is restarted: the new tunel-cp starts every resident and app through
+# it, and a failure here must leave the running daemons and their binaries as
+# they were.
+if [ -n "${DRY_RUN:-}" ]; then
+    OPERATOR="$OPERATOR" PREFIX="$PREFIX" DRY_RUN=1 "$ROOT/scripts/install-sandbox.sh" ||
+        die "the sandbox could not be installed. Nothing has been restarted."
+else
+    EXPECTED_INTERFACE="$("$ROOT/target/release/tunel-cp" sandbox-interface)" ||
+        die "the built tunel-cp does not answer sandbox-interface; rebuild it. Nothing has been changed."
+    OPERATOR="$OPERATOR" SRC="$ROOT/target/release/tunel-sandbox" EXPECTED_INTERFACE="$EXPECTED_INTERFACE" \
+        "$ROOT/scripts/install-sandbox.sh" ||
+        die "the sandbox could not be installed. Nothing has been restarted."
+fi
+
 if [ -z "${DRY_RUN:-}" ]; then
     echo "== binaries =="
     for b in tunneld tunel-cp tunel-resident; do
-        install -m 755 -o root -g root "$ROOT/target/release/$b" "/usr/local/bin/$b"
+        install -m 755 -o root -g root "$ROOT/target/release/$b" "/usr/local/bin/$b" ||
+            die "could not install /usr/local/bin/$b. Nothing has been restarted."
         echo "   /usr/local/bin/$b"
     done
 fi
@@ -254,3 +284,13 @@ echo "== restarting tunneld =="
 systemctl restart tunneld
 sleep 2
 systemctl is-active tunneld
+
+# This script restarts tunneld only. The control plane is a user unit and the
+# running one still holds the interface it was started with: until it is
+# restarted, a changed sandbox interface means every launch is refused with
+# "The sandbox on the server is missing or out of date".
+echo
+echo "== now restart the control plane =="
+echo "   Run, as $OPERATOR (not root): systemctl --user restart tunel-cp"
+echo "   Until then, launching a resident or an app may be refused, because the running"
+echo "   tunel-cp has not met the sandbox that was just installed."

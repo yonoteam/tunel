@@ -37,6 +37,7 @@
 
 set -euo pipefail
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 STAGE_SOCKET="${STAGE_SOCKET:-/run/tunel-updated/stage.sock}"
 
@@ -128,10 +129,29 @@ PWA_DIR="$REPO_ROOT/pwa/dist"
 for b in tunneld tunel-cp tunel-resident; do
     if [ ! -x "$BIN_DIR/$b" ]; then
         echo "error: $BIN_DIR/$b not found or not executable" >&2
-        echo "       run: cargo build --release -p tunneld -p tunel-cp" >&2
+        echo "       run: cargo build --release -p tunneld -p tunel-cp -p tunel-sandbox" >&2
         exit 1
     fi
 done
+# The staged tunel-cp starts every resident and app through the installed
+# tunel-sandbox, which only a desk install can replace (a bundle carries no
+# such file). A bundle built against a different interface than the installed
+# one would restart onto a control plane that refuses every launch, so it is
+# refused here, before anything is sent. TUNEL_TEST_ONLY_SANDBOX_BIN exists for the
+# tests of this script; nothing sets it in use.
+SANDBOX_BIN="${TUNEL_TEST_ONLY_SANDBOX_BIN:-/usr/local/bin/tunel-sandbox}"
+WANT_INTERFACE="$("$BIN_DIR/tunel-cp" sandbox-interface 2>/dev/null)" || {
+    echo "error: $BIN_DIR/tunel-cp does not answer sandbox-interface; rebuild it:" >&2
+    echo "       cargo build --release -p tunneld -p tunel-cp -p tunel-sandbox" >&2
+    exit 1
+}
+HAVE_INTERFACE="$("$SANDBOX_BIN" --interface-version 2>/dev/null)" || HAVE_INTERFACE="missing or not runnable"
+if [ "$HAVE_INTERFACE" != "$WANT_INTERFACE" ]; then
+    echo "error: the sandbox installed on this server ($SANDBOX_BIN: $HAVE_INTERFACE) does not match the one this build expects (interface $WANT_INTERFACE)." >&2
+    echo "       Residents would refuse to start after the deploy. Install it at the desk first:" >&2
+    echo "         cargo build --release -p tunneld -p tunel-cp -p tunel-sandbox && sudo scripts/update-deploy.sh" >&2
+    exit 1
+fi
 if [ ! -d "$PWA_DIR" ]; then
     echo "error: $PWA_DIR not found" >&2
     echo "       run: (cd pwa && npm ci && npm run build)" >&2
@@ -158,58 +178,17 @@ COMMIT="$(git -C "$REPO_ROOT" describe --always --dirty 2>/dev/null || echo unkn
 SUBJECT="$(git -C "$REPO_ROOT" log -1 --format=%s 2>/dev/null || echo unknown)"
 [ -n "$SUMMARY" ] || SUMMARY="$SUBJECT"
 
-# One tree, plus two sibling scratch files (the archive itself and its file
-# list) — all cleaned up on every exit path, success or failure alike.
-STAGE_DIR="$(mktemp -d -p "$SCRATCH_ROOT")"
+# The archive and response are this caller's scratch files; the builder owns
+# its staging tree and file list and cleans them up before returning.
 BUNDLE="$(mktemp -p "$SCRATCH_ROOT")"
-FILELIST="$(mktemp -p "$SCRATCH_ROOT")"
 RESPONSE_FILE="$(mktemp -p "$SCRATCH_ROOT")"
 cleanup() {
-    # These are four exact mktemp paths beneath tmp. Avoid `rm -rf`:
-    # resident guard hooks deliberately turn that spelling into an operator
-    # approval card, which would make the phone-approved deploy path ask twice.
-    find "$STAGE_DIR" -depth -delete
-    rm -f "$BUNDLE" "$FILELIST" "$RESPONSE_FILE"
+    rm -f "$BUNDLE" "$RESPONSE_FILE"
 }
 trap cleanup EXIT
 
-mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/pwa"
-cp "$BIN_DIR/tunneld" "$STAGE_DIR/bin/tunneld"
-cp "$BIN_DIR/tunel-cp" "$STAGE_DIR/bin/tunel-cp"
-cp "$BIN_DIR/tunel-resident" "$STAGE_DIR/bin/tunel-resident"
-# `-L`: dereference symlinks rather than copy them as links. `find -type f`
-# below only ever sees regular files, so a symlink inside pwa/dist (common
-# for a hashed-asset build's "latest" alias) would otherwise be silently
-# skipped from the bundle rather than refused or included -- `-L` turns
-# that into "the real bytes it points at are included," matching what a
-# browser fetching that same asset actually reads.
-cp -RL "$PWA_DIR/." "$STAGE_DIR/pwa/"
-
-# meta.json: commit and a one-line summary — never a script and never a
-# config file, per bundle.rs's own closed layout. `subject` is deliberately
-# NOT written as its own key: `MetaJson` (crate::bundle) parses only
-# `commit`/`summary` and has no `deny_unknown_fields`, so an extra key is
-# silently dropped rather than refused -- writing one anyway would look like
-# it reached the phone when it never could. The commit subject is already
-# folded in above, as the default SUMMARY when the caller passes none.
-# Built with python3's json module rather than hand-quoted printf, so a
-# summary containing a quote or backslash cannot break the JSON or, worse,
-# escape into a shell-interpreted context.
-python3 -c '
-import json, sys
-commit, summary, out_path = sys.argv[1:4]
-with open(out_path, "w") as f:
-    json.dump({"commit": commit, "summary": summary}, f)
-' "$COMMIT" "$SUMMARY" "$STAGE_DIR/meta.json"
-
-# The explicit file list this archive is built from — every entry a plain
-# regular file, none of them a directory, and none prefixed with "./"
-# (find, rooted at "bin"/"pwa"/"meta.json" rather than at ".", never
-# produces that prefix). Sorted so the archive's entry order is
-# deterministic across runs.
-( cd "$STAGE_DIR" && find bin pwa meta.json -type f | LC_ALL=C sort ) > "$FILELIST"
-
-tar -cf "$BUNDLE" --no-recursion -C "$STAGE_DIR" -T "$FILELIST"
+BIN_DIR="$BIN_DIR" PWA_DIR="$PWA_DIR" COMMIT="$COMMIT" SUMMARY="$SUMMARY" \
+    SCRATCH_DIR="$SCRATCH_ROOT" "$HERE/build-bundle.sh" "$BUNDLE"
 
 # Test-only instrumentation: when set, a copy of the exact bytes about to be
 # streamed is left at this path instead of only existing inside this

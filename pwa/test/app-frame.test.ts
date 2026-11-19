@@ -329,6 +329,26 @@ describe('the words', () => {
     expect(APP_REFUSAL_SENTENCE['bad-manifest']).toContain('{detail}');
   });
 
+  test('start_failed_shows_its_detail_after_the_sentence_only_when_one_came', () => {
+    const sandbox = 'The sandbox on the server is missing or out of date. Run the installer again at the desk.';
+    // Nonces of their own: the loop above dismissed its lines, and a
+    // dismissal lasts for the page's lifetime.
+    let s = opened('n-sandbox');
+    s = appRefused(s, {
+      kind: 'app-refused', modelId: 'm1', path: 'Programs/yearly', nonce: 'n-sandbox',
+      reason: 'start-failed', detail: sandbox,
+    }).state;
+    const root = mount();
+    renderAppFrame(root, s.app!, noClose, HERE);
+    expect(root.querySelector('[data-app-status]')?.textContent)
+      .toBe(`The app's command could not be started. ${sandbox}`);
+    // Without a detail it reads exactly as it always has.
+    const bare = mount();
+    renderAppFrame(bare, view({ openNonce: 'n-bare', origin: undefined, refused: { reason: 'start-failed' } }), noClose, HERE);
+    expect(bare.querySelector('[data-app-status]')?.textContent)
+      .toBe("The app's command could not be started.");
+  });
+
   test('superseded_draws_nothing', () => {
     const s = opened('n1');
     const t = appRefused(s, {

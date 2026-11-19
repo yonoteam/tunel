@@ -268,6 +268,23 @@ impl Cp {
     }
 
     #[cfg(feature = "testing")]
+    pub(crate) fn move_grant_phase_for_test(
+        &self,
+        operation_id: &str,
+        from: crate::grant::GrantPhase,
+        to: crate::grant::GrantPhase,
+        evidence: crate::grant::GrantTransitionEvidence,
+    ) -> anyhow::Result<()> {
+        self.grant_store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("grant store unavailable"))?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("grant store lock poisoned"))?
+            .compare_and_set(operation_id, from, to, evidence)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
     pub(crate) fn run_write_grant_for_test(&self, operation_id: &str) {
         self.run_write_grant(operation_id);
     }
@@ -702,7 +719,7 @@ impl Cp {
                     return;
                 }
             }
-            self.record_grant_phase(&operation.owner_id, operation_id, "stopping-old");
+            self.record_grant_phase(&operation.owner_id, operation_id, "stopping-old", None);
             operation.phase = crate::grant::GrantPhase::StoppingOld;
         }
         if operation.phase == crate::grant::GrantPhase::StoppingOld {
@@ -737,7 +754,7 @@ impl Cp {
                 }
                 _ => return,
             };
-            match self.launcher.stop(&record.unit) {
+            match self.stop_unit(&record.unit) {
                 Ok(
                     crate::launcher::StopOutcome::Stopped | crate::launcher::StopOutcome::NotFound,
                 ) => {}
@@ -760,7 +777,7 @@ impl Cp {
                 return;
             }
             operation.phase = crate::grant::GrantPhase::StartingNew;
-            self.record_grant_phase(&operation.owner_id, operation_id, "starting-new");
+            self.record_grant_phase(&operation.owner_id, operation_id, "starting-new", None);
         }
         if operation.phase != crate::grant::GrantPhase::StartingNew {
             return;
@@ -825,7 +842,12 @@ impl Cp {
         {
             return;
         }
-        self.record_grant_phase(&operation.owner_id, operation_id, "awaiting-registration");
+        self.record_grant_phase(
+            &operation.owner_id,
+            operation_id,
+            "awaiting-registration",
+            None,
+        );
         let spec = self.launch_spec_for(
             &operation.owner_id,
             &record.dir,
@@ -841,17 +863,46 @@ impl Cp {
         );
         if let Err(error) = self.launcher.launch(&spec) {
             tracing::warn!(operation_id, error = %error, "write-grant replacement launch outcome remains unknown");
+            // The phase stays what it is: the launch's outcome is still not
+            // known as far as the grant is concerned. Only the reason is new,
+            // so the phone can say what the operator can do about it, and it
+            // is written only while the store still holds that phase.
+            if crate::sandbox_policy::SandboxUnavailable::in_chain(&error)
+                && self.grant_phase_is(operation_id, crate::grant::GrantPhase::AwaitingRegistration)
+            {
+                self.record_grant_phase(
+                    &operation.owner_id,
+                    operation_id,
+                    "awaiting-registration",
+                    Some(super::launch_refusal::SANDBOX),
+                );
+            }
         }
     }
 
-    fn record_grant_phase(&self, owner_id: &str, operation_id: &str, phase: &str) {
-        if let Err(error) = self.record_trace(
-            owner_id,
-            serde_json::json!({
-                "type":"tunel", "subtype":"write-grant-phase",
-                "operation_id":operation_id, "phase":phase
-            }),
-        ) {
+    /// Whether the grant store holds `operation_id` at `phase` right now.
+    fn grant_phase_is(&self, operation_id: &str, phase: crate::grant::GrantPhase) -> bool {
+        self.grant_store
+            .as_ref()
+            .and_then(|store| Some(store.lock().ok()?.get(operation_id)?.phase == phase))
+            .unwrap_or(false)
+    }
+
+    fn record_grant_phase(
+        &self,
+        owner_id: &str,
+        operation_id: &str,
+        phase: &str,
+        reason: Option<&str>,
+    ) {
+        let mut record = serde_json::json!({
+            "type":"tunel", "subtype":"write-grant-phase",
+            "operation_id":operation_id, "phase":phase
+        });
+        if let Some(reason) = reason {
+            record["reason"] = reason.into();
+        }
+        if let Err(error) = self.record_trace(owner_id, record) {
             tracing::warn!(owner_id, operation_id, phase, %error,
                 "write-grant phase could not be projected to the owner trace");
         }
@@ -936,12 +987,17 @@ impl Cp {
                             )
                             .map(|_| ())
                     });
+                    // The phone's last record for this grant may say it is
+                    // still rolling back; it is told the grant failed. No
+                    // launch happened on this pass, so there is no cause to
+                    // give.
+                    self.record_grant_phase(&operation.owner_id, operation_id, "failed", None);
                 }
             }
             return;
         }
         if !operation.replacement_stopped {
-            match self.launcher.stop(&record.unit) {
+            match self.stop_unit(&record.unit) {
                 Ok(
                     crate::launcher::StopOutcome::Stopped | crate::launcher::StopOutcome::NotFound,
                 ) => {}
@@ -1019,6 +1075,7 @@ impl Cp {
             },
         );
         if let Err(error) = self.launcher.launch(&spec) {
+            let mut failed = false;
             if matches!(
                 self.launcher.liveness(&record.unit),
                 crate::launcher::Liveness::Gone
@@ -1036,6 +1093,7 @@ impl Cp {
                         crate::grant::GrantTransitionEvidence::NoProcessesRemain,
                     )
                 {
+                    failed = true;
                     let _ = self.registry.with(|registry| {
                         registry
                             .apply(
@@ -1047,6 +1105,27 @@ impl Cp {
                 }
             }
             tracing::warn!(operation_id, error = %error, "previous authority rollback launch did not complete");
+            // A sandbox the server cannot use is said on the phone, on the
+            // phase the store now holds: `failed` when the transition above
+            // was made, `rolling-back` when the grant is still there. A grant
+            // that has moved on gets nothing, never a phase it no longer has.
+            if crate::sandbox_policy::SandboxUnavailable::in_chain(&error) {
+                let phase = if failed {
+                    Some("failed")
+                } else if self.grant_phase_is(operation_id, crate::grant::GrantPhase::RollingBack) {
+                    Some("rolling-back")
+                } else {
+                    None
+                };
+                if let Some(phase) = phase {
+                    self.record_grant_phase(
+                        &operation.owner_id,
+                        operation_id,
+                        phase,
+                        Some(super::launch_refusal::SANDBOX),
+                    );
+                }
+            }
         }
     }
 

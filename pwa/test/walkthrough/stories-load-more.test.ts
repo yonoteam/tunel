@@ -114,7 +114,20 @@ async function openLongConversation(stack: Parameters<Parameters<typeof story>[1
   phone.openResident(modelId);
   await phone.until('the end of the conversation is on screen',
     () => phone.screen().includes('turn-40-reply') && phone.$('[data-expand-some]'), 30000);
+  await untilTailArrived(phone, modelId);
   return { phone, modelId };
+}
+
+/** Waits for the conversation's opening tail to have arrived whole. A row on
+ *  screen does not say so: a reconnect before `tail_complete` asks for the tail
+ *  again, which resets a walk in flight, and a record still on its way draws
+ *  one row more than the story counted. */
+async function untilTailArrived(p: Phone, modelId: string): Promise<void> {
+  await p.until('the opening tail has arrived whole', () => {
+    let done = false;
+    p.asThisDevice((c) => { done = c.tailComplete(`trace/${modelId}`); });
+    return done;
+  }, 30000);
 }
 
 function walkingOn(p: Phone, modelId: string): boolean {
@@ -273,6 +286,7 @@ runIf('taps walk back through a conversation holding a record split across frame
     await phone.until('the session is listed', () => phone.$(`[data-model="${modelId}"]`), 15000);
     phone.openResident(modelId);
     await phone.until('the end is on screen', () => phone.screen().includes('record-600') && phone.$('[data-expand-some]'), 30000);
+    await untilTailArrived(phone, modelId);
     const taps: { rows: number; dropped: number }[] = [];
     while (phone.$('[data-expand-some]')) taps.push(await tapAndSettle(phone, modelId));
     console.log('probe d', JSON.stringify(taps));

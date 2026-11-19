@@ -85,6 +85,11 @@ if [[ -n $gates ]] && ! cargo nextest --version >/dev/null 2>&1; then
     report "$gates" 'cargo nextest does not run' 'cargo install --locked cargo-nextest'
 fi
 
+gates=$(needing cargo-test)
+if [[ -n $gates ]] && ! command -v minisign >/dev/null 2>&1; then
+    report "$gates" 'minisign is not on PATH' 'sudo apt-get install minisign'
+fi
+
 gates=$(needing cargo-audit)
 if [[ -n $gates ]] && ! cargo audit --version >/dev/null 2>&1; then
     # The pinned install CI runs, read from its workflow so the two cannot

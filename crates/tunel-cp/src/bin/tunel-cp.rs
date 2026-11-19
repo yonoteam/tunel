@@ -59,6 +59,9 @@ enum Cmd {
         #[arg(long)]
         interrupt: bool,
     },
+    /// Print the sandbox interface version this build was written against.
+    /// The staging script compares it with the installed `tunel-sandbox`.
+    SandboxInterface,
     /// Serve a static app's folder on loopback. What a static app's unit
     /// runs; not meant to be typed.
     ServeStatic {
@@ -129,6 +132,10 @@ fn main() -> anyhow::Result<()> {
     } = &cli.cmd
     {
         return tunel_cp::app::static_server::serve(root, entry, *port, *clear_site_data);
+    }
+    if let Cmd::SandboxInterface = &cli.cmd {
+        println!("{}", tunel_sandbox::policy::INTERFACE_VERSION);
+        return Ok(());
     }
     let cfg = load(&cli.config)?;
     let launcher: Arc<dyn ResidentLauncher> = if cli.no_systemd {
@@ -211,7 +218,9 @@ fn main() -> anyhow::Result<()> {
             };
             println!("{}", cp.stop_resident(&model_id, mode)?);
         }
-        Cmd::ServeStatic { .. } => unreachable!("served before the config is read"),
+        Cmd::ServeStatic { .. } | Cmd::SandboxInterface => {
+            unreachable!("answered before the config is read")
+        }
     }
     Ok(())
 }

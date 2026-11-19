@@ -407,6 +407,84 @@ the viewer that draws it.
 The signed `preview` action still accepts a `scripts` field, which an installed
 app from before this change may send. It is read and ignored.
 
+## The sandbox: `tunel-sandbox`
+
+Each resident and each app runs as a transient user unit. Its write boundary
+is built by a small program, `/usr/local/bin/tunel-sandbox`, which is the
+unit's command and starts the real target. systemd still owns the unit, its
+cgroup, its ceilings and the stop path. The sandbox builds the view that
+systemd's own namespace properties gave before: the whole filesystem
+read-only except the paths the launch names, nested read-only pins, hidden
+paths, a private disk-backed `/tmp` and `/var/tmp`, and a read-only cgroup
+tree. It does not fork the target. It executes the target in place, so the
+sandbox process itself becomes the target and stays the unit's main process.
+For apps it also starts a short-lived readiness helper, which confirms that
+the app started. The server needs systemd 254 or later, because the launch
+uses `systemd-run --expand-environment=no` and the helper uses `NOTIFYACCESS=`.
+
+**Why it exists.** On Ubuntu 24.04 an unprivileged program may not create a
+namespace unless an AppArmor profile allows it. The installer loads a
+short profile for this binary only (`deploy/apparmor/tunel-sandbox`).
+It grants the `userns` permission and nothing else, and it is not confined
+otherwise. The system-wide setting
+`kernel.apparmor_restrict_unprivileged_userns` stays at its default.
+
+**What this means for the host.**
+
+- Any local process that can run `/usr/local/bin/tunel-sandbox` gets
+  namespaces. The binary is installed mode `0750`, owned by root, with the
+  operator's group. Other accounts cannot run it. The profile has the same
+  shape as the ones Ubuntu ships for Chrome.
+- The harness (Claude Code or Codex) runs with the sandbox's label and its
+  `userns` permission. This is deliberate, so that the harnesses' own
+  sandboxes keep working inside a resident. Measured on a stock Ubuntu 24.04
+  VM with the restriction on: `bwrap`, Anthropic's sandbox runtime and Codex's
+  sandbox each built their own namespaces inside the view and enforced
+  their own limits. Those were component runs. The full harnesses were not
+  run in the VM.
+- An app can talk to systemd's notification socket until the sandbox has
+  confirmed that the app started. Within that short window an app that
+  does so can relabel its own main process. Stopping an app still stops the
+  whole unit, and Tunel does not read an app's main process. This edge is
+  accepted for apps. Residents do not have it.
+- The opening prompt of a prompted resident reaches the unit through a
+  credential directory that systemd 255 keeps as a plain directory. The
+  sandbox hides that whole tree from every resident and app, and gives the
+  owning resident only its own directory. This stops other residents and apps
+  reading it. It does not stop a plain process of the same user that runs
+  outside any sandbox, which can read it.
+- The mount view is private. A drive or folder mounted on the host after a
+  resident started does not appear inside it. A harness installed after a
+  resident started is not writable inside that resident. A harness that is
+  not installed is skipped, but the resident's own harness directory must
+  exist.
+- The registry file is hidden from residents and apps, but the hide holds only
+  until the control plane first saves the registry. A save writes a new file
+  and renames it over the old one, and a rename onto a mount point removes
+  that mount in the other namespaces. After that, units can read the file
+  (they still cannot write it). Measured on a stock Ubuntu 24.04 VM, and the
+  same loss was measured with systemd's own `InaccessiblePaths=` before this
+  program existed. This is a known gap and is left as it is. Every other hide
+  held, including the directory hides.
+- Reading another process's root through `/proc/<pid>/root` was tried from a
+  sandboxed resident and from a sandboxed app. Entering a nested namespace to
+  change a hide was tried from a sandboxed resident only. Both were measured
+  on a stock Ubuntu 24.04 VM and neither gave a way out.
+
+**Fail closed.** The control plane checks the sandbox's interface version
+before every launch. A missing, older or unusable sandbox is refused with one
+sentence, and nothing is started unconfined. The same sentence appears on a
+launch, a pick-up, an app open and an approval row. The sentence is: "The
+sandbox on the server is missing or out of date. Run the installer again at
+the desk." The policy file the sandbox reads is versioned and strict. An
+unknown version, an unknown line or a malformed path is refused.
+
+**Install.** Only the desk installers (`install.sh`, `scripts/update-deploy.sh`)
+install the sandbox and its profile. A phone-approved update never carries
+them. Both installers check the new profile first. If loading it or the
+interface check fails, they put the previous sandbox back, or on a first
+install remove what they added, and they restart nothing.
+
 ## Apps
 
 A folder in a resident's working directory that holds `tunel-app.toml`, or a
@@ -424,8 +502,8 @@ filesystem read-only except the manifest's `writes`, the control plane's
 paths inaccessible (its sockets, registry and store, **the adapter socket
 itself**, and the updater's `stage.sock`, which a resident may reach on
 purpose but an app has no reason to), a private `/tmp`, the resident
-ceilings, and a fail-closed namespace canary, so an app is never run outside
-its write boundary. Its arguments are passed as written: no variable is
+ceilings, and the sandbox described above, which refuses to start an app
+that cannot get its write boundary. Its arguments are passed as written: no variable is
 expanded in them. The confinement is a resident's, narrowed; it is subject
 to the dedicated-host trust boundary above: a process running as the operator
 can reach the operator's own user manager, so the namespace is an accidental

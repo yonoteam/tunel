@@ -144,7 +144,7 @@ echo "DRY_RUN     = ${DRY_RUN:-<unset>}"
 if [ "$(id -u)" -eq 0 ] && { [ -z "${TUNNELD_BIN:-}" ] || [ -z "${SKIP_PWA_BUILD:-}" ]; }; then
     echo "error: refusing to build as root." >&2
     echo "       Build first as an unprivileged user:" >&2
-    echo "         cargo build --release -p tunneld -p tunel-cp -p tunel-updated -p tunel-wg-helper && (cd pwa && npm ci && npm run build)" >&2
+    echo "         cargo build --release -p tunneld -p tunel-cp -p tunel-updated -p tunel-wg-helper -p tunel-sandbox && (cd pwa && npm ci && npm run build)" >&2
     echo "       then re-run as root with prebuilt artifacts:" >&2
     echo "         sudo TUNNELD_BIN=\$PWD/target/release/tunneld SKIP_PWA_BUILD=1 \\" >&2
     echo "              PREFIX=$PREFIX HOST=$HOST \\" >&2
@@ -213,8 +213,8 @@ mkdir -p "$PREFIX/pwa"
 if [ -n "${TUNNELD_BIN:-}" ]; then
     echo "-- using TUNNELD_BIN=$TUNNELD_BIN (skipping build)"
 else
-    echo "-- building tunneld and the control plane (cargo build --release -p tunneld -p tunel-cp -p tunel-updated -p tunel-wg-helper)"
-    ( cd "$SCRIPT_DIR" && cargo build --release -p tunneld -p tunel-cp -p tunel-updated -p tunel-wg-helper )
+    echo "-- building tunneld and the control plane (cargo build --release -p tunneld -p tunel-cp -p tunel-updated -p tunel-wg-helper -p tunel-sandbox)"
+    ( cd "$SCRIPT_DIR" && cargo build --release -p tunneld -p tunel-cp -p tunel-updated -p tunel-wg-helper -p tunel-sandbox )
     TUNNELD_BIN="$SCRIPT_DIR/target/release/tunneld"
 fi
 
@@ -243,6 +243,14 @@ fi
 TUNEL_WG_HELPER_BIN="$(dirname "$TUNNELD_BIN")/tunel-wg-helper"
 if [ ! -x "$TUNEL_WG_HELPER_BIN" ]; then
     echo "error: tunel-wg-helper binary not found/executable at $TUNEL_WG_HELPER_BIN" >&2
+    exit 1
+fi
+
+# tunel-sandbox is checked here for the same reason: it is installed at the
+# start of section 5, after identity may have been reprovisioned.
+TUNEL_SANDBOX_BIN="$(dirname "$TUNNELD_BIN")/tunel-sandbox"
+if [ ! -x "$TUNEL_SANDBOX_BIN" ]; then
+    echo "error: tunel-sandbox binary not found/executable at $TUNEL_SANDBOX_BIN" >&2
     exit 1
 fi
 
@@ -468,7 +476,23 @@ sed -e "s#__PREFIX__#${PREFIX}#g" \
 echo "-- rendering $PREFIX/tunel-cp.service"
 sed -e "s#__PREFIX__#${PREFIX}#g" "$SCRIPT_DIR/deploy/tunel-cp.service" > "$PREFIX/tunel-cp.service"
 
-# --- 5. Privileged steps: skipped entirely under DRY_RUN --------------------
+# --- 5. The sandbox, then the privileged steps (skipped under DRY_RUN) ------
+# Residents and apps start through tunel-sandbox, so it and its AppArmor
+# profile go in before anything is restarted, and a failure ends the install
+# here. Under DRY_RUN the helper renders the profile and prints what it would
+# run, and installs nothing.
+if [ -n "${DRY_RUN:-}" ]; then
+    OPERATOR="$OPERATOR" PREFIX="$PREFIX" SRC="$TUNEL_SANDBOX_BIN" DRY_RUN=1 \
+        "$SCRIPT_DIR/scripts/install-sandbox.sh"
+else
+    EXPECTED_INTERFACE="$("$(dirname "$TUNNELD_BIN")/tunel-cp" sandbox-interface)" || {
+        echo "error: the built tunel-cp does not answer sandbox-interface; rebuild it" >&2
+        exit 1
+    }
+    OPERATOR="$OPERATOR" SRC="$TUNEL_SANDBOX_BIN" EXPECTED_INTERFACE="$EXPECTED_INTERFACE" \
+        "$SCRIPT_DIR/scripts/install-sandbox.sh"
+fi
+
 if [ -z "${DRY_RUN:-}" ]; then
     # The operator has to be a real, non-root account: the control plane runs
     # as it, and so does every resident. Root would mean AI models running as

@@ -1228,7 +1228,48 @@ fn start_args_for(
     })
 }
 
+/// Takes `NOTIFY_SOCKET` out of this process's environment and returns it.
+///
+/// First thing in `main`, before any thread or child exists: the socket is
+/// the manager's channel for this unit's main process alone, and a harness or
+/// any of its tools inheriting it could report the unit ready, or stopping,
+/// on the shim's behalf.
+fn take_notify_socket() -> Option<std::ffi::OsString> {
+    let socket = std::env::var_os("NOTIFY_SOCKET");
+    // Single-threaded here, which is what makes changing the environment sound.
+    std::env::remove_var("NOTIFY_SOCKET");
+    socket.filter(|s| !s.is_empty())
+}
+
+/// Tells the manager this unit is up: one `READY=1` datagram from this
+/// process, which is the unit's main pid. No socket means no manager is
+/// waiting (a plain child, a test), which is not an error. A send that fails
+/// is logged; the manager then times the start out and the launch is refused,
+/// which is the answer for a resident the manager cannot hear from.
+fn notify_ready(socket: Option<&std::ffi::OsStr>) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Some(socket) = socket else {
+        return;
+    };
+    let sent = (|| -> std::io::Result<()> {
+        let sock = std::os::unix::net::UnixDatagram::unbound()?;
+        let bytes = socket.as_bytes();
+        if let Some(name) = bytes.strip_prefix(b"@") {
+            use std::os::linux::net::SocketAddrExt as _;
+            let addr = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+            sock.send_to_addr(b"READY=1", &addr)?;
+        } else {
+            sock.send_to(b"READY=1", socket)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = sent {
+        tracing::warn!(error = %err, "could not tell the manager this resident is ready");
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    let notify_socket = take_notify_socket();
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "sudo") {
         let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
         std::process::exit(harness::root_client::run(&rest));
@@ -1264,6 +1305,10 @@ fn main() -> anyhow::Result<()> {
     // to place stops the launch here with a sentence naming the cause rather
     // than starting a session with nothing to say.
     let prompt = opening_prompt(&args)?;
+    // Ready once the prompt is in hand and before the first thread or child:
+    // the launch is acknowledged only for a shim that is running inside its
+    // view with what it was started to say.
+    notify_ready(notify_socket.as_deref());
     let (mcp_version_supported, claude_version) = match harness {
         proto::harness::Harness::Codex => (mcp::codex_mcp_supported(&args.harness_bin), None),
         proto::harness::Harness::ClaudeCode => {

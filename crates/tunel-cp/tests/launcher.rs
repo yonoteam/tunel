@@ -9,6 +9,8 @@ use tunel_cp::launcher::{
     verify_resident_peer, ChildLauncher, LaunchSpec, Liveness, Peer, PeerFacts, Ran,
     ResidentLauncher, ResidentLimits, StopOutcome, SystemdLauncher,
 };
+use tunel_cp::sandbox_policy::{resident_policy, SandboxLayout};
+use tunel_sandbox::policy::Directive;
 
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures")).join(name)
@@ -36,7 +38,63 @@ fn spec(dir: &std::path::Path, sock: &std::path::Path) -> LaunchSpec {
         authority_generation: None,
         authority_policy: None,
         limits: ResidentLimits::default(),
+        sandbox_bin: "/usr/local/bin/tunel-sandbox".into(),
     }
+}
+
+/// The layout a launch of `s` would use, under a fixed launch id.
+fn layout(s: &LaunchSpec) -> SandboxLayout {
+    SandboxLayout::new(
+        &s.store_dir,
+        &s.unit,
+        "launch-1",
+        std::path::Path::new("/run/user/1000"),
+    )
+}
+
+/// The `systemd-run` command for `s`.
+fn argv(s: &LaunchSpec) -> Vec<String> {
+    systemd_run_argv(s, &layout(s))
+}
+
+/// The paths of one kind of policy line, as strings, so membership is
+/// asserted on whole paths and on the line a path actually lands in.
+fn lines(s: &LaunchSpec, pick: fn(&Directive) -> Option<&std::path::Path>) -> Vec<String> {
+    resident_policy(s, &layout(s))
+        .iter()
+        .filter_map(pick)
+        .map(|p| p.display().to_string())
+        .collect()
+}
+
+/// Every writable line, whether its path must exist or not: another
+/// harness's state directory is writable where it exists and skipped where
+/// it does not, and which lines are mandatory is pinned in `sandbox_policy.rs`.
+fn rw_lines(s: &LaunchSpec) -> Vec<String> {
+    lines(s, |d| match d {
+        Directive::Rw { path, .. } => Some(path),
+        _ => None,
+    })
+}
+
+fn ro_lines(s: &LaunchSpec) -> Vec<String> {
+    lines(s, |d| match d {
+        Directive::Ro {
+            path,
+            optional: true,
+        } => Some(path),
+        _ => None,
+    })
+}
+
+fn hide_lines(s: &LaunchSpec) -> Vec<String> {
+    lines(s, |d| match d {
+        Directive::Hide {
+            path,
+            optional: true,
+        } => Some(path),
+        _ => None,
+    })
 }
 
 fn has(argv: &[String], element: &str) -> bool {
@@ -120,7 +178,7 @@ fn a_resident_is_launched_under_the_configured_ceilings() {
         tasks_max: 512,
         cpu_weight: 40,
     };
-    let argv = systemd_run_argv(&s);
+    let argv = argv(&s);
     assert!(has(&argv, "--slice=tunel-residents.slice"), "{argv:?}");
     // The wall, with swap denied behind it so that it is one: with swap the
     // kernel pages the cgroup out at the line and the kill waits for the
@@ -291,8 +349,16 @@ fn apps_share_the_resident_slice_and_retain_their_individual_limits() {
         },
         home: "/home/tester".into(),
         reassigned: false,
+        store_dir: "/home/tester/store".into(),
+        sandbox_bin: "/usr/local/bin/tunel-sandbox".into(),
     };
-    let argv = app_run_argv(&launch).unwrap();
+    let layout = tunel_cp::sandbox_policy::SandboxLayout::new(
+        &launch.store_dir,
+        &launch.unit,
+        "L",
+        std::path::Path::new("/run/user/1000"),
+    );
+    let argv = app_run_argv(&launch, &layout).unwrap();
     for arg in [
         "--slice=tunel-residents.slice",
         "--property=MemoryMax=24G",
@@ -1337,7 +1403,8 @@ fn the_oom_journal_read_is_bounded_by_the_state_it_asks_about() {
 #[test]
 fn the_unit_confines_writes_and_runs_as_the_user() {
     let dir = tempfile::tempdir().unwrap();
-    let argv = systemd_run_argv(&spec(dir.path(), &dir.path().join("a.sock")));
+    let s = spec(dir.path(), &dir.path().join("a.sock"));
+    let argv = argv(&s);
 
     assert!(has(&argv, "--unit=resident-m1.service"), "{argv:?}");
     // The write boundary: everything read-only except the project directory
@@ -1347,21 +1414,51 @@ fn the_unit_confines_writes_and_runs_as_the_user() {
     // token rotates. Without those holes nothing is ever resumable and a
     // long-lived resident dies at the first token refresh — and a *nested*
     // harness, which is how one resident drives another, has no shell and no
-    // transcript at all.
-    assert!(has(&argv, "--property=ProtectSystem=strict"), "{argv:?}");
-    // `ProtectSystem=strict` alone leaves `/home` writable — that tree is
-    // `ProtectHome=`'s area, not `ProtectSystem=`'s — and the project
-    // directory and the harness state directories all usually live under it,
-    // so without this the `ReadWritePaths=` holes below would not be holes in
-    // anything: the rest of the operator's home would already be writable.
-    assert!(has(&argv, "--property=ProtectHome=read-only"), "{argv:?}");
-    let rw = arg_with_prefix(&argv, "--property=ReadWritePaths=");
+    // transcript at all. The read-only pass under them is the sandbox's own,
+    // and every policy gets it.
+    let rw = rw_lines(&s);
+    assert!(rw.contains(&dir.path().display().to_string()), "{rw:?}");
+    assert!(rw.contains(&"/home/tester/.claude".to_string()), "{rw:?}");
     assert!(
-        rw.contains(&format!("\"{}\"", dir.path().display())),
-        "{rw}"
+        resident_policy(&s, &layout(&s))
+            .iter()
+            .any(|d| matches!(d, Directive::PrivateTmp { .. })),
+        "no private tmp"
     );
-    assert!(rw.contains("\"/home/tester/.claude\""), "{rw}");
-    assert!(has(&argv, "--property=PrivateTmp=yes"), "{argv:?}");
+    // The boundary is the sandbox's and nothing of it is systemd's: no
+    // namespace property is left for a user manager that cannot build a
+    // namespace to skip in silence.
+    for gone in [
+        "ProtectSystem",
+        "ProtectHome",
+        "ProtectControlGroups",
+        "ReadWritePaths",
+        "ReadOnlyPaths",
+        "InaccessiblePaths",
+        "BindReadOnlyPaths",
+        "PrivateTmp",
+    ] {
+        assert!(
+            !argv.iter().any(|a| a.contains(gone)),
+            "{gone} is still set: {argv:?}"
+        );
+    }
+    // The shim reports ready itself, from the main pid the sandbox becomes,
+    // and the manager gives up on a start no later than the launcher does.
+    assert!(has(&argv, "--property=Type=notify"), "{argv:?}");
+    assert!(has(&argv, "--property=NotifyAccess=main"), "{argv:?}");
+    assert!(has(&argv, "--property=TimeoutStartSec=10000ms"), "{argv:?}");
+    // A `$` in a path reaches the sandbox and the shim as written.
+    assert!(has(&argv, "--expand-environment=no"), "{argv:?}");
+    // The command: the sandbox, its policy, then the shim.
+    let at = argv
+        .iter()
+        .position(|a| a == "/usr/local/bin/tunel-sandbox")
+        .unwrap_or_else(|| panic!("the sandbox is not the command: {argv:?}"));
+    assert_eq!(argv[at + 1], "--policy");
+    assert_eq!(argv[at + 2], layout(&s).policy().display().to_string());
+    assert_eq!(argv[at + 3], "--");
+    assert_eq!(argv[at + 4], s.resident_bin.display().to_string());
     // The unit goes into the operator's own user manager. That is the whole
     // privilege model: a caller already owns the units in its own manager, so
     // nothing here needs an authorisation rule, a system-bus grant, or root.
@@ -1398,10 +1495,10 @@ fn launch_revision_is_the_revision_of_the_actual_mount_policy() {
     launch.authority_generation = Some("launch-generation-7".to_string());
     launch.authority_policy = Some(policy.clone());
 
-    let argv = systemd_run_argv(&launch);
-    let rw = arg_with_prefix(&argv, "--property=ReadWritePaths=");
+    let argv = argv(&launch);
+    let rw = rw_lines(&launch);
     for root in &policy.writable_roots {
-        assert!(rw.contains(&root.display().to_string()), "{rw}");
+        assert!(rw.contains(&root.display().to_string()), "{rw:?}");
     }
     let resident = argv
         .iter()
@@ -1434,9 +1531,9 @@ fn only_a_launcher_that_applies_the_systemd_boundary_attests_authority() {
 #[test]
 fn a_resident_cannot_write_the_operators_executable_configuration() {
     let dir = tempfile::tempdir().unwrap();
-    let argv = systemd_run_argv(&spec(dir.path(), &dir.path().join("a.sock")));
-    let ro = list_entries(arg_with_prefix(&argv, "--property=ReadOnlyPaths="));
-    let rw = list_entries(arg_with_prefix(&argv, "--property=ReadWritePaths="));
+    let s = spec(dir.path(), &dir.path().join("a.sock"));
+    let ro = ro_lines(&s);
+    let rw = rw_lines(&s);
 
     for path in [
         // What the operator's own sessions execute, and what decides what they
@@ -1445,11 +1542,11 @@ fn a_resident_cannot_write_the_operators_executable_configuration() {
         "/home/tester/.claude/hooks",
         "/home/tester/.claude/plugins",
     ] {
-        // Carrying systemd's `-` prefix: a fresh operator account has no
-        // `hooks/` or `plugins/` at all, and a read-only path that does not
-        // exist fails the unit at startup rather than being skipped.
+        // Optional (`ro?`, which `ro_lines` alone collects): a fresh operator
+        // account has no `hooks/` or `plugins/` at all, and a mandatory
+        // read-only path that does not exist refuses the launch.
         assert!(
-            ro.contains(&format!("-{path}")),
+            ro.contains(&path.to_string()),
             "{path} is writable by a resident: {ro:?}"
         );
     }
@@ -1465,7 +1562,7 @@ fn a_resident_cannot_write_the_operators_executable_configuration() {
         "/home/tester/.codex/skills",
     ] {
         assert!(
-            ro.contains(&format!("-{path}")),
+            ro.contains(&path.to_string()),
             "{path} is writable by a resident: {ro:?}"
         );
     }
@@ -1484,9 +1581,9 @@ fn a_resident_cannot_write_the_operators_executable_configuration() {
         "the project directory must stay writable: {rw:?}"
     );
     // Every read-only entry is *inside* a writable one, which is the whole
-    // mechanism: systemd orders its mount entries parent-first and only ever
-    // adds the read-only flag, so the deeper entry lands on top of the
-    // writable parent. Checked against the writable set this same argv
+    // mechanism: the sandbox binds parents first and a read-only entry after
+    // a writable one, so the deeper entry lands on top of the writable
+    // parent. Checked against the writable set this same argv
     // declares rather than a directory named here — the set covers every
     // harness now, and an entry landing outside all of them protects nothing
     // while looking exactly like one that does.
@@ -1502,28 +1599,41 @@ fn a_resident_cannot_write_the_operators_executable_configuration() {
 
 #[test]
 fn a_home_directory_with_a_space_keeps_each_read_only_path_whole() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch("a_home_directory_with_a");
     let mut s = spec(dir.path(), &dir.path().join("a.sock"));
     s.home = "/home/My Tester".into();
-    let ro = list_entries(arg_with_prefix(
-        &systemd_run_argv(&s),
-        "--property=ReadOnlyPaths=",
-    ));
+    let ro = round_tripped(&s, |d| match d {
+        Directive::Ro { path, .. } => Some(path),
+        _ => None,
+    });
 
-    // systemd parses this property as a space-separated list, so an unquoted
-    // path with a space in it would make `/home/My` read-only and leave the
-    // operator's hooks writable — protective-looking and useless.
+    // The policy separates words with spaces, so a path written unescaped
+    // with a space in it would read back as `/home/My` plus a stray word,
+    // and leave the operator's hooks writable — protective-looking and
+    // useless.
     assert!(
-        ro.contains(&"-/home/My Tester/.claude/hooks".to_string()),
+        ro.contains(&"/home/My Tester/.claude/hooks".to_string()),
         "{ro:?}"
     );
     assert!(
-        ro.contains(&"-/home/My Tester/.claude/settings.json".to_string()),
+        ro.contains(&"/home/My Tester/.claude/settings.json".to_string()),
         "{ro:?}"
     );
 }
 
-/// The `-` prefix above means "skip this path if it does not exist", which on a
+/// The paths of one kind of line in the policy as the sandbox reads it back:
+/// rendered to text and parsed again.
+fn round_tripped(s: &LaunchSpec, pick: fn(&Directive) -> Option<&std::path::Path>) -> Vec<String> {
+    let text = tunel_sandbox::policy::render(&resident_policy(s, &layout(s)));
+    tunel_sandbox::policy::parse(&text)
+        .unwrap_or_else(|e| panic!("the rendered policy does not parse: {e}\n{text}"))
+        .iter()
+        .filter_map(pick)
+        .map(|p| p.display().to_string())
+        .collect()
+}
+
+/// The optional `ro?` above means "skip this path if it does not exist", which on a
 /// fresh account is every one of the two directories — and a skipped entry
 /// protects nothing, so a resident could create `hooks/` itself and fill it.
 /// They are created empty before the unit starts instead. An empty hook or
@@ -1608,39 +1718,19 @@ fn the_user_manager_is_addressed_by_uid_not_by_the_ambient_environment() {
 
 #[test]
 fn a_directory_with_a_space_stays_one_write_hole() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch("a_directory_with_a_space");
     let project = dir.path().join("My Project");
     std::fs::create_dir(&project).unwrap();
-    let argv = systemd_run_argv(&spec(&project, &project.join("a.sock")));
+    let rw = round_tripped(&spec(&project, &project.join("a.sock")), |d| match d {
+        Directive::Rw { path, .. } => Some(path),
+        _ => None,
+    });
 
-    // systemd parses ReadWritePaths as a space-separated list, so an unquoted
-    // path with a space in it would open the write hole at `<...>/My` and
-    // `Project` instead of at the project directory.
-    let rw = arg_with_prefix(&argv, "--property=ReadWritePaths=");
-    assert!(rw.contains(&format!("\"{}\"", project.display())), "{rw}");
-    assert!(rw.contains("\"/home/tester/.claude\""), "{rw}");
-}
-
-/// The entries of a rendered systemd value list, unquoted, so membership is
-/// asserted on whole paths rather than on substrings of the rendered line —
-/// which would let `.../adapter.sock.pid` pass for `.../adapter.sock`. The
-/// test paths below contain no embedded quote, so nothing here has to undo the
-/// escaping `systemd_quote_list` applies to one.
-fn list_entries(rendered: &str) -> Vec<String> {
-    let mut entries = Vec::new();
-    let mut rest = rendered;
-    while let Some(open) = rest.find('"') {
-        let after = &rest[open + 1..];
-        let close = after.find('"').expect("an unterminated quoted entry");
-        entries.push(after[..close].to_string());
-        rest = &after[close + 1..];
-    }
-    entries
-}
-
-fn inaccessible(argv: &[String]) -> Vec<String> {
-    let rendered = arg_with_prefix(argv, "--property=InaccessiblePaths=");
-    list_entries(rendered)
+    // The policy separates words with spaces, so an unescaped path with a
+    // space in it would open the write hole at `<...>/My` instead of at the
+    // project directory.
+    assert!(rw.contains(&project.display().to_string()), "{rw:?}");
+    assert!(rw.contains(&"/home/tester/.claude".to_string()), "{rw:?}");
 }
 
 /// A deployed resident inherits the operator's membership of the group that
@@ -1653,14 +1743,13 @@ fn inaccessible(argv: &[String]) -> Vec<String> {
 /// rendered from, and the store is what a phone's scrollback is served from.
 #[test]
 fn a_resident_cannot_reach_the_tunnel_link_or_the_control_planes_state() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch("a_resident_cannot_reach");
     let sock = dir.path().join("adapter.sock");
     let mut s = spec(dir.path(), &sock);
     s.tunnel_socket = "/etc/tunel/state/cp.sock".into();
     s.registry_path = "/etc/tunel/state-cp/registry-residents.json".into();
     s.store_dir = "/etc/tunel/state-cp/traces".into();
-    let argv = systemd_run_argv(&s);
-    let blocked = inaccessible(&argv);
+    let blocked = hide_lines(&s);
 
     for path in [
         // The link to the phone.
@@ -1679,10 +1768,11 @@ fn a_resident_cannot_reach_the_tunnel_link_or_the_control_planes_state() {
         // control plane from ever starting again.
         &format!("{}.pid", sock.display()),
     ] {
-        // Each entry carries systemd's `-` prefix: a path that does not exist
-        // yet must be skipped rather than fail the unit at startup.
+        // Each entry is optional (`hide?`, which `hide_lines` alone
+        // collects): a path that does not exist yet must be skipped rather
+        // than refuse the launch.
         assert!(
-            blocked.contains(&format!("-{path}")),
+            blocked.contains(&path.to_string()),
             "{path} is reachable from inside a resident: {blocked:?}"
         );
     }
@@ -1691,26 +1781,26 @@ fn a_resident_cannot_reach_the_tunnel_link_or_the_control_planes_state() {
     // adapter socket to report anything at all, so a resident that cannot
     // reach it is a resident the phone never hears from.
     assert!(
-        !blocked
-            .iter()
-            .any(|e| e.trim_start_matches('-') == sock.display().to_string()),
+        !blocked.iter().any(|e| *e == sock.display().to_string()),
         "the adapter socket must stay reachable: {blocked:?}"
     );
 }
 
 #[test]
 fn a_blocked_path_with_a_space_stays_one_entry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch("a_blocked_path_with_a_sp");
     let mut s = spec(dir.path(), &dir.path().join("adapter.sock"));
     s.store_dir = "/var/lib/tunel state/traces".into();
-    let blocked = inaccessible(&systemd_run_argv(&s));
+    let blocked = round_tripped(&s, |d| match d {
+        Directive::Hide { path, .. } => Some(path),
+        _ => None,
+    });
 
-    // systemd parses this property as a space-separated list too, so an
-    // unquoted path with a space would block `/var/lib/tunel` and `state/
-    // traces` — leaving the trace store itself reachable while looking like
-    // it had been closed off.
+    // An unescaped path with a space would read back as `/var/lib/tunel`
+    // and a stray word — leaving the trace store itself reachable while
+    // looking like it had been closed off.
     assert!(
-        blocked.contains(&"-/var/lib/tunel state/traces".to_string()),
+        blocked.contains(&"/var/lib/tunel state/traces".to_string()),
         "{blocked:?}"
     );
 }
@@ -1734,8 +1824,13 @@ fn a_layout_that_would_hide_the_adapter_socket_is_refused() {
 fn each_systemd_resident_gets_the_fixed_relay_inside_its_private_tmp_namespace() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("adapter.sock");
-    let argv = tunel_cp::launcher::systemd_run_argv(&spec(dir.path(), &sock));
-    assert!(argv.iter().any(|arg| arg == "--property=PrivateTmp=yes"));
+    let s = spec(dir.path(), &sock);
+    let argv = argv(&s);
+    let l = layout(&s);
+    assert!(resident_policy(&s, &l).contains(&Directive::PrivateTmp {
+        tmp: l.tmp(),
+        var_tmp: l.var_tmp(),
+    }));
     assert!(argv
         .iter()
         .any(|arg| arg == "--setenv=TUNEL_MCP_RELAY_SOCKET=/tmp/tunel-mcp-relay.sock"));
@@ -1976,24 +2071,114 @@ fn a_unit_name_cannot_carry_systemds_template_separator() {
     assert!(validate_unit_name(&tunel_cp::launcher::unit_for(&id)).is_ok());
 }
 
-/// The journal query that decides whether a failed launch was the namespace
-/// canary firing. Unbounded, it reads the whole history of a unit name — and
-/// unit names repeat, because a model id outlives one launch of it: an entry
-/// from a previous launch of the same model would diagnose this one. It is
-/// bounded in time and in entries, so the answer is about the launch that just
-/// failed and cannot grow with the journal.
-#[test]
-fn the_journal_query_after_a_failed_launch_is_bounded() {
-    let dir = tempfile::tempdir().unwrap();
-    let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+/// A scratch directory under the checkout's `tmp/`, never under `/tmp`: a
+/// project or a store under `/tmp` is covered by the unit's private tmp, and
+/// the sandbox refuses a policy that would put one there.
+///
+/// Short on purpose: a control plane binds its sockets in it, and a socket
+/// path has to fit `SUN_LEN`. The label is not part of the name for that
+/// reason; it is only what a reader of the test sees.
+fn scratch(_label: &str) -> tempfile::TempDir {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/lt");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(6)
+        .tempdir_in(root)
+        .unwrap()
+}
+
+/// A stand-in sandbox: a script answering `--interface-version` with `answer`
+/// and exiting `code`.
+fn fake_sandbox(dir: &std::path::Path, answer: &str, code: i32) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    // One file per answer, so two stand-ins in one directory stay two.
+    let path = dir.join(format!("fake-sandbox-{answer}-{code}"));
+    std::fs::write(&path, format!("#!/bin/sh\necho '{answer}'\nexit {code}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// Runs a sandbox's own argv for real, so its answer is the script's.
+fn run_for_real(argv: &[String]) -> anyhow::Result<Ran> {
+    let out = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()?;
+    Ok(Ran::exited(
+        out.status.code().unwrap_or(1),
+        &String::from_utf8_lossy(&out.stdout),
+    ))
+}
+
+type Seen = Arc<Mutex<Vec<Vec<String>>>>;
+
+/// A launcher whose sandbox answers for real, whose `systemd-run` answers
+/// `started`, whose journal holds `journal`, and whose `systemctl` answers
+/// every probe with `show`. Every command it was asked to run is recorded.
+fn scripted_launch(
+    sandbox: std::path::PathBuf,
+    started: Ran,
+    journal: &'static str,
+    show: &'static str,
+) -> (SystemdLauncher, Seen) {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let recorder = seen.clone();
     let launcher = SystemdLauncher::with_runner(move |argv: &[String], _| {
         recorder.lock().unwrap().push(argv.to_vec());
-        // The launch itself fails, which is what sends the launcher to the
-        // journal for a diagnosis.
-        Ok(Ran::exited(1, ""))
+        if std::path::Path::new(&argv[0]) == sandbox {
+            return run_for_real(argv);
+        }
+        Ok(match argv[0].as_str() {
+            "systemd-run" => started.clone(),
+            "journalctl" => Ran::exited(0, journal),
+            _ if verb(argv) == "show" => Ran::exited(0, show),
+            _ => Ran::exited(0, ""),
+        })
     });
-    let _ = launcher.launch(&spec(dir.path(), &dir.path().join("a.sock")));
+    (launcher, seen)
+}
+
+/// A spec whose project, home and store live in `dir`, started through
+/// `sandbox`.
+fn scratch_spec(dir: &std::path::Path, sandbox: std::path::PathBuf) -> LaunchSpec {
+    let mut s = spec(&dir.join("project"), &dir.join("adapter.sock"));
+    std::fs::create_dir_all(&s.dir).unwrap();
+    s.tunnel_socket = dir.join("cp.sock");
+    s.registry_path = dir.join("registry.json");
+    s.store_dir = dir.join("store");
+    s.home = dir.join("home");
+    s.sandbox_bin = sandbox;
+    s
+}
+
+fn launch_dirs(s: &LaunchSpec) -> Vec<String> {
+    match std::fs::read_dir(tunel_cp::sandbox_policy::unit_dir(&s.store_dir, &s.unit)) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn ran_systemd_run(seen: &Seen) -> bool {
+    seen.lock().unwrap().iter().any(|a| a[0] == "systemd-run")
+}
+
+/// The journal query that decides what a failed launch was. Unbounded, it
+/// reads the whole history of a unit name — and unit names repeat, because a
+/// model id outlives one launch of it: an entry from a previous launch of the
+/// same model would diagnose this one. It is bounded in time and in entries,
+/// so the answer is about the launch that just failed and cannot grow with
+/// the journal. And it asks for the messages alone, which is the form the
+/// sandbox's lines are classified in.
+#[test]
+fn the_journal_query_after_a_failed_launch_is_bounded() {
+    let dir = scratch("journal-bounded");
+    let sandbox = fake_sandbox(dir.path(), "1", 0);
+    let (launcher, seen) = scripted_launch(sandbox.clone(), Ran::exited(1, ""), "", DEAD);
+    let _ = launcher.launch(&scratch_spec(dir.path(), sandbox));
 
     let commands = seen.lock().unwrap().clone();
     let journal = commands
@@ -2002,6 +2187,7 @@ fn the_journal_query_after_a_failed_launch_is_bounded() {
         .unwrap_or_else(|| panic!("no journal query after a failed launch: {commands:?}"));
     assert!(has(journal, "--user"), "{journal:?}");
     assert!(has(journal, "resident-m1.service"), "{journal:?}");
+    assert_eq!(value_after(journal, "-o"), Some("cat"), "{journal:?}");
     let since = arg_with_prefix(journal, "--since=");
     assert!(
         since.starts_with("--since=-"),
@@ -2015,65 +2201,207 @@ fn the_journal_query_after_a_failed_launch_is_bounded() {
     assert!(count > 0 && count <= 1000, "{lines}");
 }
 
-/// Launches a resident whose `systemd-run` fails, with `journal` as the reply
-/// to the journal query that follows, and returns the resulting error text.
-fn launch_error_given_journal(journal: &'static str) -> String {
-    let dir = tempfile::tempdir().unwrap();
+fn is_sandbox_unavailable(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<tunel_cp::sandbox_policy::SandboxUnavailable>()
+        .is_some()
+}
+
+/// A sandbox that is missing, or speaks another interface, refuses the
+/// launch as the sandbox being unusable, before anything is written or
+/// started: there is no other way to start a resident.
+#[test]
+fn a_missing_or_older_sandbox_refuses_before_anything_is_started() {
+    let dir = scratch("sandbox-version");
+    for (label, sandbox) in [
+        ("an older interface", fake_sandbox(dir.path(), "2", 0)),
+        ("a failing sandbox", fake_sandbox(dir.path(), "1", 3)),
+        ("no sandbox at all", dir.path().join("no-such-sandbox")),
+    ] {
+        let (launcher, seen) = scripted_launch(sandbox.clone(), Ran::exited(0, ""), "", RUNNING);
+        let s = scratch_spec(dir.path(), sandbox);
+        let err = launcher.launch(&s).expect_err(label);
+        assert!(is_sandbox_unavailable(&err), "{label}: {err:#}");
+        assert!(!ran_systemd_run(&seen), "{label}: a unit was started");
+        assert!(launch_dirs(&s).is_empty(), "{label}: {:?}", launch_dirs(&s));
+    }
+}
+
+/// The interface is asked at every launch, not once at startup: a control
+/// plane that is still running when a desk update replaces the sandbox with
+/// another interface refuses its next launch, as the sandbox being unusable,
+/// instead of starting a unit through a sandbox it has not checked.
+///
+/// Mutation: remember the first successful `check_interface` in the launcher.
+/// Run: the second launch is not refused.
+#[test]
+fn a_sandbox_replaced_under_a_running_launcher_refuses_the_next_launch() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("sandbox-swapped");
+    let sandbox = fake_sandbox(dir.path(), "1", 0);
+    let (launcher, seen) = scripted_launch(sandbox.clone(), Ran::exited(0, ""), "", RUNNING);
+    let s = scratch_spec(dir.path(), sandbox.clone());
+    launcher.launch(&s).expect("a matching sandbox launches");
+
+    std::fs::write(&sandbox, "#!/bin/sh\necho '2'\nexit 0\n").unwrap();
+    std::fs::set_permissions(&sandbox, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let started_before = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a[0] == "systemd-run")
+        .count();
+    let err = launcher
+        .launch(&s)
+        .expect_err("the replaced sandbox is refused");
+    assert!(is_sandbox_unavailable(&err), "{err:#}");
+    let started_after = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a[0] == "systemd-run")
+        .count();
+    assert_eq!(
+        started_before, started_after,
+        "a unit was started through the unchecked sandbox"
+    );
+}
+
+/// The sandbox could not create its namespace — an unloaded AppArmor
+/// profile, on a host that restricts unprivileged user namespaces, reads
+/// exactly so. That is the sandbox being unusable, not a harness that failed.
+#[test]
+fn a_namespace_refusal_reads_as_the_sandbox_being_unusable() {
+    let dir = scratch("namespace-refusal");
+    let sandbox = fake_sandbox(dir.path(), "1", 0);
+    let (launcher, _) = scripted_launch(
+        sandbox.clone(),
+        Ran::exited(1, ""),
+        "tunel-sandbox: setgroups /proc/self/setgroups: EACCES (Permission denied)\nresident-m1.service: Main process exited, code=exited, status=70/n/a\n",
+        DEAD,
+    );
+    let s = scratch_spec(dir.path(), sandbox);
+    let err = launcher.launch(&s).expect_err("the start was refused");
+    assert!(is_sandbox_unavailable(&err), "{err:#}");
+    assert!(format!("{err:#}").contains("setgroups"), "{err:#}");
+    // The refused start leaves nothing behind.
+    assert!(launch_dirs(&s).is_empty(), "{:?}", launch_dirs(&s));
+}
+
+/// journald takes in a unit's output on its own schedule, so the read right
+/// after a refused start can miss the sandbox's line. A read that finds
+/// nothing is made once more, and the line it brings is the sandbox being
+/// unavailable, not a harness that failed.
+#[test]
+fn a_namespace_line_the_journal_had_not_taken_in_yet_is_read_on_the_second_try() {
+    let dir = scratch("journal-late");
+    let sandbox = fake_sandbox(dir.path(), "1", 0);
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = reads.clone();
+    let real_sandbox = sandbox.clone();
     let launcher = SystemdLauncher::with_runner(move |argv: &[String], _| {
-        if argv[0] == "journalctl" {
-            return Ok(Ran::exited(0, journal));
+        if std::path::Path::new(&argv[0]) == real_sandbox {
+            return run_for_real(argv);
         }
-        Ok(Ran::exited(1, ""))
+        Ok(match argv[0].as_str() {
+            "systemd-run" => Ran::exited(1, ""),
+            "journalctl" => {
+                if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Ran::exited(0, "")
+                } else {
+                    Ran::exited(
+                        0,
+                        "tunel-sandbox: unshare user|mount: EPERM (Operation not permitted)\n",
+                    )
+                }
+            }
+            _ if verb(argv) == "show" => Ran::exited(0, DEAD),
+            _ => Ran::exited(0, ""),
+        })
     });
     let err = launcher
-        .launch(&spec(dir.path(), &dir.path().join("a.sock")))
-        .expect_err("the launch was scripted to fail");
-    err.to_string()
+        .launch(&scratch_spec(dir.path(), sandbox))
+        .expect_err("the start was refused");
+    assert!(is_sandbox_unavailable(&err), "{err:#}");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
-/// systemd reports `226/NAMESPACE` for *any* failure while setting the unit's
-/// namespace up, not only for a namespace it was refused permission to create.
-/// A path it could not open reaches the same exit code — and during the first
-/// deployment that path was the control plane's own socket, unreadable because
-/// the user manager's group membership was stale. Reading the exit code alone
-/// sent the operator to the sysctl, which was already correct, while the real
-/// message named the socket and said `Permission denied`.
-///
-/// So when systemd names the path it tripped on, that path is the diagnosis.
+/// Any other refusal from the sandbox — a mandatory path it could not bind —
+/// is a failed start, with the sandbox's own line in the error the log
+/// prints.
 #[test]
-fn a_namespace_failure_that_names_a_path_reports_the_path_not_the_sysctl() {
-    let journal = "\
-resident-m1.service: Failed to set up mount namespacing: /etc/tunel/state/cp.sock: Permission denied
-resident-m1.service: Main process exited, code=exited, status=226/NAMESPACE
-";
-    let err = launch_error_given_journal(journal);
-    assert!(
-        err.contains("/etc/tunel/state/cp.sock"),
-        "the path systemd named must be in the error: {err}"
+fn a_path_refusal_is_a_failed_start_that_names_the_line() {
+    let dir = scratch("path-refusal");
+    let sandbox = fake_sandbox(dir.path(), "1", 0);
+    let (launcher, _) = scripted_launch(
+        sandbox.clone(),
+        Ran::exited(1, ""),
+        "tunel-sandbox: ignored /proc/x (proc, rw) in readonly: EPERM: why\ntunel-sandbox: binds /home/op/.codex: ENOENT (No such file or directory)\n",
+        DEAD,
     );
+    let err = launcher
+        .launch(&scratch_spec(dir.path(), sandbox))
+        .expect_err("the start was refused");
+    assert!(!is_sandbox_unavailable(&err), "{err:#}");
     assert!(
-        err.contains("Permission denied"),
-        "the reason systemd gave must be in the error: {err}"
-    );
-    assert!(
-        !err.contains("apparmor_restrict_unprivileged_userns"),
-        "this is not the sysctl's fault and must not send the operator there: {err}"
+        format!("{err:#}").contains("tunel-sandbox: binds /home/op/.codex: ENOENT"),
+        "{err:#}"
     );
 }
 
-/// The canary firing for the reason it exists to catch: the manager cannot
-/// build a mount namespace at all, so no path is named. That diagnosis and its
-/// remedy must survive the discrimination above.
+/// A start that has not answered by the deadline may still be coming up. It
+/// is stopped before the launch answers, so a refused launch never leaves a
+/// resident starting behind it.
 #[test]
-fn a_namespace_failure_with_no_path_still_names_the_sysctl() {
-    let journal = "\
-resident-m1.service: Failed to set up mount namespacing: Permission denied
-resident-m1.service: Main process exited, code=exited, status=226/NAMESPACE
-";
-    let err = launch_error_given_journal(journal);
+fn a_start_that_never_reports_ready_is_stopped_before_the_answer() {
+    let dir = scratch("start-timeout");
+    let sandbox = fake_sandbox(dir.path(), "1", 0);
+    let (launcher, seen) = scripted_launch(sandbox.clone(), Ran::timed_out(), "", DEAD);
+    let s = scratch_spec(dir.path(), sandbox);
+    let err = launcher.launch(&s).expect_err("the start timed out");
+    assert!(!is_sandbox_unavailable(&err), "{err:#}");
+    let commands = seen.lock().unwrap().clone();
+    let after: Vec<&str> = commands
+        .iter()
+        .skip_while(|a| a[0] != "systemd-run")
+        .skip(1)
+        .filter(|a| a[0] == "systemctl")
+        .map(|a| verb(a))
+        .collect();
     assert!(
-        err.contains("apparmor_restrict_unprivileged_userns"),
-        "the remedy for a genuinely refused namespace must still be named: {err}"
+        after.contains(&"kill"),
+        "the unit was not stopped: {commands:?}"
+    );
+    // Confirmed gone, so its directory goes too.
+    assert!(launch_dirs(&s).is_empty(), "{:?}", launch_dirs(&s));
+}
+
+/// A started launch keeps its own directory, with the policy and the two tmp
+/// directories the sandbox binds, and drops any an earlier launch of the
+/// same unit left: the manager has just confirmed the name is this launch's.
+#[test]
+fn a_started_launch_keeps_its_own_directory_and_drops_older_ones() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("started-launch");
+    let sandbox = fake_sandbox(dir.path(), "1", 0);
+    let (launcher, _) = scripted_launch(sandbox.clone(), Ran::exited(0, ""), "", RUNNING);
+    let s = scratch_spec(dir.path(), sandbox);
+    let stale = tunel_cp::sandbox_policy::unit_dir(&s.store_dir, &s.unit).join("0-stale");
+    std::fs::create_dir_all(stale.join("tmp")).unwrap();
+
+    launcher.launch(&s).unwrap();
+
+    let dirs = launch_dirs(&s);
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    assert_ne!(dirs[0], "0-stale");
+    let own = tunel_cp::sandbox_policy::unit_dir(&s.store_dir, &s.unit).join(&dirs[0]);
+    for (name, mode) in [("tmp", 0o1777), ("var-tmp", 0o1777), ("policy", 0o600)] {
+        let meta = std::fs::metadata(own.join(name)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, mode, "{name}");
+    }
+    let policy = std::fs::read_to_string(own.join("policy")).unwrap();
+    assert!(
+        tunel_sandbox::policy::parse(&policy).is_ok(),
+        "the written policy does not parse:\n{policy}"
     );
 }
 
@@ -2210,8 +2538,8 @@ fn distinct_units_over_the_same_directory_keep_distinct_adapter_identities() {
     assert_ne!(resident_a.model_id, resident_b.model_id);
     assert_ne!(resident_a.unit, resident_b.unit);
 
-    let argv_a = systemd_run_argv(&resident_a);
-    let argv_b = systemd_run_argv(&resident_b);
+    let argv_a = argv(&resident_a);
+    let argv_b = argv(&resident_b);
     assert!(
         has(&argv_a, "--unit=resident-same-dir-a.service"),
         "{argv_a:?}"
@@ -2220,8 +2548,8 @@ fn distinct_units_over_the_same_directory_keep_distinct_adapter_identities() {
         has(&argv_b, "--unit=resident-same-dir-b.service"),
         "{argv_b:?}"
     );
-    assert!(has(&argv_a, "--property=PrivateTmp=yes"), "{argv_a:?}");
-    assert!(has(&argv_b, "--property=PrivateTmp=yes"), "{argv_b:?}");
+    // Each its own private tmp, in its own unit's directory.
+    assert_ne!(layout(&resident_a).tmp(), layout(&resident_b).tmp());
 
     // The high-level directory occupancy guard is intentionally not called
     // here. It is slated for removal; this test pins the lower-level identity
@@ -2375,6 +2703,74 @@ fn a_child_launcher_that_did_not_spawn_the_resident_still_stops_it_by_its_record
     );
     // The spawner still holds the handle, and reaping it agrees.
     assert_eq!(spawner.liveness(&s.unit), Liveness::Gone);
+}
+
+/// The development launcher answers a refused launch the way the production
+/// one does: the switch refuses before anything is spawned, so there is no
+/// process to find, and a unit nothing was started for is gone. A live child
+/// still outranks that: a refused relaunch over a running resident leaves it
+/// alive, because it is. The switch is an environment variable, so the
+/// refusing half runs in a child process of this test binary.
+///
+/// Mutation: drop the refused-launch answer from `ChildLauncher::liveness`.
+/// Run: the first assertion reads `Unknown`.
+#[test]
+fn a_refused_launch_reads_as_gone_and_a_live_child_still_reads_as_alive() {
+    const CHILD: &str = "LAUNCHER_SANDBOX_SWITCH_CHILD";
+    let switch_env = tunel_cp::sandbox_policy::TEST_ONLY_SANDBOX_REFUSAL_ENV;
+    if std::env::var_os(CHILD).is_some() {
+        let switch = std::path::PathBuf::from(std::env::var_os(switch_env).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("adapter.sock");
+
+        // Refused before any spawn: nothing was started, so nothing is alive.
+        let launcher = ChildLauncher::for_socket(&sock);
+        let mut s = spec(dir.path(), &sock);
+        std::fs::write(&switch, "").unwrap();
+        assert!(launcher.launch(&s).is_err(), "the switch refuses");
+        assert_eq!(launcher.liveness(&s.unit), Liveness::Gone);
+
+        // A resident that is running, then a relaunch the switch refuses.
+        std::fs::remove_file(&switch).unwrap();
+        s.resident_bin = fixture("resident-with-grandchild.sh");
+        launcher.launch(&s).unwrap();
+        // Stopped on the way out, a failed assertion included: a resident left
+        // running would hold this process's output open and hang the parent.
+        struct StopOnDrop<'a>(&'a ChildLauncher, String);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.stop(&self.1);
+            }
+        }
+        let _stop = StopOnDrop(&launcher, s.unit.clone());
+        assert_eq!(launcher.liveness(&s.unit), Liveness::Alive);
+        std::fs::write(&switch, "").unwrap();
+        assert!(launcher.launch(&s).is_err(), "the switch refuses");
+        assert_eq!(
+            launcher.liveness(&s.unit),
+            Liveness::Alive,
+            "a refused relaunch hid a running resident"
+        );
+        assert_eq!(launcher.stop(&s.unit).unwrap(), StopOutcome::Stopped);
+        return;
+    }
+    let holder = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_refused_launch_reads_as_gone_and_a_live_child_still_reads_as_alive",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env(switch_env, holder.path().join("refuse"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A resident killed from another terminal keeps its `/proc` entry and its
@@ -2550,37 +2946,6 @@ fn stopping_an_unknown_unit_is_not_found() {
 }
 
 #[test]
-fn the_launch_carries_a_namespace_canary() {
-    // `ProtectSystem=`, `ReadWritePaths=` and `PrivateTmp=` all hold only
-    // where the manager can build a mount namespace, and systemd's response
-    // to being unable to build one is to skip those three and start the unit
-    // anyway — not to refuse. `BindReadOnlyPaths=` bound to a destination
-    // that differs from its source cannot be elided that way (measured on a
-    // host that denies unprivileged user namespaces: a same-path bind is
-    // skipped exactly like the other three, but a distinct-destination one
-    // makes the unit fail with `226/NAMESPACE` instead of starting). Its job
-    // here is not to grant the resident anything new to read — everything it
-    // binds is already readable under `ProtectSystem=strict` — it exists
-    // purely to make "no namespace" a startup failure instead of a silent
-    // downgrade to unconfined.
-    let dir = tempfile::tempdir().unwrap();
-    let argv = systemd_run_argv(&spec(dir.path(), &dir.path().join("a.sock")));
-    let canary = arg_with_prefix(&argv, "--property=BindReadOnlyPaths=");
-    let (src, dst) = canary
-        .strip_prefix("--property=BindReadOnlyPaths=")
-        .and_then(|rest| rest.split_once(':'))
-        .unwrap_or_else(|| panic!("canary must be SOURCE:DESTINATION, got {canary}"));
-    assert_ne!(
-        src, dst,
-        "a same-path bind is elided without a namespace on this host, which would make the canary as skippable as the properties it backstops: {canary}"
-    );
-    assert!(
-        std::path::Path::new(src).exists(),
-        "the canary's source must exist on every host or the launch fails for the wrong reason: {src}"
-    );
-}
-
-#[test]
 fn a_peer_that_has_already_exited_cannot_be_identified() {
     // The identity of a connection is read from `/proc/<pid>` — the cgroup it
     // sits in, and the start time that pins the pid to one process. Both are
@@ -2685,7 +3050,7 @@ fn the_prompt_travels_as_a_credential_and_never_in_argv() {
     let mut s = spec(dir.path(), &dir.path().join("a.sock"));
     s.prompt = Some("the operator's opening words".into());
 
-    let argv = systemd_run_argv(&s);
+    let argv = argv(&s);
     assert!(
         !argv.iter().any(|a| a.contains("opening words")),
         "the prompt leaked into argv: {argv:?}"
@@ -2728,7 +3093,7 @@ fn a_launch_with_no_prompt_asks_for_no_credential() {
     let mut s = spec(dir.path(), &dir.path().join("a.sock"));
     s.prompt = None;
 
-    let argv = systemd_run_argv(&s);
+    let argv = argv(&s);
     assert!(
         !argv.iter().any(|a| a.contains("LoadCredential")),
         "a promptless launch loaded a credential: {argv:?}"
@@ -2739,7 +3104,7 @@ fn a_launch_with_no_prompt_asks_for_no_credential() {
 
 /// Property: the path a launcher stages is inside `store_dir`.
 ///
-/// `store_dir` is already in the unit's `InaccessiblePaths`, so a resident
+/// `store_dir` is hidden by every unit's policy, so a resident
 /// cannot read the staging copy even during the moment it exists — it reads
 /// only the credential the manager hands it. The file's mode and contents are
 /// checked beside `stage_prompt`, before a shim can consume and unlink it.
@@ -2904,4 +3269,235 @@ fn child_launcher_reports_its_child_and_descendants() {
         launcher.stop("resident-m1.service").unwrap(),
         StopOutcome::Stopped
     );
+}
+
+// ---------------------------------------------------------------------------
+// The sandbox, seen from the control plane.
+
+const GONE: &str = "LoadState=not-found\nActiveState=inactive\nSubState=dead\n";
+
+/// A user manager in miniature: `systemd-run` exits `started` and, at 0, the unit is running until a `kill`; the sandbox answers for
+/// real; the journal holds `journal`. Units named in `live` are running from
+/// the start.
+fn scripted_manager(
+    sandbox: std::path::PathBuf,
+    started: i32,
+    journal: &'static str,
+    live: &[&str],
+) -> Arc<SystemdLauncher> {
+    let running: Arc<Mutex<std::collections::HashSet<String>>> =
+        Arc::new(Mutex::new(live.iter().map(|u| u.to_string()).collect()));
+    Arc::new(SystemdLauncher::with_runner(move |argv: &[String], _| {
+        if std::path::Path::new(&argv[0]) == sandbox {
+            return run_for_real(argv);
+        }
+        let unit = argv
+            .iter()
+            .find(|a| a.starts_with("resident-"))
+            .cloned()
+            .or_else(|| {
+                argv.iter()
+                    .find_map(|a| a.strip_prefix("--unit=").map(str::to_string))
+            });
+        Ok(match argv[0].as_str() {
+            "systemd-run" => {
+                if started == 0 {
+                    running.lock().unwrap().insert(unit.unwrap());
+                }
+                Ran::exited(started, "")
+            }
+            "journalctl" => Ran::exited(0, journal),
+            _ => match verb(argv) {
+                "show" => {
+                    let up = unit.is_some_and(|u| running.lock().unwrap().contains(&u));
+                    Ran::exited(0, if up { RUNNING } else { GONE })
+                }
+                "kill" => {
+                    if let Some(u) = unit {
+                        running.lock().unwrap().remove(&u);
+                    }
+                    Ran::exited(0, "")
+                }
+                _ => Ran::exited(0, ""),
+            },
+        })
+    }))
+}
+
+/// A daemon under `launcher`, once its startup rollout has made launching
+/// possible at all.
+fn ready_daemon(builder: tunel_cp::testing::CpBuilder) -> Arc<tunel_cp::daemon::Cp> {
+    let cp = builder.bind();
+    wait("resource rollout complete", || {
+        Ok(cp.resident_slice_established().then_some(()))
+    });
+    cp
+}
+
+/// What a phone is told when it launches into `dir` under `launcher`.
+fn launch_ack_reason(
+    dir: &std::path::Path,
+    launcher: Arc<SystemdLauncher>,
+    sandbox: std::path::PathBuf,
+) -> serde_json::Value {
+    let cp = ready_daemon(
+        tunel_cp::testing::CpBuilder::new(dir)
+            .browse_root(Some(dir.to_owned()))
+            .launcher(launcher)
+            .sandbox_bin(sandbox),
+    );
+    let link =
+        tunel_cp::testing::collect(cp.clone(), UnixListener::bind(dir.join("cp.sock")).unwrap());
+    let payload = serde_json::json!({ "action": "launch", "path": dir, "create": false, "nonce": "sandboxed", "issued_at": proto::frame::now_ms() });
+    tunel_cp::testing::deliver(
+        &cp,
+        proto::link::TunToCp::Inbound {
+            device_id: "phone".into(),
+            frame: tunel_cp::daemon::frame(
+                "control",
+                None,
+                "launch",
+                serde_json::json!({ "payload": payload.to_string(), "sig": "checked-by-tunneld" }),
+            ),
+        },
+    )
+    .unwrap();
+    assert!(tunel_cp::testing::wait_for_inbound_workers(&cp));
+    let acks = link.bodies("launch_ack");
+    assert_eq!(acks.len(), 1, "{acks:?}");
+    acks[0].clone()
+}
+
+const SANDBOX_SENTENCE: &str =
+    "The sandbox on the server is missing or out of date. Run the installer again at the desk.";
+
+/// Every way the sandbox can be unusable reaches the phone as the one
+/// sentence that says what to do about it, never as a harness that failed.
+#[test]
+fn a_sandbox_that_cannot_be_used_reaches_the_phone_as_the_sentence() {
+    for (label, answer, code, started, journal) in [
+        ("an older sandbox", "2", 0, 0, ""),
+        ("a missing sandbox", "", -1, 0, ""),
+        (
+            "a sandbox refused its namespace",
+            "1",
+            0,
+            1,
+            "tunel-sandbox: setgroups /proc/self/setgroups: EACCES (Permission denied)\n",
+        ),
+    ] {
+        let dir = scratch("sandbox-ack");
+        let sandbox = if code < 0 {
+            dir.path().join("no-such-sandbox")
+        } else {
+            fake_sandbox(dir.path(), answer, code)
+        };
+        let launcher = scripted_manager(sandbox.clone(), started, journal, &[]);
+        let ack = launch_ack_reason(dir.path(), launcher, sandbox);
+        assert_eq!(ack["result"], "refused", "{label}: {ack}");
+        assert_eq!(ack["reason"], SANDBOX_SENTENCE, "{label}: {ack}");
+    }
+}
+
+/// A sandbox that works and refuses a path is a start that failed, and says
+/// so in the words a failed start always used.
+#[test]
+fn a_path_the_sandbox_refused_reaches_the_phone_as_a_failed_start() {
+    let dir = scratch("path-ack");
+    let sandbox = fake_sandbox(dir.path(), "1", 0);
+    let launcher = scripted_manager(
+        sandbox.clone(),
+        1,
+        "tunel-sandbox: binds /x: ENOENT (No such file or directory)\n",
+        &[],
+    );
+    let ack = launch_ack_reason(dir.path(), launcher, sandbox);
+    assert_eq!(ack["result"], "refused", "{ack}");
+    assert_eq!(ack["reason"], "harness failed to start", "{ack}");
+}
+
+fn unit_launch_dirs(store: &std::path::Path, unit: &str) -> Vec<String> {
+    match std::fs::read_dir(tunel_cp::sandbox_policy::unit_dir(store, unit)) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// A launch's private tmp lives exactly as long as its unit: once the stop
+/// is confirmed it is gone, so the next launch can never meet what this one
+/// left in it.
+#[test]
+fn a_confirmed_stop_removes_the_launch_directory() {
+    let dir = scratch("stop-removes");
+    let sandbox = fake_sandbox(dir.path(), "1", 0);
+    let launcher = scripted_manager(sandbox.clone(), 0, "", &[]);
+    let cp = ready_daemon(
+        tunel_cp::testing::CpBuilder::new(dir.path())
+            .browse_root(Some(dir.path().to_owned()))
+            .launcher(launcher)
+            .sandbox_bin(sandbox),
+    );
+    let store = dir.path().join("store");
+    let id = tunel_cp::testing::launch_from_wire(&cp, dir.path().to_str().unwrap(), false).unwrap();
+    let unit = tunel_cp::launcher::unit_for(&id);
+    assert_eq!(
+        unit_launch_dirs(&store, &unit).len(),
+        1,
+        "no launch directory"
+    );
+
+    cp.stop_resident(&id, tunel_cp::daemon::StopMode::Stop)
+        .unwrap();
+    assert!(
+        unit_launch_dirs(&store, &unit).is_empty(),
+        "{:?}",
+        unit_launch_dirs(&store, &unit)
+    );
+}
+
+/// A reboot, or a control plane that died, leaves launch directories behind.
+/// The daemon clears those of every unit the manager says is gone, and keeps
+/// those of a unit still running.
+#[test]
+fn startup_removes_the_launch_directories_of_units_that_are_gone() {
+    let dir = scratch("startup-sweep");
+    let store = dir.path().join("store");
+    for unit in ["resident-gone.service", "resident-live.service"] {
+        std::fs::create_dir_all(tunel_cp::sandbox_policy::unit_dir(&store, unit).join("1-a/tmp"))
+            .unwrap();
+    }
+    let sandbox = fake_sandbox(dir.path(), "1", 0);
+    let launcher = scripted_manager(sandbox.clone(), 0, "", &["resident-live.service"]);
+    let _cp = tunel_cp::testing::CpBuilder::new(dir.path())
+        .launcher(launcher)
+        .bind();
+    assert!(unit_launch_dirs(&store, "resident-gone.service").is_empty());
+    assert_eq!(unit_launch_dirs(&store, "resident-live.service"), ["1-a"]);
+}
+
+/// Forget is the last word on a resident: whatever its launches left goes
+/// with it, including after a stop the control plane never confirmed itself
+/// (a resident that ended on its own).
+#[test]
+fn forget_removes_what_the_residents_launches_left() {
+    let dir = scratch("forget-removes");
+    let cp = tunel_cp::testing::CpBuilder::new(dir.path()).bind();
+    let id = cp
+        .start_resident(dir.path(), &dir.path().join("mandate.md"), None)
+        .unwrap();
+    cp.stop_resident(&id, tunel_cp::daemon::StopMode::Stop)
+        .unwrap();
+    let store = dir.path().join("store");
+    let unit = tunel_cp::launcher::unit_for(&id);
+    std::fs::create_dir_all(tunel_cp::sandbox_policy::unit_dir(&store, &unit).join("1-a/tmp"))
+        .unwrap();
+
+    assert_eq!(
+        tunel_cp::testing::forget_resident(&cp, &id).unwrap(),
+        "forgotten"
+    );
+    assert!(unit_launch_dirs(&store, &unit).is_empty());
 }

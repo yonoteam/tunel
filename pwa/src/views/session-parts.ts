@@ -12,6 +12,7 @@ import type { ApprovalOutcome, TraceItem } from '../trace.js';
 import type { DisplayPrefs } from '../store.js';
 import { pathCandidates, renderMarkdown, upgradeMarkdownPaths, type MarkdownOptions } from './markdown.js';
 import { noteMessage, resolvedFor, type PathMessageCache } from '../model/path-links.js';
+import { SANDBOX_UNAVAILABLE_SENTENCE } from '../model/refusals.js';
 
 const messageBubbles = new WeakMap<Element, { seq: number; onPath: (path: string) => void; resolved: string }>();
 
@@ -287,11 +288,7 @@ export function traceRow(item: TraceItem, ts: number, ctx: TraceContext): HTMLEl
       const copy = el('div', { className: 'grant-status-copy' }, messages[item.phase]);
       copy.setAttribute('data-grant-phase-copy', '');
       row.appendChild(copy);
-      if (item.reason !== undefined) {
-        const reason = el('div', { className: 'grant-status-reason' }, item.reason);
-        reason.setAttribute('data-grant-reason', '');
-        row.appendChild(reason);
-      }
+      if (item.reason !== undefined) row.appendChild(grantReason(item.reason));
       const evidence = el('details', { className: 'grant-envelope' }) as HTMLDetailsElement;
       evidence.appendChild(el('summary', {}, 'Inspect write-grant status'));
       evidence.appendChild(el('pre', {}, JSON.stringify(item.raw, null, 2)));
@@ -315,11 +312,7 @@ export function traceRow(item: TraceItem, ts: number, ctx: TraceContext): HTMLEl
       } else {
         row.appendChild(el('div', { className: 'grant-status-copy' }, `Write-grant outcome: ${item.outcome}.`));
       }
-      if (item.reason !== undefined) {
-        const reason = el('div', { className: 'grant-status-reason' }, item.reason);
-        reason.setAttribute('data-grant-reason', '');
-        row.appendChild(reason);
-      }
+      if (item.reason !== undefined) row.appendChild(grantReason(item.reason));
       const evidence = el('details', { className: 'grant-envelope' }) as HTMLDetailsElement;
       evidence.appendChild(el('summary', {}, 'Inspect write-grant status'));
       evidence.appendChild(el('pre', {}, JSON.stringify(item.raw, null, 2)));
@@ -864,4 +857,14 @@ export interface SessionState {
   /** How this phone draws a conversation, kept on the phone. Absent reads as
    *  the defaults, which is what a phone that never chose anything has. */
   display?: DisplayPrefs;
+}
+
+/** A grant row's reason. The sandbox sentence is an instruction to the
+ *  operator, so it reads in the row's own text style; every other reason is
+ *  evidence from the server and keeps the quieter monospace. */
+function grantReason(text: string): HTMLElement {
+  const className = text === SANDBOX_UNAVAILABLE_SENTENCE ? 'grant-status-copy' : 'grant-status-reason';
+  const reason = el('div', { className }, text);
+  reason.setAttribute('data-grant-reason', '');
+  return reason;
 }

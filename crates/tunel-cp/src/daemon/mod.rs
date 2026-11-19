@@ -141,6 +141,11 @@ pub(crate) mod launch_refusal {
     /// A provider this build does not know, or Ollama asked for with a
     /// harness other than Codex. The only provider there is runs only there.
     pub(crate) const BAD_PROVIDER: &str = "Ollama works only with Codex";
+    /// The sandbox on the server is missing, older than this control plane,
+    /// or could not create its namespace. Fixed at the desk, by running the
+    /// installer again; never by starting the resident without it.
+    pub(crate) const SANDBOX: &str =
+        "The sandbox on the server is missing or out of date. Run the installer again at the desk.";
     /// A provider was named and no model with it. The harness's own default
     /// is a name the provider does not serve, so nothing is started.
     pub(crate) const NO_MODEL: &str = "no model was chosen";
@@ -611,6 +616,10 @@ pub struct Cp {
     /// transcripts are looked for. Behind a lock only so a test can point it
     /// somewhere of its own.
     pub(crate) found_scan: Mutex<found::FoundScanConfig>,
+    /// The `tunel-sandbox` every resident is started through. Always
+    /// [`crate::sandbox_policy::DEFAULT_SANDBOX_BIN`] outside tests; behind a
+    /// lock only so a test can point it at a binary of its own.
+    pub(crate) sandbox_bin: Mutex<PathBuf>,
     /// The devices waiting on the usage check in flight, and whether one is.
     /// See `commands::ask_usage`.
     pub(crate) usage_waiters: Mutex<Waiters<String>>,
@@ -965,6 +974,14 @@ impl Cp {
         // carried forward across restart after restart holding requests whose
         // residents ended long ago.
         cp.save_pending();
+        // A reboot or a control plane that died leaves the launch directories
+        // of residents that are no longer running. Only a unit the launcher
+        // positively reports gone loses its own; one whose state cannot be
+        // read keeps them.
+        crate::sandbox_policy::sweep_launch_dirs(&cp.cfg.store_dir, |unit| {
+            crate::launcher::validate_unit_name(unit).is_ok()
+                && cp.launcher.liveness(unit) == Liveness::Gone
+        });
         cp.resident_safety.begin_rollout();
         // Here and never in `build`: a one-shot command must not stop the
         // operator's app. On a thread of its own, so a deploy with an app
@@ -1172,6 +1189,7 @@ impl Cp {
             launch_models_waiters: Mutex::new(Waiters::default()),
             usage: Mutex::new(usage),
             found_scan: Mutex::new(found_scan),
+            sandbox_bin: Mutex::new(PathBuf::from(crate::sandbox_policy::DEFAULT_SANDBOX_BIN)),
             usage_waiters: Mutex::new(Waiters::default()),
             usage_epoch: (
                 std::time::Instant::now(),
@@ -1442,7 +1460,7 @@ impl Cp {
                     );
                     return;
                 }
-                match self.launcher.stop(&rec.unit) {
+                match self.stop_unit(&rec.unit) {
                     Ok(StopOutcome::Stopped | StopOutcome::NotFound) => {
                         let outcome = if matches!(
                             rec.state,
@@ -1759,6 +1777,7 @@ impl Cp {
             authority_generation: options.authority_generation,
             authority_policy: options.authority_policy,
             limits: self.cfg.resident_limits(),
+            sandbox_bin: self.sandbox_bin.lock().expect("sandbox bin").clone(),
         }
     }
 
@@ -1838,6 +1857,15 @@ impl Cp {
                 harness_model: None,
             },
         )
+        // The desk's start says what to do about a missing sandbox in the same
+        // sentence the phone shows, with the technical cause kept beneath it.
+        .map_err(|err| {
+            if crate::sandbox_policy::SandboxUnavailable::in_chain(&err) {
+                err.context(launch_refusal::SANDBOX)
+            } else {
+                err
+            }
+        })
     }
 
     fn start_resident_with_identity(
@@ -1961,7 +1989,7 @@ impl Cp {
             }
             Ok(id)
         })?;
-        self.launch_reserved_resident(
+        if let Err(err) = self.launch_reserved_resident(
             &_resource_admission,
             &model_id,
             dir,
@@ -1974,8 +2002,38 @@ impl Cp {
                 authority_generation,
                 authority_policy,
             },
-        )?;
+        ) {
+            self.free_refused_launch(&model_id);
+            return Err(err);
+        }
         Ok(model_id)
+    }
+
+    /// Removes the row an operator launch reserved, once the launch has
+    /// failed and the launcher confirms its unit gone: nothing ran, so the
+    /// row holds only a name nobody can use again. Anything short of that
+    /// confirmation leaves the row, because it is the stop target for
+    /// whatever the launch may have left behind. The removal is `forget`'s
+    /// own, with every refusal it has; any answer but `forgotten` leaves the
+    /// row as it was. The caller still answers with the launch's own error.
+    fn free_refused_launch(&self, model_id: &str) {
+        let unit = crate::launcher::unit_for(model_id);
+        if self.launcher.liveness(&unit) != Liveness::Gone {
+            return;
+        }
+        match self.forget_resident(model_id) {
+            Ok("forgotten") => self.publish_models_now(),
+            Ok(answer) => tracing::warn!(
+                model_id,
+                answer,
+                "a launch that never started could not be removed; its row stays"
+            ),
+            Err(err) => tracing::warn!(
+                model_id,
+                error = %err,
+                "a launch that never started could not be removed; its row stays"
+            ),
+        }
     }
 
     /// The shared launcher entry for operator and independently spawned
@@ -2341,7 +2399,7 @@ impl Cp {
         }
         // Recheck containment after creation because the previously absent leaf
         // may have become a symlink. This narrows, but does not close, the path
-        // race before systemd resolves `ReadWritePaths=`.
+        // race before the sandbox resolves its writable paths.
         let path = path.canonicalize().context(launch_refusal::UNUSABLE)?;
         // Name the requested path to the device; log escaped targets server-side.
         if let Err(err) = crate::browse::within_root(root, &path) {
@@ -2375,7 +2433,12 @@ impl Cp {
             harness_model: harness_model.map(str::to_string),
         })
         .map_err(|err| {
-            let clause = if err.downcast_ref::<crate::registry::NameTaken>().is_some() {
+            let clause = if err
+                .downcast_ref::<crate::sandbox_policy::SandboxUnavailable>()
+                .is_some()
+            {
+                launch_refusal::SANDBOX
+            } else if err.downcast_ref::<crate::registry::NameTaken>().is_some() {
                 launch_refusal::NAME_TAKEN
             } else if matches!(
                 err.downcast_ref::<crate::registry::NameError>(),
@@ -2411,6 +2474,19 @@ impl Cp {
     /// process has ever seen.
     pub fn reconcile(&self) {
         self.reconcile_records();
+    }
+
+    /// Stops `unit` through the launcher and, once the launcher has
+    /// positively confirmed it gone, removes the directories its launches
+    /// were given (their private tmp and policy). Every resident stop goes
+    /// through here, so a confirmed stop is the moment those go; an
+    /// unconfirmed one leaves them for the process that may still use them.
+    pub(crate) fn stop_unit(&self, unit: &str) -> anyhow::Result<StopOutcome> {
+        let stopped = self.launcher.stop(unit);
+        if let Ok(StopOutcome::Stopped | StopOutcome::NotFound) = &stopped {
+            crate::sandbox_policy::remove_unit_launch_dirs(&self.cfg.store_dir, unit, None);
+        }
+        stopped
     }
 
     /// Per-model lifecycle gate; the outer map is never held during an operation.
@@ -2771,7 +2847,7 @@ impl Cp {
         if hard_stop_intent.is_some() {
             self.hard_stop_after_intent_persisted_for_test(model_id);
         }
-        let stopped = self.launcher.stop(&rec.unit);
+        let stopped = self.stop_unit(&rec.unit);
         #[cfg(feature = "testing")]
         if mode == StopMode::Stop
             && declare.is_none()
@@ -2930,9 +3006,15 @@ impl Cp {
                 ));
                 if let Err(err) = relaunched {
                     // Confirmed kill plus failed relaunch is honestly `stopped`.
+                    // The sandbox line goes in the warning: this path is
+                    // reached from the command line only, so the log is
+                    // where its reader looks.
+                    let sandbox = crate::sandbox_policy::SandboxUnavailable::in_chain(&err)
+                        .then_some(launch_refusal::SANDBOX);
                     tracing::warn!(
                         model_id,
                         error = %err,
+                        sandbox,
                         "the resident was stopped but could not be brought back"
                     );
                     // `Gone` is not a guess here: the launcher confirmed this
@@ -3103,6 +3185,13 @@ impl Cp {
         ));
         if let Err(err) = launched {
             tracing::warn!(model_id, error = %err, "the resident could not be brought back");
+            // Told apart so the phone can say what to do about it: the fix is
+            // at the desk, and another pick-up would meet the same sandbox.
+            let word = if crate::sandbox_policy::SandboxUnavailable::in_chain(&err) {
+                "sandbox-unavailable"
+            } else {
+                "failed"
+            };
             // Probed before the transaction: the registry's lock excludes every
             // other writer, in this process and in any one-shot CLI, for as
             // long as it is held.
@@ -3110,12 +3199,16 @@ impl Cp {
             let confirmed_gone = liveness == Liveness::Gone;
             let event = lifecycle::Event::StartupDeadlinePassed { liveness };
             let result = if confirmed_gone {
-                self.apply_confirmed_owner_outcome(
-                    model_id,
-                    &event,
-                    crate::native::NativeOwnerLifecycleOutcome::Failed,
-                )
-                .map(|_| ())
+                // Nothing came up, so the session is where it was before the
+                // pick-up: its state, label and history stay, and the trace
+                // says why it did not come back. "Never started" would be
+                // true of this attempt and false of the session.
+                let because = if word == "sandbox-unavailable" {
+                    launch_refusal::SANDBOX
+                } else {
+                    launch_refusal::FAILED
+                };
+                self.restore_refused_pick_up(model_id, &rec, because)
             } else {
                 self.registry
                     .with(|r| r.apply(model_id, &event).map(|_| ()))
@@ -3127,7 +3220,7 @@ impl Cp {
                     "the resident is down but the registry still records it as starting"
                 );
             }
-            return Ok("failed");
+            return Ok(word);
         }
         // No trace write anywhere on this path — not the mark, and not the
         // keyboard's words. This can run in a one-shot CLI process
@@ -3236,6 +3329,7 @@ impl Cp {
             "disk-safety-unavailable" => {
                 anyhow::bail!(crate::resident_slice::DISK_UNAVAILABLE_REASON)
             }
+            "sandbox-unavailable" => anyhow::bail!(launch_refusal::SANDBOX),
             "not-found" => anyhow::bail!("no resident {model_id}"),
             "no-session" => anyhow::bail!("resident {model_id} has no session to resume"),
             "in-use" => anyhow::bail!(

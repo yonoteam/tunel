@@ -143,13 +143,12 @@ if [ "$PRESERVE_SCRATCH" = "1" ] && [ -z "${SCRATCH:-}" ]; then
     exit 1
 fi
 if [ -z "${SCRATCH:-}" ]; then
-    # Deliberately not system /tmp: a resident unit also sets `PrivateTmp=yes`
-    # (see `systemd_run_argv`), which replaces /tmp with a private, empty
-    # tmpfs before `ReadWritePaths=` is applied. A project directory that
-    # itself lived under /tmp would then bind onto a path that private tmpfs
-    # never had, and the unit would fail with `226/NAMESPACE` for a reason
-    # that has nothing to do with confinement. Kept under the repo instead,
-    # which no resident's `PrivateTmp` ever touches.
+    # Deliberately not system /tmp: a resident gets a private, empty /tmp
+    # from the sandbox before its writable paths are bound. A project
+    # directory that itself lived under /tmp would then bind onto a path that
+    # private /tmp never had, and the launch would fail for a reason that has
+    # nothing to do with confinement. Kept under the repo instead, which no
+    # resident's private /tmp ever touches.
     mkdir -p "$SCRIPT_DIR/tmp"
     SCRATCH="$(mktemp -d "$SCRIPT_DIR/tmp/smoke-resident.XXXXXX")"
 fi
@@ -292,14 +291,14 @@ wait_for_notify() { # wait_for_notify <model_id>
     return 1
 }
 
-echo "== 1. confinement: a resident whose mount namespace cannot be built refuses to start"
+echo "== 1. confinement: a resident whose sandbox cannot be used refuses to start"
 # This also decides how much of the rest of this script can run for real: a
 # resident that is refused here never becomes a process, so nothing below —
 # the cooperative, wedged and forking stop cases, and the interrupt case —
-# has anything to launch against. What each of those needs is a host where
-# the operator's user manager can build a mount namespace at all; whether
-# that is true is exactly what this case determines, empirically, rather
-# than by reading the host's config out of band.
+# has anything to launch against. What each of those needs is a host with a
+# working tunel-sandbox and its AppArmor profile; whether that is true is
+# exactly what this case determines, empirically, rather than by reading the
+# host's config out of band.
 set_claude_bin "$FIXTURES/fake-claude.sh"
 run_cp start --dir "$PROJ" --mandate "$PROJ/mandate.md"
 NS_OK=0
@@ -310,9 +309,9 @@ if [ "$LAST_RC" -eq 0 ]; then
     STARTED_UNITS+=("resident-$COOP_ID.service")
     pass "this host permits the mount namespace; a resident started (checked for genuine confinement in case 4)"
 else
-    check "refuses to start rather than run unconfined" "$LAST_ERR" "cannot build a mount namespace"
-    check "names the remedy" "$LAST_ERR" "fix with"
-    skip "cases 2, 3, 5 and the second half of case 4: this host's user manager cannot build a mount namespace (kernel.apparmor_restrict_unprivileged_userns, or an equivalent AppArmor restriction), so no resident can be launched to stop at all"
+    check "refuses to start rather than run unconfined" "$LAST_ERR" "sandbox"
+    check "names the remedy" "$LAST_ERR" "Run the installer again at the desk"
+    skip "cases 2, 3, 5 and the second half of case 4: this host has no working tunel-sandbox (install it and its AppArmor profile with scripts/update-deploy.sh or install.sh), so no resident can be launched to stop at all"
 fi
 
 if [ "$NS_OK" -eq 1 ]; then
@@ -537,9 +536,9 @@ if [ "$NS_OK" -eq 1 ]; then
         if [ ! -s "$trace" ]; then
             fail "the confinement-canary resident produced no trace, so nothing about its confinement was measured"
         elif grep -q '"escape":"denied"' "$trace"; then
-            pass "a resident tried to write outside its ReadWritePaths and was refused (ProtectSystem=strict + ProtectHome=read-only held)"
+            pass "a resident tried to write outside its writable paths and was refused (the sandbox's read-only view held)"
         elif grep -q '"escape":"succeeded"' "$trace"; then
-            fail "a resident wrote outside its ReadWritePaths — confinement did not hold"
+            fail "a resident wrote outside its writable paths — confinement did not hold"
         else
             fail "the confinement-canary resident never reported whether its write was refused"
         fi

@@ -89,8 +89,13 @@ function bodyState(view: AppScreenState, here: string): BodyState {
   const label = view.name ?? appLabel(view.path);
   if (view.refused !== undefined) {
     if (view.refused.reason === 'superseded') return { kind: 'nothing' };
-    const sentence = APP_REFUSAL_SENTENCE[view.refused.reason]
-      .replace('{detail}', view.refused.detail ?? '');
+    const template = APP_REFUSAL_SENTENCE[view.refused.reason];
+    const detail = view.refused.detail ?? '';
+    // A sentence with a slot takes the detail in it; `start-failed` has none,
+    // and shows a detail after itself only when one came.
+    const sentence = template.includes('{detail}')
+      ? template.replace('{detail}', detail)
+      : detail === '' ? template : `${template} ${detail}`;
     return {
       kind: 'line', state: 'refused', halt: true, text: sentence,
       key: `app-refused:${view.screen}:${view.openNonce}:${view.refused.reason}`,

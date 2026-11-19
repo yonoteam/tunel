@@ -1,0 +1,20 @@
+[package]
+name = "tunel-sandbox"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tunel-sandbox"
+path = "src/bin/tunel-sandbox/main.rs"
+
+[dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+proto = { path = "../proto", features = ["testing"] }
+tempfile = { workspace = true }

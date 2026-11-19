@@ -548,6 +548,38 @@ impl Cp {
         Ok(written)
     }
 
+    /// A refused pick-up whose unit is confirmed gone: the record goes back
+    /// to what `snapshot` held, with a stopped mark carrying `reason` and the
+    /// owner's `Failed` outcome for its native children, in one registry
+    /// transaction. A hard Stop intent outranks it, as it does
+    /// [`apply_confirmed_owner_outcome`](Self::apply_confirmed_owner_outcome).
+    pub(super) fn restore_refused_pick_up(
+        &self,
+        owner_id: &str,
+        snapshot: &crate::registry::ResidentRecord,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        if self.reconcile_owner_hard_stop_intent_locked(owner_id)?
+            != OwnerHardStopIntentResolution::NoIntent
+        {
+            return Ok(());
+        }
+        self.registry.with(|registry| {
+            registry.restore_refused_pick_up(
+                owner_id,
+                snapshot,
+                reason,
+                crate::native::NativeOwnerLifecycleOutcome::Failed,
+            )
+        })?;
+        if self.native_store.is_some() {
+            if let Err(error) = self.drain_native_owner_lifecycle_debts_locked(owner_id) {
+                tracing::warn!(owner_id, error = %error, "a confirmed owner outcome remains owed to native children");
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn confirmed_stop_native_outcome(
         mode: StopMode,
         declared: Option<&lifecycle::Event>,

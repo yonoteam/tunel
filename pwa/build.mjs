@@ -3,6 +3,21 @@ import { cp, mkdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { shellCacheName, DIGESTED_ASSETS } from './src/build-id.mjs';
 
+const manifest = await readFile('../Cargo.toml', 'utf8');
+const workspacePackage = manifest.match(/^\[workspace\.package\]\s*\n([\s\S]*?)(?=^\[|(?![\s\S]))/m)?.[1];
+const workspaceVersion = workspacePackage?.match(/^version\s*=\s*"([^"]+)"\s*(?:#.*)?$/m)?.[1];
+if (!workspaceVersion) throw new Error('Missing version in Cargo.toml [workspace.package]');
+
+const releaseTag = process.env.TUNEL_RELEASE_TAG;
+const appVersion = releaseTag === undefined ? workspaceVersion : releaseTag.replace(/^v/, '');
+if (releaseTag !== undefined && appVersion.replace(/-rc\.\d+$/, '') !== workspaceVersion) {
+  throw new Error(`TUNEL_RELEASE_TAG ${releaseTag} does not match the workspace version ${workspaceVersion}`);
+}
+const versionDefines = {
+  __APP_VERSION__: JSON.stringify(appVersion),
+  __APP_RELEASED__: JSON.stringify(releaseTag !== undefined),
+};
+
 const outdir = 'dist';
 await rm(outdir, { recursive: true, force: true });
 await mkdir(outdir, { recursive: true });
@@ -47,7 +62,7 @@ const appPass = (define) => esbuild.build({
   ...common, entryPoints: ['src/app.ts'], outfile: `${outdir}/app.js`, splitting: false, define,
 });
 
-await appPass({ __BUILD_ID__: UNBUILT });
+await appPass({ ...versionDefines, __BUILD_ID__: UNBUILT });
 await esbuild.build({
   ...common,
   entryPoints: ['src/dictation-worklet.ts'],
@@ -67,7 +82,7 @@ for (const rel of Object.values(DIGESTED_ASSETS)) {
 }
 const buildId = shellCacheName(...digestInputs);
 
-await appPass({ __BUILD_ID__: JSON.stringify(buildId) });
+await appPass({ ...versionDefines, __BUILD_ID__: JSON.stringify(buildId) });
 await esbuild.build({
   ...common,
   entryPoints: ['src/sw.ts'],

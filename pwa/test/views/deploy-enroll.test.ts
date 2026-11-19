@@ -42,7 +42,7 @@ const ctx = (over: Partial<DeployEnrollView> = {}): DeployEnrollView =>
  *  control survives a redraw with what the operator is typing intact — is a
  *  property of whichever screen carries it, and the screen changed. */
 function renderWith(root: HTMLElement, over: Partial<DeployEnrollView> = {}, _now = NOW): void {
-  renderSettings(root, { buildId: 'build-abc123', server: '10.7.0.1:8443', deployEnroll: ctx(over), display: { formatMessages: true, thinkingAnimation: true } }, h);
+  renderSettings(root, { buildId: '0.1.0+build-abc123', server: '10.7.0.1:8443', deployEnroll: ctx(over), display: { formatMessages: true, thinkingAnimation: true } }, h);
 }
 
 function open(root: HTMLElement): void {
@@ -384,7 +384,7 @@ test('the control sits on the settings screen, under a status line that is not i
   expect(status).toBeTruthy();
   expect(control).toBeTruthy();
   expect(status.compareDocumentPosition(control) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  expect(root.querySelector('[data-build-id]')!.textContent).toContain('build-abc123');
+  expect(root.querySelector('[data-build-id]')!.textContent).toBe('Build0.1.0+build-abc123');
 });
 
 test('the status line names the state, and the button names the action', () => {

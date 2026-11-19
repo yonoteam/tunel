@@ -10,6 +10,7 @@ import { generateDeployKey, wrapDeployKey, deployFingerprint, deployFingerprintO
 import { TraceCache } from './cache.js';
 import { Conn, type Transport, type ConnEvent } from './conn.js';
 import { renderSettings } from './views/settings.js';
+import { versionLabel } from './model/version.js';
 import { renderPairing } from './views/pairing.js';
 import { renameAsked } from './model/devices.js';
 import { renderSession } from './views/session.js';
@@ -75,6 +76,8 @@ import { rowsUnion } from './model/finished.js';
 // whenever any of them does. Declared rather than imported: the value has to be
 // baked into these bytes to identify them.
 declare const __BUILD_ID__: string;
+declare const __APP_VERSION__: string;
+declare const __APP_RELEASED__: boolean;
 
 /** The `/ws` address of the origin this page was loaded from. A code pairing
  *  has no printed bundle to name one, and the app ships under
@@ -338,6 +341,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
   // substitute it leaves a free identifier and fails loudly, rather than
   // shipping a name that is quietly always the same.
   const buildId: string = __BUILD_ID__;
+  const settingsBuildLabel = versionLabel(__APP_VERSION__, __APP_RELEASED__, buildId);
   const conn = new Conn({ keys, cache, connect: () => wsTransport(state.wsUrl) });
   // What each drawn message has learned about its paths. Written by the
   // session view while it draws, which cannot dispatch into the model, and by
@@ -755,7 +759,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     // sits below the three that belong to a conversation and above the list.
     else if (navigation.settings) {
       renderSettings(root, {
-        ...(buildId !== undefined && buildId !== '' ? { buildId } : {}),
+        ...(buildId !== undefined && buildId !== '' ? { buildId: settingsBuildLabel } : {}),
         // The page's own origin, so what is shown cannot disagree with where
         // the frames are actually going.
         server: window.location.host,

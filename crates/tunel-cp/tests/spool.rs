@@ -133,6 +133,7 @@ fn the_child_launcher_keeps_the_spool_out_of_the_host_tmp() {
         authority_generation: None,
         authority_policy: None,
         limits: Default::default(),
+        sandbox_bin: tunel_cp::sandbox_policy::DEFAULT_SANDBOX_BIN.into(),
     };
 
     let argv = tunel_cp::launcher::child_argv(&spec);

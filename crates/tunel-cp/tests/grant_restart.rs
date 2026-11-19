@@ -2536,3 +2536,299 @@ fn write_grant_allow_rechecks_expiry_after_waiting_for_owner_gate() {
     let grants = GrantStore::open(&tmp.path().join("store")).unwrap();
     assert_eq!(grants.operations().count(), 0);
 }
+
+// --- A relaunch refused because the server's sandbox cannot be used --------
+
+const SANDBOX_SENTENCE: &str =
+    "The sandbox on the server is missing or out of date. Run the installer again at the desk.";
+
+/// Stops confirm; every launch is refused as the sandbox being unavailable;
+/// the unit reads as `liveness`.
+struct NoSandboxLauncher {
+    liveness: Mutex<Liveness>,
+}
+
+impl NoSandboxLauncher {
+    fn new(liveness: Liveness) -> Self {
+        Self {
+            liveness: Mutex::new(liveness),
+        }
+    }
+}
+
+impl ResidentLauncher for NoSandboxLauncher {
+    fn launch(&self, spec: &LaunchSpec) -> anyhow::Result<()> {
+        Err(anyhow::Error::new(
+            tunel_cp::sandbox_policy::SandboxUnavailable {
+                detail: format!("{} was not started: no sandbox", spec.unit),
+            },
+        ))
+    }
+
+    fn stop(&self, _unit: &str) -> anyhow::Result<StopOutcome> {
+        Ok(StopOutcome::Stopped)
+    }
+
+    fn attests_authority_policy(&self) -> bool {
+        true
+    }
+
+    fn liveness(&self, _unit: &str) -> Liveness {
+        self.liveness.lock().unwrap().clone()
+    }
+
+    fn verify_peer(&self, _model_id: &str, _peer: Peer) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// `(phase, reason)` of every write-grant phase record in the owner's trace,
+/// oldest first.
+fn grant_phase_records(tmp: &std::path::Path, owner: &str) -> Vec<(String, Option<String>)> {
+    let store = tunel_cp::store::TraceStore::open(&tmp.join("store"), u64::MAX).unwrap();
+    store
+        .range(&format!("trace/{owner}"), 0, u64::MAX)
+        .unwrap()
+        .into_iter()
+        .filter_map(|frame| frame.body)
+        .filter(|body| body["subtype"] == "write-grant-phase")
+        .map(|body| {
+            (
+                body["phase"].as_str().unwrap().to_owned(),
+                body["reason"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+/// The replacement's launch was refused for the sandbox. Its outcome stays
+/// as unknown as the grant machine says it is; the phone gets the same phase
+/// again, now with the sentence that says what to do.
+#[test]
+fn a_replacement_refused_for_the_sandbox_re_records_its_phase_with_the_sentence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (operation, _, _, owner) = operation_fixture(tmp.path(), GrantPhase::ApprovedDesired);
+    let id = operation.id.clone();
+    let cp = cp_with_launcher(tmp.path(), Arc::new(NoSandboxLauncher::new(Liveness::Gone)));
+    tunel_cp::testing::seed_grant_operation(&cp, operation).unwrap();
+
+    tunel_cp::testing::run_write_grant(&cp, &id);
+
+    assert_eq!(
+        tunel_cp::testing::grant_operation(&cp, &id).unwrap().phase,
+        GrantPhase::AwaitingRegistration
+    );
+    let records = grant_phase_records(tmp.path(), &owner);
+    assert_eq!(
+        records[records.len() - 2..],
+        [
+            ("awaiting-registration".to_owned(), None),
+            (
+                "awaiting-registration".to_owned(),
+                Some(SANDBOX_SENTENCE.to_owned())
+            ),
+        ],
+        "{records:?}"
+    );
+}
+
+/// The rollback's launch was refused for the sandbox and the unit is
+/// confirmed gone: the grant fails, as it would for any refused rollback,
+/// and the `failed` record carries the sentence.
+#[test]
+fn a_rollback_refused_for_the_sandbox_that_fails_says_so_with_the_sentence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (operation, _, _, owner) = operation_fixture(tmp.path(), GrantPhase::RollingBack);
+    let id = operation.id;
+    let cp = cp_with_launcher(tmp.path(), Arc::new(NoSandboxLauncher::new(Liveness::Gone)));
+
+    tunel_cp::testing::run_grant_rollback(&cp, &id);
+
+    assert_eq!(
+        tunel_cp::testing::grant_operation(&cp, &id).unwrap().phase,
+        GrantPhase::Failed,
+        "this case exercises the transition to failed"
+    );
+    assert_eq!(
+        grant_phase_records(tmp.path(), &owner),
+        [("failed".to_owned(), Some(SANDBOX_SENTENCE.to_owned()))]
+    );
+}
+
+/// The rollback's launch was refused for the sandbox, but the unit cannot be
+/// confirmed gone, so the grant stays rolling back; the phone gets that phase
+/// again with the sentence.
+#[test]
+fn a_rollback_refused_for_the_sandbox_that_stays_rolling_back_says_so_with_the_sentence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (operation, _, _, owner) = operation_fixture(tmp.path(), GrantPhase::RollingBack);
+    let id = operation.id;
+    let cp = cp_with_launcher(
+        tmp.path(),
+        Arc::new(NoSandboxLauncher::new(Liveness::Alive)),
+    );
+
+    tunel_cp::testing::run_grant_rollback(&cp, &id);
+
+    assert_eq!(
+        tunel_cp::testing::grant_operation(&cp, &id).unwrap().phase,
+        GrantPhase::RollingBack,
+        "this case exercises the transition not being made"
+    );
+    assert_eq!(
+        grant_phase_records(tmp.path(), &owner),
+        [("rolling-back".to_owned(), Some(SANDBOX_SENTENCE.to_owned()))]
+    );
+}
+
+/// A rollback that stayed rolling back is retried once its unit is gone. The
+/// retry fails the grant without launching, and says so: the phone's last
+/// record for it must not still read `rolling-back` while the store holds
+/// `failed`. The retry has no launch error of its own, so it gives no cause.
+#[test]
+fn a_rollback_retried_after_its_unit_is_gone_records_that_it_failed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (operation, _, _, owner) = operation_fixture(tmp.path(), GrantPhase::RollingBack);
+    let id = operation.id;
+    let launcher = Arc::new(NoSandboxLauncher::new(Liveness::Alive));
+    let cp = cp_with_launcher(tmp.path(), launcher.clone());
+
+    tunel_cp::testing::run_grant_rollback(&cp, &id);
+    let stayed = tunel_cp::testing::grant_operation(&cp, &id).unwrap();
+    assert_eq!(stayed.phase, GrantPhase::RollingBack);
+    assert!(stayed.rollback_may_have_started);
+
+    *launcher.liveness.lock().unwrap() = Liveness::Gone;
+    tunel_cp::testing::run_grant_rollback(&cp, &id);
+
+    assert_eq!(
+        tunel_cp::testing::grant_operation(&cp, &id).unwrap().phase,
+        GrantPhase::Failed
+    );
+    assert_eq!(
+        grant_phase_records(tmp.path(), &owner),
+        [
+            ("rolling-back".to_owned(), Some(SANDBOX_SENTENCE.to_owned())),
+            ("failed".to_owned(), None),
+        ]
+    );
+}
+
+/// Every launch is refused for the sandbox, but only after another writer has
+/// moved the grant on (`from` to `to`) while the launch was in flight.
+struct MovedOnLauncher {
+    cp: std::sync::OnceLock<std::sync::Weak<tunel_cp::daemon::Cp>>,
+    operation_id: String,
+    from: GrantPhase,
+    to: GrantPhase,
+    evidence: GrantTransitionEvidence,
+}
+
+impl ResidentLauncher for MovedOnLauncher {
+    fn launch(&self, spec: &LaunchSpec) -> anyhow::Result<()> {
+        let cp = self.cp.get().unwrap().upgrade().unwrap();
+        tunel_cp::testing::move_grant_phase(
+            &cp,
+            &self.operation_id,
+            self.from,
+            self.to,
+            self.evidence.clone(),
+        )
+        .unwrap();
+        Err(anyhow::Error::new(
+            tunel_cp::sandbox_policy::SandboxUnavailable {
+                detail: format!("{} was not started: no sandbox", spec.unit),
+            },
+        ))
+    }
+
+    fn stop(&self, _unit: &str) -> anyhow::Result<StopOutcome> {
+        Ok(StopOutcome::Stopped)
+    }
+
+    fn attests_authority_policy(&self) -> bool {
+        true
+    }
+
+    fn liveness(&self, _unit: &str) -> Liveness {
+        Liveness::Alive
+    }
+
+    fn verify_peer(&self, _model_id: &str, _peer: Peer) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn moved_on_cp(
+    tmp: &std::path::Path,
+    operation_id: &str,
+    from: GrantPhase,
+    to: GrantPhase,
+    evidence: GrantTransitionEvidence,
+) -> Arc<tunel_cp::daemon::Cp> {
+    let launcher = Arc::new(MovedOnLauncher {
+        cp: std::sync::OnceLock::new(),
+        operation_id: operation_id.to_owned(),
+        from,
+        to,
+        evidence,
+    });
+    let cp = cp_with_launcher(tmp, launcher.clone());
+    launcher.cp.set(Arc::downgrade(&cp)).unwrap();
+    cp
+}
+
+/// A grant that has moved on while its replacement launch was refused for the
+/// sandbox gets no record: never a phase the store no longer holds.
+#[test]
+fn a_replacement_refused_for_the_sandbox_after_the_grant_moved_on_records_nothing_more() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (operation, _, _, owner) = operation_fixture(tmp.path(), GrantPhase::ApprovedDesired);
+    let id = operation.id.clone();
+    let cp = moved_on_cp(
+        tmp.path(),
+        &id,
+        GrantPhase::AwaitingRegistration,
+        GrantPhase::RollingBack,
+        GrantTransitionEvidence::HarnessConfigurationChanged,
+    );
+    tunel_cp::testing::seed_grant_operation(&cp, operation).unwrap();
+
+    tunel_cp::testing::run_write_grant(&cp, &id);
+
+    assert_eq!(
+        tunel_cp::testing::grant_operation(&cp, &id).unwrap().phase,
+        GrantPhase::RollingBack,
+        "this case exercises a grant that moved on"
+    );
+    let records = grant_phase_records(tmp.path(), &owner);
+    assert!(
+        records.iter().all(|(_, reason)| reason.is_none()),
+        "{records:?}"
+    );
+}
+
+/// A rollback whose launch was refused for the sandbox after the grant moved
+/// on to `failed` elsewhere gets no record either.
+#[test]
+fn a_rollback_refused_for_the_sandbox_after_the_grant_moved_on_records_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (operation, _, _, owner) = operation_fixture(tmp.path(), GrantPhase::RollingBack);
+    let id = operation.id;
+    let cp = moved_on_cp(
+        tmp.path(),
+        &id,
+        GrantPhase::RollingBack,
+        GrantPhase::Failed,
+        GrantTransitionEvidence::NoProcessesRemain,
+    );
+
+    tunel_cp::testing::run_grant_rollback(&cp, &id);
+
+    assert_eq!(
+        tunel_cp::testing::grant_operation(&cp, &id).unwrap().phase,
+        GrantPhase::Failed,
+        "this case exercises a grant that moved on"
+    );
+    assert_eq!(grant_phase_records(tmp.path(), &owner), []);
+}

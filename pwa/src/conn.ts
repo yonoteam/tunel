@@ -1162,6 +1162,12 @@ export class Conn {
     return this.gaps.get(channel)?.walking === true;
   }
 
+  /** Whether the channel's opening tail has arrived whole: its `tail_complete`
+   *  has been processed. A drawn row is not evidence of that. */
+  tailComplete(channel: string): boolean {
+    return !this.tailOwed.has(channel);
+  }
+
   /** Asks for what is left of the span currently being walked. */
   private requestGapPage(channel: string): void {
     const g = this.gaps.get(channel);

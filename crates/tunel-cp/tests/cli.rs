@@ -996,3 +996,116 @@ fn tail_keeps_following_a_channel_the_store_has_evicted_from() {
         || saw("after-the-eviction"),
     );
 }
+
+/// The desk's pick-up on a server whose sandbox cannot be used says what to
+/// do about it, in the same sentence the phone shows, and never that the
+/// resident "was not resumed" for a word the operator has to look up. The
+/// development launcher runs no sandbox, so the debug-only switch stands in
+/// for a missing one, as it does for the walkthrough.
+#[test]
+fn a_desk_pick_up_on_a_server_without_its_sandbox_prints_the_sentence() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/cli-sandbox");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::tempdir_in(&root).unwrap();
+    let cfg_path = start_config(dir.path());
+    let proj = start_project(dir.path());
+    tunel_cp::testing::register_resident_with(
+        &dir.path().join("registry.json"),
+        "proj-sbx1",
+        ResidentState::Stopped,
+        |record| {
+            record.dir = proj.clone();
+            record.mandate_path = proj.join("agents/mandate.md");
+            record.session_id = Some("sess-desk-sandbox-1".into());
+        },
+    );
+    let switch = dir.path().join("refuse-sandbox");
+    std::fs::write(&switch, "").unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tunel-cp"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("--no-systemd")
+        .arg("resume")
+        .arg("proj-sbx1")
+        .env(
+            tunel_cp::sandbox_policy::TEST_ONLY_SANDBOX_REFUSAL_ENV,
+            &switch,
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "Error: The sandbox on the server is missing or out of date. \
+             Run the installer again at the desk."
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("was not resumed"), "{stderr}");
+}
+
+/// The desk's start on a server without its sandbox prints the same sentence
+/// the phone shows, first, and keeps the technical cause beneath it.
+#[test]
+fn a_desk_start_on_a_server_without_its_sandbox_prints_the_sentence() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/cli-sandbox");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::tempdir_in(&root).unwrap();
+    let cfg_path = start_config(dir.path());
+    let proj = start_project(dir.path());
+    let switch = dir.path().join("refuse-sandbox");
+    std::fs::write(&switch, "").unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tunel-cp"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("--no-systemd")
+        .arg("start")
+        .arg("--dir")
+        .arg(&proj)
+        .arg("--mandate")
+        .arg(proj.join("agents/mandate.md"))
+        .env(
+            tunel_cp::sandbox_policy::TEST_ONLY_SANDBOX_REFUSAL_ENV,
+            &switch,
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "Error: The sandbox on the server is missing or out of date. \
+             Run the installer again at the desk."
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(tunel_cp::sandbox_policy::TEST_ONLY_SANDBOX_REFUSAL_ENV),
+        "the cause is kept beneath the sentence: {stderr}"
+    );
+}
+
+/// `tunel-cp sandbox-interface` prints the version the sandbox crate declares
+/// and needs no config, because the staging script runs it on a bare checkout.
+///
+/// Mutation: print a different number from the subcommand. Run: the equality
+/// assertion fails.
+#[test]
+fn sandbox_interface_prints_the_sandbox_crates_version_without_a_config() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tunel-cp"))
+        .args(["--config", "/nonexistent/cp.toml", "sandbox-interface"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        tunel_sandbox::policy::INTERFACE_VERSION.to_string()
+    );
+}

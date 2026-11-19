@@ -59,9 +59,15 @@ fn build_fake_repo(dir: &Path) {
     std::fs::create_dir_all(&bin_dir).unwrap();
     for name in ["tunneld", "tunel-cp", "tunel-resident"] {
         let p = bin_dir.join(name);
-        std::fs::write(&p, b"#!/bin/sh\necho fake\n").unwrap();
+        // tunel-cp answers the interface question the script asks it.
+        std::fs::write(
+            &p,
+            b"#!/bin/sh\n[ \"$1\" = sandbox-interface ] && { echo 1; exit 0; }\necho fake\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    write_fake_sandbox(dir, "1");
     let assets_dir = dir.join("pwa/dist/assets");
     std::fs::create_dir_all(&assets_dir).unwrap();
     std::fs::write(dir.join("pwa/dist/index.html"), b"<html>fake</html>").unwrap();
@@ -83,12 +89,24 @@ fn build_fake_repo(dir: &Path) {
     git(&["commit", "-q", "-m", "fake commit for stage_script.rs"]);
 }
 
+/// The "installed" sandbox the script is pointed at, printing `version`.
+fn fake_sandbox_path(repo: &Path) -> PathBuf {
+    repo.join("installed-tunel-sandbox")
+}
+
+fn write_fake_sandbox(repo: &Path, version: &str) {
+    let p = fake_sandbox_path(repo);
+    std::fs::write(&p, format!("#!/bin/sh\necho {version}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn run_stage_script(repo: &Path, stage_socket: &Path, summary: &str) -> std::process::Output {
     let script = repo_root().join("scripts/tunel-stage.sh");
     let mut cmd = Command::new("bash");
     cmd.arg(&script)
         .arg(summary)
         .env("REPO_ROOT", repo)
+        .env("TUNEL_TEST_ONLY_SANDBOX_BIN", fake_sandbox_path(repo))
         .env("STAGE_SOCKET", stage_socket);
     run_with_timeout(cmd, "tunel-stage.sh", "killed")
 }
@@ -109,6 +127,7 @@ fn run_stage_script_keeping_bundle(
     cmd.arg(&script)
         .arg(summary)
         .env("REPO_ROOT", repo)
+        .env("TUNEL_TEST_ONLY_SANDBOX_BIN", fake_sandbox_path(repo))
         .env("STAGE_SOCKET", stage_socket)
         .env("TUNEL_STAGE_KEEP_BUNDLE", keep_bundle_at);
     run_with_timeout(cmd, "tunel-stage.sh", "killed")
@@ -528,4 +547,49 @@ fn tunel_stage_sh_refuses_an_unknown_option_and_stages_nothing() {
         "the refusal names the option: {output:?}"
     );
     assert!(!connected, "an unknown option must never reach stage.sock");
+}
+
+/// Property: an installed sandbox whose interface differs from the one the
+/// staged `tunel-cp` reports is refused before anything is sent, naming the
+/// desk command; the same tree with a matching sandbox stages. No daemon is
+/// involved, so the refusal cannot be the daemon's.
+///
+/// Mutation: make the script's comparison always equal (or delete the check).
+/// Run: the mismatch case no longer exits with the sandbox sentence.
+#[test]
+fn tunel_stage_sh_refuses_when_the_installed_sandbox_differs() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    build_fake_repo(repo_dir.path());
+    let socket = repo_dir.path().join("nowhere.sock");
+
+    for installed in ["2", "not-a-number"] {
+        write_fake_sandbox(repo_dir.path(), installed);
+        let output = run_stage_script(repo_dir.path(), &socket, "mismatch");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "installed={installed}: {stderr}");
+        assert!(
+            stderr.contains("sandbox installed on this server"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("scripts/update-deploy.sh"),
+            "it must name the desk command: {stderr}"
+        );
+        assert!(
+            !stderr.contains("no response from"),
+            "it must refuse before connecting: {stderr}"
+        );
+    }
+
+    std::fs::remove_file(fake_sandbox_path(repo_dir.path())).unwrap();
+    let output = run_stage_script(repo_dir.path(), &socket, "missing");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing or not runnable"));
+
+    write_fake_sandbox(repo_dir.path(), "1");
+    let output = run_stage_script(repo_dir.path(), &socket, "match");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no response from"),
+        "a matching sandbox reaches the socket: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

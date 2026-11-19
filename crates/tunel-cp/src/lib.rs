@@ -27,6 +27,7 @@ pub mod registry;
 pub mod resident_slice;
 pub mod resolve_paths;
 pub mod retirement;
+pub mod sandbox_policy;
 pub mod spawn;
 pub mod spool;
 pub mod store;

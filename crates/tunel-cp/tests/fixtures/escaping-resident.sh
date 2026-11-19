@@ -6,7 +6,7 @@
 # including the plain, un-carved-out parts of $HOME — read-only, so the write
 # must fail. If it instead lands on the real, unconfined $HOME, that proves
 # the resident ran without the namespace it was supposed to get: exactly the
-# silent downgrade the launch-time canary in `launcher.rs` exists to refuse.
+# silent downgrade the sandbox exists to refuse.
 set -euo pipefail
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"escaping-1"}'
 marker="$HOME/.tunel-smoke-escape-canary-$$"

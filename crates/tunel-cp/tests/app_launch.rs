@@ -7,11 +7,14 @@ use std::sync::{Arc, Mutex};
 use proto::testing::{wait_past, PROCESS_START};
 use tunel_cp::app::launch::{
     app_run_argv, is_app_unit, resolve_program, unit_for_port, AppLaunch, AppLauncher,
-    ChildAppLauncher, ChildRecord, SystemdAppLauncher, APP_STOP_GRACE,
+    ChildAppLauncher, ChildRecord, SystemdAppLauncher, APP_STOP_GRACE, START_DEADLINE,
 };
 use tunel_cp::app::manifest::{AppKind, AppSpec};
 use tunel_cp::app::static_server;
+use tunel_cp::app::supervisor::app_control_paths;
 use tunel_cp::launcher::{Ran, ResidentLimits};
+use tunel_cp::sandbox_policy::{app_policy, SandboxLayout, SandboxUnavailable};
+use tunel_sandbox::policy::{Directive, Ready, INTERFACE_VERSION};
 
 // ------------------------------------------------------------------ fixtures
 
@@ -34,7 +37,17 @@ fn launch(folder: &Path, kind: AppKind) -> AppLaunch {
         limits: ResidentLimits::default(),
         home: PathBuf::from("/home/op"),
         reassigned: false,
+        store_dir: PathBuf::from("/home/op/.local/state/tunel-cp/store"),
+        sandbox_bin: PathBuf::from("/usr/local/bin/tunel-sandbox"),
     }
+}
+
+fn layout(l: &AppLaunch) -> SandboxLayout {
+    SandboxLayout::new(&l.store_dir, &l.unit, "L", Path::new("/run/user/1000"))
+}
+
+fn argv_of(l: &AppLaunch) -> anyhow::Result<Vec<String>> {
+    app_run_argv(l, &layout(l))
 }
 
 fn static_kind() -> AppKind {
@@ -61,13 +74,137 @@ fn property<'a>(argv: &'a [String], name: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// The command systemd will run: everything after the last `--property=`.
+/// The app's own command: what the sandbox becomes, after its `--`.
 fn command_of(argv: &[String]) -> Vec<String> {
-    let last_property = argv
+    let policy = argv
         .iter()
-        .rposition(|a| a.starts_with("--property="))
-        .expect("a property");
-    argv[last_property + 1..].to_vec()
+        .position(|a| a == "--policy")
+        .expect("the sandbox's --policy");
+    assert_eq!(argv[policy + 2], "--", "{argv:?}");
+    argv[policy + 3..].to_vec()
+}
+
+// ------------------------------------------------------------------ policy
+
+fn hide(p: &str) -> Directive {
+    Directive::Hide {
+        path: p.into(),
+        optional: true,
+    }
+}
+
+fn rw_optional(p: &str) -> Directive {
+    Directive::Rw {
+        path: p.into(),
+        optional: true,
+    }
+}
+
+/// An app's policy, line by line, against the systemd properties apps were
+/// started under before `tunel-sandbox` built the boundary:
+///
+/// | systemd property                                | policy line                  |
+/// |-------------------------------------------------|------------------------------|
+/// | `ProtectSystem=strict`, `ProtectHome=read-only` | the read-only pass (no line) |
+/// | `ReadWritePaths=` (every entry `-`)             | `rw?`                        |
+/// | `InaccessiblePaths=` (every entry `-`)          | `hide?`                      |
+/// | `PrivateTmp=yes`                                | `private-tmp`                |
+/// | `ProtectControlGroups=yes`                      | `ro-cgroup`                  |
+/// | `Type=exec`                                     | `ready app`                  |
+/// | (none)                                          | `credentials-hide`           |
+///
+/// The control paths are the production list for a production layout, and
+/// the expectation is a literal, so a path that moves line, changes
+/// optionality or disappears fails here.
+#[test]
+fn an_app_gets_exactly_the_boundary_it_had_under_systemd() {
+    let mut l = launch(
+        Path::new("/home/op/Programs/yearly"),
+        serve_kind(vec![
+            PathBuf::from("/home/op/Programs/yearly/private"),
+            PathBuf::from("/home/op/Programs/yearly/db.sqlite"),
+        ]),
+    );
+    l.store_dir = PathBuf::from("/var/lib/tunel/state-cp/store");
+    l.control_paths = app_control_paths(
+        Path::new("/var/lib/tunel/state/cp.sock"),
+        Path::new("/var/lib/tunel/state-cp/registry.json"),
+        Path::new("/var/lib/tunel/state-cp/store"),
+        Path::new("/var/lib/tunel/state-cp/adapter.sock"),
+    );
+    let launch_dir = "/var/lib/tunel/state-cp/store/sandbox/tunel-app-8612.service/L";
+    let policy = app_policy(&l, &layout(&l));
+    assert_eq!(
+        policy,
+        vec![
+            Directive::Ready(Ready::App),
+            Directive::CredentialsHide("/run/user/1000/credentials".into()),
+            rw_optional("/home/op/Programs/yearly/private"),
+            rw_optional("/home/op/Programs/yearly/db.sqlite"),
+            hide("/var/lib/tunel/state/cp.sock"),
+            hide("/var/lib/tunel/state-cp/registry.json"),
+            hide("/var/lib/tunel/state-cp/registry.json.lock"),
+            hide("/var/lib/tunel/state-cp/store"),
+            hide("/var/lib/tunel/state-cp/adapter.sock.pid"),
+            hide("/var/lib/tunel/state-cp/adapter.sock.resource-admission.lock"),
+            hide("/var/lib/tunel/state-cp/adapter.sock.disk-admission.lock"),
+            hide("/var/lib/tunel-updated"),
+            hide("/run/tunel-updated/card.sock"),
+            hide("/run/tunel-updated/admin.sock"),
+            hide("/var/lib/tunel/state-cp/adapter.sock"),
+            hide("/run/tunel-updated/stage.sock"),
+            Directive::PrivateTmp {
+                tmp: format!("{launch_dir}/tmp").into(),
+                var_tmp: format!("{launch_dir}/var-tmp").into(),
+            },
+            Directive::RoCgroup,
+        ]
+    );
+    tunel_cp::sandbox_policy::check(&policy).expect("a policy the sandbox accepts");
+}
+
+/// A static app writes nothing; a control path under `/tmp` is out of reach
+/// behind the private tmp and has no line (the sandbox refuses one there);
+/// and no app ever gets a credential back.
+#[test]
+fn a_static_app_writes_nothing_and_gets_no_credential() {
+    let mut l = launch(Path::new("/srv/a"), static_kind());
+    l.control_paths = vec![
+        PathBuf::from("/tmp/stack/cp.sock"),
+        PathBuf::from("/srv/state/registry.json"),
+    ];
+    let launch_dir = "/home/op/.local/state/tunel-cp/store/sandbox/tunel-app-8612.service/L";
+    let policy = app_policy(&l, &layout(&l));
+    assert_eq!(
+        policy,
+        vec![
+            Directive::Ready(Ready::App),
+            Directive::CredentialsHide("/run/user/1000/credentials".into()),
+            hide("/srv/state/registry.json"),
+            Directive::PrivateTmp {
+                tmp: format!("{launch_dir}/tmp").into(),
+                var_tmp: format!("{launch_dir}/var-tmp").into(),
+            },
+            Directive::RoCgroup,
+        ]
+    );
+    tunel_cp::sandbox_policy::check(&policy).expect("a policy the sandbox accepts");
+}
+
+/// A folder whose name holds a space or a `$` reaches the sandbox as one
+/// path, written as it is: the policy file carries it encoded and the
+/// sandbox parses it back.
+#[test]
+fn a_write_path_with_a_space_or_a_dollar_survives_the_policy_file() {
+    let folder = Path::new("/home/op/My $Apps/yearly");
+    let l = launch(folder, serve_kind(vec![folder.join("da ta")]));
+    let policy = app_policy(&l, &layout(&l));
+    let parsed = tunel_sandbox::policy::parse(&tunel_sandbox::policy::render(&policy))
+        .expect("the rendered policy parses");
+    assert_eq!(parsed, policy);
+    assert!(parsed.contains(&rw_optional("/home/op/My $Apps/yearly/da ta")));
+    let argv = argv_of(&l).unwrap();
+    assert!(has(&argv, "--working-directory=/home/op/My $Apps/yearly"));
 }
 
 // ------------------------------------------------------------------ argv
@@ -77,21 +214,18 @@ fn app_argv_confines_the_unit() {
     let folder = Path::new("/home/op/Programs/yearly");
     for (label, kind) in [("static", static_kind()), ("serve", serve_kind(Vec::new()))] {
         let l = launch(folder, kind);
-        let argv = app_run_argv(&l).unwrap();
+        let argv = argv_of(&l).unwrap();
         assert_eq!(argv[0], "systemd-run", "{label}");
         for element in [
             "--user",
             "--unit=tunel-app-8612.service",
             "--collect",
             "--no-ask-password",
+            "--expand-environment=no",
             "--working-directory=/home/op/Programs/yearly",
             "--setenv=HOME=/home/op",
-            "--property=Type=exec",
-            "--property=ProtectSystem=strict",
-            "--property=ProtectHome=read-only",
-            "--property=PrivateTmp=yes",
-            "--property=ProtectControlGroups=yes",
-            "--property=BindReadOnlyPaths=/etc/os-release:/tmp/tunel-resident-canary/os-release",
+            "--property=Type=notify",
+            "--property=NotifyAccess=all",
             "--property=OOMScoreAdjust=1000",
             "--property=MemoryMax=8G",
             "--property=MemorySwapMax=0",
@@ -110,19 +244,53 @@ fn app_argv_confines_the_unit() {
             "{label}"
         );
         assert_eq!(
-            property(&argv, "InaccessiblePaths"),
-            vec!["\"-/run/tunel/cp.sock\" \"-/home/op/.local/state/tunel-cp/adapter.sock\""],
-            "{label}: the adapter socket must be unreachable"
+            property(&argv, "TimeoutStartSec"),
+            vec![format!("{}ms", START_DEADLINE.as_millis()).as_str()],
+            "{label}: the manager gives up on the start when the launcher does"
         );
-        assert!(
-            property(&argv, "ReadWritePaths").is_empty(),
-            "{label}: nothing to write, so no write exception: {argv:?}"
-        );
+        // The boundary is the sandbox's: no systemd namespace property is
+        // left for a user manager that cannot build a namespace to skip.
+        for gone in [
+            "ProtectSystem",
+            "ProtectHome",
+            "ReadWritePaths",
+            "ReadOnlyPaths",
+            "InaccessiblePaths",
+            "PrivateTmp",
+            "ProtectControlGroups",
+            "BindReadOnlyPaths",
+            "BindPaths",
+        ] {
+            assert!(
+                property(&argv, gone).is_empty(),
+                "{label}: {gone} in {argv:?}"
+            );
+        }
+        assert!(!has(&argv, "--property=Type=exec"), "{label}");
         // Never the resident's stop path.
         assert!(!argv.iter().any(|a| a.contains("SIGKILL")), "{label}");
+        // The unit runs the sandbox, which becomes the app.
+        let sandbox = argv
+            .iter()
+            .position(|a| a == "/usr/local/bin/tunel-sandbox")
+            .expect("the sandbox is the unit's command");
+        assert_eq!(
+            argv[sandbox..sandbox + 4],
+            [
+                "/usr/local/bin/tunel-sandbox",
+                "--policy",
+                "/home/op/.local/state/tunel-cp/store/sandbox/tunel-app-8612.service/L/policy",
+                "--"
+            ],
+            "{label}"
+        );
+        assert!(
+            argv[1..sandbox].iter().all(|a| a.starts_with("--")),
+            "{label}: only options before the sandbox: {argv:?}"
+        );
     }
 
-    let static_argv = app_run_argv(&launch(folder, static_kind())).unwrap();
+    let static_argv = argv_of(&launch(folder, static_kind())).unwrap();
     assert_eq!(
         command_of(&static_argv),
         vec![
@@ -136,33 +304,17 @@ fn app_argv_confines_the_unit() {
             "18612",
         ]
     );
-    let serve_argv = app_run_argv(&launch(
+    let serve_argv = argv_of(&launch(
         folder,
         serve_kind(vec![folder.join("private"), folder.join("db.sqlite")]),
     ))
     .unwrap();
     assert_eq!(command_of(&serve_argv), vec!["node", "server.js"]);
-    assert_eq!(
-        property(&serve_argv, "ReadWritePaths"),
-        vec!["\"-/home/op/Programs/yearly/private\" \"-/home/op/Programs/yearly/db.sqlite\""]
-    );
-}
-
-#[test]
-fn app_argv_quotes_a_folder_with_a_space() {
-    let folder = Path::new("/home/op/My Apps/yearly");
-    let argv = app_run_argv(&launch(folder, serve_kind(vec![folder.join("data")]))).unwrap();
-    assert_eq!(
-        property(&argv, "ReadWritePaths"),
-        vec!["\"-/home/op/My Apps/yearly/data\""],
-        "one write exception, not two"
-    );
-    assert!(has(&argv, "--working-directory=/home/op/My Apps/yearly"));
 }
 
 #[test]
 fn app_argv_carries_port_and_origin() {
-    let argv = app_run_argv(&launch(Path::new("/srv/a"), serve_kind(Vec::new()))).unwrap();
+    let argv = argv_of(&launch(Path::new("/srv/a"), serve_kind(Vec::new()))).unwrap();
     assert!(has(&argv, "--setenv=PORT=18612"), "{argv:?}");
     // Neither launcher expands variables in the command, so systemd must not.
     assert!(has(&argv, "--expand-environment=no"), "{argv:?}");
@@ -205,6 +357,8 @@ fn unit_for_port_names_the_app() {
 
 // ------------------------------------------------------------------ systemd launcher
 
+type Answer = Box<dyn Fn(&[String]) -> Ran + Send + Sync>;
+
 fn recording_launcher(
     answer: impl Fn(&[String]) -> Ran + Send + Sync + 'static,
 ) -> (SystemdAppLauncher, Arc<Mutex<Vec<Vec<String>>>>) {
@@ -215,6 +369,39 @@ fn recording_launcher(
         Ok(answer(argv))
     });
     (launcher, seen)
+}
+
+/// A sandbox that speaks this control plane's interface; every other command
+/// answers `rest`.
+fn current_sandbox(rest: impl Fn(&[String]) -> Ran + Send + Sync + 'static) -> Answer {
+    Box::new(move |argv: &[String]| {
+        if has(argv, "--interface-version") {
+            Ran::exited(0, &format!("{INTERFACE_VERSION}\n"))
+        } else {
+            rest(argv)
+        }
+    })
+}
+
+/// A short scratch directory under the checkout's `tmp/`, never `/tmp`.
+fn scratch() -> tempfile::TempDir {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/al");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(6)
+        .tempdir_in(root.canonicalize().unwrap())
+        .unwrap()
+}
+
+fn launch_dirs(store: &Path, unit: &str) -> Vec<String> {
+    match std::fs::read_dir(tunel_cp::sandbox_policy::unit_dir(store, unit)) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 #[test]
@@ -292,15 +479,236 @@ fn running_units_lists_app_units() {
     );
 }
 
+/// The sandbox is asked its interface first, then the unit is started with
+/// the policy written into a fresh launch directory of its own. A confirmed
+/// start keeps only that directory; a refused one leaves nothing of its own.
 #[test]
-fn systemd_start_runs_the_app_argv() {
-    let (launcher, seen) = recording_launcher(|_| Ran::exited(0, ""));
-    let l = launch(Path::new("/srv/a"), serve_kind(Vec::new()));
-    launcher.start(&l).unwrap();
-    assert_eq!(seen.lock().unwrap()[0], app_run_argv(&l).unwrap());
+fn systemd_start_asks_the_sandbox_then_runs_the_app_argv() {
+    let store = scratch();
+    let mut l = launch(Path::new("/srv/a"), serve_kind(Vec::new()));
+    l.store_dir = store.path().to_path_buf();
+    // Left by an earlier launch of the same unit, on the same port.
+    let stale = tunel_cp::sandbox_policy::unit_dir(&l.store_dir, &l.unit).join("0-stale");
+    std::fs::create_dir_all(stale.join("tmp")).unwrap();
 
-    let (launcher, _) = recording_launcher(|_| Ran::exited(1, ""));
+    let (launcher, seen) = recording_launcher(current_sandbox(|_| Ran::exited(0, "")));
+    launcher.start(&l).unwrap();
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen[0],
+        ["/usr/local/bin/tunel-sandbox", "--interface-version"]
+    );
+    let dirs = launch_dirs(&l.store_dir, &l.unit);
+    assert_eq!(
+        dirs.len(),
+        1,
+        "only this start's directory is kept: {dirs:?}"
+    );
+    assert_ne!(dirs[0], "0-stale");
+    let this = SandboxLayout::new(
+        &l.store_dir,
+        &l.unit,
+        &dirs[0],
+        &tunel_cp::launcher::runtime_dir(),
+    );
+    assert_eq!(seen[1], app_run_argv(&l, &this).unwrap());
+    assert_eq!(
+        tunel_sandbox::policy::parse(&std::fs::read_to_string(this.policy()).unwrap()).unwrap(),
+        app_policy(&l, &this),
+        "the policy the unit names is the app's"
+    );
+
+    let (launcher, _) = recording_launcher(current_sandbox(|_| Ran::exited(1, "")));
+    let err = launcher.start(&l).unwrap_err();
+    assert!(
+        !err.chain().any(|c| c.is::<SandboxUnavailable>()),
+        "a plain failed start is not the sandbox: {err:#}"
+    );
+    assert_eq!(
+        launch_dirs(&l.store_dir, &l.unit),
+        dirs,
+        "a refused start leaves nothing of its own behind"
+    );
+}
+
+/// The sandbox on this server cannot be used: missing, answering another
+/// interface version, or refused its namespace (an unloaded AppArmor profile
+/// on a host that restricts unprivileged user namespaces). Each is the
+/// sandbox being unavailable, never a plain failed start, and the first two
+/// never reach the manager at all.
+#[test]
+fn a_sandbox_that_cannot_be_used_is_told_apart_from_a_failed_start() {
+    let store = scratch();
+    let mut l = launch(Path::new("/srv/a"), serve_kind(Vec::new()));
+    l.store_dir = store.path().to_path_buf();
+    let cases: Vec<(&str, Answer, bool)> = vec![
+        (
+            "missing",
+            Box::new(|argv: &[String]| {
+                if has(argv, "--interface-version") {
+                    Ran::exited(127, "")
+                } else {
+                    Ran::exited(0, "")
+                }
+            }),
+            false,
+        ),
+        (
+            "older",
+            Box::new(|argv: &[String]| {
+                if has(argv, "--interface-version") {
+                    Ran::exited(0, "0\n")
+                } else {
+                    Ran::exited(0, "")
+                }
+            }),
+            false,
+        ),
+        (
+            "namespace refused",
+            current_sandbox(|argv| {
+                if argv[0] == "journalctl" {
+                    Ran::exited(
+                        0,
+                        "tunel-sandbox: setgroups /proc/self/setgroups: EACCES (Permission denied)\n",
+                    )
+                } else {
+                    Ran::exited(1, "")
+                }
+            }),
+            true,
+        ),
+    ];
+    for (label, answer, reaches_manager) in cases {
+        let (launcher, seen) = recording_launcher(answer);
+        let err = launcher.start(&l).unwrap_err();
+        assert!(
+            err.chain().any(|c| c.is::<SandboxUnavailable>()),
+            "{label}: {err:#}"
+        );
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|argv| argv[0] == "systemd-run"),
+            reaches_manager,
+            "{label}"
+        );
+        assert!(
+            launch_dirs(&l.store_dir, &l.unit).is_empty(),
+            "{label}: nothing is left of a refused launch"
+        );
+    }
+
+    // A path the sandbox refused is the app's own problem, not the sandbox's.
+    let (launcher, _) = recording_launcher(current_sandbox(|argv| {
+        if argv[0] == "journalctl" {
+            Ran::exited(
+                0,
+                "tunel-sandbox: ignored /proc/sys/fs/binfmt_misc: not remountable\n\
+                 tunel-sandbox: rw /srv/a/data: ENOENT (No such file or directory)\n",
+            )
+        } else {
+            Ran::exited(1, "")
+        }
+    }));
+    let err = launcher.start(&l).unwrap_err();
+    assert!(
+        !err.chain().any(|c| c.is::<SandboxUnavailable>()),
+        "{err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("tunel-sandbox: rw /srv/a/data"),
+        "the refusal names the line: {err:#}"
+    );
+}
+
+/// journald takes in a unit's output on its own schedule, so the read right
+/// after a refused start can come back without the sandbox's line. A read
+/// that finds nothing is made once more, and the line it brings is the
+/// sandbox being unavailable rather than a plain failed start.
+#[test]
+fn a_namespace_line_the_journal_had_not_taken_in_yet_is_read_on_the_second_try() {
+    let store = scratch();
+    let mut l = launch(Path::new("/srv/a"), serve_kind(Vec::new()));
+    l.store_dir = store.path().to_path_buf();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = reads.clone();
+    let (launcher, _) = recording_launcher(current_sandbox(move |argv| {
+        if argv[0] == "journalctl" {
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ran::exited(0, "")
+            } else {
+                Ran::exited(
+                    0,
+                    "tunel-sandbox: setgroups /proc/self/setgroups: EACCES (Permission denied)\n",
+                )
+            }
+        } else {
+            Ran::exited(1, "")
+        }
+    }));
+    let err = launcher.start(&l).unwrap_err();
+    assert!(err.chain().any(|c| c.is::<SandboxUnavailable>()), "{err:#}");
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+/// A `writes` entry at or under `/tmp` or `/var/tmp` is a path the app's own
+/// private tmp already makes writable, so it is left out of the policy, as a
+/// hidden path there is. Kept, it would be a restriction inside a private
+/// tmp source, which the sandbox refuses, and the whole start with it.
+#[test]
+fn an_app_that_writes_under_tmp_still_starts() {
+    let store = scratch();
+    let mut l = launch(
+        Path::new("/srv/a"),
+        serve_kind(vec![
+            PathBuf::from("/tmp/cache"),
+            PathBuf::from("/var/tmp"),
+            PathBuf::from("/srv/a/data"),
+        ]),
+    );
+    l.store_dir = store.path().to_path_buf();
+    let (launcher, seen) = recording_launcher(current_sandbox(|_| Ran::exited(0, "")));
+    launcher.start(&l).unwrap();
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|argv| argv[0] == "systemd-run"),
+        "the start reached the manager"
+    );
+    let writes: Vec<Directive> = app_policy(&l, &layout(&l))
+        .into_iter()
+        .filter(|d| matches!(d, Directive::Rw { .. }))
+        .collect();
+    assert_eq!(writes, vec![rw_optional("/srv/a/data")]);
+}
+
+/// A start the manager has not answered by the deadline is stopped before the
+/// open answers, so a refused open never leaves an app coming up behind it.
+#[test]
+fn a_start_that_never_reports_ready_is_stopped() {
+    let store = scratch();
+    let mut l = launch(Path::new("/srv/a"), serve_kind(Vec::new()));
+    l.store_dir = store.path().to_path_buf();
+    let (launcher, seen) = recording_launcher(current_sandbox(|argv| {
+        if argv[0] == "systemd-run" {
+            Ran::timed_out()
+        } else {
+            Ran::exited(0, "")
+        }
+    }));
     assert!(launcher.start(&l).is_err());
+    let seen = seen.lock().unwrap().clone();
+    let run = seen.iter().position(|a| a[0] == "systemd-run").unwrap();
+    assert!(
+        seen[run + 1..]
+            .iter()
+            .any(|a| a[..3] == ["systemctl", "--user", "stop"]),
+        "{seen:?}"
+    );
+    assert!(launch_dirs(&l.store_dir, &l.unit).is_empty());
 }
 
 // ------------------------------------------------------------------ child launcher
@@ -682,7 +1090,7 @@ fn a_relative_program_runs_from_the_folder() {
 
     // The unit is handed the absolute path inside the folder.
     assert_eq!(
-        command_of(&app_run_argv(&l).unwrap()),
+        command_of(&argv_of(&l).unwrap()),
         vec![folder.join("run.sh").display().to_string()]
     );
 
@@ -705,9 +1113,16 @@ fn a_program_escaping_the_folder_is_refused() {
     for program in ["../outside.sh", "./link.sh", "./missing.sh"] {
         assert!(resolve_program(&folder, program).is_err(), "{program}");
         let l = serve_command(&folder, program);
-        assert!(app_run_argv(&l).is_err(), "{program}");
-        let systemd = SystemdAppLauncher::with_runner(|_, _| Ok(Ran::exited(0, "")));
+        assert!(argv_of(&l).is_err(), "{program}");
+        let (systemd, seen) = recording_launcher(current_sandbox(|_| Ran::exited(0, "")));
         assert!(systemd.start(&l).is_err(), "{program}");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|argv| argv[0] != "systemd-run"),
+            "{program}: no unit was started"
+        );
         let child = ChildAppLauncher::new(state.clone());
         assert!(child.start(&l).is_err(), "{program}");
         assert!(child.running_units().is_empty(), "{program}");
@@ -737,10 +1152,7 @@ fn an_absolute_program_is_used_as_written() {
         PathBuf::from("/usr/bin/python3")
     );
     let l = serve_command(&folder, &outside);
-    assert_eq!(
-        command_of(&app_run_argv(&l).unwrap()),
-        vec![outside.clone()]
-    );
+    assert_eq!(command_of(&argv_of(&l).unwrap()), vec![outside.clone()]);
     let launcher = ChildAppLauncher::new(dir.join("app-children.json"));
     launcher.start(&l).unwrap();
     assert_eq!(wait_for_file(&folder.join("marker")), "absolute\n");
@@ -861,16 +1273,16 @@ fn an_ordinary_static_app_never_clears() {
 #[test]
 fn app_argv_passes_clear_site_data_only_when_reassigned() {
     let mut l = launch(Path::new("/srv/a"), static_kind());
-    let plain = command_of(&app_run_argv(&l).unwrap());
+    let plain = command_of(&argv_of(&l).unwrap());
     assert!(!has(&plain, "--clear-site-data"), "{plain:?}");
     l.reassigned = true;
-    let cleared = command_of(&app_run_argv(&l).unwrap());
+    let cleared = command_of(&argv_of(&l).unwrap());
     assert!(has(&cleared, "--clear-site-data"), "{cleared:?}");
     // A server app has no such flag to be given.
     let mut serve = launch(Path::new("/srv/a"), serve_kind(Vec::new()));
     serve.reassigned = true;
     assert!(!has(
-        &command_of(&app_run_argv(&serve).unwrap()),
+        &command_of(&argv_of(&serve).unwrap()),
         "--clear-site-data"
     ));
 }
@@ -909,5 +1321,123 @@ fn serve_static_parses_clear_site_data() {
     assert_eq!(
         served_clear_header(Some("--clear-site-data")).as_deref(),
         Some(CLEAR)
+    );
+}
+
+// ------------------------------------------------------------------ the refusal the phone reads
+
+/// An app opened on a server whose sandbox is missing is refused
+/// `start-failed` carrying the sentence the phone shows, the same one a
+/// resident launch gets; the phone has no other way to tell the operator it
+/// is fixed at the desk. Nothing reaches the user manager.
+#[test]
+fn an_app_on_a_server_without_its_sandbox_is_refused_with_the_sentence() {
+    use tunel_cp::app::supervisor::{AppConfig, AppSupervisor, AppUnits, OpenRequest};
+    let dir = scratch();
+    std::fs::write(dir.path().join("index.html"), "hello").unwrap();
+    let port = 13905;
+    let (launcher, seen) = recording_launcher(|argv| {
+        Ran::exited(
+            if has(argv, "--interface-version") {
+                127
+            } else {
+                0
+            },
+            "",
+        )
+    });
+    let mut config = AppConfig::new(Arc::new(launcher), port..=port);
+    config.sandbox_bin = dir.path().join("no-such-sandbox");
+    let apps = AppSupervisor::new(
+        config,
+        AppUnits {
+            tunel_cp_bin: "/bin/true".into(),
+            control_paths: vec![],
+            limits: ResidentLimits::default(),
+            home: dir.path().into(),
+            store_dir: dir.path().join("store"),
+        },
+        Arc::new(|_| {}),
+    );
+    let generation = apps.reserve("screen");
+    assert_eq!(
+        apps.open(
+            generation,
+            OpenRequest {
+                device_id: "phone".into(),
+                conn: 1,
+                root: dir.path().into(),
+                requested: "index.html".into(),
+                tunel_origin: "https://10.7.0.1:8443".into(),
+                screen: "screen".into(),
+            }
+        ),
+        Err((
+            proto::app::AppRefusal::StartFailed,
+            Some(
+                "The sandbox on the server is missing or out of date. \
+                 Run the installer again at the desk."
+                    .to_string()
+            )
+        ))
+    );
+    let seen = seen.lock().unwrap().clone();
+    let asked = [
+        dir.path().join("no-such-sandbox").display().to_string(),
+        "--interface-version".to_string(),
+    ];
+    assert!(
+        seen.iter().any(|argv| argv[..] == asked[..]),
+        "the sandbox the config names is the one asked: {seen:?}"
+    );
+    assert!(seen.iter().all(|argv| argv[0] != "systemd-run"), "{seen:?}");
+}
+
+/// The development launcher runs no sandbox, so the walkthrough's stand-in
+/// for a missing one is the debug-only switch: while its file exists, an app
+/// start is refused as the sandbox being unavailable, before anything runs.
+/// The switch is an environment variable, so the refusing half runs in a
+/// child process of this test binary and no other test can read it.
+#[test]
+fn the_development_app_launcher_follows_the_sandbox_refusal_switch() {
+    const CHILD: &str = "APP_LAUNCH_SANDBOX_SWITCH_CHILD";
+    let (_t, dir) = tempdir();
+    if std::env::var_os(CHILD).is_some() {
+        let folder = dir.join("app");
+        std::fs::create_dir(&folder).unwrap();
+        // Exits at once, so a launcher that ignores the switch fails this
+        // test rather than leaving an app holding its output open.
+        let l = launch(
+            &folder,
+            AppKind::Serve {
+                command: vec!["sh".into(), "-c".into(), "echo ran > ran".into()],
+                writes: Vec::new(),
+            },
+        );
+        let started = ChildAppLauncher::new(dir.join("app-children.json")).start(&l);
+        let err = started.expect_err("the switch refuses the start");
+        assert!(err.chain().any(|c| c.is::<SandboxUnavailable>()), "{err:#}");
+        return;
+    }
+    let switch = dir.join("refuse");
+    std::fs::write(&switch, "").unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "the_development_app_launcher_follows_the_sandbox_refusal_switch",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env(
+            tunel_cp::sandbox_policy::TEST_ONLY_SANDBOX_REFUSAL_ENV,
+            &switch,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }

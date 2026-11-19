@@ -459,6 +459,21 @@ impl Cp {
     /// refuses regardless of what the record says. Any live writer found by
     /// either check refuses the deletion, since it cannot be undone.
     pub(crate) fn forget_resident(&self, model_id: &str) -> anyhow::Result<&'static str> {
+        let answer = self.forget_resident_record(model_id)?;
+        // A forgotten resident is never launched again, and forget is
+        // allowed only for one that is down, so whatever its launches left
+        // in the store goes with it.
+        if answer == "forgotten" {
+            crate::sandbox_policy::remove_unit_launch_dirs(
+                &self.cfg.store_dir,
+                &crate::launcher::unit_for(model_id),
+                None,
+            );
+        }
+        Ok(answer)
+    }
+
+    fn forget_resident_record(&self, model_id: &str) -> anyhow::Result<&'static str> {
         // Serialize forget's read-delete-write sequence with lifecycle work.
         let gate = self.stop_gate(model_id);
         let _forgetting = gate.lock().expect("forget gate");

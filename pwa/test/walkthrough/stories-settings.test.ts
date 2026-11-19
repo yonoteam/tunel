@@ -48,7 +48,7 @@ runIf('the gear opens Settings; the build id and the deploy-key control are ther
     // the same assertion `stories.test.ts`'s `build-id` story makes, now aimed
     // at the screen the id actually lives on today.
     await phone.until('the build id is on the screen', () => phone.$('[data-build-id]'), 10000);
-    expect(phone.$('[data-build-id]')?.textContent).toContain('tunel-shell-under-test');
+    expect(phone.$('[data-build-id]')?.textContent).toBe('Build0.0.0-test+tunel-shell-under-test');
 
     // The deploy-key control, present as a control this phone can act on
     // rather than as a status string it can only read.

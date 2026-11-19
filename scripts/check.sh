@@ -131,6 +131,7 @@ select_for_path() {
     case $1 in
         crates/* | Cargo.toml | Cargo.lock | rust-toolchain* | .cargo/*) matched=1; select_gates "${rust_row[@]}" ;;&
         Cargo.lock) select_gates cargo-audit ;;&
+        Cargo.toml) select_gates "${pwa_row[@]}" ;;&
         pwa/src/model/*) select_gates model-purity ;;&
         pwa/*) matched=1; select_gates "${pwa_row[@]}" ;;&
         pwa/package*.json) select_gates npm-audit test-check ;;&
@@ -143,7 +144,7 @@ select_for_path() {
         scripts/check-units.mjs) matched=1; select_gates unit-claims ;;&
         scripts/check-test-waits.mjs) matched=1; select_gates test-waits test-check ;;&
         scripts/*advisor*.mjs) matched=1; select_gates cargo-audit pwa-unit ;;&
-        scripts/tunel-stage.sh | .config/nextest.toml) matched=1; select_gates cargo-test ;;&
+        scripts/tunel-stage.sh | scripts/build-bundle.sh | scripts/release-assets.sh | scripts/sign-release.sh | .config/nextest.toml) matched=1; select_gates cargo-test ;;&
         scripts/install-asr.sh | scripts/test-install-asr.sh) matched=1; select_gates asr-unit ;;&
         scripts/check.sh | scripts/test-check.sh | Makefile) matched=1; select_everything ;;&
         *.md | docs/*) matched=1 ;;

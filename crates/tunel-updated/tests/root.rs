@@ -202,6 +202,7 @@ async fn start(options: Options) -> Stack {
     let card_config = CardConfig {
         poll_interval: Duration::from_millis(50),
         response_min_interval: Duration::from_millis(0),
+        response_now: Arc::new(std::time::Instant::now),
         max_line_bytes: 64 * 1024,
         bin_dir: bin_dir.path().to_path_buf(),
         pwa_dir: pwa_dir.path().to_path_buf(),

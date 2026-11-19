@@ -68,6 +68,10 @@ pub struct AppConfig {
     pub launcher: Arc<dyn AppLauncher>,
     pub ports: RangeInclusive<u16>,
     pub clock: Clock,
+    /// The `tunel-sandbox` an app unit is started through:
+    /// [`crate::sandbox_policy::DEFAULT_SANDBOX_BIN`] unless a test says
+    /// otherwise.
+    pub sandbox_bin: PathBuf,
 }
 
 impl AppConfig {
@@ -76,6 +80,7 @@ impl AppConfig {
             launcher,
             ports,
             clock: system_clock(),
+            sandbox_bin: PathBuf::from(crate::sandbox_policy::DEFAULT_SANDBOX_BIN),
         }
     }
 
@@ -220,6 +225,7 @@ struct Inner {
     launcher: Arc<dyn AppLauncher>,
     clock: Clock,
     range: RangeInclusive<u16>,
+    sandbox_bin: PathBuf,
     units: AppUnits,
     /// Tells `tunneld` the public port is free.
     stopped: Arc<dyn Fn(u16) + Send + Sync>,
@@ -260,6 +266,7 @@ impl AppSupervisor {
                 launcher: config.launcher,
                 clock: config.clock,
                 range: config.ports,
+                sandbox_bin: config.sandbox_bin,
                 units,
                 stopped,
                 open_lock: Mutex::new(None),
@@ -420,19 +427,25 @@ impl AppSupervisor {
                     return;
                 }
             };
+            let mut still_running = Vec::new();
             for unit in units {
                 match port_of_unit(&unit) {
                     Some(port) => {
                         tracing::info!(unit, "stopping an app left by a previous control plane");
                         if !inner.stop_unit(&unit, port) {
+                            still_running.push(unit.clone());
                             if let Some(safety) = lock(&inner.resident_safety).as_ref() {
                                 safety.refuse();
                             }
                         }
                     }
-                    None => tracing::warn!(unit, "an app unit name carries no port; left alone"),
+                    None => {
+                        tracing::warn!(unit, "an app unit name carries no port; left alone");
+                        still_running.push(unit.clone());
+                    }
                 }
             }
+            inner.sweep_app_launch_dirs(&still_running);
             if let Some(safety) = lock(&inner.resident_safety).as_ref() {
                 safety.finish_rollout();
             }
@@ -453,6 +466,13 @@ fn take_for_stop(st: &mut State, which: impl Fn(&Running) -> bool) -> Option<u64
     let instance = r.instance;
     st.deadline = None;
     Some(instance)
+}
+
+/// Whether a start failed because the sandbox on this server cannot be used:
+/// missing, of another interface version, or refused its namespace.
+fn sandbox_unavailable(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|cause| cause.is::<crate::sandbox_policy::SandboxUnavailable>())
 }
 
 fn port_of_unit(unit: &str) -> Option<u16> {
@@ -628,6 +648,8 @@ impl Inner {
             limits: self.units.limits.clone(),
             home: self.units.home.clone(),
             reassigned,
+            store_dir: self.units.store_dir.clone(),
+            sandbox_bin: self.sandbox_bin.clone(),
         };
         if lock(&self.resident_safety)
             .as_ref()
@@ -636,8 +658,18 @@ impl Inner {
             return Err((AppRefusal::ResourceSafetyUnavailable, None));
         }
         if let Err(e) = self.launcher.start(&launch) {
-            tracing::warn!(unit, error = %e, "an app could not be started");
             self.stop_unit(&unit, port);
+            if sandbox_unavailable(&e) {
+                // The operator's to fix at the desk, by running the installer
+                // again; the app was never started some other way. The phone
+                // is told so in the same sentence a resident launch gets.
+                tracing::error!(unit, error = %format!("{e:#}"), "an app could not be started: the sandbox cannot be used");
+                return Err((
+                    AppRefusal::StartFailed,
+                    Some(crate::daemon::launch_refusal::SANDBOX.to_string()),
+                ));
+            }
+            tracing::warn!(unit, error = %format!("{e:#}"), "an app could not be started");
             return Err((AppRefusal::StartFailed, None));
         }
 
@@ -757,13 +789,32 @@ impl Inner {
 
     /// Stops `unit` and tells `tunneld` its port is free, whether or not the
     /// stop succeeded: a listener kept would relay to whatever holds the port.
+    ///
+    /// A confirmed stop also removes every launch directory of the unit (its
+    /// policy and its tmp): nothing can be running in them any more, and the
+    /// unit's name is reused by the next app opened on its port, which must
+    /// meet a tmp of its own. A stop that failed keeps them.
     fn stop_unit(&self, unit: &str, public_port: u16) -> bool {
         let stopped = self.launcher.stop(unit);
-        if let Err(e) = &stopped {
-            tracing::warn!(unit, error = %e, "an app could not be stopped");
+        match &stopped {
+            Ok(()) => {
+                crate::sandbox_policy::remove_unit_launch_dirs(&self.units.store_dir, unit, None)
+            }
+            Err(e) => tracing::warn!(unit, error = %e, "an app could not be stopped"),
         }
         (self.stopped)(public_port);
         stopped.is_ok()
+    }
+
+    /// At startup, once every app unit the launcher listed has been stopped:
+    /// removes the launch directories of every app unit but `still_running`
+    /// (those whose stop failed). A reboot or a crashed control plane leaves
+    /// them behind. Opens wait for the startup sweep, so no launch can be
+    /// preparing one meanwhile.
+    fn sweep_app_launch_dirs(&self, still_running: &[String]) {
+        crate::sandbox_policy::sweep_launch_dirs(&self.units.store_dir, |unit| {
+            is_app_unit(unit) && !still_running.iter().any(|u| u == unit)
+        });
     }
 }
 
@@ -839,6 +890,110 @@ mod tests {
         state.deadline = Some(Instant::now());
         drop(state);
         (app, calls)
+    }
+
+    /// Lists `listed`; a stop of any unit in `failing` fails.
+    struct SweepApps {
+        listed: Vec<String>,
+        failing: Vec<String>,
+    }
+
+    impl AppLauncher for SweepApps {
+        fn start(&self, _: &AppLaunch) -> anyhow::Result<()> {
+            panic!("no start")
+        }
+        fn stop(&self, unit: &str) -> anyhow::Result<()> {
+            if self.failing.iter().any(|u| u == unit) {
+                anyhow::bail!("stop failed")
+            }
+            Ok(())
+        }
+        fn is_running(&self, _: &str) -> bool {
+            false
+        }
+        fn running_units(&self) -> Vec<String> {
+            self.listed.clone()
+        }
+    }
+
+    fn scratch() -> tempfile::TempDir {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/sup");
+        std::fs::create_dir_all(&root).unwrap();
+        tempfile::tempdir_in(root).unwrap()
+    }
+
+    fn sweep_app(store: &Path, launcher: SweepApps) -> AppSupervisor {
+        AppSupervisor::new(
+            AppConfig::new(Arc::new(launcher), 8601..=8604),
+            AppUnits {
+                tunel_cp_bin: "unused".into(),
+                control_paths: vec![],
+                limits: ResidentLimits::default(),
+                home: "unused".into(),
+                store_dir: store.to_path_buf(),
+            },
+            Arc::new(|_| {}),
+        )
+    }
+
+    /// A launch directory with something in its tmp, as a running app leaves.
+    fn leave_launch_dir(store: &Path, unit: &str) -> PathBuf {
+        let dir = crate::sandbox_policy::unit_dir(store, unit).join("1-a");
+        std::fs::create_dir_all(dir.join("tmp")).unwrap();
+        std::fs::write(dir.join("tmp/left"), "x").unwrap();
+        crate::sandbox_policy::unit_dir(store, unit)
+    }
+
+    /// The unit's name is reused by the next app opened on its port, so a
+    /// confirmed stop is what lets that one meet a tmp of its own. A stop
+    /// that failed may leave the app running in it, so the tmp stays.
+    #[test]
+    fn a_confirmed_stop_removes_the_units_launch_directories_and_a_failed_one_keeps_them() {
+        let store = scratch();
+        let stopped = leave_launch_dir(store.path(), &unit_for_port(8601));
+        let failed = leave_launch_dir(store.path(), &unit_for_port(8602));
+        let app = sweep_app(
+            store.path(),
+            SweepApps {
+                listed: vec![],
+                failing: vec![unit_for_port(8602)],
+            },
+        );
+        assert!(app.inner.stop_unit(&unit_for_port(8601), 8601));
+        assert!(!app.inner.stop_unit(&unit_for_port(8602), 8602));
+        assert!(!stopped.exists(), "the stopped app's tmp is left");
+        assert!(
+            failed.exists(),
+            "a tmp an app may still be using was removed"
+        );
+    }
+
+    /// At startup every listed app unit is stopped, and then every app
+    /// unit's launch directories go but those of a unit whose stop failed. A
+    /// resident's are the resident sweep's, never this one's.
+    #[test]
+    fn startup_removes_the_launch_directories_of_app_units_that_are_gone() {
+        let store = scratch();
+        let listed_stopped = leave_launch_dir(store.path(), &unit_for_port(8601));
+        let listed_failed = leave_launch_dir(store.path(), &unit_for_port(8602));
+        let unlisted = leave_launch_dir(store.path(), &unit_for_port(8603));
+        let resident = leave_launch_dir(store.path(), "resident-m1.service");
+        let app = sweep_app(
+            store.path(),
+            SweepApps {
+                listed: vec![unit_for_port(8601), unit_for_port(8602)],
+                failing: vec![unit_for_port(8602)],
+            },
+        );
+        app.stop_all_on_start();
+        app.inner.wait_for_sweep();
+        assert!(!listed_stopped.exists(), "a stopped unit's tmp is left");
+        assert!(!unlisted.exists(), "a gone unit's tmp is left");
+        assert!(
+            listed_failed.exists(),
+            "a unit whose stop failed lost its tmp"
+        );
+        assert!(resident.exists(), "the app sweep removed a resident's tmp");
     }
 
     #[test]

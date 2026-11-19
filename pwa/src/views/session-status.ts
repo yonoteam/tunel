@@ -1,7 +1,7 @@
 import { relativeTime } from './parts.js';
 import { pathIcon, crossIcon, type SessionState } from './session-parts.js';
 import type { StopStatus, ResumeStatus } from './types.js';
-import { DISK_RESIDENT_EMERGENCY_SENTENCE, DISK_RESIDENT_UNAVAILABLE_SENTENCE } from '../model/refusals.js';
+import { DISK_RESIDENT_EMERGENCY_SENTENCE, DISK_RESIDENT_UNAVAILABLE_SENTENCE, SANDBOX_UNAVAILABLE_SENTENCE } from '../model/refusals.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -75,6 +75,7 @@ export function resumeStatusText(s: ResumeStatus): string {
     case 'resource-safety-unavailable': return 'Tunel could not establish the shared resident safety boundary. No resident was started.';
     case 'disk-emergency': return DISK_RESIDENT_EMERGENCY_SENTENCE;
     case 'disk-safety-unavailable': return DISK_RESIDENT_UNAVAILABLE_SENTENCE;
+    case 'sandbox-unavailable': return SANDBOX_UNAVAILABLE_SENTENCE;
     case 'not-found': return 'This session no longer exists.';
     case 'already-running': return 'Already running.';
     case 'starting': return 'Already starting.';
@@ -93,7 +94,7 @@ export function resumeStatusText(s: ResumeStatus): string {
  *  a halt, not a pending state. Shared between the class and the icon below
  *  so the two can't drift onto different words. */
 export function isDefiniteResumeRefusal(s: ResumeStatus): boolean {
-  return s.result === 'in-use' || s.result === 'unreachable' || s.result === 'handing-off' || s.result === 'failed' || s.result === 'resource-safety-unavailable' || s.result === 'disk-emergency' || s.result === 'disk-safety-unavailable';
+  return s.result === 'in-use' || s.result === 'unreachable' || s.result === 'handing-off' || s.result === 'failed' || s.result === 'resource-safety-unavailable' || s.result === 'disk-emergency' || s.result === 'disk-safety-unavailable' || s.result === 'sandbox-unavailable';
 }
 
 /** Every answer to a pick-up that `resumeStatusText` has a sentence for. */
@@ -103,6 +104,7 @@ const KNOWN_RESUME_RESULTS: ReadonlySet<string> = new Set([
   'resource-safety-unavailable',
   'disk-emergency',
   'disk-safety-unavailable',
+  'sandbox-unavailable',
 ]);
 
 /** An answered pick-up whose word this build does not know: drawn as

@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "crates/tunneld", "crates/client-core", "crates/tunnel-cli", "crates/tunel-cp", "crates/tunel-updated", "crates/tunel-wg-helper"]
+members = ["crates/proto", "crates/tunneld", "crates/client-core", "crates/tunnel-cli", "crates/tunel-cp", "crates/tunel-updated", "crates/tunel-wg-helper", "crates/tunel-sandbox"]
 
 [workspace.package]
+version = "0.1.0"
 license = "BSD-3-Clause"
 repository = "https://github.com/yonoteam/tunel"
 

@@ -82,6 +82,12 @@ test('the canonical unavailable disk status remains distinct and unchanged', () 
   expect(launchOutcome(ctx(true, 'mine', 'cleanup'), e).notice).toBe('Tunel could not read the disk safety status. No resident was started. Try again shortly.');
 });
 
+test('a launch refused for the sandbox shows the server\'s sentence whole, not as a clause', () => {
+  const sentence = 'The sandbox on the server is missing or out of date. Run the installer again at the desk.';
+  const e: LaunchEvent = { kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused', reason: sentence };
+  expect(launchOutcome(ctx(true, 'mine', 'reporter'), e).notice).toBe(sentence);
+});
+
 test('a refusal reaches the user even after the browser it came from is closed', () => {
   const e: LaunchEvent = {
     kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused', reason: 'name already in use',

@@ -16,6 +16,12 @@ test('a pickup safety refusal has the exact resident sentence and a halt tone', 
     .toBe('Tunel could not establish the shared resident safety boundary. No resident was started.');
   expect(resumeBannerClass(status)).toBe('is-halt');
 });
+test('a pick-up refused for the sandbox says what to do at the desk, as a halt', () => {
+  const status = { state: 'acknowledged' as const, result: 'sandbox-unavailable' };
+  expect(resumeStatusText(status))
+    .toBe('The sandbox on the server is missing or out of date. Run the installer again at the desk.');
+  expect(resumeBannerClass(status)).toBe('is-halt');
+});
 const body = (over: Record<string, unknown> = {}) => ({ command: 'launch', because: 'wrong_type', ...over });
 
 test('a refusal on the control channel is what this slice answers to', () => {

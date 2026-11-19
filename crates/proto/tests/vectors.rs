@@ -1350,7 +1350,8 @@ fn payload_shapes() -> Vec<ShapeSpec> {
             kinds: AppRefused::KINDS.to_vec(),
             note: "an app did not open; one exemplar per word of the closed `AppRefusal` \
                    vocabulary, because the phone draws each through a sentence table of its \
-                   own, and `detail` rides only a bad manifest",
+                   own; `detail` rides a bad manifest, and a start the server's sandbox \
+                   refused, where it is the sentence to show",
             exemplars: AppRefusal::ALL
                 .iter()
                 .map(|reason| {
@@ -1367,6 +1368,20 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         }),
                     )
                 })
+                .chain(std::iter::once((
+                    "start-failed-sandbox",
+                    body_of(AppRefused {
+                        model_id: "tunel-a1b2".into(),
+                        path: "site".into(),
+                        reason: AppRefusal::StartFailed,
+                        detail: Some(
+                            "The sandbox on the server is missing or out of date. \
+                             Run the installer again at the desk."
+                                .into(),
+                        ),
+                        nonce: Some("n1".into()),
+                    }),
+                )))
                 .collect(),
             probe: payload_probe::<AppRefused>(),
             structural: vec![],

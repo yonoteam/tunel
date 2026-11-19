@@ -10,6 +10,8 @@ export default defineConfig({
   define: {
     __SHELL_CACHE__: '"tunel-shell-under-test"',
     __BUILD_ID__: '"tunel-shell-under-test"',
+    __APP_VERSION__: '"0.0.0-test"',
+    __APP_RELEASED__: 'false',
   },
   test: {
     globals: true,

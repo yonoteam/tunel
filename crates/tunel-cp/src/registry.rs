@@ -1830,7 +1830,23 @@ impl Registry {
                 .execution
                 .owner_hard_stop_intent = None;
         }
-        let owner = self.records.get(model_id).expect("owner was checked above");
+        let debt_added = self.owe_native_owner_outcome(model_id, outcome);
+        if written.is_some() || debt_added || hard_stop_intent.is_some() {
+            self.save()?;
+        }
+        Ok(written)
+    }
+
+    /// Records `outcome` against every active native child of `model_id`'s
+    /// current generation, without saving. Answers whether any debt was added.
+    fn owe_native_owner_outcome(
+        &mut self,
+        model_id: &str,
+        outcome: crate::native::NativeOwnerLifecycleOutcome,
+    ) -> bool {
+        let Some(owner) = self.records.get(model_id) else {
+            return false;
+        };
         let owner_state_since = owner.state_since;
         let outcome_id = obligation_id();
         let mut debt_added = false;
@@ -1873,10 +1889,61 @@ impl Registry {
                 });
             debt_added = true;
         }
-        if written.is_some() || debt_added || hard_stop_intent.is_some() {
-            self.save()?;
+        debt_added
+    }
+
+    /// Puts back a record whose pick-up was refused with its unit confirmed
+    /// gone: the state, label and `state_since` it had before the pick-up,
+    /// and its launch authority, from `snapshot`. One stopped mark carrying
+    /// `reason` is owed to the trace, after the pick-up's own mark, and the
+    /// owner's `outcome` to its native children — all in one save, so a
+    /// crash cannot leave the session relabelled as never started.
+    ///
+    /// The one writer of `state` besides [`Registry::apply`], deliberately:
+    /// no event describes going back to where a record was, and the
+    /// lifecycle machine's answer for a launch that never arrived is
+    /// "Never started", which is wrong for a session with history. It moves
+    /// only a record still `Starting`, which is what the refused pick-up
+    /// left; anything else means another writer has moved it since.
+    ///
+    /// The owed import is kept: the held period it names happened whether or
+    /// not the pick-up did.
+    pub fn restore_refused_pick_up(
+        &mut self,
+        model_id: &str,
+        snapshot: &ResidentRecord,
+        reason: &str,
+        outcome: crate::native::NativeOwnerLifecycleOutcome,
+    ) -> anyhow::Result<()> {
+        let rec = self
+            .records
+            .get_mut(model_id)
+            .ok_or_else(|| anyhow::anyhow!("no resident {model_id} in the registry"))?;
+        if rec.state != crate::lifecycle::ResidentState::Starting {
+            anyhow::bail!(
+                "{model_id} is {:?}, not starting, so the refused pick-up has nothing to put back",
+                rec.state
+            );
         }
-        Ok(written)
+        if rec.execution.kind != ExecutionKind::Independent
+            || rec.execution.execution_owner_id != model_id
+        {
+            anyhow::bail!("native lifecycle outcome requires an independent execution owner");
+        }
+        rec.state = snapshot.state;
+        rec.reason = snapshot.reason.clone();
+        rec.state_since = snapshot.state_since;
+        rec.execution.authority = snapshot.execution.authority.clone();
+        push_owed(
+            model_id,
+            rec,
+            crate::lifecycle::MarkKind::Stopped,
+            Some(reason.to_string()),
+            proto::frame::now_ms(),
+            false,
+        );
+        self.owe_native_owner_outcome(model_id, outcome);
+        self.save()
     }
 
     /// Persists a hard Stop's owner-generation intent before launcher I/O.

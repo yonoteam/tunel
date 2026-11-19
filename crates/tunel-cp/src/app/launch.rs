@@ -15,27 +15,29 @@ use serde::{Deserialize, Serialize};
 
 use super::manifest::{AppKind, AppSpec};
 use crate::launcher::{
-    namespace_canary_property, parse_namespace_failure, parse_proc_state, parse_start_ticks,
-    parse_unit_state, run_bounded, systemd_quote_list_optional, NamespaceFailure, Ran,
-    ResidentLimits,
+    parse_proc_state, parse_start_ticks, parse_unit_state, run_bounded, Ran, ResidentLimits,
 };
 use crate::lockfile;
+use crate::sandbox_policy::{self as sandbox, SandboxLayout};
 
 /// How long an app has to save and exit after SIGTERM before it is killed.
 pub const APP_STOP_GRACE: Duration = Duration::from_secs(10);
 
-/// How long `systemd-run` may take to report the unit started (`Type=exec`).
+/// How long `systemd-run` may take to report the unit started: the sandbox
+/// has built the view and the app's own `execve` has happened.
 pub const START_DEADLINE: Duration = Duration::from_secs(10);
 /// A manager query that is not a stop.
 pub const QUERY_DEADLINE: Duration = Duration::from_secs(5);
 /// What a stop may take beyond the grace systemd applies itself.
 pub const STOP_MARGIN: Duration = Duration::from_secs(5);
+/// How long the sandbox may take to say which interface it speaks.
+pub const INTERFACE_DEADLINE: Duration = Duration::from_secs(2);
 /// How long a SIGKILLed group may take to disappear.
 const KILL_DEADLINE: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-/// How far back, and how much, of a failed unit's journal is read for a
-/// namespace failure. `--collect` removes the unit, so the journal is all
-/// that is left of why it did not start.
+/// How far back, and how much, of a failed unit's journal is read for what
+/// the sandbox said. `--collect` removes the unit, so the journal is all that
+/// is left of why it did not start.
 const JOURNAL_WINDOW: &str = "2min";
 const JOURNAL_LINES: usize = 200;
 
@@ -59,6 +61,12 @@ pub struct AppLaunch {
     /// The public port was held by another folder before this one, so the
     /// origin's storage is not this app's.
     pub reassigned: bool,
+    /// `tunel-cp`'s store, which holds this launch's own directory (its
+    /// policy and its tmp) and which every unit hides.
+    pub store_dir: PathBuf,
+    /// The `tunel-sandbox` binary the unit is started through.
+    /// [`crate::sandbox_policy::DEFAULT_SANDBOX_BIN`] in production.
+    pub sandbox_bin: PathBuf,
 }
 
 /// The unit of the app whose public port is `public`.
@@ -146,13 +154,16 @@ fn app_env(l: &AppLaunch) -> [(&'static str, String); 3] {
 
 /// The `systemd-run` command line that starts an app as a confined unit.
 ///
-/// The confinement is a resident's, narrowed: the whole filesystem read-only
-/// except the manifest's `writes`, the control plane's paths inaccessible, the
-/// same ceilings and the same fail-closed namespace canary.
+/// The unit's command is `tunel-sandbox --policy <file> -- <app command>`:
+/// the sandbox builds the write boundary the policy at `layout.policy()`
+/// names (see [`crate::sandbox_policy::app_policy`]), a resident's narrowed,
+/// then becomes the app. No systemd namespace property is set, so there is
+/// nothing a user manager unable to build a namespace could skip in silence.
+/// The ceilings and the stop behaviour stay systemd's.
 ///
 /// The command's arguments are passed as written: neither launcher expands
 /// variables in them, so an app reads `PORT` from its environment.
-pub fn app_run_argv(l: &AppLaunch) -> anyhow::Result<Vec<String>> {
+pub fn app_run_argv(l: &AppLaunch, layout: &SandboxLayout) -> anyhow::Result<Vec<String>> {
     let mut v = vec![
         "systemd-run".to_string(),
         "--user".into(),
@@ -167,31 +178,21 @@ pub fn app_run_argv(l: &AppLaunch) -> anyhow::Result<Vec<String>> {
         v.push(format!("--setenv={key}={value}"));
     }
     v.extend([
-        // Launch success waits for execve, so a missing program is a failed
-        // start rather than a unit that dies a moment later.
-        "--property=Type=exec".to_string(),
-        "--property=ProtectSystem=strict".into(),
-        "--property=ProtectHome=read-only".into(),
-    ]);
-    if let AppKind::Serve { writes, .. } = &l.spec.kind {
-        if !writes.is_empty() {
-            // Optional: a `writes` entry the app has not created yet must not
-            // fail the start. Quoted, so a space cannot split one exception
-            // into two.
-            v.push(format!(
-                "--property=ReadWritePaths={}",
-                systemd_quote_list_optional(writes)
-            ));
-        }
-    }
-    v.extend([
+        // Launch success waits for the sandbox's helper, which says ready
+        // only once the app's own `execve` has happened: a refused view or a
+        // missing program is a failed start rather than a unit that dies a
+        // moment later.
+        "--property=Type=notify".to_string(),
+        // The helper is a process the sandbox forks, not the main one. Its
+        // message locks notification again (`NOTIFYACCESS=none`), so the app
+        // itself has nothing to say to the manager after it starts.
+        "--property=NotifyAccess=all".into(),
+        // The manager gives up on the start when the launcher does, so a
+        // start that never reports ready cannot outlive the answer.
         format!(
-            "--property=InaccessiblePaths={}",
-            systemd_quote_list_optional(&l.control_paths)
+            "--property=TimeoutStartSec={}ms",
+            START_DEADLINE.as_millis()
         ),
-        "--property=PrivateTmp=yes".into(),
-        "--property=ProtectControlGroups=yes".into(),
-        namespace_canary_property(),
         "--property=OOMScoreAdjust=1000".into(),
         format!("--property=MemoryMax={}", l.limits.memory_max),
         "--property=MemorySwapMax=0".into(),
@@ -200,7 +201,12 @@ pub fn app_run_argv(l: &AppLaunch) -> anyhow::Result<Vec<String>> {
         "--property=KillSignal=SIGTERM".into(),
         format!("--property=TimeoutStopSec={}", APP_STOP_GRACE.as_secs()),
     ]);
-    v.extend(app_command(l)?);
+    let command = app_command(l)?;
+    v.push(l.sandbox_bin.display().to_string());
+    v.push("--policy".into());
+    v.push(layout.policy().display().to_string());
+    v.push("--".into());
+    v.extend(command);
     Ok(v)
 }
 
@@ -252,12 +258,18 @@ impl SystemdAppLauncher {
         (self.run)(&argv, Instant::now() + within)
     }
 
-    /// The namespace failure a failed start's journal records, if any.
-    fn namespace_failure(&self, unit: &str) -> Option<NamespaceFailure> {
+    /// What the sandbox said about a failed start, if anything. Entries
+    /// carry no launch identity, so an earlier failure of the same unit
+    /// inside the window may qualify; an unreadable journal says nothing.
+    fn sandbox_journal(&self, unit: &str) -> Option<sandbox::SandboxJournal> {
         let argv: Vec<String> = [
             "journalctl",
             "--user",
             "--no-pager",
+            // The messages alone, so a line the sandbox wrote is read as it
+            // wrote it.
+            "-o",
+            "cat",
             &format!("--since=-{JOURNAL_WINDOW}"),
             &format!("--lines={JOURNAL_LINES}"),
             "-u",
@@ -266,8 +278,9 @@ impl SystemdAppLauncher {
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-        let ran = (self.run)(&argv, Instant::now() + QUERY_DEADLINE).ok()?;
-        parse_namespace_failure(&ran.stdout)
+        sandbox::read_failed_journal(Instant::now() + QUERY_DEADLINE, |bound| {
+            (self.run)(&argv, bound).ok().map(|ran| ran.stdout)
+        })
     }
 
     /// `None` when the state could not be read.
@@ -289,34 +302,87 @@ impl SystemdAppLauncher {
 }
 
 impl AppLauncher for SystemdAppLauncher {
+    /// Asks the sandbox which interface it speaks, prepares this launch's
+    /// own directory, and starts the unit. A start that fails or times out
+    /// removes that directory once nothing can be running in it; a confirmed
+    /// one removes what earlier launches of the same unit left.
     fn start(&self, l: &AppLaunch) -> anyhow::Result<()> {
         if !is_app_unit(&l.unit) {
             anyhow::bail!("{:?} is not an app unit name", l.unit);
         }
-        let ran = (self.run)(&app_run_argv(l)?, Instant::now() + START_DEADLINE)?;
-        if !ran.ok() {
-            match self.namespace_failure(&l.unit) {
-                Some(NamespaceFailure::Path { path, reason }) => anyhow::bail!(
-                    "{} was not started: systemd could not set up its namespace because {} could not be opened ({}); the mount namespace itself was permitted, so this is about that path, not about unprivileged user namespaces",
-                    l.unit,
-                    path,
-                    reason,
+        // Before anything is written: a missing or older sandbox is the
+        // operator's to fix at the desk, and never a reason to start the app
+        // some other way.
+        sandbox::check_interface(&l.sandbox_bin, |argv| {
+            (self.run)(argv, Instant::now() + INTERFACE_DEADLINE)
+        })
+        .map_err(anyhow::Error::new)?;
+        let launch_id = sandbox::new_launch_id();
+        let layout = SandboxLayout::new(
+            &l.store_dir,
+            &l.unit,
+            &launch_id,
+            &crate::launcher::runtime_dir(),
+        );
+        let argv = app_run_argv(l, &layout)?;
+        // The hide needs something to cover even before the manager has ever
+        // placed a credential.
+        sandbox::ensure_credentials_tree(&layout.credentials)?;
+        if let Err(err) = sandbox::prepare_launch_dir(&layout, &sandbox::app_policy(l, &layout)) {
+            sandbox::remove_launch_dir(&l.store_dir, &l.unit, &launch_id);
+            return Err(err.context(format!("{} was not started", l.unit)));
+        }
+        let ran = match (self.run)(&argv, Instant::now() + START_DEADLINE) {
+            Ok(ran) => ran,
+            Err(err) => {
+                // `systemd-run` itself could not be started, so no unit was.
+                sandbox::remove_launch_dir(&l.store_dir, &l.unit, &launch_id);
+                return Err(err);
+            }
+        };
+        if ran.ok() {
+            // The manager confirmed this start, so the unit's name belongs to
+            // this launch alone: whatever an earlier one left can go.
+            sandbox::remove_unit_launch_dirs(&l.store_dir, &l.unit, Some(&launch_id));
+            return Ok(());
+        }
+        if ran.did_time_out() {
+            // The deadline passed with the start unanswered. The unit may
+            // still be activating; it is stopped before the open answers, so
+            // a refused open never leaves an app coming up behind it.
+            match self.stop(&l.unit) {
+                Ok(()) => sandbox::remove_launch_dir(&l.store_dir, &l.unit, &launch_id),
+                Err(err) => tracing::warn!(
+                    unit = %l.unit, error = %err,
+                    "an app start that did not finish in time could not be stopped"
                 ),
-                // The canary makes a missing mount namespace fatal; an app is
-                // never run outside its write boundary instead.
-                Some(NamespaceFailure::Refused) => anyhow::bail!(
-                    "{} was not started: the user manager cannot build a mount namespace, so the app would have run unconfined instead of inside its write boundary; fix with `sysctl kernel.apparmor_restrict_unprivileged_userns=0` or an AppArmor profile that permits this manager to create user namespaces",
-                    l.unit,
-                ),
-                None => {}
             }
             anyhow::bail!(
+                "{} did not report ready within {START_DEADLINE:?} and was stopped",
+                l.unit
+            );
+        }
+        // A start the manager refused leaves no process behind.
+        sandbox::remove_launch_dir(&l.store_dir, &l.unit, &launch_id);
+        match self.sandbox_journal(&l.unit) {
+            Some(sandbox::SandboxJournal::Namespace(line)) => {
+                Err(anyhow::Error::new(sandbox::SandboxUnavailable {
+                    detail: format!(
+                        "{} was not started: the sandbox could not create its namespace ({line})",
+                        l.unit
+                    ),
+                }))
+            }
+            Some(sandbox::SandboxJournal::Other(line)) => anyhow::bail!(
+                "{} was not started: the sandbox refused to build its view: {line}",
+                l.unit
+            ),
+            None => anyhow::bail!(
                 "systemd-run --user failed for {} ({})",
                 l.unit,
                 ran.describe()
-            );
+            ),
         }
-        Ok(())
     }
 
     /// `systemctl stop`, so systemd sends SIGTERM and applies the unit's own
@@ -470,6 +536,7 @@ fn wait_group_gone(pgid: i32, within: Duration) -> bool {
 impl AppLauncher for ChildAppLauncher {
     fn start(&self, l: &AppLaunch) -> anyhow::Result<()> {
         use std::os::unix::process::CommandExt;
+        sandbox::test_only_refusal(&l.unit)?;
         let _held = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut records = self.records();
         if records.iter().any(|r| r.unit == l.unit && leader_alive(r)) {

@@ -2,7 +2,9 @@ name: Quality
 
 on:
   push:
+    branches: ['**']
   pull_request:
+  workflow_call:
 
 jobs:
   quality:
@@ -33,4 +35,17 @@ jobs:
           tool: cargo-nextest
       - uses: mamba-org/setup-micromamba@v2
       - run: micromamba create -y -n tunel python=3.14.6 pip=26.1.2
+      # Release packaging checks sign with throwaway keys and need minisign.
+      - run: sudo apt-get update && sudo apt-get install -y minisign
+      # The real-sandbox tests run the build under `target/`, which has no AppArmor profile (`CONTRIBUTING.md`). The runner is disposable.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The gate's capped runner and resident tests need the runner account's user manager.
+      - run: |
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      # Fail at the manager probe before a test needs to launch a user unit.
+      - name: user manager answers
+        run: systemd-run --user --wait --quiet true
       - run: make check-everything

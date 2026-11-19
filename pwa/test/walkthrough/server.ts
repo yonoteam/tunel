@@ -823,6 +823,12 @@ export interface Stack {
    *  `absent` for a record that is not there at all, which is what a removal
    *  leaves behind. */
   registryState(modelId: string): string;
+  /** Makes every later launch (a resident, a pick-up, a write-grant
+   *  relaunch, an app) refused the way a server whose sandbox helper is
+   *  missing or out of date refuses it, or stops doing so. Through the debug
+   *  build's own switch, so what reaches the phone is what the control plane
+   *  writes for the real failure, not a record a story made up. */
+  refuseSandbox(on: boolean): void;
   /** Every message the Codex fixtures in this stack were sent, oldest first,
    *  read from the journal they append to (`fixtures/fake-codex.mjs`).
    *
@@ -1392,6 +1398,12 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
       // rather than accumulating in the machine's own.
       TMPDIR: path.join(dir, 'tmp'),
       ...(opts.diskStats === undefined ? {} : { TUNEL_TEST_ONLY_DISK_STATS: path.join(dir, 'disk-stats.json') }),
+      // A file that, while it exists, makes every launch the control plane
+      // makes refused as if the server's sandbox helper were missing (a debug
+      // build reads this; a release build never does). Named on every stack
+      // and absent until a story calls `refuseSandbox(true)`, which can come
+      // after a first launch: the file is read at each launch.
+      TUNEL_TEST_ONLY_SANDBOX_REFUSAL: path.join(dir, 'sandbox-refused'),
       // The found-process scan, run between sweeps as well as once per sweep
       // (a debug build honours this; a release build never reads it), so a
       // story sees a found Claude Code appear and go without waiting out a
@@ -1907,6 +1919,11 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
           // explained on `Stack.handoffResident` above.
           killShim(modelId);
           return sessionId;
+        },
+        refuseSandbox(on: boolean): void {
+          const file = path.join(dir, 'sandbox-refused');
+          if (on) writeFileSync(file, 'refuse\n');
+          else rmSync(file, { force: true });
         },
         registryState(modelId: string): string {
           const registryPath = path.join(dir, 'residents.json');

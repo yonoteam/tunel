@@ -4727,19 +4727,9 @@ impl ResidentLauncher for FailsToLaunch {
     }
 }
 
-/// The record a failed start leaves behind. `start_resident` registers before
-/// it launches and returns only the error, so the row it left is read off the
-/// registry rather than from the call.
-fn only_record(registry_path: &std::path::Path) -> tunel_cp::registry::ResidentRecord {
-    let registry = tunel_cp::registry::Registry::load_or_create(registry_path).unwrap();
-    let records = registry.list();
-    assert_eq!(records.len(), 1, "expected exactly one registered resident");
-    records[0].clone()
-}
-
 /// Starts a resident under a launcher that refuses, and answers with the
-/// record left behind.
-fn a_failed_start(liveness: Liveness) -> tunel_cp::registry::ResidentRecord {
+/// records left behind.
+fn a_failed_start(liveness: Liveness) -> Vec<tunel_cp::registry::ResidentRecord> {
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&tunnel, dir.path());
@@ -4754,20 +4744,22 @@ fn a_failed_start(liveness: Liveness) -> tunel_cp::registry::ResidentRecord {
         cp.start_resident(&proj, &mandate, Some("x")).is_err(),
         "this launcher refuses every launch"
     );
-    only_record(&registry_path)
+    tunel_cp::registry::Registry::load_or_create(&registry_path)
+        .unwrap()
+        .list()
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 /// A launch that never started anything, on a unit the launcher can confirm
-/// gone, is a session the operator can pick up again or remove.
+/// gone, leaves no row: nothing ran, so there is nothing to stop, pick up or
+/// read, and a row would only keep its name from being used again.
 #[test]
-fn a_start_whose_launch_failed_over_a_unit_confirmed_gone_is_recorded_stopped() {
-    let rec = a_failed_start(Liveness::Gone);
+fn a_start_whose_launch_failed_over_a_unit_confirmed_gone_leaves_no_row() {
+    let records = a_failed_start(Liveness::Gone);
 
-    assert_eq!(rec.state, ResidentState::Stopped);
-    assert!(
-        rec.reason.is_some(),
-        "a row the user did not put down must say what put it there"
-    );
+    assert!(records.is_empty(), "{records:?}");
 }
 
 /// The same failure over a unit the launcher cannot read is not evidence that
@@ -4776,7 +4768,9 @@ fn a_start_whose_launch_failed_over_a_unit_confirmed_gone_is_recorded_stopped() 
 /// that session's transcript and an irreversible removal of its trace.
 #[test]
 fn a_start_whose_launch_failed_over_a_unit_it_cannot_read_is_unreachable() {
-    let rec = a_failed_start(Liveness::Unknown("the bus was busy".into()));
+    let records = a_failed_start(Liveness::Unknown("the bus was busy".into()));
+    assert_eq!(records.len(), 1, "expected exactly one registered resident");
+    let rec = &records[0];
 
     assert_eq!(rec.state, ResidentState::Unreachable);
     assert!(

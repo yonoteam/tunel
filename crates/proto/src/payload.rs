@@ -1933,7 +1933,9 @@ impl ServerPayload for AppReady {
 
 /// An app did not open, and why.
 ///
-/// `detail` is present only for `bad-manifest`, where it names the field.
+/// `detail` is present for `bad-manifest`, where it names the field, and for
+/// `start-failed` when the sandbox on the server cannot be used, where it is
+/// the sentence the phone shows. Any other refusal carries none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppRefused {
     pub model_id: String,

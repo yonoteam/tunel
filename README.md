@@ -103,9 +103,10 @@ side effect. See `asr/THIRD_PARTY.md` for provenance and licenses.
 A real deployment — CA/TLS/WireGuard/VAPID material, the systemd units, dyndns —
 installs in two phases. Build unprivileged, then install as root with the
 prebuilt artifacts: `install.sh` refuses to build as root, because `cargo build`
-and `npm ci` execute every dependency's build scripts.
+and `npm ci` execute every dependency's build scripts. The server needs
+systemd 254 or later.
 
-    cargo build --release -p tunneld -p tunel-cp -p tunel-updated -p tunel-wg-helper
+    cargo build --release -p tunneld -p tunel-cp -p tunel-updated -p tunel-wg-helper -p tunel-sandbox
     npm --prefix pwa ci && npm --prefix pwa run build
 
     sudo TUNNELD_BIN=$PWD/target/release/tunneld SKIP_PWA_BUILD=1 \
@@ -354,7 +355,7 @@ the bounded code-update path.
 From a resident, or from an unprivileged operator shell, build and stage the
 fixed phone bundle:
 
-    cargo build --release -p tunneld -p tunel-cp
+    cargo build --release -p tunneld -p tunel-cp -p tunel-sandbox
     npm --prefix pwa run build
     scripts/tunel-stage.sh "one-line summary"
 
@@ -390,10 +391,11 @@ To take a deploy key's authority away at the desk, run
 `sudo tunel-updated untrust <fingerprint>` with the full fingerprint (a prefix
 is refused). See `docs/security.md`, "Root commands".
 
-From a host terminal, the desk route installs the same three binaries and PWA
-assets without changing provisioned identity or state:
+From a host terminal, the desk route installs the three daemon binaries, `tunel-sandbox`
+with its AppArmor profile, and the PWA assets. It does not change provisioned
+identity or state:
 
-    cargo build --release -p tunneld -p tunel-cp
+    cargo build --release -p tunneld -p tunel-cp -p tunel-sandbox
     npm --prefix pwa run build
     sudo scripts/update-deploy.sh
     systemctl --user restart tunel-cp   # user unit, in the operator's manager
@@ -401,6 +403,10 @@ assets without changing provisioned identity or state:
 `tunel-cp` runs as a **user** unit rather than a system one, because residents
 are user units and a caller's own systemd manager already owns what it creates —
 that is what keeps the launch and stop paths unprivileged.
+
+An existing server needs one desk update (`scripts/update-deploy.sh`) before
+its next phone deploy. A phone bundle never carries the sandbox, and
+`scripts/tunel-stage.sh` refuses until it is installed.
 
 The app records the build it is running in its header, taken from the service
 worker's shell cache name. **That id is the only confirmation a deploy reached

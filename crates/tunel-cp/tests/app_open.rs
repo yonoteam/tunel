@@ -23,7 +23,7 @@ use proto::frame::{Frame, PROTO_V};
 use proto::identity::{signed_body, Keys};
 use proto::link::{CpToTun, TunToCp};
 use proto::testing::wait;
-use tunel_cp::app::launch::{unit_for_port, AppLaunch, AppLauncher, SystemdAppLauncher};
+use tunel_cp::app::launch::{unit_for_port, AppLaunch, AppLauncher};
 use tunel_cp::app::manifest::AppKind;
 use tunel_cp::app::supervisor::{
     app_control_paths, Clock, APP_DISCONNECT_GRACE, APP_READY_DEADLINE, UPDATER_STAGE_SOCKET,
@@ -1273,43 +1273,4 @@ fn the_units_an_open_starts_hide_the_control_paths() {
     let paths = &starts[0].control_paths;
     assert!(paths.contains(&h.cp.cfg.adapter_socket));
     assert!(paths.contains(&PathBuf::from(UPDATER_STAGE_SOCKET)));
-}
-
-#[test]
-fn a_namespace_failure_is_named_in_the_start_error() {
-    let launcher = SystemdAppLauncher::with_runner(|argv, _| {
-        Ok(if argv[0] == "journalctl" {
-            tunel_cp::launcher::Ran::exited(
-                0,
-                "tunel-app-8600.service: Failed to set up mount namespacing: Permission denied\n\
-                 tunel-app-8600.service: Main process exited, code=exited, status=226/NAMESPACE\n",
-            )
-        } else {
-            tunel_cp::launcher::Ran::exited(1, "")
-        })
-    });
-    let dir = tempfile::tempdir().unwrap();
-    let launch = AppLaunch {
-        unit: unit_for_port(8600),
-        spec: tunel_cp::app::manifest::AppSpec {
-            name: "a".into(),
-            folder: dir.path().to_path_buf(),
-            kind: tunel_cp::app::manifest::AppKind::Static {
-                entry: "index.html".into(),
-            },
-            from_manifest: true,
-        },
-        loopback_port: 18600,
-        app_origin: "https://10.7.0.1:8600".into(),
-        tunel_cp_bin: "/usr/local/bin/tunel-cp".into(),
-        control_paths: Vec::new(),
-        limits: Default::default(),
-        home: dir.path().to_path_buf(),
-        reassigned: false,
-    };
-    let err = launcher.start(&launch).unwrap_err().to_string();
-    assert!(
-        err.contains("cannot build a mount namespace"),
-        "the start error did not name the namespace failure: {err}"
-    );
 }

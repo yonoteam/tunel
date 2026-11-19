@@ -102,6 +102,28 @@ pub async fn window_async(interval: Duration, why: &str) {
     tokio::time::sleep(interval).await;
 }
 
+/// A binary of this workspace, as built beside the running test:
+/// `target/<profile>/<name>`. Found from the test executable's own path
+/// (`target/<profile>/deps/<test>`), so it follows `CARGO_TARGET_DIR` and the
+/// profile. `cargo nextest run --workspace`, which the gate runs, builds every
+/// workspace binary; a narrower run may not have, and says so.
+#[track_caller]
+pub fn workspace_bin(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("the test executable's path");
+    let profile_dir = exe
+        .parent()
+        .and_then(|deps| deps.parent())
+        .unwrap_or_else(|| panic!("{} is not under target/<profile>/deps", exe.display()));
+    let bin = profile_dir.join(name);
+    if !bin.is_file() {
+        panic!(
+            "{} does not exist; build it first: cargo build -p {name}",
+            bin.display()
+        );
+    }
+    bin
+}
+
 fn poll<T>(
     limit: Duration,
     what: &str,
@@ -141,6 +163,20 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn a_workspace_binary_that_was_not_built_says_how_to_build_it() {
+        let failure =
+            std::panic::catch_unwind(|| workspace_bin("no-such-tunel-binary")).unwrap_err();
+        let text = failure
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            text.contains("build it first: cargo build -p no-such-tunel-binary"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn returns_the_value_as_soon_as_the_probe_has_one() {

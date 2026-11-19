@@ -988,3 +988,376 @@ fn the_keyboard_holder_scan_reads_the_records_own_harness() {
     );
     assert!(launcher.last_launch_spec().is_none());
 }
+
+/// A server whose sandbox is missing: every launch is refused as the sandbox
+/// being unavailable, and nothing is left running.
+struct NoSandboxLauncher;
+
+impl ResidentLauncher for NoSandboxLauncher {
+    fn launch(&self, spec: &LaunchSpec) -> anyhow::Result<()> {
+        Err(anyhow::Error::new(
+            tunel_cp::sandbox_policy::SandboxUnavailable {
+                detail: format!("{} was not started: no sandbox", spec.unit),
+            },
+        ))
+    }
+    fn stop(&self, _unit: &str) -> anyhow::Result<StopOutcome> {
+        Ok(StopOutcome::NotFound)
+    }
+    fn verify_peer(&self, _model_id: &str, _peer: Peer) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn liveness(&self, _unit: &str) -> Liveness {
+        Liveness::Gone
+    }
+}
+
+/// A pick-up from the phone on a server whose sandbox cannot be used is
+/// answered with its own word, so the phone can say what to do about it,
+/// and the record is settled exactly as any failed pick-up's: confirmed
+/// gone, so `Stopped`, ready for a pick-up once the desk has fixed it.
+#[test]
+fn a_pick_up_without_a_sandbox_is_answered_with_its_own_word() {
+    let cp = CpBuilder::new_temp_with(|b| b.launcher(Arc::new(NoSandboxLauncher)));
+    let link = cp.collect_link();
+    register_stopped(&cp, "proj-aaaa", Some("sess-nosandbox-1"));
+
+    deliver_and_settle(
+        &cp.cp,
+        "d1",
+        resume_frame(serde_json::json!({
+            "action": "resume",
+            "model_id": "proj-aaaa",
+            "nonce": "n-sbx",
+        })),
+    );
+
+    assert_eq!(
+        link.bodies("resume_ack"),
+        vec![serde_json::json!({
+            "model_id": "proj-aaaa",
+            "nonce": "n-sbx",
+            "result": "sandbox-unavailable",
+        })]
+    );
+    assert_eq!(
+        cp.registry_state("proj-aaaa").unwrap(),
+        ResidentState::Stopped
+    );
+}
+
+const SANDBOX_SENTENCE: &str =
+    "The sandbox on the server is missing or out of date. Run the installer again at the desk.";
+
+/// A server whose sandbox can be taken away and given back: while `refusing`
+/// every launch is refused as the sandbox being unavailable and nothing is
+/// started. A refused unit's probes are answered from `refused_liveness` in
+/// order, the last answer repeating. A launch it let through reads as alive.
+struct SwitchedSandboxLauncher {
+    refusing: std::sync::atomic::AtomicBool,
+    refused_liveness: Mutex<std::collections::VecDeque<Liveness>>,
+    launched: Mutex<Vec<String>>,
+}
+
+impl SwitchedSandboxLauncher {
+    fn new(refused_liveness: Liveness) -> Arc<Self> {
+        Self::answering(vec![refused_liveness])
+    }
+    fn answering(answers: Vec<Liveness>) -> Arc<Self> {
+        Arc::new(Self {
+            refusing: std::sync::atomic::AtomicBool::new(true),
+            refused_liveness: Mutex::new(answers.into()),
+            launched: Mutex::new(Vec::new()),
+        })
+    }
+    fn give_back(&self) {
+        self.refusing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ResidentLauncher for SwitchedSandboxLauncher {
+    fn launch(&self, spec: &LaunchSpec) -> anyhow::Result<()> {
+        if self.refusing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(anyhow::Error::new(
+                tunel_cp::sandbox_policy::SandboxUnavailable {
+                    detail: format!("{} was not started: no sandbox", spec.unit),
+                },
+            ));
+        }
+        self.launched.lock().unwrap().push(spec.unit.clone());
+        Ok(())
+    }
+    fn stop(&self, _unit: &str) -> anyhow::Result<StopOutcome> {
+        Ok(StopOutcome::NotFound)
+    }
+    fn verify_peer(&self, _model_id: &str, _peer: Peer) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn liveness(&self, unit: &str) -> Liveness {
+        if self.launched.lock().unwrap().iter().any(|u| u == unit) {
+            Liveness::Alive
+        } else {
+            let mut answers = self.refused_liveness.lock().unwrap();
+            if answers.len() > 1 {
+                answers.pop_front().unwrap()
+            } else {
+                answers[0].clone()
+            }
+        }
+    }
+}
+
+/// A control plane under `launcher` that may launch into `<tmp>/root/proj`.
+fn launching_harness(
+    launcher: Arc<SwitchedSandboxLauncher>,
+) -> (TestCp, PathBuf, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let proj = root.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let cp = CpBuilder::new_temp_with(|b| {
+        b.launcher(launcher)
+            .browse_root(Some(root.clone()))
+            .claude_bin("/nonexistent/claude")
+    });
+    (cp, proj, tmp)
+}
+
+fn launch_named(cp: &TestCp, proj: &Path, name: &str, nonce: &str) {
+    deliver_and_settle(
+        &cp.cp,
+        "d1",
+        launch_frame(serde_json::json!({
+            "action": "launch",
+            "path": proj.to_str().unwrap(),
+            "create": false,
+            "name": name,
+            "nonce": nonce,
+        })),
+    );
+}
+
+fn names_in_registry(cp: &TestCp) -> Vec<String> {
+    Registry::load_or_create(&cp.cfg.registry_path)
+        .unwrap()
+        .list()
+        .into_iter()
+        .map(|r| r.name.clone())
+        .collect()
+}
+
+/// The operator's ruling for a refused launch: free the name. A launch the
+/// sandbox refused started nothing, and the launcher confirms the unit gone,
+/// so its row goes, and the same name launches once the sandbox is back.
+///
+/// Mutation: skip the removal after a confirmed-gone launch error. Run: the
+/// row is still in the registry and the second launch is refused as the name
+/// already in use.
+#[test]
+fn a_refused_launch_frees_its_name_for_the_next_launch() {
+    let launcher = SwitchedSandboxLauncher::new(Liveness::Gone);
+    let (cp, proj, _tmp) = launching_harness(launcher.clone());
+    let link = cp.collect_link();
+
+    launch_named(&cp, &proj, "reporter", "n-refused");
+    let acks = link.bodies("launch_ack");
+    assert_eq!(acks.len(), 1, "{acks:?}");
+    assert_eq!(acks[0]["result"], "refused", "{acks:?}");
+    assert_eq!(acks[0]["reason"], SANDBOX_SENTENCE, "{acks:?}");
+    assert!(
+        names_in_registry(&cp).is_empty(),
+        "the refused launch left a row: {:?}",
+        names_in_registry(&cp)
+    );
+
+    launcher.give_back();
+    launch_named(&cp, &proj, "reporter", "n-again");
+    let acks = link.bodies("launch_ack");
+    assert_eq!(acks.len(), 2, "{acks:?}");
+    assert_eq!(acks[1]["result"], "started", "{acks:?}");
+    assert_eq!(names_in_registry(&cp), vec!["reporter".to_string()]);
+}
+
+/// The row is the stop target, so only a unit the launcher confirms gone
+/// gives it up, on a probe of its own. Here the probe that settles the
+/// failed launch reads the unit gone, and the one asked before the removal
+/// cannot read it: the row stays, and the phone is still told why the launch
+/// was refused.
+///
+/// Mutation: remove the row whatever the launcher answers. Run: the row is
+/// gone.
+#[test]
+fn a_refused_launch_the_launcher_cannot_confirm_gone_keeps_its_row() {
+    let launcher = SwitchedSandboxLauncher::answering(vec![
+        Liveness::Gone,
+        Liveness::Unknown("systemctl said nothing".into()),
+    ]);
+    let (cp, proj, _tmp) = launching_harness(launcher);
+    let link = cp.collect_link();
+
+    launch_named(&cp, &proj, "reporter", "n-unknown");
+    let acks = link.bodies("launch_ack");
+    assert_eq!(acks[0]["reason"], SANDBOX_SENTENCE, "{acks:?}");
+    assert_eq!(names_in_registry(&cp), vec!["reporter".to_string()]);
+}
+
+/// The operator's ruling for a refused pick-up: keep the history. The record
+/// goes back to the state, label and stamp it had before the pick-up, never
+/// to "Never started", and the trace keeps the pick-up's own line and gains
+/// one stopped line saying why it did not come back. The held period the
+/// pick-up owed stays owed. Both resting states a pick-up starts from are
+/// checked, a refusal that is not the sandbox's reads as the failed start it
+/// is, and a native child of the session is told its owner failed in the
+/// same transaction.
+///
+/// Mutations, each caught here: apply the startup-deadline event instead of
+/// the restore (the handed-off state and the label are wrong); drop
+/// `owe_native_owner_outcome` from the restore (the child has no debt).
+#[test]
+fn a_refused_pick_up_keeps_the_sessions_state_label_and_history() {
+    struct Case {
+        state: ResidentState,
+        reason: Option<&'static str>,
+        first_mark: MarkKind,
+        sandbox: bool,
+        native_child: bool,
+    }
+    for case in [
+        Case {
+            state: ResidentState::Stopped,
+            reason: None,
+            first_mark: MarkKind::Resumed,
+            sandbox: true,
+            native_child: false,
+        },
+        Case {
+            state: ResidentState::HandedOff,
+            reason: Some("handed to a terminal"),
+            first_mark: MarkKind::PickedUp,
+            sandbox: true,
+            native_child: false,
+        },
+        Case {
+            state: ResidentState::Stopped,
+            reason: None,
+            first_mark: MarkKind::Resumed,
+            sandbox: true,
+            native_child: true,
+        },
+        Case {
+            state: ResidentState::Stopped,
+            reason: Some("Stopped from the phone"),
+            first_mark: MarkKind::Resumed,
+            sandbox: false,
+            native_child: false,
+        },
+    ] {
+        let label = format!(
+            "{:?} sandbox={} native_child={}",
+            case.state, case.sandbox, case.native_child
+        );
+        let launcher: Arc<dyn ResidentLauncher> = if case.sandbox {
+            SwitchedSandboxLauncher::new(Liveness::Gone)
+        } else {
+            Arc::new(FailingLauncher {
+                liveness: Liveness::Gone,
+            })
+        };
+        let cp = CpBuilder::new_temp_with(|b| b.launcher(launcher));
+        tunel_cp::testing::register_resident_with(
+            &cp.cfg.registry_path,
+            "proj-aaaa",
+            case.state,
+            |record| {
+                record.session_id = Some("sess-refused-pickup-1".into());
+                record.reason = case.reason.map(str::to_string);
+                record.state_since = 1_234;
+            },
+        );
+        let child_id = case.native_child.then(|| {
+            let mut registry = Registry::load_or_create(&cp.cfg.registry_path).unwrap();
+            registry
+                .adopt_native(
+                    tunel_cp::native::NativeKey {
+                        execution_owner_id: "proj-aaaa".into(),
+                        harness_session_id: "sess-refused-pickup-1".into(),
+                        native_agent_id: "child-1".into(),
+                    },
+                    tunel_cp::registry::NativeObservation {
+                        scope: proto::payload::NativeExecutionScope::OwnerUnit,
+                        state: proto::payload::NativeState::Running,
+                        capabilities: proto::payload::NativeCapabilities::default(),
+                        display_name_hint: Some("child-1".into()),
+                        reported_cwd: None,
+                        new_activation: false,
+                    },
+                    |_| tunel_cp::registry::NativeAdmission::Allowed,
+                )
+                .unwrap()
+                .0
+        });
+        let before = Registry::load_or_create(&cp.cfg.registry_path)
+            .unwrap()
+            .get("proj-aaaa")
+            .unwrap()
+            .clone();
+
+        assert_eq!(
+            cp.resume_resident("proj-aaaa", None).unwrap(),
+            if case.sandbox {
+                "sandbox-unavailable"
+            } else {
+                "failed"
+            },
+            "{label}"
+        );
+
+        let registry = Registry::load_or_create(&cp.cfg.registry_path).unwrap();
+        let after = registry.get("proj-aaaa").unwrap().clone();
+        assert_eq!(after.state, before.state, "{label}");
+        assert_eq!(after.reason, before.reason, "{label}");
+        assert_eq!(after.state_since, before.state_since, "{label}");
+        assert_eq!(
+            after.execution.authority, before.execution.authority,
+            "{label}"
+        );
+        assert!(
+            after.import_owed.is_some(),
+            "{label}: the held period is no longer owed"
+        );
+        let because = if case.sandbox {
+            SANDBOX_SENTENCE
+        } else {
+            "harness failed to start"
+        };
+        let owed: Vec<_> = after
+            .marks_owed
+            .iter()
+            .map(|owed| (owed.mark, owed.reason.clone()))
+            .collect();
+        assert_eq!(
+            owed,
+            vec![
+                (case.first_mark, None),
+                (MarkKind::Stopped, Some(because.to_string())),
+            ],
+            "{label}"
+        );
+        if let Some(child_id) = child_id {
+            let debt = registry
+                .get(&child_id)
+                .unwrap()
+                .execution
+                .owner_native_lifecycle_debt
+                .clone()
+                .unwrap_or_else(|| panic!("{label}: the native child was not told"));
+            assert_eq!(debt.owner_id, "proj-aaaa", "{label}");
+            assert_eq!(
+                debt.outcome,
+                tunel_cp::native::NativeOwnerLifecycleOutcome::Failed,
+                "{label}"
+            );
+        }
+    }
+}

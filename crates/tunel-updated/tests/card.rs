@@ -7,7 +7,7 @@
 use proto::testing::{wait, window_async, WAIT};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -27,6 +27,26 @@ use tunel_updated::watchdog::{Restarter, SystemClock, INSTALL_FAILED};
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
 // -------------------------------------------------------------- fixtures
+
+fn card_scratch_in(parent: impl AsRef<Path>) -> tempfile::TempDir {
+    let parent = parent.as_ref();
+    std::fs::create_dir_all(parent).expect("create card fixture scratch parent");
+    tempfile::tempdir_in(parent).expect("create card fixture scratch directory")
+}
+
+#[test]
+fn card_fixture_creates_its_missing_scratch_parent() {
+    let outer = card_scratch_in("../../tmp");
+    let parent = outer.path().join("missing/scratch");
+    assert!(
+        !parent.exists(),
+        "the isolated scratch parent starts absent"
+    );
+    let scratch = card_scratch_in(&parent);
+    assert!(scratch.path().is_dir());
+    assert_eq!(scratch.path().parent(), Some(parent.as_path()));
+    eprintln!("created card fixture scratch under initially absent {parent:?}");
+}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -149,11 +169,22 @@ struct Client {
     writer: OwnedWriteHalf,
 }
 
+#[derive(Debug)]
+enum ReceiveOutcome {
+    Frame(UpdaterToTun),
+    TimedOut,
+    Closed,
+}
+
 impl Client {
     async fn connect(path: &Path) -> Self {
         let stream = UnixStream::connect(path)
             .await
             .expect("connect to card.sock");
+        Self::from_stream(stream)
+    }
+
+    fn from_stream(stream: UnixStream) -> Self {
         let (read_half, write_half) = stream.into_split();
         Self {
             reader: BufReader::new(read_half),
@@ -181,14 +212,24 @@ impl Client {
 
     /// Reads one line and parses it as an `UpdaterToTun`, or `None` if
     /// nothing arrives within `dur` or the connection closes. A `dur` other
-    /// than [`WAIT`] is a window in which nothing should arrive.
+    /// than [`WAIT`] is a window in which nothing should arrive. Read and
+    /// decode errors fail explicitly rather than looking like silence.
     async fn recv_timeout(&mut self, dur: Duration) -> Option<UpdaterToTun> {
+        match self.receive(dur).await.expect("reading an updater frame") {
+            ReceiveOutcome::Frame(frame) => Some(frame),
+            ReceiveOutcome::TimedOut | ReceiveOutcome::Closed => None,
+        }
+    }
+
+    async fn receive(&mut self, dur: Duration) -> Result<ReceiveOutcome, String> {
         let mut line = String::new();
         match tokio::time::timeout(dur, self.reader.read_line(&mut line)).await {
-            Ok(Ok(0)) => None, // clean EOF
-            Ok(Ok(_)) => serde_json::from_str(line.trim()).ok(),
-            Ok(Err(_)) => None, // read error: treat as closed
-            Err(_) => None,     // timed out
+            Ok(Ok(0)) => Ok(ReceiveOutcome::Closed),
+            Ok(Ok(_)) => serde_json::from_str(line.trim())
+                .map(ReceiveOutcome::Frame)
+                .map_err(|error| format!("decoding updater frame: {error}; line: {line:?}")),
+            Ok(Err(error)) => Err(format!("reading updater frame: {error}; line: {line:?}")),
+            Err(_) => Ok(ReceiveOutcome::TimedOut),
         }
     }
 
@@ -202,6 +243,30 @@ impl Client {
             Ok(Ok(0))
         )
     }
+}
+
+/// EOF is a closed transport, not evidence that a live one stayed silent.
+#[tokio::test]
+async fn client_reports_eof_as_closed() {
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let mut client = Client::from_stream(stream);
+    drop(peer);
+    assert!(matches!(
+        client.receive(WAIT).await,
+        Ok(ReceiveOutcome::Closed)
+    ));
+}
+
+/// A malformed frame retains both the actual line and its decode reason.
+#[tokio::test]
+async fn client_reports_invalid_frame_as_error() {
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let mut client = Client::from_stream(stream);
+    let line = "{invalid updater frame}\n";
+    peer.write_all(line.as_bytes()).await.unwrap();
+    let error = client.receive(WAIT).await.expect_err("invalid JSON");
+    assert!(error.contains(line.trim_end()), "{error}");
+    assert!(error.contains("key must be a string"), "{error}");
 }
 
 /// Spawns a real `serve_card_with_config_and_gate` on a fresh Unix socket inside its
@@ -233,18 +298,33 @@ async fn spawn_server_with_gate(
     config: CardConfig,
     cross_socket_gate: std::sync::Arc<std::sync::Mutex<()>>,
 ) -> PathBuf {
-    let dir = tempfile::tempdir().unwrap();
-    let path = Box::leak(Box::new(dir)).path().join("card.sock");
+    spawn_server_with_gate_and_handle(store, config, cross_socket_gate)
+        .await
+        .0
+}
+
+/// Retains the accept-loop task only; connections and blocking producers
+/// spawned by that loop have independent lifetimes.
+async fn spawn_server_with_gate_and_handle(
+    store: std::sync::Arc<Store>,
+    config: CardConfig,
+    cross_socket_gate: std::sync::Arc<std::sync::Mutex<()>>,
+) -> (PathBuf, tokio::task::JoinHandle<()>) {
+    let dir = card_scratch_in("../../tmp").keep();
+    // Integration tests run from the crate; keep the bind path short in worktrees.
+    let path = Path::new("../../tmp")
+        .join(dir.file_name().unwrap())
+        .join("card.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let root = std::sync::Arc::new(idle_root_slot(&store));
-    tokio::spawn(tunel_updated::card::serve_card_with_config_and_gate(
+    let handle = tokio::spawn(tunel_updated::card::serve_card_with_config_and_gate(
         store,
         listener,
         config,
         cross_socket_gate,
         root,
     ));
-    path
+    (path, handle)
 }
 
 /// Spawns a real `stage.sock` server sharing `cross_socket_gate` with a
@@ -358,6 +438,7 @@ fn config_with(
     CardConfig {
         poll_interval: Duration::from_millis(50),
         response_min_interval: Duration::from_millis(1),
+        response_now: std::sync::Arc::new(Instant::now),
         max_line_bytes: 4096,
         bin_dir,
         pwa_dir,
@@ -655,22 +736,31 @@ async fn an_oversized_line_closes_the_connection() {
 /// refused before `verify_deploy` (and its `log.jsonl` write) is ever
 /// reached — see the module doc's "Bounding what a connection can make
 /// this process log" section. Only one `Refused` entry
-/// lands in the log even though two `Response` frames were sent back to
-/// back.
+/// lands in the log while monotonic time is held fixed across two
+/// `Response` frames. An enrollment reply proves the second was processed;
+/// advancing by the interval admits a third response and log entry.
 ///
-/// Mutation: in `card::handle_response`, delete the
-/// `if now.duration_since(last) < shared.config.response_min_interval {
-/// ...; return; }` block. Run: this test's assertion that exactly one log
-/// entry exists fails, since the second (rate-limited) Response would also
-/// reach `verify_deploy` and append its own `Refused` line.
+/// Mutation: bypass `admit_response` in `card::handle_response`. The second
+/// response reaches `verify_deploy`, so a refusal arrives before the
+/// enrollment fingerprint and another `Refused` entry lands in the log.
 #[tokio::test]
 async fn a_response_faster_than_the_minimum_interval_is_refused_before_touching_the_log() {
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
+    let deploy_pub = hex::encode(
+        SigningKey::generate(&mut rand::rngs::OsRng)
+            .verifying_key()
+            .as_bytes(),
+    );
+    let fingerprint = store.trust_candidate(&deploy_pub).unwrap();
     let bin_dir = tempfile::tempdir().unwrap();
     let pwa_dir = tempfile::tempdir().unwrap();
     let mut config = short_config(bin_dir.path().to_path_buf(), pwa_dir.path().to_path_buf());
     config.response_min_interval = Duration::from_millis(500);
+    let interval = config.response_min_interval;
+    let response_now = std::sync::Arc::new(Mutex::new(Instant::now()));
+    let clock = std::sync::Arc::clone(&response_now);
+    config.response_now = std::sync::Arc::new(move || *clock.lock().unwrap());
     let socket = spawn_server(std::sync::Arc::clone(&store), config).await;
 
     let mut client = Client::connect(&socket).await;
@@ -685,24 +775,61 @@ async fn a_response_faster_than_the_minimum_interval_is_refused_before_touching_
     let first_reply = client.recv().await;
     assert!(matches!(first_reply, Some(UpdaterToTun::Result(_))));
 
-    // Immediately, well inside the 500ms window.
+    // Keep monotonic time fixed until the second response is processed.
     client
         .send(&TunToUpdater::Response {
             device_id: "d".to_string(),
-            payload: garbage,
+            payload: garbage.clone(),
         })
         .await;
-    let second_reply = client.recv_timeout(Duration::from_millis(300)).await;
-    assert!(
-        second_reply.is_none(),
-        "a rate-limited Response must produce no reply at all, got {second_reply:?}"
-    );
+    let nonce = fresh_id();
+    client
+        .send(&TunToUpdater::Enroll {
+            device_id: "d".to_string(),
+            deploy_pub,
+            nonce: nonce.clone(),
+        })
+        .await;
+    // Re-enrolling this existing candidate adds no durable write. Its reply
+    // follows the second response on this connection without a silence window.
+    match client.receive(WAIT).await.expect("enrollment barrier") {
+        ReceiveOutcome::Frame(frame) => assert_eq!(
+            frame,
+            UpdaterToTun::Fingerprint {
+                device_id: "d".to_string(),
+                fingerprint,
+                nonce,
+            },
+            "a rate-limited Response must produce no reply before the enrollment fingerprint"
+        ),
+        other => panic!("expected the enrollment fingerprint, got {other:?}"),
+    }
 
     let entries = store.log_entries().unwrap();
     assert_eq!(
         entries.len(),
         1,
         "only the first Response should have reached verify_deploy/log.jsonl: {entries:?}"
+    );
+
+    *response_now.lock().unwrap() += interval;
+    client
+        .send(&TunToUpdater::Response {
+            device_id: "d".to_string(),
+            payload: garbage,
+        })
+        .await;
+    match client.receive(WAIT).await.expect("response after expiry") {
+        ReceiveOutcome::Frame(UpdaterToTun::Result(result)) => {
+            assert_eq!(result.outcome, DeployOutcome::Refused);
+        }
+        other => panic!("expected a refusal after the interval elapsed, got {other:?}"),
+    }
+    let entries = store.log_entries().unwrap();
+    assert_eq!(
+        entries.len(),
+        2,
+        "the third Response must reach verify_deploy after the interval elapses: {entries:?}"
     );
 }
 
@@ -1227,15 +1354,15 @@ fn dropping_the_runtime_after_the_blocking_install_has_started_lets_it_finish() 
 /// outcome assertion fails.
 #[tokio::test]
 async fn a_restart_that_fails_or_overruns_leads_straight_to_a_rollback() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = card_scratch_in("../../tmp");
     let store_owned = Store::open(dir.path()).unwrap();
     let key = SigningKey::generate(&mut rand::rngs::OsRng);
     pin_signer(&store_owned, &hex::encode(key.verifying_key().as_bytes()));
     let meta = stage_real_bundle(&store_owned, "restart-fails");
     let store = std::sync::Arc::new(store_owned);
 
-    let bin_dir = tempfile::tempdir().unwrap();
-    let pwa_dir = tempfile::tempdir().unwrap();
+    let bin_dir = card_scratch_in("../../tmp");
+    let pwa_dir = card_scratch_in("../../tmp");
     std::fs::write(bin_dir.path().join("tunneld"), b"tunneld-live").unwrap();
     let restarter = std::sync::Arc::new(FakeRestarter::failing(&["tunneld"]));
     let mut config = config_with(
@@ -1244,10 +1371,18 @@ async fn a_restart_that_fails_or_overruns_leads_straight_to_a_rollback() {
         std::sync::Arc::clone(&restarter),
     );
     config.poll_interval = Duration::from_secs(60);
-    let socket = spawn_server(std::sync::Arc::clone(&store), config).await;
+    let (socket, listener) = spawn_server_with_gate_and_handle(
+        std::sync::Arc::clone(&store),
+        config,
+        std::sync::Arc::new(Mutex::new(())),
+    )
+    .await;
 
     let mut client = Client::connect(&socket).await;
-    let _initial = client.recv().await; // the Card
+    match client.recv().await.expect("the pending Card") {
+        UpdaterToTun::Card(card) => assert_eq!(card.request_id, meta.request_id),
+        other => panic!("expected the pending Card for this request, got {other:?}"),
+    }
     let serial = store.peek_next_serial().unwrap();
     client
         .send(&TunToUpdater::Response {
@@ -1256,7 +1391,39 @@ async fn a_restart_that_fails_or_overruns_leads_straight_to_a_rollback() {
         })
         .await;
 
-    let reply = client.recv().await.expect("the rollback's Result");
+    let received = client.receive(WAIT).await;
+    let reply = match received {
+        Ok(ReceiveOutcome::Frame(reply @ UpdaterToTun::Result(_))) => reply,
+        other => {
+            let listener_ended = listener.is_finished();
+            let listener_join = if listener_ended {
+                Some(listener.await)
+            } else {
+                None
+            };
+            // These reads take no install gate. Do not wait for a producer:
+            // this is the state at the missing Result, not after it settles.
+            let watchdog_state = store.watchdog_state();
+            let rollback_failed_flag = store.rollback_failed_flag();
+            let log_entries = store.log_entries();
+            let restart_calls = match restarter.calls.try_lock() {
+                Ok(calls) => format!("{calls:?}"),
+                Err(error) => format!("unavailable: {error}"),
+            };
+            let store_path = dir.keep();
+            let bin_path = bin_dir.keep();
+            let pwa_path = pwa_dir.keep();
+            panic!(
+                "expected the rollback's Result; receive={other:?}; \
+                 listener_ended={listener_ended}; listener_join={listener_join:?} \
+                 (accept-loop only; detached connection/producer progress is unknown); \
+                 watchdog_state={watchdog_state:?}; rollback_failed_flag={rollback_failed_flag:?}; \
+                 log_entries={log_entries:?}; restart_calls={restart_calls}; \
+                 preserved fixture paths: store={store_path:?}, bin={bin_path:?}, \
+                 pwa={pwa_path:?}, socket={socket:?}"
+            );
+        }
+    };
     match &reply {
         UpdaterToTun::Result(result) => {
             assert_eq!(result.outcome, DeployOutcome::RolledBack);
@@ -1365,24 +1532,32 @@ async fn a_trailing_installing_with_no_completion_replays_as_a_distinguishable_r
 /// The minimum inter-`Response` interval is
 /// process-wide, not per-connection — reconnecting must not reset the
 /// clock. Property: two `Response` frames sent on *separate* connections,
-/// back to back, are rate-limited exactly the way two on the same
-/// connection would be: the second produces no reply and no new
-/// `log.jsonl` entry.
+/// with monotonic time held fixed, are rate-limited exactly the way two on
+/// the same connection would be: the second produces no reply and no new
+/// `log.jsonl` entry. An enrollment reply proves it was processed, then
+/// advancing by the interval admits a third response and log entry.
 ///
-/// Mutation: in `card::Shared`, move `last_response_at` back to a local
-/// variable inside `read_loop` (threaded through `handle_frame`/
-/// `handle_response` as `&mut Option<Instant>`, the pre-fix shape). Run:
-/// each connection gets its own fresh clock, the second connection's
-/// Response is never rate-limited, and this test's assertion that only one
-/// log entry exists fails (it sees two).
+/// Mutation: reset `Shared::last_response_at` when a connection starts.
+/// The second connection's response is admitted, so a refusal arrives
+/// before the enrollment fingerprint and the log gains a second entry.
 #[tokio::test]
 async fn the_rate_limit_survives_a_reconnect() {
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
+    let deploy_pub = hex::encode(
+        SigningKey::generate(&mut rand::rngs::OsRng)
+            .verifying_key()
+            .as_bytes(),
+    );
+    let fingerprint = store.trust_candidate(&deploy_pub).unwrap();
     let bin_dir = tempfile::tempdir().unwrap();
     let pwa_dir = tempfile::tempdir().unwrap();
     let mut config = short_config(bin_dir.path().to_path_buf(), pwa_dir.path().to_path_buf());
     config.response_min_interval = Duration::from_millis(500);
+    let interval = config.response_min_interval;
+    let response_now = std::sync::Arc::new(Mutex::new(Instant::now()));
+    let clock = std::sync::Arc::clone(&response_now);
+    config.response_now = std::sync::Arc::new(move || *clock.lock().unwrap());
     let socket = spawn_server(std::sync::Arc::clone(&store), config).await;
 
     let garbage = json!({
@@ -1404,26 +1579,72 @@ async fn the_rate_limit_survives_a_reconnect() {
     assert!(matches!(first_reply, Some(UpdaterToTun::Result(_))));
     drop(first_client); // disconnect entirely
 
-    // A brand-new connection, well inside the 500ms window.
+    // A brand-new connection at the same injected monotonic instant.
     let mut second_client = Client::connect(&socket).await;
     second_client
         .send(&TunToUpdater::Response {
             device_id: "d".to_string(),
-            payload: garbage,
+            payload: garbage.clone(),
         })
         .await;
-    let second_reply = second_client.recv_timeout(Duration::from_millis(300)).await;
-    assert!(
-        second_reply.is_none(),
-        "a rate-limited Response on a fresh connection must still produce no reply, got \
-         {second_reply:?}"
-    );
+    let nonce = fresh_id();
+    second_client
+        .send(&TunToUpdater::Enroll {
+            device_id: "d".to_string(),
+            deploy_pub,
+            nonce: nonce.clone(),
+        })
+        .await;
+    // The existing candidate needs no new durable write; the matching
+    // fingerprint proves the response ahead of it has been processed.
+    match second_client
+        .receive(WAIT)
+        .await
+        .expect("enrollment barrier")
+    {
+        ReceiveOutcome::Frame(frame) => assert_eq!(
+            frame,
+            UpdaterToTun::Fingerprint {
+                device_id: "d".to_string(),
+                fingerprint,
+                nonce,
+            },
+            "a rate-limited Response on a fresh connection must produce no reply before the \
+             enrollment fingerprint"
+        ),
+        other => panic!("expected the enrollment fingerprint, got {other:?}"),
+    }
 
     let entries = store.log_entries().unwrap();
     assert_eq!(
         entries.len(),
         1,
         "reconnecting must not reset the rate limit's clock: {entries:?}"
+    );
+
+    *response_now.lock().unwrap() += interval;
+    second_client
+        .send(&TunToUpdater::Response {
+            device_id: "d".to_string(),
+            payload: garbage,
+        })
+        .await;
+    match second_client
+        .receive(WAIT)
+        .await
+        .expect("response after expiry")
+    {
+        ReceiveOutcome::Frame(UpdaterToTun::Result(result)) => {
+            assert_eq!(result.outcome, DeployOutcome::Refused);
+        }
+        other => panic!("expected a refusal after the interval elapsed, got {other:?}"),
+    }
+    let entries = store.log_entries().unwrap();
+    assert_eq!(
+        entries.len(),
+        2,
+        "the third Response after reconnect must reach verify_deploy once the interval \
+         elapses: {entries:?}"
     );
 }
 

@@ -170,6 +170,11 @@ pub struct LaunchSpec {
     /// launch was decided from, and a launcher is constructed once for the
     /// life of the process.
     pub limits: ResidentLimits,
+    /// The `tunel-sandbox` binary the unit is started through, which builds
+    /// its write boundary. Production code always names
+    /// [`crate::sandbox_policy::DEFAULT_SANDBOX_BIN`], where the desk
+    /// installer puts it; only tests name another.
+    pub sandbox_bin: PathBuf,
 }
 
 impl LaunchSpec {
@@ -275,7 +280,7 @@ pub fn baseline_authority_policy(
         .chain(writable_state_dirs(&spec.home, spec.harness))
         .collect();
     let mut permanent_exclusions = unreachable_paths(spec);
-    // This socket is inside the unit's PrivateTmp and must remain usable by
+    // This socket is inside the unit's private tmp and must remain usable by
     // MCP. It is still excluded from any policy intersection so a broad root
     // cannot accidentally treat a private control endpoint as delegated work.
     permanent_exclusions.push(PathBuf::from(crate::mcp::RELAY_SOCKET_PATH));
@@ -290,8 +295,24 @@ pub fn baseline_authority_policy(
     })
 }
 
-/// Read-only overlays consumed by the actual systemd unit, matching the
-/// compiler's nested sensitive pins.
+/// The directories a resident may write: the compiled policy's roots, or, for
+/// a launch without one, the project and every harness state directory.
+/// Each must exist, and a missing one refuses the launch, except another
+/// harness's state directory (see [`other_harness_state_dirs`]), which a
+/// server where that harness was never installed does not have.
+pub fn writable_roots(spec: &LaunchSpec) -> Vec<PathBuf> {
+    spec.authority_policy
+        .as_ref()
+        .map(|policy| policy.writable_roots.clone())
+        .unwrap_or_else(|| {
+            std::iter::once(spec.dir.clone())
+                .chain(writable_state_dirs(&spec.home, spec.harness))
+                .collect()
+        })
+}
+
+/// Read-only overlays consumed by the actual unit, matching the compiler's
+/// nested sensitive pins.
 pub fn authority_readonly_pins(spec: &LaunchSpec) -> Vec<PathBuf> {
     let default_roots: Vec<PathBuf> = std::iter::once(spec.dir.clone())
         .chain(writable_state_dirs(&spec.home, spec.harness))
@@ -311,7 +332,7 @@ pub fn authority_readonly_pins(spec: &LaunchSpec) -> Vec<PathBuf> {
 }
 
 /// Paths made inaccessible by the actual unit. The MCP relay lives inside
-/// `PrivateTmp` and must remain usable there, even though broad grant
+/// the unit's private tmp and must remain usable there, even though broad grant
 /// classification records its socket as permanently outside resident roots.
 pub fn inaccessible_paths(spec: &LaunchSpec) -> Vec<PathBuf> {
     let mut paths = control_paths(
@@ -730,9 +751,9 @@ fn stage_prompt(spec: &LaunchSpec) -> anyhow::Result<()> {
 
 /// Where a launcher stages the opening prompt for the shim to pick up.
 ///
-/// Inside `store_dir`, which `unreachable_paths` already puts in the unit's
-/// `InaccessiblePaths` — so the resident cannot read the staging copy even
-/// while it exists, and reads only the credential systemd hands it.
+/// Inside `store_dir`, which every unit's sandbox policy hides — so the
+/// resident cannot read the staging copy even while it exists, and reads only
+/// the credential systemd hands it.
 pub fn prompt_staging_path(spec: &LaunchSpec) -> PathBuf {
     spec.store_dir.join(format!(".prompt-{}", spec.unit))
 }
@@ -816,8 +837,19 @@ pub fn child_argv(spec: &LaunchSpec) -> Vec<String> {
     v
 }
 
-pub fn systemd_run_argv(spec: &LaunchSpec) -> Vec<String> {
-    let harness_state = writable_state_dirs(&spec.home, spec.harness);
+/// The `systemd-run` command that starts one resident.
+///
+/// The unit's command is `tunel-sandbox --policy <file> -- <shim argv>`: the
+/// sandbox builds the write boundary the policy at `layout.policy()` names
+/// (see [`crate::sandbox_policy::resident_policy`]) in a user and mount
+/// namespace of its own, then becomes the shim in the same process. No
+/// systemd namespace property is set, so nothing here depends on whether the
+/// user manager itself may build a namespace, and there is nothing systemd
+/// could skip in silence.
+pub fn systemd_run_argv(
+    spec: &LaunchSpec,
+    layout: &crate::sandbox_policy::SandboxLayout,
+) -> Vec<String> {
     let mut v = vec![
         "systemd-run".to_string(),
         // The user manager runs the unit as its own unprivileged user. Adding a
@@ -829,81 +861,34 @@ pub fn systemd_run_argv(spec: &LaunchSpec) -> Vec<String> {
         // Never turn a configuration error into an authentication prompt that
         // wedges the remote action.
         "--no-ask-password".into(),
+        // The command's words are paths and names, never variable
+        // references: a directory whose name holds a `$` reaches the sandbox
+        // and the shim as written.
+        "--expand-environment=no".into(),
         format!("--working-directory={}", spec.dir.display()),
         // Both harnesses resolve credentials and resumable session state
         // through HOME.
         format!("--setenv=HOME={}", spec.home.display()),
-        // `Type=exec` delays launch success until execve, so binary, permission,
-        // and namespace setup failures cannot be acknowledged as a live unit.
-        "--property=Type=exec".into(),
-        // These write restrictions require the user manager to build a mount
-        // namespace. The distinct-destination bind below makes that requirement
-        // fail closed instead of allowing systemd to skip the restrictions.
-        "--property=ProtectSystem=strict".into(),
-        // `ProtectSystem` excludes home directories. Keep the operator's home
-        // readable for harness state and project inputs, but not writable
-        // beyond the explicit paths below.
-        "--property=ProtectHome=read-only".into(),
-        // The project is resident output; every harness state directory is
-        // writable for transcripts, resume, and credential rotation. A
-        // `ReadWritePaths` exception is what makes those directories writable
-        // again under `ProtectHome=read-only`; without it a resident starts and
-        // then cannot persist a session.
+        // The shim sends `READY=1` itself, from the unit's main pid, once it
+        // has read its opening prompt, so a launch is acknowledged only once
+        // the sandbox has built the view and the shim is running inside it. A
+        // sandbox refusal, a missing binary or an unreadable credential is a
+        // failed start, never a live unit.
+        "--property=Type=notify".into(),
+        // The sandbox forks nothing and becomes the shim, so the main pid is
+        // the only process the manager need hear from.
+        "--property=NotifyAccess=main".into(),
+        // The manager gives up on the start when the launcher does, so a
+        // start that never reports ready cannot outlive the answer.
         format!(
-            "--property=ReadWritePaths={}",
-            // systemd splits this property on spaces; quote each path so one
-            // directory cannot become multiple write exceptions.
-            systemd_quote_list(
-                &spec
-                    .authority_policy
-                    .as_ref()
-                    .map(|policy| policy.writable_roots.clone())
-                    .unwrap_or_else(|| {
-                        std::iter::once(spec.dir.clone())
-                            .chain(harness_state.iter().cloned())
-                            .collect()
-                    })
-                    .iter()
-                    .map(PathBuf::as_path)
-                    .collect::<Vec<_>>()
-            )
+            "--property=TimeoutStartSec={}ms",
+            LAUNCH_DEADLINE.as_millis()
         ),
-        // Existing settings, hooks, and extensions are executable operator
-        // configuration, not harness state. Their nested entries are read-only;
-        // an optional entry still missing at unit setup is skipped and unprotected.
-        // Every harness's, not only this resident's: the write boundary above
-        // hands it the other harnesses' state directories, so holding only its
-        // own configuration would leave the others' hooks and execpolicy
-        // writable — which is the whole protection, not a detail of it.
-        format!(
-            "--property=ReadOnlyPaths={}",
-            // systemd reads the optional `-` prefix after unquoting. Launch only
-            // attempts to pre-create the directory entries; any entry still
-            // absent is skipped and receives no protection.
-            systemd_quote_list_optional(&authority_readonly_pins(spec))
-        ),
-        "--property=PrivateTmp=yes".into(),
         format!(
             "--setenv={}={}",
             crate::mcp::RELAY_SOCKET_ENV,
             crate::mcp::RELAY_SOCKET_PATH
         ),
-        // Read-only access still permits socket connect and file locking, so
-        // control sockets, state, and lock files must be inaccessible.
-        format!(
-            "--property=InaccessiblePaths={}",
-            // Missing control-plane paths are optional so their absence does
-            // not fail launch; the prefix belongs inside systemd's quotes.
-            systemd_quote_list_optional(&inaccessible_paths(spec))
-        ),
-        // Peer verification trusts kernel cgroup membership. Keep the delegated
-        // cgroup subtree read-only so a resident cannot forge that identity fact.
-        "--property=ProtectControlGroups=yes".into(),
-        // A bind to a distinct destination cannot be elided without a mount
-        // namespace. It is the fail-closed canary for every namespace-backed
-        // restriction above: inability to build the namespace aborts launch
-        // instead of running the resident without its write boundary.
-        namespace_canary_property(),
         // The ceilings, memory first, because memory is the quantity that can
         // take the control plane down with the resident. A model that spins
         // makes the machine slow; a model that swaps makes the kill switch
@@ -941,16 +926,22 @@ pub fn systemd_run_argv(spec: &LaunchSpec) -> Vec<String> {
         format!("--property=CPUWeight={}", spec.limits.cpu_weight),
     ];
     if spec.prompt.is_some() {
-        // The manager reads this file as root-equivalent before `execve` and
-        // places its contents at `$CREDENTIALS_DIRECTORY/prompt`, mode 0400 on
-        // a tmpfs private to the unit. The operator's words never appear in
+        // The manager reads this file before `execve` and places its contents
+        // at `$CREDENTIALS_DIRECTORY/prompt`, mode 0400, under the user
+        // manager's credential tree. The operator's words never appear in
         // argv, never on the bus, and never in the repository the model works
-        // in — and the staging file itself is inside `InaccessiblePaths`.
+        // in. The sandbox hides that whole tree from every unit and binds
+        // back only this unit's own directory, read-only; the staging file
+        // itself is inside the hidden `store_dir`.
         v.push(format!(
             "--property=LoadCredential={PROMPT_CREDENTIAL}:{}",
             prompt_staging_path(spec).display()
         ));
     }
+    v.push(spec.sandbox_bin.display().to_string());
+    v.push("--policy".into());
+    v.push(layout.policy().display().to_string());
+    v.push("--".into());
     v.extend(shim_argv(spec));
     if spec.prompt.is_some() {
         v.push("--prompt-credential".into());
@@ -985,6 +976,26 @@ fn harness_state_dir(home: &Path, harness: proto::harness::Harness) -> PathBuf {
 ///
 /// The cost is stated where it is paid: the read-only set below has to cover
 /// every harness's executable configuration once this does.
+/// The state directories of the harnesses other than `harness`, by the
+/// paths [`writable_roots`] lists them under, and by their canonical form,
+/// which is how a compiled policy lists them. A resident's sandbox writes
+/// each only if it exists: it is the operator's install of that harness,
+/// not something a launch may require or create. A harness installed after a
+/// resident started is therefore not writable inside it.
+pub fn other_harness_state_dirs(home: &Path, harness: proto::harness::Harness) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for other in harness.others() {
+        let dir = harness_state_dir(home, *other);
+        if let Ok(canonical) = crate::grant::canonical_path(&dir) {
+            if canonical != dir {
+                dirs.push(canonical);
+            }
+        }
+        dirs.push(dir);
+    }
+    dirs
+}
+
 pub fn writable_state_dirs(home: &Path, harness: proto::harness::Harness) -> Vec<PathBuf> {
     std::iter::once(harness)
         .chain(harness.others().iter().copied())
@@ -1084,31 +1095,12 @@ pub fn ensure_operator_config_dirs(home: &Path, harness: proto::harness::Harness
                     path = %path.display(),
                     error = %err,
                     "could not create the directory that keeps a resident out of the operator's \
-                     hooks; systemd will skip it and a resident could create it itself"
+                     hooks; the sandbox will skip it and a resident could create it itself"
                 );
             }
         }
     }
 }
-
-/// Required namespace-canary source; launch fails closed if it is absent.
-const NAMESPACE_CANARY_SOURCE: &str = "/etc/os-release";
-/// A distinct destination prevents systemd from eliding the bind. The private
-/// tmpfs is writable by the user manager and exists only for this unit.
-const NAMESPACE_CANARY_DEST: &str = "/tmp/tunel-resident-canary/os-release";
-
-/// The fail-closed namespace canary as one `systemd-run` argument: a bind to a
-/// distinct destination cannot be elided without a mount namespace, so a unit
-/// that cannot build one fails to start instead of running unconfined.
-pub(crate) fn namespace_canary_property() -> String {
-    format!("--property=BindReadOnlyPaths={NAMESPACE_CANARY_SOURCE}:{NAMESPACE_CANARY_DEST}")
-}
-
-/// Namespace setup failures are diagnosed from the journal because `--collect`
-/// may remove the failed unit before `systemctl show` can read it.
-const NAMESPACE_FAILURE_TAG: &str = "226/NAMESPACE";
-
-const NAMESPACE_FAILURE_MARKER: &str = "Failed to set up mount namespacing: ";
 
 /// systemd's verdict on a *unit* it stopped because something inside it was
 /// killed for memory.
@@ -1146,61 +1138,6 @@ pub fn oom_journal_argv(unit: &str, since_ms: u64) -> Vec<String> {
 /// Whether this journal carries systemd's own oom-kill verdict on the unit.
 pub fn parse_oom_kill(journal: &str) -> bool {
     journal.contains(OOM_KILL_VERDICT)
-}
-
-/// Distinguishes failure to create a namespace from failure to populate one;
-/// they require different operator remedies.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NamespaceFailure {
-    Path { path: String, reason: String },
-    Refused,
-}
-
-/// Returns `None` unless this journal records a namespace setup failure, so
-/// another launch failure cannot borrow this diagnosis.
-pub fn parse_namespace_failure(journal: &str) -> Option<NamespaceFailure> {
-    if !journal.contains(NAMESPACE_FAILURE_TAG) {
-        return None;
-    }
-    for line in journal.lines() {
-        let Some((_, rest)) = line.split_once(NAMESPACE_FAILURE_MARKER) else {
-            continue;
-        };
-        // Only a leading slash identifies a failed path; a bare reason may also
-        // contain a colon.
-        if let Some((path, reason)) = rest.trim().split_once(": ") {
-            if path.starts_with('/') {
-                return Some(NamespaceFailure::Path {
-                    path: path.to_string(),
-                    reason: reason.trim().to_string(),
-                });
-            }
-        }
-        return Some(NamespaceFailure::Refused);
-    }
-    Some(NamespaceFailure::Refused)
-}
-
-/// Quotes each entry because systemd splits property lists on spaces, applying
-/// C-style backslash and quote escapes inside each quoted word.
-pub(crate) fn systemd_quote_list(paths: &[&std::path::Path]) -> String {
-    quote_list(paths.iter().map(|p| p.display().to_string()), "")
-}
-
-/// Quotes optional paths with `-` inside the quotes because systemd detects the
-/// missing-path prefix only after unquoting.
-pub(crate) fn systemd_quote_list_optional(paths: &[PathBuf]) -> String {
-    quote_list(paths.iter().map(|p| p.display().to_string()), "-")
-}
-
-fn quote_list(paths: impl Iterator<Item = String>, prefix: &str) -> String {
-    paths
-        .map(|p| {
-            let escaped = p.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("\"{prefix}{escaped}\"")
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1333,6 +1270,11 @@ impl Ran {
         }
     }
 
+    /// The deadline passed before the command answered.
+    pub(crate) fn did_time_out(&self) -> bool {
+        self.status.is_none()
+    }
+
     pub(crate) fn ok(&self) -> bool {
         self.status.is_some_and(|s| s.success())
     }
@@ -1419,14 +1361,23 @@ impl SystemdLauncher {
         self
     }
 
-    /// Searches a bounded same-unit journal after `--collect` removes the unit.
-    /// Entries carry no launch identity, so an earlier failure inside the window
-    /// may qualify; an unreadable journal falls back to the generic launch error.
-    fn namespace_failure(&self, unit: &str, deadline: Instant) -> Option<NamespaceFailure> {
+    /// Searches a bounded same-unit journal after `--collect` removes the
+    /// unit, for what the sandbox said about it. Entries carry no launch
+    /// identity, so an earlier failure inside the window may qualify; an
+    /// unreadable journal falls back to the generic launch error.
+    fn sandbox_journal(
+        &self,
+        unit: &str,
+        deadline: Instant,
+    ) -> Option<crate::sandbox_policy::SandboxJournal> {
         let argv = vec![
             "journalctl".to_string(),
             "--user".to_string(),
             "--no-pager".to_string(),
+            // The messages alone, so a line the sandbox wrote is read as it
+            // wrote it.
+            "-o".to_string(),
+            "cat".to_string(),
             // Bound age and count to limit stale-entry exposure and journal size;
             // this does not isolate the current launch from a recent same-unit one.
             format!("--since=-{}", JOURNAL_WINDOW),
@@ -1434,10 +1385,10 @@ impl SystemdLauncher {
             "-u".to_string(),
             unit.to_string(),
         ];
-        let Ok(ran) = (self.run)(&argv, deadline.max(Instant::now() + CHECK_GRACE)) else {
-            return None;
-        };
-        parse_namespace_failure(&ran.stdout)
+        crate::sandbox_policy::read_failed_journal(
+            deadline.max(Instant::now() + CHECK_GRACE),
+            |bound| (self.run)(&argv, bound).ok().map(|ran| ran.stdout),
+        )
     }
 
     /// Whether the journal says systemd took this unit down at a ceiling.
@@ -1453,7 +1404,7 @@ impl SystemdLauncher {
     /// either miss the kill or attribute an earlier same-named unit's kill to
     /// this one. Journal entries still carry no launch identity, so a unit
     /// name reused *within* one record's lifetime is the residual case, the
-    /// same one `namespace_failure` carries.
+    /// same one the sandbox-journal read after a failed launch carries.
     fn oom_killed_by_journal(&self, unit: &str, since_ms: u64) -> bool {
         let Ok(ran) = (self.run)(
             &oom_journal_argv(unit, since_ms),
@@ -1569,17 +1520,39 @@ impl ResidentLauncher for SystemdLauncher {
     }
 
     fn launch(&self, spec: &LaunchSpec) -> anyhow::Result<()> {
+        use crate::sandbox_policy as sandbox;
         spec.validate()?;
-        // Attempt optional configuration-directory creation before systemd
-        // evaluates their read-only entries.
+        // The sandbox is asked which interface it speaks before anything is
+        // written: a missing or older one is the operator's to fix at the
+        // desk, and is never a reason to start the resident some other way.
+        sandbox::check_interface(&spec.sandbox_bin, |argv| {
+            (self.run)(argv, Instant::now() + PEER_CHECK_DEADLINE)
+        })
+        .map_err(anyhow::Error::new)?;
+        // Attempt optional configuration-directory creation before the
+        // sandbox evaluates their read-only entries.
         ensure_operator_config_dirs(&spec.home, spec.harness);
+        let launch_id = sandbox::new_launch_id();
+        let layout =
+            sandbox::SandboxLayout::new(&spec.store_dir, &spec.unit, &launch_id, &runtime_dir());
+        // The hide needs something to cover even before the manager has ever
+        // placed a credential.
+        sandbox::ensure_credentials_tree(&layout.credentials)?;
+        let policy = sandbox::resident_policy(spec, &layout);
+        if let Err(err) = sandbox::prepare_launch_dir(&layout, &policy) {
+            sandbox::remove_launch_dir(&spec.store_dir, &spec.unit, &launch_id);
+            return Err(err.context(format!("{} was not started", spec.unit)));
+        }
         // Staged before `systemd-run` and removed the moment it returns.
-        // `Type=exec` is what makes that safe: the manager does not report
-        // success until after `execve`, and it has read the credential by
-        // then. The file is 0600, inside `store_dir`, which this unit's own
-        // `InaccessiblePaths` already covers.
-        stage_prompt(spec)?;
-        let argv = systemd_run_argv(spec);
+        // `Type=notify` is what makes that safe: the manager does not report
+        // success until the shim has read the credential, and the manager
+        // itself read the file before `execve`. The file is 0600, inside
+        // `store_dir`, which every unit's policy hides.
+        if let Err(err) = stage_prompt(spec) {
+            sandbox::remove_launch_dir(&spec.store_dir, &spec.unit, &launch_id);
+            return Err(err);
+        }
+        let argv = systemd_run_argv(spec, &layout);
         let deadline = Instant::now() + LAUNCH_DEADLINE;
         let ran = (self.run)(&argv, deadline);
         if spec.prompt.is_some() {
@@ -1590,38 +1563,70 @@ impl ResidentLauncher for SystemdLauncher {
                 }
             }
         }
-        let ran = ran?;
-        if !ran.ok() {
-            match self.namespace_failure(&spec.unit, deadline) {
-                // A named path means namespace creation succeeded; diagnose
-                // that path instead of reporting namespace refusal.
-                Some(NamespaceFailure::Path { path, reason }) => anyhow::bail!(
-                    "{} was not started: systemd could not set up its namespace because {} could not be opened ({}); the mount namespace itself was permitted, so this is about that path, not about unprivileged user namespaces",
-                    spec.unit,
-                    path,
-                    reason,
-                ),
-                // The canary makes a missing mount namespace fatal; never
-                // degrade this to an unconfined resident.
-                Some(NamespaceFailure::Refused) => anyhow::bail!(
-                    "{} was not started: the user manager for {} cannot build a mount namespace, so the resident would have run unconfined instead of inside its write boundary; fix with `sysctl kernel.apparmor_restrict_unprivileged_userns=0` or an AppArmor profile that permits this manager to create user namespaces",
-                    spec.unit,
-                    spec.user,
-                ),
-                None => {}
+        let ran = match ran {
+            Ok(ran) => ran,
+            Err(err) => {
+                // `systemd-run` itself could not be started, so no unit was.
+                sandbox::remove_launch_dir(&spec.store_dir, &spec.unit, &launch_id);
+                return Err(err);
             }
-            // Name the account and runtime directory so an absent user manager
-            // can be distinguished from failure inside the unit.
+        };
+        if ran.ok() {
+            // The manager confirmed this start, so the unit's name now
+            // belongs to this launch alone: whatever an earlier launch of it
+            // left behind can go.
+            sandbox::remove_unit_launch_dirs(&spec.store_dir, &spec.unit, Some(&launch_id));
+            return Ok(());
+        }
+        if ran.status.is_none() {
+            // The deadline passed with the start unanswered. The unit may
+            // still be activating; it is stopped before the launch answers,
+            // so a refused launch never leaves a resident coming up behind it.
+            match self.stop(&spec.unit) {
+                Ok(StopOutcome::Stopped | StopOutcome::NotFound) => {
+                    sandbox::remove_launch_dir(&spec.store_dir, &spec.unit, &launch_id);
+                }
+                Ok(StopOutcome::Failed(why)) => tracing::warn!(
+                    unit = %spec.unit, reason = %why,
+                    "a start that did not finish in time could not be stopped"
+                ),
+                Err(err) => tracing::warn!(
+                    unit = %spec.unit, error = %err,
+                    "a start that did not finish in time could not be stopped"
+                ),
+            }
             anyhow::bail!(
-                "systemd-run --user failed for {} ({}); the user manager for {} at {} must be running (loginctl enable-linger {})",
-                spec.unit,
-                ran.describe(),
-                spec.user,
-                runtime_dir().display(),
-                spec.user,
+                "{} did not report ready within {LAUNCH_DEADLINE:?} and was stopped",
+                spec.unit
             );
         }
-        Ok(())
+        // A start the manager refused leaves no process behind.
+        sandbox::remove_launch_dir(&spec.store_dir, &spec.unit, &launch_id);
+        match self.sandbox_journal(&spec.unit, deadline) {
+            Some(sandbox::SandboxJournal::Namespace(line)) => {
+                return Err(anyhow::Error::new(sandbox::SandboxUnavailable {
+                    detail: format!(
+                        "{} was not started: the sandbox could not create its namespace ({line})",
+                        spec.unit
+                    ),
+                }));
+            }
+            Some(sandbox::SandboxJournal::Other(line)) => anyhow::bail!(
+                "{} was not started: the sandbox refused to build its view: {line}",
+                spec.unit
+            ),
+            None => {}
+        }
+        // Name the account and runtime directory so an absent user manager
+        // can be distinguished from failure inside the unit.
+        anyhow::bail!(
+            "systemd-run --user failed for {} ({}); the user manager for {} at {} must be running (loginctl enable-linger {})",
+            spec.unit,
+            ran.describe(),
+            spec.user,
+            runtime_dir().display(),
+            spec.user,
+        );
     }
 
     /// Only a readable unit state can establish `Alive` or `Gone`; a failed bus
@@ -1794,6 +1799,11 @@ pub struct ChildLauncher {
     /// owns the child handle uses it instead, because an unreaped child PID
     /// cannot be recycled.
     records: Option<PathBuf>,
+    /// Units whose last launch the debug-only sandbox refusal switch turned
+    /// away. Nothing was spawned for them, so they are gone, the way a unit
+    /// the production launcher's sandbox refused is gone to systemd. Release
+    /// builds have no switch, so nothing is ever written here.
+    refused: Mutex<std::collections::HashSet<String>>,
 }
 
 /// How long a cross-process stop waits for the kernel to tear the resident
@@ -1819,6 +1829,7 @@ impl ChildLauncher {
         Self {
             children: Mutex::new(HashMap::new()),
             records: adapter_socket.parent().map(Path::to_path_buf),
+            refused: Mutex::default(),
         }
     }
 
@@ -1902,46 +1913,10 @@ impl ChildLauncher {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
-}
 
-pub fn parse_child_record(text: &str) -> Option<(i32, u64)> {
-    let mut fields = text.split_whitespace();
-    let pid = fields.next()?.parse().ok()?;
-    let start = fields.next()?.parse().ok()?;
-    Some((pid, start))
-}
-
-impl ResidentLauncher for ChildLauncher {
-    /// The launched child as the main process, and every process descended
-    /// from it. A plain child has no cgroup, so its tree stands in for one; a
-    /// process that left the tree (reparented to an init after its parent
-    /// exited) is not reported, which a cgroup would still have held.
-    fn unit_processes(&self, unit: &str) -> Option<(i32, Vec<i32>)> {
-        let main = self.leader_of(unit).ok()?;
-        Some((main, descendants_of(main)))
-    }
-
-    fn attests_authority_policy(&self) -> bool {
-        // Test-only synthetic attestation for the fake-daemon walkthrough.
-        // ChildLauncher does not apply systemd mounts; release builds and all
-        // ordinary ChildLauncher runs retain the production fail-closed path.
-        synthetic_authority_attestation_enabled()
-    }
-
-    /// Missing cross-process evidence is `Unknown`. A held child is `Gone` only
-    /// after it finishes; a recorded PID is also `Gone` when `Path::exists`
-    /// reports no `/proc` entry (including a collapsed metadata error), when
-    /// its readable start time proves the PID was reused, or when it has become
-    /// a zombie — an entry only the spawning process can clear, and a process
-    /// with nothing left to stop.
-    fn liveness(&self, unit: &str) -> Liveness {
-        if let Some(child) = self.children.lock().expect("children lock").get_mut(unit) {
-            return match child.try_wait() {
-                Ok(None) => Liveness::Alive,
-                Ok(Some(_)) => Liveness::Gone,
-                Err(err) => Liveness::Unknown(format!("could not wait on {unit}: {err}")),
-            };
-        }
+    /// What the launch record beside the adapter socket says about a unit
+    /// whose child handle this process does not hold.
+    fn liveness_by_record(&self, unit: &str) -> Liveness {
         let Some(path) = self.record_path(unit) else {
             return Liveness::Unknown(format!(
                 "this process launched nothing for {unit} and keeps no record beside the adapter socket"
@@ -1984,6 +1959,60 @@ impl ResidentLauncher for ChildLauncher {
         }
         Liveness::Alive
     }
+}
+
+pub fn parse_child_record(text: &str) -> Option<(i32, u64)> {
+    let mut fields = text.split_whitespace();
+    let pid = fields.next()?.parse().ok()?;
+    let start = fields.next()?.parse().ok()?;
+    Some((pid, start))
+}
+
+impl ResidentLauncher for ChildLauncher {
+    /// The launched child as the main process, and every process descended
+    /// from it. A plain child has no cgroup, so its tree stands in for one; a
+    /// process that left the tree (reparented to an init after its parent
+    /// exited) is not reported, which a cgroup would still have held.
+    fn unit_processes(&self, unit: &str) -> Option<(i32, Vec<i32>)> {
+        let main = self.leader_of(unit).ok()?;
+        Some((main, descendants_of(main)))
+    }
+
+    fn attests_authority_policy(&self) -> bool {
+        // Test-only synthetic attestation for the fake-daemon walkthrough.
+        // ChildLauncher does not apply systemd mounts; release builds and all
+        // ordinary ChildLauncher runs retain the production fail-closed path.
+        synthetic_authority_attestation_enabled()
+    }
+
+    /// Missing cross-process evidence is `Unknown`. A held child is `Gone` only
+    /// after it finishes; a recorded PID is also `Gone` when `Path::exists`
+    /// reports no `/proc` entry (including a collapsed metadata error), when
+    /// its readable start time proves the PID was reused, or when it has become
+    /// a zombie — an entry only the spawning process can clear, and a process
+    /// with nothing left to stop. In a debug build, a unit whose last launch
+    /// the sandbox refusal switch turned away is `Gone` where the record
+    /// alone would answer `Unknown`: nothing was spawned for it.
+    fn liveness(&self, unit: &str) -> Liveness {
+        if let Some(child) = self.children.lock().expect("children lock").get_mut(unit) {
+            return match child.try_wait() {
+                Ok(None) => Liveness::Alive,
+                Ok(Some(_)) => Liveness::Gone,
+                Err(err) => Liveness::Unknown(format!("could not wait on {unit}: {err}")),
+            };
+        }
+        let by_record = self.liveness_by_record(unit);
+        // A unit whose last launch the switch refused had nothing spawned for
+        // it. Only the absence of evidence gives way to that: a record that
+        // still shows a live process is believed.
+        if cfg!(debug_assertions)
+            && matches!(by_record, Liveness::Unknown(_))
+            && self.refused.lock().expect("refused lock").contains(unit)
+        {
+            return Liveness::Gone;
+        }
+        by_record
+    }
 
     fn verify_peer(&self, model_id: &str, peer: Peer) -> anyhow::Result<()> {
         let unit = unit_for(model_id);
@@ -2010,6 +2039,17 @@ impl ResidentLauncher for ChildLauncher {
 
     fn launch(&self, spec: &LaunchSpec) -> anyhow::Result<()> {
         spec.validate()?;
+        if let Err(refused) = crate::sandbox_policy::test_only_refusal(&spec.unit) {
+            self.refused
+                .lock()
+                .expect("refused lock")
+                .insert(spec.unit.clone());
+            return Err(refused.into());
+        }
+        self.refused
+            .lock()
+            .expect("refused lock")
+            .remove(&spec.unit);
         let _ = std::fs::create_dir_all(&spec.store_dir);
         // The shim unlinks this once it has read it. A plain child has no
         // manager, so there is no credential directory to put it in.
@@ -2165,6 +2205,7 @@ mod tests {
             authority_generation: None,
             authority_policy: None,
             limits: ResidentLimits::default(),
+            sandbox_bin: PathBuf::from(crate::sandbox_policy::DEFAULT_SANDBOX_BIN),
         }
     }
 
@@ -2184,15 +2225,36 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "private words");
     }
 
+    /// The paths one kind of policy line names, so a test asserts on the line
+    /// a path actually lands in: `~/.claude` named *somewhere* in a policy is
+    /// also true when it is hidden, which is the opposite of what these check.
+    fn policy_paths(spec: &LaunchSpec, rw: bool) -> Vec<String> {
+        let layout = crate::sandbox_policy::SandboxLayout::new(
+            &spec.store_dir,
+            &spec.unit,
+            "1",
+            Path::new("/run/user/1000"),
+        );
+        crate::sandbox_policy::resident_policy(spec, &layout)
+            .into_iter()
+            .filter_map(|d| match d {
+                tunel_sandbox::policy::Directive::Rw { path, .. } if rw => Some(path),
+                tunel_sandbox::policy::Directive::Ro { path, .. } if !rw => Some(path),
+                _ => None,
+            })
+            .map(|p| p.display().to_string())
+            .collect()
+    }
+
     #[test]
     fn a_codex_unit_may_write_the_codex_home_and_not_the_claude_one() {
         // Getting this wrong is invisible: the resident starts and then cannot
         // persist a thread. Assert the exact property, both directions.
         let spec = spec_with_harness(Harness::Codex);
-        let writable = property(&systemd_run_argv(&spec), "ReadWritePaths");
+        let writable = policy_paths(&spec, true);
         assert!(
             writable.contains(&format!("{}/.codex", spec.home.display())),
-            "a codex resident was not given its own state directory: {writable}"
+            "a codex resident was not given its own state directory: {writable:?}"
         );
     }
 
@@ -2201,22 +2263,8 @@ mod tests {
     #[test]
     fn a_claude_unit_is_unchanged_by_the_arrival_of_a_second_harness() {
         let spec = spec_with_harness(Harness::ClaudeCode);
-        let writable = property(&systemd_run_argv(&spec), "ReadWritePaths");
+        let writable = policy_paths(&spec, true);
         assert!(writable.contains(&format!("{}/.claude", spec.home.display())));
-    }
-
-    /// The value of one `--property=NAME=…` argument.
-    ///
-    /// Tests here assert against the property a path actually lands in, never
-    /// against the joined argv: `~/.claude` appearing *somewhere* in the
-    /// command line is also true when it lands in `InaccessiblePaths`, which
-    /// is the opposite of what these mean to check.
-    fn property(argv: &[String], name: &str) -> String {
-        let prefix = format!("--property={name}=");
-        argv.iter()
-            .find_map(|a| a.strip_prefix(&prefix))
-            .unwrap_or_else(|| panic!("no --property={name}= in {argv:?}"))
-            .to_string()
     }
 
     #[test]
@@ -2229,11 +2277,11 @@ mod tests {
         // that reads as a broken harness.
         for (harness, nested) in [(Harness::Codex, ".claude"), (Harness::ClaudeCode, ".codex")] {
             let spec = spec_with_harness(harness);
-            let writable = property(&systemd_run_argv(&spec), "ReadWritePaths");
+            let writable = policy_paths(&spec, true);
             assert!(
                 writable.contains(&format!("{}/{nested}", spec.home.display())),
                 "a {harness:?} resident cannot write {nested}, so a nested \
-                 harness there has no transcript and no shell: {writable}"
+                 harness there has no transcript and no shell: {writable:?}"
             );
         }
     }
@@ -2257,11 +2305,11 @@ mod tests {
             ),
         ] {
             let spec = spec_with_harness(harness);
-            let readonly = property(&systemd_run_argv(&spec), "ReadOnlyPaths");
+            let readonly = policy_paths(&spec, false);
             for entry in protected {
                 assert!(
                     readonly.contains(&format!("{}/{entry}", spec.home.display())),
-                    "a {harness:?} resident may rewrite {entry}: {readonly}"
+                    "a {harness:?} resident may rewrite {entry}: {readonly:?}"
                 );
             }
         }

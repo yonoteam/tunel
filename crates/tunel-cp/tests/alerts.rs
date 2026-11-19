@@ -1663,10 +1663,9 @@ fn a_harness_reporting_its_own_exit_puts_that_code_on_the_wire() {
         .unwrap_or_else(|err| panic!("the exit did not read back as its own type: {err}"));
     assert_eq!(exit.code, Some(42));
     // The harness saying it ended is the end confirmed, so it is pushed — once.
-    // The push rides the `exited` mark, written by the drain after the frame;
-    // driving the pass here means it has been written, by one drain or the
-    // other, before the count is read.
-    tunel_cp::testing::drain_marks_once(&live.cp);
+    // The per-model drain enters the stop gate even after its debt is cleared,
+    // waiting for the adapter's drain to enqueue the push before it returns.
+    tunel_cp::testing::drain_marks_for(&live.cp, &live.id);
     assert_eq!(
         live.link.notifications(),
         vec![(

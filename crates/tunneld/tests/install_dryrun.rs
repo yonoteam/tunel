@@ -54,6 +54,11 @@ exit 0
         std::fs::write(&helper_dst, b"#!/bin/sh\nexit 0\n")
             .expect("write the tunel-wg-helper placeholder");
         std::fs::set_permissions(&helper_dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // And tunel-sandbox's, which is only ever copied under DRY_RUN.
+        let sandbox_dst = dir.join("tunel-sandbox");
+        std::fs::write(&sandbox_dst, b"#!/bin/sh\nexit 0\n")
+            .expect("write the tunel-sandbox placeholder");
+        std::fs::set_permissions(&sandbox_dst, std::fs::Permissions::from_mode(0o755)).unwrap();
         tunneld_dst
     })
 }
@@ -1432,6 +1437,9 @@ fn try_update_deploy_with_store(
         .env("DRY_RUN", "1")
         .env("PREFIX", prefix)
         .env("UPDATER_STORE", updater_store)
+        .env("OPERATOR", current_user())
+        .env("PATH", path_with(passing_parser_dir()))
+        .env("APPARMOR_KERNEL", "1")
         .output()
         .expect("run update-deploy.sh")
 }
@@ -1968,5 +1976,418 @@ fn dry_run_install_requires_the_tunel_wg_helper_sibling_before_provisioning() {
     assert!(
         !dir.path().join("vapid_pub.txt").exists(),
         "provisioning must not have started"
+    );
+}
+
+// ------------------------------------------------------- the sandbox install
+
+/// The profile the installers put at `/etc/apparmor.d/tunel-sandbox`, byte for
+/// byte: it carries the one grant the sandbox needs, and a changed line is a
+/// changed grant.
+const SANDBOX_PROFILE: &str = "abi <abi/4.0>,
+include <tunables/global>
+profile tunel-sandbox /usr/local/bin/tunel-sandbox flags=(unconfined) {
+  userns,
+  include if exists <local/tunel-sandbox>
+}
+";
+
+fn current_user() -> String {
+    let out = Command::new("id").arg("-un").output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn current_group() -> String {
+    let out = Command::new("id").arg("-gn").output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A directory holding an `apparmor_parser` that exits with `status`, to put
+/// first on `PATH`. The real one's answer depends on the host.
+fn parser_stub(status: i32) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("apparmor_parser");
+    std::fs::write(
+        &stub,
+        format!("#!/bin/sh\necho stub parser >&2\nexit {status}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// One accepting parser for every test that is not about the parser, so none
+/// of them depends on what the host's AppArmor makes of the profile.
+fn passing_parser_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| parser_stub(0).keep())
+}
+
+fn path_with(stub: &Path) -> String {
+    format!("{}:{}", stub.display(), std::env::var("PATH").unwrap())
+}
+
+fn dry_run_install_with_parser(prefix: &Path, stub: &Path) -> std::process::Output {
+    let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    Command::new("bash")
+        .arg(format!("{repo_root}/install.sh"))
+        .env("DRY_RUN", "1")
+        .env("PATH", path_with(stub))
+        .env("APPARMOR_KERNEL", "1")
+        .env("PREFIX", prefix)
+        .env("HOST", "10.7.0.1")
+        .env("OPERATOR", current_user())
+        .env("WG_ENDPOINT", "vpn.example.com:51820")
+        .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
+        .env("CLAUDE_BIN", "/opt/harness/claude")
+        .env("SKIP_PWA_BUILD", "1")
+        .output()
+        .expect("run install.sh")
+}
+
+fn dry_run_update_with_parser(
+    prefix: &Path,
+    stub: &Path,
+    operator: Option<&str>,
+) -> std::process::Output {
+    let mut cmd = Command::new("bash");
+    cmd.arg(update_deploy_sh())
+        .env("DRY_RUN", "1")
+        .env("PATH", path_with(stub))
+        .env("APPARMOR_KERNEL", "1")
+        .env("PREFIX", prefix)
+        .env("UPDATER_STORE", prefix.join("no-updater-store"))
+        .env_remove("SUDO_USER")
+        .env_remove("OPERATOR");
+    if let Some(op) = operator {
+        cmd.env("OPERATOR", op);
+    }
+    cmd.output().expect("run update-deploy.sh")
+}
+
+/// Property: both installers render the profile exactly and say they would
+/// install the binary at mode 0750, owner root, group the operator's primary
+/// group.
+///
+/// Mutation: change `0750` to `0755` in `scripts/install-sandbox.sh`'s dry-run
+/// line, or edit a line of `deploy/apparmor/tunel-sandbox`. Run: the mode
+/// assertion, or the byte comparison, fails.
+#[test]
+fn both_installers_render_the_sandbox_profile_and_its_mode_and_group() {
+    let stub = parser_stub(0);
+    let expected_line = format!("install -m 0750 -o root -g {} ", current_group());
+
+    let install_dir = tempfile::tempdir().unwrap();
+    let out = dry_run_install_with_parser(install_dir.path(), stub.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let update_dir = tempfile::tempdir().unwrap();
+    dry_run_install(update_dir.path());
+    let out_update =
+        dry_run_update_with_parser(update_dir.path(), stub.path(), Some(&current_user()));
+    assert!(
+        out_update.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_update.stderr)
+    );
+
+    for (name, dir, out) in [
+        ("install.sh", install_dir.path(), &out),
+        ("update-deploy.sh", update_dir.path(), &out_update),
+    ] {
+        let rendered = std::fs::read_to_string(dir.join("tunel-sandbox.apparmor")).unwrap();
+        assert_eq!(
+            rendered, SANDBOX_PROFILE,
+            "{name} rendered a different profile"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&expected_line),
+            "{name} must name the mode and group: {stdout}"
+        );
+        assert!(
+            stdout.contains("/usr/local/bin/tunel-sandbox"),
+            "{name}: {stdout}"
+        );
+    }
+}
+
+/// Property: a parser that cannot load the profile ends each installer with a
+/// failure, and `update-deploy.sh` leaves its config edits and its restart
+/// step unreached.
+///
+/// Mutation: append `|| true` to the helper call in `update-deploy.sh` (or in
+/// `install.sh`). Run: that script exits 0 and, for the update, reaches the
+/// restart step and edits `cp.toml`.
+#[test]
+fn a_parser_that_fails_stops_both_installers_before_any_restart() {
+    let stub = parser_stub(1);
+
+    let install_dir = tempfile::tempdir().unwrap();
+    let out = dry_run_install_with_parser(install_dir.path(), stub.path());
+    assert!(
+        !out.status.success(),
+        "install.sh went on: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("install.sh done"),
+        "install.sh finished despite the failed load"
+    );
+
+    let update_dir = tempfile::tempdir().unwrap();
+    dry_run_install(update_dir.path());
+    strip_preview_socket(&update_dir.path().join("cp.toml"));
+    strip_preview_socket(&update_dir.path().join("tunneld.toml"));
+    let before = std::fs::read_to_string(update_dir.path().join("cp.toml")).unwrap();
+    let out = dry_run_update_with_parser(update_dir.path(), stub.path(), Some(&current_user()));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "update-deploy.sh went on: {stdout}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Nothing has been restarted"),
+        "it must say so: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !stdout.contains("skipping the web app and the restart"),
+        "{stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(update_dir.path().join("cp.toml")).unwrap(),
+        before
+    );
+}
+
+/// Property: the sandbox helper compiles the new profile before it would
+/// replace anything. Its check is run, with the compile-only flags, and said
+/// before any install line; a check that fails ends the helper with no
+/// install line said at all.
+///
+/// Mutation: move the check below the `would run: install` lines in
+/// `scripts/install-sandbox.sh`'s dry run. Run: the order assertion fails,
+/// and with the failing parser an install line is printed.
+#[test]
+fn the_sandbox_helper_checks_the_new_profile_before_replacing_anything() {
+    let helper = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/install-sandbox.sh"
+    );
+    for status in [0, 1] {
+        // A parser that writes down how it was called, then answers `status`.
+        let stub = tempfile::tempdir().unwrap();
+        let calls = stub.path().join("calls");
+        let parser = stub.path().join("apparmor_parser");
+        std::fs::write(
+            &parser,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexit {status}\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&parser, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = Command::new("bash")
+            .arg(helper)
+            .env("DRY_RUN", "1")
+            .env("PATH", path_with(stub.path()))
+            .env("APPARMOR_KERNEL", "1")
+            .env("PREFIX", dir.path())
+            .env("OPERATOR", current_user())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let called = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            called
+                .lines()
+                .next()
+                .is_some_and(|l| l.starts_with("-QT -r ")),
+            "status {status}: the check was not run first, compile-only: {called:?}"
+        );
+        let check = stdout
+            .find("running the check first: apparmor_parser -QT -r ")
+            .unwrap_or_else(|| panic!("status {status}: the check is not said: {stdout}"));
+        if status == 0 {
+            assert!(out.status.success(), "{stdout}{stderr}");
+            let install = stdout
+                .find("would run: install ")
+                .unwrap_or_else(|| panic!("{stdout}"));
+            assert!(
+                check < install,
+                "the check comes after an install: {stdout}"
+            );
+        } else {
+            assert!(!out.status.success(), "a refused profile went on: {stdout}");
+            assert!(
+                !stdout.contains("would run: install "),
+                "a refused profile still reached an install: {stdout}"
+            );
+            assert!(
+                stderr.contains("Nothing has been installed or restarted"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+/// Property: `update-deploy.sh` without an operator (none in the environment,
+/// no `SUDO_USER`) or with root refuses, and touches nothing.
+///
+/// Mutation: the script's own two OPERATOR checks and the helper's duplicate
+/// of them each refuse on their own, so removing one set leaves this test
+/// green; removing the update script's checks and the helper's `root` check
+/// together fails the root case.
+#[test]
+fn update_deploy_refuses_without_an_operator_or_with_root() {
+    let stub = parser_stub(0);
+    for operator in [None, Some("root")] {
+        let dir = tempfile::tempdir().unwrap();
+        dry_run_install(dir.path());
+        strip_preview_socket(&dir.path().join("cp.toml"));
+        strip_preview_socket(&dir.path().join("tunneld.toml"));
+        let before = std::fs::read_to_string(dir.path().join("cp.toml")).unwrap();
+        let out = dry_run_update_with_parser(dir.path(), stub.path(), operator);
+        assert!(!out.status.success(), "{operator:?} must be refused");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("OPERATOR"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("cp.toml")).unwrap(),
+            before
+        );
+    }
+}
+
+/// Property: a successful `update-deploy.sh` dry run prints the skip line and
+/// stops there. It must never copy the app, change ownership or restart
+/// `tunneld`, which a gate run has no business trying.
+///
+/// Mutation: delete the DRY_RUN `exit 0` that follows the config edits. Run:
+/// the output reaches `== web app ==` and `== restarting tunneld ==`.
+#[test]
+fn update_deploy_dry_run_stops_before_the_web_app_and_the_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    dry_run_install(dir.path());
+    let out = try_update_deploy(&update_deploy_sh(), dir.path());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("== DRY_RUN: skipping the web app and the restart =="),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("== web app =="), "{stdout}");
+    assert!(!stdout.contains("== restarting tunneld =="), "{stdout}");
+}
+
+/// Property: with no AppArmor in the kernel the profile is skipped, said so,
+/// and a broken parser is never consulted; with it, the profile source named
+/// in the environment is honoured only by a dry run, and a real run reads the
+/// shipped profile and writes the one AppArmor path whatever the caller's
+/// environment says.
+///
+/// Mutations, each applied and each failing this test: treat
+/// `APPARMOR_KERNEL=0` as present (the failing stub is consulted); restore a
+/// `${PROFILE_SRC:-...}` default outside the DRY_RUN branch (the fixed-line
+/// and no-default assertions fail); read `APPARMOR_KERNEL` with its DRY_RUN
+/// condition removed (the guard assertion fails).
+#[test]
+fn the_sandbox_helper_skips_a_kernel_without_apparmor_and_pins_its_real_paths() {
+    let stub = parser_stub(1);
+    let dir = tempfile::tempdir().unwrap();
+    let helper = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/install-sandbox.sh"
+    );
+    let out = Command::new("bash")
+        .arg(helper)
+        .env("DRY_RUN", "1")
+        .env("PATH", path_with(stub.path()))
+        .env("APPARMOR_KERNEL", "0")
+        .env("PREFIX", dir.path())
+        .env("OPERATOR", current_user())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("this kernel has no AppArmor"));
+
+    let text = std::fs::read_to_string(helper).unwrap();
+    // The fixed lines, exactly: a default taken from the environment outside
+    // the DRY_RUN branch would be a root caller choosing what gets installed.
+    assert!(
+        text.contains("\nPROFILE_SRC=\"$HERE/../deploy/apparmor/tunel-sandbox\"\n"),
+        "the real profile source must be the one fixed line"
+    );
+    assert!(
+        text.contains("\nPROFILE_DST=/etc/apparmor.d/tunel-sandbox\n"),
+        "the destination must be fixed"
+    );
+    assert_eq!(
+        text.matches("${PROFILE_SRC:-").count(),
+        0,
+        "no default for the profile source may come from the environment"
+    );
+    assert!(
+        !text.contains("APPARMOR_DIR"),
+        "the destination must not be overridable"
+    );
+    // Both overrides are read only inside a DRY_RUN guard.
+    for (name, line) in [
+        (
+            "PROFILE_SRC_OVERRIDE",
+            "    PROFILE_SRC=\"${PROFILE_SRC_OVERRIDE:-$PROFILE_SRC}\"",
+        ),
+        ("APPARMOR_KERNEL", "    have_apparmor=\"$APPARMOR_KERNEL\""),
+    ] {
+        assert_eq!(
+            text.matches(name).count(),
+            if name == "APPARMOR_KERNEL" { 2 } else { 1 },
+            "{name}"
+        );
+        let at = text.find(line).unwrap_or_else(|| panic!("{name}: {line}"));
+        let before = &text[..at];
+        let guard = before
+            .rfind("if [ -n \"${DRY_RUN:-}\" ]")
+            .unwrap_or_else(|| panic!("{name} has no DRY_RUN guard"));
+        assert!(
+            !before[guard..].contains("\nfi\n"),
+            "{name} is read outside its DRY_RUN guard"
+        );
+    }
+}
+
+/// Property: the desk update tells the operator, last, that `tunel-cp` is a
+/// user unit this script does not restart and launches may be refused until
+/// it is. (The refusal itself, for a running control plane facing a sandbox of
+/// another interface, is `launcher.rs`'s test of a missing or older sandbox:
+/// it names the recognised sentence and never launches unconfined.)
+///
+/// Mutation: delete the closing lines of `update-deploy.sh`. Run: this fails.
+#[test]
+fn update_deploy_ends_by_naming_the_control_plane_restart() {
+    let text = std::fs::read_to_string(update_deploy_sh()).unwrap();
+    let tail = text
+        .rsplit("echo \"== restarting tunneld ==\"")
+        .next()
+        .unwrap();
+    assert!(tail.contains("systemctl --user restart tunel-cp"), "{tail}");
+    assert!(
+        tail.contains("launching a resident or an app may be refused"),
+        "{tail}"
     );
 }

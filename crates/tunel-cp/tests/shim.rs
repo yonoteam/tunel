@@ -390,3 +390,171 @@ fn a_shim_outlives_its_own_last_write() {
 
     let _ = child.wait();
 }
+
+// ---------------------------------------------------------------------------
+// Readiness: the shim is what tells the manager a resident is up.
+
+/// A notify socket a test can read, with the sender's pid on every message.
+struct NotifySocket {
+    sock: std::os::unix::net::UnixDatagram,
+}
+
+impl NotifySocket {
+    fn bind(path: &std::path::Path) -> Self {
+        use std::os::fd::AsRawFd as _;
+        let sock = std::os::unix::net::UnixDatagram::bind(path).unwrap();
+        let on: libc::c_int = 1;
+        // SAFETY: a valid socket and a c_int option value of the right size.
+        let r = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PASSCRED,
+                &on as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(r, 0, "SO_PASSCRED");
+        sock.set_nonblocking(true).unwrap();
+        Self { sock }
+    }
+
+    /// The next message already queued, with its sender's pid, or `None`.
+    fn queued(&self) -> Option<(String, i32)> {
+        use std::os::fd::AsRawFd as _;
+        let mut buf = [0u8; 256];
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        };
+        let mut cbuf = [0u64; 16];
+        // SAFETY: every pointer refers to a live local buffer of the stated size.
+        unsafe {
+            let mut mh: libc::msghdr = std::mem::zeroed();
+            mh.msg_iov = &mut iov;
+            mh.msg_iovlen = 1;
+            mh.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+            mh.msg_controllen = std::mem::size_of_val(&cbuf);
+            let n = libc::recvmsg(self.sock.as_raw_fd(), &mut mh, 0);
+            if n < 0 {
+                return None;
+            }
+            let mut pid = 0;
+            let mut c = libc::CMSG_FIRSTHDR(&mh);
+            while !c.is_null() {
+                if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_CREDENTIALS {
+                    let cred: libc::ucred =
+                        std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const libc::ucred);
+                    pid = cred.pid;
+                }
+                c = libc::CMSG_NXTHDR(&mh, c);
+            }
+            Some((
+                String::from_utf8_lossy(&buf[..n as usize]).into_owned(),
+                pid,
+            ))
+        }
+    }
+}
+
+/// A harness that records the notify socket it inherited, then ends.
+fn notify_recording_harness(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let out = dir.join("harness-notify");
+    let path = dir.join("record-notify.sh");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version) exit 0;; esac\nprintf '%s' \"${{NOTIFY_SOCKET:-unset}}\" > '{}'\n",
+            out.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn shim_with_notify(
+    dir: &std::path::Path,
+    harness: &std::path::Path,
+    prompt_file: &std::path::Path,
+    notify: &std::path::Path,
+) -> std::process::Child {
+    std::process::Command::new(env!("CARGO_BIN_EXE_tunel-resident"))
+        .args(["--model-id", "m1"])
+        .args(["--socket", dir.join("adapter.sock").to_str().unwrap()])
+        .args(["--dir", dir.to_str().unwrap()])
+        .args(["--claude-bin", harness.to_str().unwrap()])
+        .args(["--prompt-file", prompt_file.to_str().unwrap()])
+        .env("NOTIFY_SOCKET", notify)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn shim")
+}
+
+/// The unit is acknowledged by the shim itself, from its own pid — the
+/// unit's main pid, which the sandbox becomes — once the opening prompt is
+/// in hand, and the harness it starts never sees the socket that could
+/// report the unit's state on its behalf.
+#[test]
+fn the_shim_reports_ready_from_its_own_pid_and_hides_the_socket_from_its_harness() {
+    let dir = tempfile::tempdir().unwrap();
+    let _adapter = UnixListener::bind(dir.path().join("adapter.sock")).unwrap();
+    let notify = NotifySocket::bind(&dir.path().join("notify"));
+    let prompt = dir.path().join("prompt");
+    std::fs::write(&prompt, "go").unwrap();
+    let harness = notify_recording_harness(dir.path());
+
+    let child = Shim(shim_with_notify(
+        dir.path(),
+        &harness,
+        &prompt,
+        &dir.path().join("notify"),
+    ));
+    let pid = child.0.id() as i32;
+
+    let seen = wait_past(
+        PROCESS_START,
+        "the harness recorded its environment",
+        || {
+            // Not before it holds a word: the redirect creates the file
+            // before the write lands.
+            Ok(std::fs::read_to_string(dir.path().join("harness-notify"))
+                .ok()
+                .filter(|t| !t.is_empty()))
+        },
+    );
+    assert_eq!(seen, "unset", "the harness inherited the notify socket");
+    // Ready was sent before the harness started, so it is already queued.
+    let (message, sender) = notify.queued().expect("the shim never reported ready");
+    assert_eq!(message, "READY=1");
+    assert_eq!(sender, pid, "ready came from another process than the shim");
+}
+
+/// A prompt the shim cannot read is a launch that must not be acknowledged:
+/// the shim ends without a word to the manager, which then fails the start.
+#[test]
+fn a_shim_that_cannot_read_its_prompt_never_reports_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let _adapter = UnixListener::bind(dir.path().join("adapter.sock")).unwrap();
+    let notify = NotifySocket::bind(&dir.path().join("notify"));
+    let harness = notify_recording_harness(dir.path());
+
+    let mut child = shim_with_notify(
+        dir.path(),
+        &harness,
+        &dir.path().join("no-such-prompt"),
+        &dir.path().join("notify"),
+    );
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "the shim carried on without its prompt");
+    assert_eq!(
+        notify.queued(),
+        None,
+        "an unreadable prompt was reported ready"
+    );
+    assert!(
+        !dir.path().join("harness-notify").exists(),
+        "the harness ran"
+    );
+}

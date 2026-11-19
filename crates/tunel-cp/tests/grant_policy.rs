@@ -45,6 +45,7 @@ fn child_launch_spec(dir: &Path, home: &Path) -> LaunchSpec {
         authority_generation: None,
         authority_policy: None,
         limits: ResidentLimits::default(),
+        sandbox_bin: tunel_cp::sandbox_policy::DEFAULT_SANDBOX_BIN.into(),
     }
 }
 

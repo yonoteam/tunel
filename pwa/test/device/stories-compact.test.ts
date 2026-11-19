@@ -274,6 +274,7 @@ runIf('the gear opens Settings, which shows the build id and the deploy key, and
   await deviceStory('settings-screen', async (stack, screen) => {
     const modelId = await stack.startResident('gamma');
     await screen.open();
+    await screen.resize(414, 896);
     await screen.waitForSelector(`[data-resident="${modelId}"]`);
 
     // Settings is on the workspace landing; its control shares the masthead

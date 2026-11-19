@@ -1,6 +1,6 @@
 [package]
 name = "tunel-cp"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license.workspace = true
 repository.workspace = true
@@ -15,6 +15,9 @@ path = "src/bin/tunel-resident.rs"
 
 [dependencies]
 proto = { path = "../proto" }
+# The policy format `tunel-sandbox` reads, rendered by the same code that
+# parses it. The library half only: no mount code.
+tunel-sandbox = { path = "../tunel-sandbox" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

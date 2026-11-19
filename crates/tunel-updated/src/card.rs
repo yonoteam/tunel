@@ -188,6 +188,9 @@ const RESPONSE_MIN_INTERVAL: Duration = Duration::from_millis(200);
 pub struct CardConfig {
     pub poll_interval: Duration,
     pub response_min_interval: Duration,
+    /// The monotonic clock used for approval admission. Real value:
+    /// [`Instant::now`]; independent of the watchdog's persisted deadlines.
+    pub response_now: Arc<dyn Fn() -> Instant + Send + Sync>,
     pub max_line_bytes: u64,
     /// Where the three server binaries are installed. Real value:
     /// `/usr/local/bin` — see `crate::install::InstallTargets::bin_dir`.
@@ -225,6 +228,7 @@ impl CardConfig {
         Self {
             poll_interval: POLL_INTERVAL,
             response_min_interval: RESPONSE_MIN_INTERVAL,
+            response_now: Arc::new(Instant::now),
             max_line_bytes: MAX_LINE_BYTES,
             bin_dir: PathBuf::from("/usr/local/bin"),
             pwa_dir: PathBuf::from("/etc/tunel/pwa"),
@@ -716,7 +720,7 @@ async fn handle_root_response(
 /// — see [`Shared::last_response_at`]. `false` means refuse without
 /// touching the store.
 fn admit_response(shared: &Shared) -> bool {
-    let now = Instant::now();
+    let now = (shared.config.response_now)();
     {
         let mut last_response_at = shared
             .last_response_at

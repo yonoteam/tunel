@@ -3,6 +3,12 @@ import type { Transition } from './types.js';
 
 export const DISK_RESIDENT_EMERGENCY_SENTENCE = 'A writable filesystem is at Tunel’s emergency reserve. No resident was started. Free space, then try again.';
 export const DISK_RESIDENT_UNAVAILABLE_SENTENCE = 'Tunel could not read the disk safety status. No resident was started. Try again shortly.';
+/** The server's sandbox helper is missing, older than the control plane, or
+ *  cannot create its namespace. The server sends this sentence itself, whole,
+ *  for a launch, an app open and a write-grant relaunch; a pick-up carries the
+ *  word `sandbox-unavailable` instead. Kept identical here so every place shows
+ *  the same words. */
+export const SANDBOX_UNAVAILABLE_SENTENCE = 'The sandbox on the server is missing or out of date. Run the installer again at the desk.';
 
 /** The same read refusal can land in the reader or beside a path link's
  *  nearest folder. Keep its words identical on both screens. */
@@ -190,8 +196,10 @@ export type AppRefusal =
 
 /** The sentence for each app refusal, as the operator reads it on the app
  *  screen. `bad-manifest` carries `{detail}`, which the screen replaces with
- *  `AppRefused.detail`. `superseded` has none: the phone has already moved on
- *  to a newer open, so it is never drawn. */
+ *  `AppRefused.detail`. `start-failed` has no slot: when it carries a detail
+ *  (the server's sandbox sentence) the screen shows it after this sentence.
+ *  `superseded` has none: the phone has already moved on to a newer open, so
+ *  it is never drawn. */
 export const APP_REFUSAL_SENTENCE: Record<Exclude<AppRefusal, 'superseded'>, string> = {
   'disk-emergency': 'A writable filesystem is at Tunel’s emergency reserve. No App was started. Free space, then try again.',
   'disk-safety-unavailable': 'Tunel could not read the disk safety status. No App was started. Try again shortly.',

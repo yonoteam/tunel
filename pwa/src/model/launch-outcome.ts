@@ -1,5 +1,5 @@
 import type { ConnEvent } from '../conn.js';
-import { DISK_RESIDENT_EMERGENCY_SENTENCE, DISK_RESIDENT_UNAVAILABLE_SENTENCE } from './refusals.js';
+import { DISK_RESIDENT_EMERGENCY_SENTENCE, DISK_RESIDENT_UNAVAILABLE_SENTENCE, SANDBOX_UNAVAILABLE_SENTENCE } from './refusals.js';
 
 // What a `launch` event means for the app, given what it currently knows.
 // A decision function, not a fan-out: it reads context and returns what the
@@ -84,7 +84,8 @@ function asClause(reason: string): string {
 
 /** The line a refused launch reads as. */
 function refusalLine(name: string | null | undefined, reason: string | undefined): string {
-  if (reason === DISK_RESIDENT_EMERGENCY_SENTENCE || reason === DISK_RESIDENT_UNAVAILABLE_SENTENCE) return reason;
+  if (reason === DISK_RESIDENT_EMERGENCY_SENTENCE || reason === DISK_RESIDENT_UNAVAILABLE_SENTENCE
+    || reason === SANDBOX_UNAVAILABLE_SENTENCE) return reason;
   if (reason !== undefined && isLaunchRefusalWord(reason)) return LAUNCH_REFUSAL_SENTENCE[reason];
   const said = reason !== undefined ? phoneSized(reason).trim() : '';
   if (said === LAUNCH_BUSY) return LAUNCH_BUSY;

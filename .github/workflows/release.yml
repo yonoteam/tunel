@@ -1,0 +1,94 @@
+# Releases are built here, never on the server that develops Tunel.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  precheck:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: tag matches workspace version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo 'A tag must be vX.Y.Z or vX.Y.Z-rc.N' >&2; exit 1; }
+          tag_version=${GITHUB_REF_NAME#v}
+          if [[ $tag_version =~ ^(.*)-rc\.[0-9]+$ ]]; then tag_version=${BASH_REMATCH[1]}; fi
+          [[ $tag_version == "$version" ]] || { echo "Tag $GITHUB_REF_NAME does not match workspace version $version" >&2; exit 1; }
+      - name: release public key is present
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -f minisign.pub ]] || { echo 'minisign.pub is missing' >&2; exit 1; }
+          bytes=$(sed -n '2p' minisign.pub | base64 --decode | wc -c)
+          [[ $bytes == 42 ]] || { echo 'minisign.pub second line must base64-decode to 42 bytes' >&2; exit 1; }
+      - name: release signing secret is configured
+        env:
+          HAS_KEY: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
+        run: |
+          if [[ $HAS_KEY != true ]]; then
+            echo "MINISIGN_SECRET_KEY is not set in this repository's Actions secrets" >&2
+            exit 1
+          fi
+
+  quality:
+    needs: precheck
+    uses: ./.github/workflows/quality.yml
+
+  build:
+    needs: quality
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: pwa/package-lock.json
+      - run: npm --prefix pwa ci
+      - run: npm --prefix pwa run build
+        env:
+          TUNEL_RELEASE_TAG: ${{ github.ref_name }}
+      - run: cargo build --release --locked -p tunneld -p tunel-cp -p tunel-updated -p tunel-wg-helper -p tunel-sandbox
+      - run: scripts/release-assets.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/assets"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-assets
+          path: ${{ runner.temp }}/assets
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-assets
+          path: ${{ runner.temp }}/assets
+      - run: sudo apt-get update && sudo apt-get install -y minisign
+      - name: write release signing key
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/release.key"
+      - run: scripts/sign-release.sh "$RUNNER_TEMP/assets" "$RUNNER_TEMP/release.key" minisign.pub
+      - name: publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=()
+          if [[ $GITHUB_REF_NAME == *-rc.* ]]; then prerelease=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/assets/* --verify-tag --title "Tunel ${GITHUB_REF_NAME#v}" --notes "Verify with minisign -Vm SHA256SUMS -P <key from minisign.pub>, then sha256sum -c SHA256SUMS." "${prerelease[@]}"

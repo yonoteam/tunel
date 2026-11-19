@@ -16,9 +16,14 @@ jobs:
           components: rustfmt, clippy
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '26.12.0'
           cache: npm
           cache-dependency-path: pwa/package-lock.json
+      # This Node release bundles npm 11.20.0, used to validate the lockfile.
+      - name: Node and npm versions
+        run: |
+          node --version
+          npm --version
       - run: npm --prefix pwa ci
       - run: npm --prefix pwa run install:browser
       # WebKit won't launch on system libraries alone (measured missing:

@@ -19,7 +19,8 @@ into a short path such as `~/tunel`, or use a git worktree of such a clone.
 
       cargo install cargo-audit --version 0.22.2 --locked
 
-- Node 22.19 or newer.
+- Node 22.19 or newer, with npm 11.20.0. CI uses Node 26.12.0, which bundles
+  that npm version, to match the toolchain used to validate the lockfile.
 - A C toolchain and perl.
 - `minisign`, for release signature tests: `sudo apt-get install minisign`.
 - `micromamba`, with an environment named `tunel`. Create it with:

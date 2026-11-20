@@ -741,21 +741,35 @@ if "$real_node" "$repo_root/scripts/check-test-waits.mjs" "$path_only" >"$test_r
     exit 1
 fi
 
-missing_signer="$test_root/no-minisign"
-mkdir -p "$missing_signer"
-for tool in bash dirname; do
-    ln -s "$(command -v "$tool")" "$missing_signer/$tool"
+# Each missing prerequisite is isolated from the others and scoped to cargo-test.
+for missing in minisign socat python3; do
+    missing_bin="$test_root/no-$missing"
+    mkdir -p "$missing_bin"
+    for tool in bash dirname; do
+        ln -s "$(command -v "$tool")" "$missing_bin/$tool"
+    done
+    for tool in cargo minisign socat python3; do
+        [[ $tool != "$missing" ]] || continue
+        printf '#!/bin/bash\nexit 0\n' >"$missing_bin/$tool"
+        chmod +x "$missing_bin/$tool"
+    done
+    out="$test_root/no-$missing.out"
+    status=0
+    PATH="$missing_bin" CARGO_HOME="$test_root" /bin/bash "$repo_root/scripts/preflight.sh" cargo-test >"$out" 2>&1 || status=$?
+    assert_equal "missing $missing exit" 3 "$status"
+    assert_contains "missing $missing diagnostic" "preflight: cargo-test: $missing is not on PATH" "$out"
+    assert_contains "missing $missing fix" "sudo apt-get install $missing" "$out"
+    assert_equal "only missing $missing reported" 1 "$(wc -l <"$out")"
+    PATH="$missing_bin" CARGO_HOME="$test_root" /bin/bash "$repo_root/scripts/preflight.sh" cargo-fmt >"$out" 2>&1
+    assert_equal "$missing unneeded outside cargo-test" '' "$(cat "$out")"
 done
-printf '#!/bin/bash\nexit 0\n' >"$missing_signer/cargo"
-chmod +x "$missing_signer/cargo"
-out="$test_root/no-minisign.out"
-status=0
-PATH="$missing_signer" CARGO_HOME="$test_root" /bin/bash "$repo_root/scripts/preflight.sh" cargo-test >"$out" 2>&1 || status=$?
-assert_equal "missing minisign exit" 3 "$status"
-assert_contains "missing minisign diagnostic" 'preflight: cargo-test: minisign is not on PATH' "$out"
-assert_contains "missing minisign fix" 'sudo apt-get install minisign' "$out"
-PATH="$missing_signer" CARGO_HOME="$test_root" /bin/bash "$repo_root/scripts/preflight.sh" cargo-fmt >"$out" 2>&1
-assert_equal "minisign unneeded outside cargo-test" '' "$(cat "$out")"
+
+# A preinstalled host tool must not conceal its omission from hosted Quality.
+quality_apt=$(sed -n 's/^ *sudo apt-get update && sudo apt-get install -y //p' "$repo_root/.github/workflows/quality.yml")
+if [[ " $quality_apt " != *' socat '* ]]; then
+    printf 'Quality must explicitly install socat for stage transport tests\n' >&2
+    exit 1
+fi
 
 bash "$repo_root/scripts/test-run.sh"
 

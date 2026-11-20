@@ -1,3 +1,6 @@
+#[path = "support/rebind.rs"]
+mod rebind;
+
 use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;
 use std::time::Duration;
@@ -206,7 +209,12 @@ fn restart_harness(harness: Harness) -> Harness {
     adapter_thread.take().unwrap().join().unwrap();
     drop(cp);
 
-    let cp = Arc::new(Cp::new(cfg.clone(), Arc::new(NoProcessOperations)).unwrap());
+    let cp = rebind::wait(|| {
+        rebind::probe(
+            &cfg,
+            Cp::new(cfg.clone(), Arc::new(NoProcessOperations)).map(Arc::new),
+        )
+    });
     let serving = cp.clone();
     let adapter_thread =
         std::thread::spawn(move || tunel_cp::testing::serve_adapter(serving).unwrap());

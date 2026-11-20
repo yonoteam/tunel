@@ -90,6 +90,15 @@ if [[ -n $gates ]] && ! command -v minisign >/dev/null 2>&1; then
     report "$gates" 'minisign is not on PATH' 'sudo apt-get install minisign'
 fi
 
+gates=$(needing cargo-test)
+if [[ -n $gates ]]; then
+    for tool in socat python3; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            report "$gates" "$tool is not on PATH" "sudo apt-get install $tool"
+        fi
+    done
+fi
+
 gates=$(needing cargo-audit)
 if [[ -n $gates ]] && ! cargo audit --version >/dev/null 2>&1; then
     # The pinned install CI runs, read from its workflow so the two cannot

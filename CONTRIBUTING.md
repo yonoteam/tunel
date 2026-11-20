@@ -25,6 +25,7 @@ into a short path such as `~/tunel`, or use a git worktree of such a clone.
   every severity; npm install-script approval is limited to reviewed versions.
 - A C toolchain and perl.
 - `minisign`, for release signature tests: `sudo apt-get install minisign`.
+- `socat` and `python3`, for deploy staging tests: `sudo apt-get install socat python3`.
 - `micromamba`, with an environment named `tunel`. Create it with:
 
       micromamba create -y -n tunel python=3.14.6 pip=26.1.2
@@ -40,8 +41,9 @@ A product install does not need it. The installer loads a profile for the
 installed sandbox instead. Those tests fail with a message that names this
 command when the setting is still on.
 
-Run `scripts/preflight.sh` first. It checks the machine for what the gates
-need and prints the command to fix each gap.
+Run `scripts/preflight.sh cargo-test` first to check Rust test prerequisites.
+A full gate checks the prerequisites of every selected gate automatically and
+prints the command to fix each gap.
 
 ## Running the checks
 

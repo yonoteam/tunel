@@ -17,10 +17,10 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Release packaging checks sign with throwaway keys and need minisign.
+      # Release signature tests need minisign; stage.sock transport tests need socat.
       - run: |
           echo 'debconf debconf/frontend select Noninteractive' | sudo debconf-set-selections
-          sudo apt-get update && sudo apt-get install -y minisign
+          sudo apt-get update && sudo apt-get install -y minisign socat
       # The real-sandbox tests run the build under `target/`, which has no AppArmor profile (`CONTRIBUTING.md`). The runner is disposable.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # The gate's capped runner and resident tests need the runner account's user manager.

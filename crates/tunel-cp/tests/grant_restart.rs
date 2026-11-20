@@ -1,3 +1,6 @@
+#[path = "support/rebind.rs"]
+mod rebind;
+
 use proto::action::ApprovalTargetKind;
 use proto::testing::WAIT;
 use std::sync::{Arc, Mutex};
@@ -20,9 +23,7 @@ use tunel_cp::registry::{Registry, ResidentRecord, ResidentState};
 use tunel_cp::testing::CpBuilder;
 
 fn daemon_cp(tmp: &std::path::Path) -> std::sync::Arc<tunel_cp::daemon::Cp> {
-    CpBuilder::new(tmp)
-        .launcher(std::sync::Arc::new(ChildLauncher::default()))
-        .bind()
+    cp_with_launcher(tmp, Arc::new(ChildLauncher::default()))
 }
 
 #[derive(Default)]
@@ -295,11 +296,53 @@ fn operation_fixture(
     (operation, effective, requested_root, "owner-1".into())
 }
 
+#[track_caller]
 fn cp_with_launcher(
     tmp: &std::path::Path,
     launcher: Arc<dyn ResidentLauncher>,
 ) -> Arc<tunel_cp::daemon::Cp> {
-    CpBuilder::new(tmp).launcher(launcher).bind()
+    let builder = CpBuilder::new(tmp).launcher(launcher);
+    rebind::wait(|| rebind::probe(&builder.config(), builder.try_bind()))
+}
+
+#[test]
+fn restart_waits_for_retained_startup_singleton_ownership() {
+    let tmp = tempfile::tempdir().unwrap();
+    let builder = CpBuilder::new(tmp.path()).launcher(Arc::new(RecordingLauncher::default()));
+    let cp = builder.bind();
+    let mut retained = Some(tunel_cp::testing::resident_safety(&cp));
+    drop(cp);
+
+    let mut contentions = 0;
+    let reopened = rebind::wait(|| {
+        let result = rebind::probe(&builder.config(), builder.try_bind())?;
+        if result.is_none() {
+            contentions += 1;
+            // The real descriptor stays held until the helper observes it.
+            drop(retained.take());
+        }
+        Ok(result)
+    });
+    assert!(
+        contentions > 0,
+        "the retained startup owner must exclude restart"
+    );
+    drop(reopened);
+}
+
+#[test]
+fn restart_probe_propagates_non_contention_singleton_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let builder = CpBuilder::new(tmp.path());
+    std::fs::create_dir_all(proto::lockfile::sibling(
+        &builder.config().adapter_socket,
+        ".pid",
+    ))
+    .unwrap();
+    assert!(
+        rebind::probe(&builder.config(), builder.try_bind()).is_err(),
+        "a malformed pidfile is an immediate error"
+    );
 }
 
 /// Every grant worker holds an inbound worker slot until it has finished.

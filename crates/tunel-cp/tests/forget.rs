@@ -11,6 +11,9 @@
 
 #[path = "support/group.rs"]
 mod owned_group;
+#[path = "support/rebind.rs"]
+mod rebind;
+
 use owned_group::Group;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -230,7 +233,7 @@ fn startup_finishes_retirement_after_trace_unlink_before_phase_write() {
     assert!(cp.record("retired").is_some());
     drop(cp);
 
-    let reopened = builder.bind();
+    let reopened = rebind::wait(|| rebind::probe(&cfg, builder.try_bind()));
     assert!(tunel_cp::testing::resident_record(&reopened, "retired")
         .unwrap()
         .is_none());

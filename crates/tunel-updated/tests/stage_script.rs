@@ -7,12 +7,9 @@
 //! reproducible proof that it actually speaks that shape correctly, short
 //! of a phone-approved deploy.
 //!
-//! Skips itself when `socat` is not on `PATH`: it is load-bearing for the
-//! script itself (there is no HTTP framing here for `curl --unix-socket` to
-//! speak), not just for this test, and a machine missing it would only ever
-//! see every case here as an opaque `exit 1` never worth debugging as a
-//! real regression. `python3` is assumed present because the tracked staging
-//! script itself requires it for JSON generation and response validation.
+//! Transport tests require `socat` and `python3` and fail explicitly when
+//! either is missing. The full gate checks these prerequisites before builds;
+//! child-scoped PATH fixtures separately exercise local diagnostics without them.
 //!
 //! `Daemon`/`wait_for_sockets`/`run_with_timeout`/`spawn_daemon` come from
 //! per-helper modules in `tests/common`, declared explicitly by each compiled
@@ -45,6 +42,15 @@ fn on_path(bin: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+fn assert_transport_tools() {
+    for tool in ["socat", "python3"] {
+        assert!(
+            on_path(tool),
+            "{tool} is required: sudo apt-get install {tool}"
+        );
+    }
 }
 
 /// Builds a scratch tree `tunel-stage.sh`'s `REPO_ROOT` can point at: three
@@ -168,10 +174,7 @@ fn list_tar_entries(bundle_path: &Path) -> Vec<String> {
 /// with `PathEscape`, which the `ok:true` assertion also then fails to see.
 #[test]
 fn tunel_stage_sh_stages_a_full_bundle_and_reports_all_four_targets() {
-    if !on_path("socat") {
-        eprintln!("skipping: socat not on PATH");
-        return;
-    }
+    assert_transport_tools();
 
     let store_dir = tempfile::tempdir().unwrap();
     let run_dir = tempfile::tempdir().unwrap();
@@ -264,10 +267,7 @@ fn tunel_stage_sh_stages_a_full_bundle_and_reports_all_four_targets() {
 /// the script would exit 0 regardless of what the daemon actually decided.
 #[test]
 fn tunel_stage_sh_reports_the_daemons_refusal_of_a_second_pending_stage() {
-    if !on_path("socat") {
-        eprintln!("skipping: socat not on PATH");
-        return;
-    }
+    assert_transport_tools();
 
     let store_dir = tempfile::tempdir().unwrap();
     let run_dir = tempfile::tempdir().unwrap();
@@ -385,10 +385,7 @@ fn run_cancel_script(stage_socket: &Path, request_id: &str) -> std::process::Out
 /// assertion then fails because the slot was never actually freed.
 #[test]
 fn tunel_stage_sh_cancel_frees_the_pending_slot() {
-    if !on_path("socat") {
-        eprintln!("skipping: socat not on PATH");
-        return;
-    }
+    assert_transport_tools();
 
     let store_dir = tempfile::tempdir().unwrap();
     let run_dir = tempfile::tempdir().unwrap();
@@ -592,4 +589,97 @@ fn tunel_stage_sh_refuses_when_the_installed_sandbox_differs() {
         "a matching sandbox reaches the socket: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+// A host that preinstalls socat can hide this dependency. Keep these PATHs
+// child-scoped so local diagnostics cannot depend on the host.
+fn assert_local_contracts_without(missing: &str) {
+    let repo = tempfile::tempdir().unwrap();
+    build_fake_repo(repo.path());
+    let tools = repo.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    for tool in ["dirname", "sed", "find"] {
+        let resolved = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(tool))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("{tool} is required for the local diagnostic fixture"));
+        std::os::unix::fs::symlink(resolved, tools.join(tool)).unwrap();
+    }
+    let present = if missing == "socat" {
+        "python3"
+    } else {
+        "socat"
+    };
+    let stub = tools.join(present);
+    std::fs::write(&stub, "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!tools.join(missing).exists());
+
+    let run = |args: &[&str], status: i32, diagnostic: &str| {
+        let mut command = Command::new("/bin/bash");
+        command
+            .arg(repo_root().join("scripts/tunel-stage.sh"))
+            .args(args)
+            .env("PATH", &tools)
+            .env("REPO_ROOT", repo.path())
+            .env(
+                "TUNEL_TEST_ONLY_SANDBOX_BIN",
+                fake_sandbox_path(repo.path()),
+            )
+            .env("STAGE_SOCKET", repo.path().join("absent.sock"));
+        let output = run_with_timeout(command, "local staging diagnostics", "killed");
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{missing} {args:?}: {output:?}"
+        );
+        let observed = if status == 0 {
+            &output.stdout
+        } else {
+            &output.stderr
+        };
+        assert!(
+            String::from_utf8_lossy(observed).contains(diagnostic),
+            "{missing} {args:?}: {output:?}"
+        );
+        assert!(
+            !repo.path().join("tmp").exists(),
+            "local refusal/help must create no scratch"
+        );
+    };
+    run(&["--help"], 0, "Usage:");
+    if missing == "socat" {
+        run(&["--hepl"], 2, "unknown option '--hepl'");
+        run(&["--cancel"], 1, "--cancel requires the request_id");
+    }
+    let cp = repo.path().join("target/release/tunel-cp");
+    let held_cp = repo.path().join("held-cp");
+    std::fs::rename(&cp, &held_cp).unwrap();
+    run(&["missing binary"], 1, "run: cargo build");
+    std::fs::rename(&held_cp, &cp).unwrap();
+    if missing == "socat" {
+        write_fake_sandbox(repo.path(), "2");
+        run(&["mismatch"], 1, "sandbox installed on this server");
+        write_fake_sandbox(repo.path(), "1");
+        let dist = repo.path().join("pwa/dist");
+        let held_dist = repo.path().join("held-dist");
+        std::fs::rename(&dist, &held_dist).unwrap();
+        std::fs::create_dir(&dist).unwrap();
+        run(&["empty pwa"], 1, "contains no files");
+        std::fs::rename(&dist, repo.path().join("empty-dist")).unwrap();
+        std::fs::rename(&held_dist, &dist).unwrap();
+    }
+    let dependency = format!("error: {missing} is required to speak to stage.sock\n");
+    run(&["valid stage"], 1, &dependency);
+    run(&["--cancel", "request-id"], 1, &dependency);
+}
+
+#[test]
+fn tunel_stage_sh_local_diagnostics_do_not_require_socat() {
+    assert_local_contracts_without("socat");
+}
+
+#[test]
+fn tunel_stage_sh_local_diagnostics_do_not_require_python3() {
+    assert_local_contracts_without("python3");
 }

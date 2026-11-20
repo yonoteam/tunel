@@ -41,25 +41,22 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 STAGE_SOCKET="${STAGE_SOCKET:-/run/tunel-updated/stage.sock}"
 
-# socat speaks the raw AF_UNIX stream socket this protocol needs. curl's
-# --unix-socket mode assumes HTTP framing, which stage.sock does not have
-# (a bare newline-terminated JSON header, then raw tar bytes to EOF, then a
-# bare JSON response line) — there is no HTTP verb to hang that mode off of.
-# python3 is required regardless (meta.json and the ack's ok:false check
-# both already need it), so it is checked once, here, for every mode.
-for _dep in socat python3; do
-    if ! command -v "$_dep" >/dev/null 2>&1; then
-        echo "error: $_dep is required to speak to stage.sock" >&2
-        exit 1
-    fi
-done
-
-# `tmp/`, not bare `mktemp`'s default `/tmp`: scratch belongs to this project,
-# and a bundle can legitimately be most of the 512 MiB cap `crate::bundle`
-# enforces. Created (not merely named) here, since `mktemp --tmpdir` requires
-# the directory to already exist.
-SCRATCH_ROOT="$REPO_ROOT/tmp"
-mkdir -p "$SCRATCH_ROOT"
+# Only a valid stage or cancellation needs transport tools and scratch.
+# Help and local refusals keep their own diagnostics even on an unprepared host.
+prepare_transport() {
+    # stage.sock is a raw AF_UNIX stream, not HTTP; curl cannot replace socat.
+    # python3 writes JSON metadata/headers and validates the acknowledgment.
+    for _dep in socat python3; do
+        if ! command -v "$_dep" >/dev/null 2>&1; then
+            echo "error: $_dep is required to speak to stage.sock" >&2
+            exit 1
+        fi
+    done
+    # Bundles can reach the daemon's 512 MiB cap. Keep scratch in the project,
+    # and create its directory only after the request and tools are validated.
+    SCRATCH_ROOT="$REPO_ROOT/tmp"
+    mkdir -p "$SCRATCH_ROOT"
+}
 
 # ------------------------------------------------------------ options
 # The first argument is the summary the operator reads on the deploy card, so
@@ -85,6 +82,7 @@ if [ "${1:-}" = "--cancel" ]; then
         echo "error: --cancel requires the request_id a \`stage\` ack printed" >&2
         exit 1
     fi
+    prepare_transport
     RESPONSE_FILE="$(mktemp -p "$SCRATCH_ROOT")"
     trap 'rm -f "$RESPONSE_FILE"' EXIT
 
@@ -167,6 +165,8 @@ if [ -z "$(find "$PWA_DIR" -type f -print -quit)" ]; then
     echo "       run: (cd pwa && npm ci && npm run build)" >&2
     exit 1
 fi
+
+prepare_transport
 
 # `git describe`, not a bare `rev-parse HEAD`: HEAD names the working tree's
 # checked-out commit, not necessarily what target/release was actually

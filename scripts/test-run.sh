@@ -778,6 +778,10 @@ cat >"$pf_bin/micromamba" <<'EOF'
 #!/usr/bin/env bash
 [[ ${PREFLIGHT_BREAK:-} != micromamba ]]
 EOF
+# These are presence-only prerequisites; fixture gates never invoke them.
+for tool in socat python3; do
+    printf '#!/bin/bash\nexit 0\n' >"$pf_bin/$tool"
+done
 chmod +x "$pf_bin/"*
 
 # A stand-in for a test stack: a process named NAME that says it is up only

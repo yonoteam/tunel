@@ -1,3 +1,6 @@
+#[path = "support/rebind.rs"]
+mod rebind;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -1825,7 +1828,7 @@ fn failure_after_journal_append_has_no_orphan_exchange_and_never_replays() {
     drop(journal);
     drop(exchange_store);
 
-    let restarted = builder.bind();
+    let restarted = rebind::wait(|| rebind::probe(&cfg, builder.try_bind()));
     let worker = testing::connect_shim(&restarted, "worker");
     assert_no_shim_message(&worker);
 }
@@ -1943,7 +1946,7 @@ fn failure_after_exchange_commit_recovers_projections_without_redispatch() {
     );
     drop(message_store);
 
-    let restarted = builder.bind();
+    let restarted = rebind::wait(|| rebind::probe(&cfg, builder.try_bind()));
     let worker = testing::connect_shim(&restarted, "worker");
     assert_no_shim_message(&worker);
     let store =
@@ -2034,7 +2037,7 @@ fn post_socket_persistence_ambiguity_returns_unknown_with_ids_and_never_replays(
     );
     drop(journal);
 
-    let restarted = builder.bind();
+    let restarted = rebind::wait(|| rebind::probe(&cfg, builder.try_bind()));
     let worker = testing::connect_shim(&restarted, "worker");
     assert_no_shim_message(&worker);
 }
@@ -2268,7 +2271,7 @@ fn retirement_recovers_survivor_unknown_projection_after_control_retirement_cras
     drop(planner);
     drop(cp);
 
-    let reopened = builder.bind();
+    let reopened = rebind::wait(|| rebind::probe(&cfg, builder.try_bind()));
     assert!(testing::resident_record(&reopened, "worker")
         .unwrap()
         .is_none());

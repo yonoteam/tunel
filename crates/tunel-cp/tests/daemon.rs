@@ -1,3 +1,6 @@
+#[path = "support/residents.rs"]
+mod owned_residents;
+use owned_residents::Residents;
 use proto::link::{CpToTun, TunToCp};
 use proto::testing::{wait, wait_past, window, PROCESS_START, WAIT};
 use sha2::Digest as _;
@@ -357,7 +360,9 @@ fn the_daemon_streams_heartbeat_models_and_resident_traces_to_the_tunnel() {
     let cfg = config(&tunnel, dir.path());
     let store_dir = cfg.store_dir.clone();
 
-    let cp = Cp::new(cfg, Arc::new(ChildLauncher::default())).unwrap();
+    let launcher = Arc::new(ChildLauncher::default());
+    let _residents = Residents::new(launcher.clone(), cfg.registry_path.clone());
+    let cp = Cp::new(cfg, launcher).unwrap();
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     let mandate = proj.join("mandate.md");
@@ -823,13 +828,12 @@ fn a_connection_that_is_not_the_residents_own_cannot_speak_for_it() {
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(&tunnel, dir.path());
-    // A harness that emits its init record and then stops responding, so the
-    // victim's own shim stays connected for the whole test: the forged exit
-    // has a live registration to unregister and a running model to report
-    // stopped.
-    cfg.claude_bin = fixture("wedged-resident.sh");
+    // Keep a live connected victim while another process forges its exit.
+    cfg.claude_bin = fixture("idle-claude.sh");
     let adapter = cfg.adapter_socket.clone();
-    let cp = Arc::new(Cp::new(cfg, Arc::new(ChildLauncher::default())).unwrap());
+    let launcher = Arc::new(ChildLauncher::default());
+    let _residents = Residents::new(launcher.clone(), cfg.registry_path.clone());
+    let cp = Arc::new(Cp::new(cfg, launcher).unwrap());
 
     let accepter = cp.clone();
     std::thread::spawn(move || {
@@ -874,10 +878,7 @@ fn a_connection_that_is_not_the_residents_own_cannot_speak_for_it() {
     liar.set_read_timeout(Some(WAIT)).unwrap();
     let _ = std::io::Read::read(&mut liar, &mut [0u8; 1]);
 
-    // Everything is observed first and asserted after the resident has been
-    // stopped: the harness here suspends itself, so a failure that left it
-    // running would leave it holding the test runner's output pipe open and
-    // turn a clean assertion failure into a hang.
+    // Observe before stopping so cleanup cannot manufacture the expected state.
     let mut exit_frame = false;
     let mut exit_push = false;
     let mut line = String::new();
@@ -910,7 +911,6 @@ fn a_connection_that_is_not_the_residents_own_cannot_speak_for_it() {
     // unregisters it, so a forged one would leave the model unreachable and
     // every later chat message silently undeliverable.
     still_reachable.expect("the victim's shim socket was unregistered by another connection");
-    // The harness suspended itself, so nothing but the stop reaches it.
     assert_eq!(stopped.unwrap(), "stopped");
 }
 
@@ -921,7 +921,9 @@ fn the_registry_entry_exists_before_the_process_starts() {
     let cfg = config(&tunnel, dir.path());
     let registry_path = cfg.registry_path.clone();
 
-    let cp = Cp::new(cfg, Arc::new(ChildLauncher::default())).unwrap();
+    let launcher = Arc::new(ChildLauncher::default());
+    let _residents = Residents::new(launcher.clone(), cfg.registry_path.clone());
+    let cp = Cp::new(cfg, launcher).unwrap();
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     let mandate = proj.join("mandate.md");
@@ -2059,19 +2061,21 @@ fn a_handoff_whose_process_died_mid_kill_does_not_strand_the_record_forever() {
         .store_dir
         .join("control")
         .join(format!("lifecycle-{}.lock", hex::encode(digest)));
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_handoff_whose_process_died_mid_kill_does_not_strand_the_record_forever",
-            "--nocapture",
-        ])
-        .env("TUNEL_TEST_HANDOFF_CRASH_CHILD", "1")
-        .env("TUNEL_TEST_HANDOFF_CRASH_DIR", dir.path())
-        .env("TUNEL_TEST_HANDOFF_CRASH_TUNNEL", &tunnel.path)
-        .env("TUNEL_TEST_HANDOFF_CRASH_ENTERED", &entered_socket)
-        .env("TUNEL_TEST_HANDOFF_CRASH_ID", &id)
-        .spawn()
-        .unwrap();
+    let mut child = Reap(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_handoff_whose_process_died_mid_kill_does_not_strand_the_record_forever",
+                "--nocapture",
+            ])
+            .env("TUNEL_TEST_HANDOFF_CRASH_CHILD", "1")
+            .env("TUNEL_TEST_HANDOFF_CRASH_DIR", dir.path())
+            .env("TUNEL_TEST_HANDOFF_CRASH_TUNNEL", &tunnel.path)
+            .env("TUNEL_TEST_HANDOFF_CRASH_ENTERED", &entered_socket)
+            .env("TUNEL_TEST_HANDOFF_CRASH_ID", &id)
+            .spawn()
+            .unwrap(),
+    );
     let (mut entered, _) = entered_listener.accept().unwrap();
     let mut marker = String::new();
     BufReader::new(&mut entered).read_line(&mut marker).unwrap();
@@ -2084,8 +2088,8 @@ fn a_handoff_whose_process_died_mid_kill_does_not_strand_the_record_forever() {
         "the child must hold the cross-process resident lifecycle flock while its stop is blocked"
     );
 
-    child.kill().unwrap();
-    let status = child.wait().unwrap();
+    child.0.kill().unwrap();
+    let status = child.0.wait().unwrap();
     assert!(!status.success(), "the crash subprocess should be killed");
     let released = proto::lockfile::exclusive(&lifecycle_lock, false)
         .expect("the OS must release the lifecycle flock when its process exits");
@@ -3990,10 +3994,12 @@ fn a_resident_that_finishes_at_once_still_has_its_trace() {
     let mut cfg = config(&tunnel, dir.path());
     cfg.claude_bin = fixture("quick-resident.sh");
     let store_dir = cfg.store_dir.clone();
-    let cp = Arc::new(Cp::new(cfg, Arc::new(ChildLauncher::default())).unwrap());
+    let launcher = Arc::new(ChildLauncher::default());
+    let _residents = Residents::new(launcher.clone(), cfg.registry_path.clone());
+    let cp = Arc::new(Cp::new(cfg, launcher.clone()).unwrap());
 
     let runner = cp.clone();
-    std::thread::spawn(move || {
+    let adapter = std::thread::spawn(move || {
         let _ = tunel_cp::testing::serve_adapter(runner);
     });
 
@@ -4022,6 +4028,15 @@ fn a_resident_that_finishes_at_once_still_has_its_trace() {
         });
         Ok(stored.then_some(()))
     });
+    wait("the quick resident to exit naturally", || {
+        Ok(matches!(
+            launcher.liveness(&tunel_cp::launcher::unit_for(&id)),
+            Liveness::Gone
+        )
+        .then_some(()))
+    });
+    tunel_cp::testing::shutdown(&cp);
+    adapter.join().unwrap();
 }
 
 /// Refuses every connection, and reports whatever liveness the test sets — the
@@ -6062,4 +6077,13 @@ fn a_tail_and_a_range_answer_echo_the_ask_they_were_given() {
         Some(42),
         "the range answer did not echo its ask"
     );
+}
+
+/// Reap the crash subprocess even if an assertion before its deliberate kill fails.
+struct Reap(std::process::Child);
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }

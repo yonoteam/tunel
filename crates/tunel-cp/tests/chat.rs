@@ -1,3 +1,6 @@
+#[path = "support/residents.rs"]
+mod owned_residents;
+use owned_residents::Residents;
 use proto::frame::{now_ms, Frame, PROTO_V};
 use proto::link::{CpToTun, TunToCp};
 use proto::testing::{wait, wait_past, PROCESS_START};
@@ -30,7 +33,9 @@ fn encoded_channel_file(channel: &str) -> String {
 fn a_chat_message_is_delivered_to_the_named_resident() {
     let dir = tempfile::tempdir().unwrap();
     let _l = std::os::unix::net::UnixListener::bind(dir.path().join("cp.sock")).unwrap();
-    let builder = CpBuilder::new(dir.path()).launcher(Arc::new(ChildLauncher::default()));
+    let launcher = Arc::new(ChildLauncher::default());
+    let builder = CpBuilder::new(dir.path()).launcher(launcher.clone());
+    let residents = Residents::new(launcher.clone(), builder.config().registry_path);
     let store_dir = builder.config().store_dir;
     let cp = builder.bind();
 
@@ -40,7 +45,7 @@ fn a_chat_message_is_delivered_to_the_named_resident() {
     std::fs::write(&mandate, "x").unwrap();
 
     let runner = cp.clone();
-    std::thread::spawn(move || {
+    let adapter = std::thread::spawn(move || {
         let _ = tunel_cp::testing::serve_adapter(runner);
     });
     let id = cp.start_resident(&proj, &mandate, Some("first")).unwrap();
@@ -56,6 +61,9 @@ fn a_chat_message_is_delivered_to_the_named_resident() {
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         Ok(text.contains("second turn").then_some(()))
     });
+    drop(residents);
+    tunel_cp::testing::shutdown(&cp);
+    adapter.join().unwrap();
 }
 
 /// A message that cannot be delivered must not look delivered. With no shim
@@ -81,9 +89,10 @@ fn send_to_resident_errors_when_no_shim_is_connected() {
 fn a_chat_to_a_resident_that_is_not_connected_is_acked_as_undelivered() {
     let dir = tempfile::tempdir().unwrap();
     let listener = std::os::unix::net::UnixListener::bind(dir.path().join("cp.sock")).unwrap();
-    let cp = CpBuilder::new(dir.path())
-        .launcher(Arc::new(ChildLauncher::default()))
-        .bind();
+    let launcher = Arc::new(ChildLauncher::default());
+    let builder = CpBuilder::new(dir.path()).launcher(launcher.clone());
+    let _residents = Residents::new(launcher, builder.config().registry_path);
+    let cp = builder.bind();
 
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();

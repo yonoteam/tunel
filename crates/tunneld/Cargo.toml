@@ -63,6 +63,7 @@ tokio-openssl = "0.6"
 testing = []
 
 [dev-dependencies]
+httpdate = "=1.0.3"
 tempfile = { workspace = true }
 # Paused time, so the send ceiling is proven without waiting it out.
 tokio = { workspace = true, features = ["test-util"] }
@@ -82,7 +83,7 @@ client-core = { path = "../client-core" }
 # sender would never write.
 tunel-cp = { path = "../tunel-cp", features = ["testing"] }
 tokio-tungstenite = { workspace = true }
-p256 = { version = "0.13", features = ["ecdh"] }
+p256 = { workspace = true, features = ["ecdh"] }
 hkdf = "0.12"
 aes-gcm = "0.10"
 x509-parser = "0.16"

@@ -14,14 +14,20 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
     let listener = UnixListener::bind(&sock).unwrap();
 
     let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-claude.sh");
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tunel-resident"))
-        .args(["--model-id", "m1"])
-        .args(["--socket", sock.to_str().unwrap()])
-        .args(["--dir", dir.path().to_str().unwrap()])
-        .args(["--claude-bin", repo])
-        .args(["--prompt", "do the thing"])
-        .spawn()
-        .expect("spawn shim");
+    let diagnostic_path = dir.path().join("shim.log");
+    let _diagnostics_on_failure = DiagnosticsOnFailure(diagnostic_path.clone());
+    let diagnostics = std::fs::File::create(&diagnostic_path).unwrap();
+    let mut child = Shim(
+        std::process::Command::new(env!("CARGO_BIN_EXE_tunel-resident"))
+            .args(["--model-id", "m1"])
+            .args(["--socket", sock.to_str().unwrap()])
+            .args(["--dir", dir.path().to_str().unwrap()])
+            .args(["--claude-bin", repo])
+            .args(["--prompt", "do the thing"])
+            .stderr(diagnostics)
+            .spawn()
+            .expect("spawn shim"),
+    );
 
     let (stream, _) = listener.accept().unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -177,7 +183,20 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
             other => panic!("expected exited or the closed-input trace, got {other:?}"),
         }
     }
-    child.wait().unwrap();
+    child.0.wait().unwrap();
+    let diagnostics = std::fs::read_to_string(diagnostic_path).unwrap();
+    assert!(
+        diagnostics.lines().any(|line| line.contains("WARN")
+            && line.contains("harness emitted a line that is not valid JSON:")),
+        "{diagnostics}"
+    );
+    for line in diagnostics.lines().filter(|line| line.contains("WARN")) {
+        assert!(
+            line.contains("harness emitted a line that is not valid JSON:")
+                && line.contains("not json at all"),
+            "{diagnostics}"
+        );
+    }
 
     // No harness record is silently dropped: the result record in particular
     // carries the turn's final output, cost, and duration, none of which
@@ -349,14 +368,16 @@ fn a_shim_outlives_its_own_last_write() {
 
     // A harness path that cannot be executed: the shortest-lived resident
     // there is, and the one whose trace is most worth having.
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tunel-resident"))
-        .args(["--model-id", "m1"])
-        .args(["--socket", sock.to_str().unwrap()])
-        .args(["--dir", dir.path().to_str().unwrap()])
-        .args(["--claude-bin", "/nonexistent/harness"])
-        .args(["--spool", dir.path().join("spool").to_str().unwrap()])
-        .spawn()
-        .expect("spawn shim");
+    let mut child = Shim(
+        std::process::Command::new(env!("CARGO_BIN_EXE_tunel-resident"))
+            .args(["--model-id", "m1"])
+            .args(["--socket", sock.to_str().unwrap()])
+            .args(["--dir", dir.path().to_str().unwrap()])
+            .args(["--claude-bin", "/nonexistent/harness"])
+            .args(["--spool", dir.path().join("spool").to_str().unwrap()])
+            .spawn()
+            .expect("spawn shim"),
+    );
 
     // Accept, then deliberately read nothing for a while — standing in for a
     // control plane that has not yet got to this connection's first message.
@@ -366,7 +387,7 @@ fn a_shim_outlives_its_own_last_write() {
     // The sending process must still exist. This is the whole point: its
     // identity is about to be checked, and a process that has exited has none.
     assert!(
-        child.try_wait().unwrap().is_none(),
+        child.0.try_wait().unwrap().is_none(),
         "the shim exited before the control plane read anything, so its records \
          would be refused and the reason the harness failed would be lost"
     );
@@ -388,7 +409,7 @@ fn a_shim_outlives_its_own_last_write() {
         "the shim never reported why the harness could not run"
     );
 
-    let _ = child.wait();
+    let _ = child.0.wait();
 }
 
 // ---------------------------------------------------------------------------
@@ -557,4 +578,20 @@ fn a_shim_that_cannot_read_its_prompt_never_reports_ready() {
         !dir.path().join("harness-notify").exists(),
         "the harness ran"
     );
+}
+
+/// Preserve captured negative diagnostics if an earlier assertion panics.
+struct DiagnosticsOnFailure(std::path::PathBuf);
+impl Drop for DiagnosticsOnFailure {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            match std::fs::read_to_string(&self.0) {
+                Ok(log) => eprintln!("shim diagnostics ({}):\n{log}", self.0.display()),
+                Err(error) => eprintln!(
+                    "shim diagnostics unreadable ({}): {error}",
+                    self.0.display()
+                ),
+            }
+        }
+    }
 }

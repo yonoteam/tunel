@@ -2,7 +2,7 @@ import { configDefaults, defineConfig } from 'vitest/config';
 import path from 'node:path';
 
 export default defineConfig({
-  resolve: { alias: { '@vendor': path.resolve(__dirname, 'vendor') } },
+  resolve: { alias: { '@vendor': path.resolve(import.meta.dirname, 'vendor') } },
   // The real value is derived from the app bundle by build.mjs; tests import
   // the worker's source directly and never run the build. Defining it here
   // rather than giving the source a fallback keeps the shipped bundle naming
@@ -15,6 +15,8 @@ export default defineConfig({
   },
   test: {
     globals: true,
+    // Browser storage belongs to jsdom/the Phone fixture, never Node's native feature.
+    execArgv: ['--no-experimental-webstorage'],
     environment: 'node',
     // `test/device/**` needs the real built bundle (`pwa/dist/`) to serve,
     // which only exists after `npm run build` has run. `binariesBuilt` in

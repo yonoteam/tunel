@@ -199,79 +199,34 @@ service: `tunel-cp`, and the Codex resident's shim when it starts, make a
 the certificate and the host name are checked. It is bounded by
 `OLLAMA_CATALOG_TIMEOUT`; when it fails, the local models are still offered.
 
-## Dependency advisories (reviewed exceptions)
+## Dependency advisories
 
-Two accepted advisories remain in the dependency graph. The lockfile updates
-of the multi-resident workspaces round also removed the previously reported
-Rustls and npm findings.
+The Rust gate (`scripts/check-rust-advisories.mjs`) requires zero vulnerabilities
+and zero advisory warnings, including unmaintained, unsound and yanked packages.
+There are no ignored advisories or accepted exceptions. The npm gate fails on
+any advisory severity as well.
 
-### Rust: `rsa 0.7.2` (RUSTSEC-2023-0071, "Marvin" timing side-channel)
+### Resolved 20 November 2026: Web Push signing dependencies
 
-- Path: `rsa 0.7.2 → jwt-simple → web-push → tunneld` (`cargo tree -i rsa`).
-- **Not reachable:** the VAPID/Web Push signing path uses **P-256 / ES256**
-  (the provisioned `vapid.pem` is a P-256 key); no RSA private-key operation is
-  performed. The crate is compiled only because `jwt-simple`'s default features
-  enable RSA, and `web-push` does not expose a knob to disable them, so it
-  cannot be dropped from `tunneld`'s manifest via feature selection alone.
-- Upgrade path: a `web-push` release that drops `jwt-simple`'s RSA default (or a
-  swap to a JWT/VAPID library without an RSA dependency).
+The operator included the previously deferred cryptography migration in the
+warning cleanup. The old `rsa 0.7.2` (RUSTSEC-2023-0071) and reachable
+`crypto-bigint 0.5.5` (RUSTSEC-2026-0387) exceptions have been removed.
 
-### Rust: `crypto-bigint 0.5.5` (RUSTSEC-2026-0387, timing variability in constant-time operations)
+`vendor/web-push` is one minimal, provenance-recorded patch of published
+web-push 0.10.4. It retains the original Apache-2.0 license, HTTP client, error
+classification and ece payload encryption. Its date parser uses httpdate 1.0.3,
+and VAPID signing uses jwt-simple 0.13.0 with defaults disabled and pure-rust.
+The lock resolves p256 0.14.0, crypto-bigint 0.7.11, superboring 0.1.18 and the
+patched rsa 0.10.0; BoringSSL and chrono are absent. The exact original archive
+checksum, omitted development files and local changes are in `UPSTREAM.md`.
+Upstream private test-key resources are not included.
 
-Published 2026-10-23. Accepted 2026-10-28, an operator-authorised deferral: "If
-it is not a software download, and it is something we have to fix, then we can
-wait for the next round of work."
-
-- Path, as the gate encodes it (`cargo tree -i crypto-bigint@0.5.5 -e normal`):
-  `crypto-bigint 0.5.5 ← elliptic-curve 0.13.8`. `elliptic-curve` is consumed
-  by `ecdsa 0.16.9`, `primeorder 0.13.6`, `k256 0.13.4`, `p256 0.13.2` and
-  `p384 0.13.1`. `ecdsa` and `primeorder` are reached only through the curve
-  crates (`k256`, `p256`, `p384` → `ecdsa`; `p256`, `p384` → `primeorder`). The
-  three curve crates are reached by `jwt-simple 0.11.9 ← web-push 0.10.4 ←
-  tunneld`, and `p256` by `tunneld` directly. The gate
-  (`scripts/rust-advisory-policy.mjs`) pins this exact edge set: any other
-  version, a changed or additional edge, another advisory, or either exception
-  going stale fails it. `tunneld`'s edge to `p256` also carries a dev kind
-  (its tests build keys with it); that one kind combination is allowed and no
-  other.
-- **Reachable.** Unlike the `rsa` exception, this code runs: `tunneld`'s VAPID
-  ES256 signing for Web Push goes through the `p256 0.13` / `elliptic-curve
-  0.13` secret-scalar arithmetic, which is the arithmetic the advisory says is
-  not constant-time. A second use is `provision.rs` generating the key with
-  `p256::SecretKey::random`: a one-shot desk command that cannot be timed
-  remotely.
-- Transport: Web Push does not travel over WireGuard. `tunneld` sends each
-  notification over the public internet (HTTPS) to Apple's push service,
-  `web.push.apple.com` (the only host `crates/tunneld/src/push.rs` accepts), and
-  Apple wakes the phone. Everything else (the app, commands, stop) rides
-  WireGuard and the Noise session.
-- Realistic attacker: a remote observer of the traffic to Apple is not
-  practical. The leakage is microseconds under network and scheduling jitter,
-  and signatures are produced only on events the attacker cannot trigger at
-  will. The realistic route is a co-located process on the server using a
-  microarchitectural (cache or branch) side channel, in practice code running
-  in the dedicated resident-host trust domain. The VAPID key belongs to
-  `tunneld`'s own user, so a resident cannot simply read it; this is an
-  additional, difficult path from a host Tunel does not protect from its
-  residents into a phone-facing credential, which is why the exception remains
-  recorded despite the host trust decision.
-- Impact of key recovery: a recovered key alone cannot address a phone.
-  Delivering a push also needs each device's subscription endpoint, and sending
-  a payload needs its p256dh and auth secrets, all held by `tunneld`. Even then
-  a forged push only shows `wake: <kind>` (`pwa/src/push.ts`; the service worker
-  only calls `showNotification`, `pwa/src/sw.ts`). It carries no command
-  authority.
-- Why accepted: no published `web-push` release uses the patched chain.
-  Measured 2026-10-28 from the crates.io index (metadata only): the patched
-  `crypto-bigint` (>= 0.7.6) reaches `p256 0.14` and `jwt-simple` 0.13 to 0.15,
-  but `web-push 0.11.0` (the newest) still requires `jwt-simple ^0.12.11`, and
-  every 0.12.x of that uses `p256 ^0.13`, so `elliptic-curve 0.13` and
-  `crypto-bigint 0.5.5`.
-- Exit: next round, replace `web-push`'s VAPID signing with `p256 0.14` or
-  patch `web-push` to `jwt-simple` 0.13 or later. That upgrade is a software
-  download and gets the supply-chain checks: pin exact versions and checksums,
-  review the publisher and the source diff of each crypto crate, run
-  `cargo audit`, and confirm no unexpected new dependencies.
+Compatibility tests cover existing OpenSSL SEC1/PKCS8 key imports, the same
+public key, the original ES256 JWT header/claim shape, an independent OpenSSL
+signature verification, subscriber payload decryption, TTL, HTTP Retry-After
+and response error classes. No installed key, subscription or enrolment is
+rotated. Automated compatibility is not evidence of a notification shown on
+a physical phone; that remains part of private release acceptance.
 
 ### Resolved 30 October 2026: the `libz-sys` build script
 

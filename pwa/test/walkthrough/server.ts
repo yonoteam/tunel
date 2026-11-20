@@ -12,6 +12,7 @@ import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_pr
 import { once } from 'node:events';
 import { appendFileSync, mkdirSync, writeFileSync, readFileSync, readlinkSync, linkSync, existsSync, rmSync, openSync } from 'node:fs';
 import net from 'node:net';
+import tls from 'node:tls';
 import path from 'node:path';
 import { crossStackBinaries } from '../helpers/cross-stack-binaries.js';
 import { Conn } from '../../src/conn.js';
@@ -26,23 +27,9 @@ import {
   spawnWithDiskAdmissionLease,
 } from './server-process.js';
 
-// Every stack provisions its own certificate authority into its own scratch
-// directory, so there is no CA this process could be started with that would
-// cover the next stack it boots. jsdom does expose a trust seam
-// (`environmentOptions.jsdom.resources: { strictSSL: false }`), but only at
-// the environment's granularity, and this file also has to serve
-// `origin.test.ts`'s plain `fetch()` calls, which run under `environment:
-// 'node'` and never construct a jsdom environment to configure — so that
-// seam would not have covered this. The trust decision is made process-wide
-// instead, which is tolerable because this is a test process whose only peer
-// is a server it started itself moments ago. Node reads this per connection,
-// so setting it here covers stacks booted later.
-//
-// The cost of that: for the life of this worker process, it weakens TLS
-// certificate verification for every HTTPS or WSS connection any test file
-// makes, not only the ones in this file — vitest can share a worker across
-// test files, and this env var is process state, not module state.
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+// Each generated CA is trusted only by this test worker. Keep platform roots
+// and earlier stacks' roots so two coexisting stacks still verify normally.
+// Child processes and browser contexts retain their own trust configuration.
 
 const REPO = path.resolve(__dirname, '../../..');
 const TUNNELD = crossStackBinaries.tunneld;
@@ -1303,6 +1290,7 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
     // every story about it.
     const adminSocket = path.join(dir, 'admin.sock');
     execFileSync(TUNNELD, ['provision', '--host', '127.0.0.1', '--out-dir', dir]);
+    tls.setDefaultCACertificates([...tls.getCACertificates('default'), readFileSync(path.join(dir, 'ca.crt'), 'utf8')]);
     const tunneldToml = path.join(dir, 'tunneld.toml');
     // A function, because a start refused its ports writes it again on new ones.
     const writeTunneldToml = (): void => writeFileSync(tunneldToml, [
@@ -1918,7 +1906,8 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
           killShim(modelId);
         },
         handoffResident(modelId: string): string {
-          const out = execFileSync(CP, ['--config', cpToml, '--no-systemd', 'handoff', modelId]).toString();
+          const out = execFileSync(CP, ['--config', cpToml, '--no-systemd', 'handoff', modelId],
+            { stdio: ['ignore', 'pipe', logs] }).toString();
           const sessionId = out.match(/(?:claude --resume|codex resume) (\S+)/)?.[1];
           if (!sessionId) throw new Error(`handoff printed no resume line; it said: ${out}`);
           // The handover is recorded by the time this line runs, and this is the

@@ -2,6 +2,7 @@ import logging
 import threading
 import time
 import unittest
+from unittest import mock
 
 from tunel_asr.backend import BackendCapabilities, DecodeContext, Hypothesis, Segment
 from tunel_asr.session import ProgressiveSession
@@ -145,31 +146,47 @@ class SessionTest(unittest.TestCase):
 
 class WorkerTest(unittest.TestCase):
     def test_cold_inference_after_long_service_idle_cannot_be_idle_unloaded(self):
-        now = [0.0]
-        sup = WorkerSupervisor(child_backend_factory, ("hang",), clock=lambda: now[0],
-                               idle_seconds=300, poll_interval=0.01)
-        now[0] = 301
-        cancel = threading.Event(); outcome = []
-        thread = threading.Thread(target=lambda: outcome.append(self._call(sup, cancel)))
-        thread.start()
-        deadline = time.monotonic() + 1
-        while not sup.is_alive and time.monotonic() < deadline: time.sleep(.005)
-        self.assertTrue(sup.is_alive)
-        self.assertFalse(sup.unload_if_idle(), "active cold inference must own the worker")
-        self.assertTrue(sup.is_alive)
-        cancel.set(); sup.abort(); thread.join(2)
+        with mock.patch.object(logging.getLogger("tunel_asr"), "handle") as diagnostic:
+            now = [0.0]
+            sup = WorkerSupervisor(child_backend_factory, ("hang",), clock=lambda: now[0],
+                                   idle_seconds=300, poll_interval=0.01)
+            now[0] = 301
+            cancel = threading.Event(); outcome = []
+            thread = threading.Thread(target=lambda: outcome.append(self._call(sup, cancel)))
+            thread.start()
+            deadline = time.monotonic() + 1
+            while not sup.is_alive and time.monotonic() < deadline: time.sleep(.005)
+            self.assertTrue(sup.is_alive)
+            self.assertFalse(sup.unload_if_idle(), "active cold inference must own the worker")
+            self.assertTrue(sup.is_alive)
+            cancel.set(); sup.abort(); thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertLessEqual(diagnostic.call_count, 1)
+        for call in diagnostic.call_args_list:
+            record = call.args[0]
+            self.assertEqual(record.levelno, logging.WARNING)
+            self.assertEqual(record.getMessage(), "dictation worker unavailable")
+
 
     def test_hung_worker_is_terminated_and_next_request_gets_fresh_worker(self):
-        sup = WorkerSupervisor(child_backend_factory, ("hang",), poll_interval=0.01)
-        cancel = threading.Event(); outcome = []
-        thread = threading.Thread(target=lambda: outcome.append(self._call(sup, cancel)))
-        thread.start(); time.sleep(0.05); cancel.set(); sup.abort(); thread.join(2)
-        self.assertFalse(thread.is_alive()); self.assertFalse(sup.is_alive)
-        sup.factory_args = ("ok",)
-        result = sup.transcribe(memoryview(b"\0\0"), DecodeContext("", "", ()), True,
-                                threading.Event())
-        self.assertEqual(result.text, "heard")
-        sup.close()
+        with mock.patch.object(logging.getLogger("tunel_asr"), "handle") as diagnostic:
+            sup = WorkerSupervisor(child_backend_factory, ("hang",), poll_interval=0.01)
+            cancel = threading.Event(); outcome = []
+            thread = threading.Thread(target=lambda: outcome.append(self._call(sup, cancel)))
+            thread.start(); time.sleep(0.05); cancel.set(); sup.abort(); thread.join(2)
+            self.assertFalse(thread.is_alive()); self.assertFalse(sup.is_alive)
+            sup.factory_args = ("ok",)
+            result = sup.transcribe(memoryview(b"\0\0"), DecodeContext("", "", ()), True,
+                                    threading.Event())
+            self.assertEqual(result.text, "heard")
+            sup.close()
+        self.assertFalse(thread.is_alive())
+        self.assertLessEqual(diagnostic.call_count, 1)
+        for call in diagnostic.call_args_list:
+            record = call.args[0]
+            self.assertEqual(record.levelno, logging.WARNING)
+            self.assertEqual(record.getMessage(), "dictation worker unavailable")
+
 
     @staticmethod
     def _call(sup, cancel):
@@ -203,18 +220,26 @@ class WorkerTest(unittest.TestCase):
         sup.close()
 
     def test_running_inference_cannot_be_unloaded_after_clock_advance(self):
-        now = [0.0]
-        sup = WorkerSupervisor(child_backend_factory, ("hang",), clock=lambda: now[0],
-                               idle_seconds=300, poll_interval=0.01)
-        cancel = threading.Event(); thread = threading.Thread(
-            target=lambda: self._call(sup, cancel))
-        thread.start()
-        deadline = time.monotonic() + 1
-        while not sup.is_alive and time.monotonic() < deadline: time.sleep(.005)
-        now[0] = 1000
-        self.assertFalse(sup.unload_if_idle())
-        self.assertTrue(sup.is_alive)
-        cancel.set(); sup.abort(); thread.join(2)
+        with mock.patch.object(logging.getLogger("tunel_asr"), "handle") as diagnostic:
+            now = [0.0]
+            sup = WorkerSupervisor(child_backend_factory, ("hang",), clock=lambda: now[0],
+                                   idle_seconds=300, poll_interval=0.01)
+            cancel = threading.Event(); thread = threading.Thread(
+                target=lambda: self._call(sup, cancel))
+            thread.start()
+            deadline = time.monotonic() + 1
+            while not sup.is_alive and time.monotonic() < deadline: time.sleep(.005)
+            now[0] = 1000
+            self.assertFalse(sup.unload_if_idle())
+            self.assertTrue(sup.is_alive)
+            cancel.set(); sup.abort(); thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertLessEqual(diagnostic.call_count, 1)
+        for call in diagnostic.call_args_list:
+            record = call.args[0]
+            self.assertEqual(record.levelno, logging.WARNING)
+            self.assertEqual(record.getMessage(), "dictation worker unavailable")
+
 
     def test_worker_exception_is_fixed_and_private_text_is_not_logged(self):
         sup = WorkerSupervisor(child_backend_factory, ("crash",), poll_interval=0.01)
@@ -222,16 +247,20 @@ class WorkerTest(unittest.TestCase):
             with self.assertRaises(WorkerCrashed):
                 sup.transcribe(memoryview(b"\0\0"), DecodeContext("private left", "", ()),
                                True, threading.Event())
+        self.assertEqual(captured.output, ["WARNING:tunel_asr:dictation worker unavailable"])
         self.assertNotIn("private", " ".join(captured.output))
         self.assertNotIn("transcript", " ".join(captured.output))
         sup.close()
 
     def test_malformed_worker_reply_is_unavailable_and_worker_is_reaped(self):
-        sup = WorkerSupervisor(child_backend_factory, ("malformed",), poll_interval=0.01)
-        with self.assertRaises(WorkerCrashed):
-            sup.transcribe(memoryview(b"\0\0"), DecodeContext("", "", ()),
-                           True, threading.Event())
-        self.assertFalse(sup.is_alive)
+        with self.assertLogs("tunel_asr", logging.WARNING) as captured:
+            sup = WorkerSupervisor(child_backend_factory, ("malformed",), poll_interval=0.01)
+            with self.assertRaises(WorkerCrashed):
+                sup.transcribe(memoryview(b"\0\0"), DecodeContext("", "", ()),
+                               True, threading.Event())
+            self.assertFalse(sup.is_alive)
+        self.assertEqual(captured.output, ["WARNING:tunel_asr:dictation worker unavailable"])
+
 
 
 if __name__ == "__main__":

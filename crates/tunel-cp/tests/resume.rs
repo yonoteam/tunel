@@ -4,6 +4,9 @@
 //! double standing in for systemd, and `Cp::open`, which touches the
 //! registry and the trace store but binds no socket.
 
+#[path = "support/group.rs"]
+mod owned_group;
+use owned_group::Group;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -346,18 +349,17 @@ fn a_handed_off_resident_whose_terminal_is_open_is_refused_as_in_use() {
     let session_id = "sess-handoff-open-2";
     register_handed_off(&cp, "proj-aaaa", Some(session_id));
 
-    let mut terminal = std::process::Command::new(FAKE_CLAUDE)
-        .arg("--resume")
-        .arg(session_id)
-        .arg("--hold-open")
-        .spawn()
-        .expect("failed to spawn a stand-in for an attached terminal");
+    let terminal = Group::spawn(
+        std::process::Command::new(FAKE_CLAUDE)
+            .arg("--resume")
+            .arg(session_id)
+            .arg("--hold-open"),
+    );
     held_in_proc(session_id, FAKE_CLAUDE);
 
     let result = cp.resume_resident("proj-aaaa", None).unwrap();
 
-    let _ = terminal.kill();
-    let _ = terminal.wait();
+    drop(terminal);
     assert_eq!(result, "in-use");
     assert!(launcher.last_launch_spec().is_none());
 }
@@ -539,19 +541,18 @@ fn a_resident_whose_session_still_has_a_live_process_is_not_resumed() {
     // Stands in for a forgotten `claude --resume <session_id>` left open in a
     // terminal: the configured harness binary, with the session id as one of
     // its arguments, which is what the /proc scan looks for.
-    let mut holder = std::process::Command::new(FAKE_CLAUDE)
-        .arg("--resume")
-        .arg(session_id)
-        .arg("--hold-open")
-        .spawn()
-        .expect("failed to spawn a stand-in for a live session");
+    let holder = Group::spawn(
+        std::process::Command::new(FAKE_CLAUDE)
+            .arg("--resume")
+            .arg(session_id)
+            .arg("--hold-open"),
+    );
     held_in_proc(session_id, FAKE_CLAUDE);
 
     assert_eq!(cp.resume_resident("proj-aaaa", None).unwrap(), "in-use");
     assert!(launcher.last_launch_spec().is_none());
 
-    let _ = holder.kill();
-    let _ = holder.wait();
+    drop(holder);
 }
 
 /// A resident the operator stopped is stale by construction — that gap is the
@@ -970,18 +971,17 @@ fn the_keyboard_holder_scan_reads_the_records_own_harness() {
         proto::harness::Harness::Codex,
     );
 
-    let mut holder = std::process::Command::new(fixture)
-        .arg("resume")
-        .arg(session_id)
-        .arg("--hold-open")
-        .spawn()
-        .expect("failed to spawn a stand-in for a keyboard holding the thread");
+    let holder = Group::spawn(
+        std::process::Command::new(fixture)
+            .arg("resume")
+            .arg(session_id)
+            .arg("--hold-open"),
+    );
     held_in_proc(session_id, fixture);
 
     let result = cp.resume_resident("proj-codex", None).unwrap();
 
-    let _ = holder.kill();
-    let _ = holder.wait();
+    drop(holder);
     assert_eq!(
         result, "in-use",
         "the scan looked for the wrong binary, so a held Codex thread read as free"

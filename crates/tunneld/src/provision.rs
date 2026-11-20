@@ -51,6 +51,8 @@ pub fn generate_server_cert(ca: &CaMaterial, host: &str) -> anyhow::Result<(Stri
     let ca_cert = ca_params.self_signed(&ca_key)?; // reconstruct issuer for signing
 
     let mut params = rcgen::CertificateParams::new(vec![host.to_string()])?;
+    // Distinguish independently keyed issuers with the same host/subject name.
+    params.use_authority_key_identifier_extension = true;
     params.distinguished_name = {
         let mut dn = rcgen::DistinguishedName::new();
         dn.push(rcgen::DnType::CommonName, host);
@@ -70,17 +72,18 @@ pub fn generate_wg_keypair() -> (String, String) {
 }
 
 pub fn generate_vapid_pem() -> anyhow::Result<Vec<u8>> {
+    use p256::elliptic_curve::Generate as _;
     use p256::pkcs8::EncodePrivateKey;
-    let sk = p256::SecretKey::random(&mut rand::rngs::OsRng);
+    let sk = p256::SecretKey::try_generate()?;
     Ok(sk.to_pkcs8_pem(Default::default())?.as_bytes().to_vec())
 }
 
 /// Derive the VAPID application server key (uncompressed P-256 public point,
 /// base64url no-pad) the browser passes to `pushManager.subscribe`.
 pub fn vapid_public_key_b64url(vapid_pem: &[u8]) -> anyhow::Result<String> {
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
     use p256::pkcs8::DecodePrivateKey;
     let sk = p256::SecretKey::from_pkcs8_pem(std::str::from_utf8(vapid_pem)?)?;
-    let point = sk.public_key().to_encoded_point(false); // uncompressed 0x04||X||Y
+    let point = sk.public_key().to_sec1_point(false); // uncompressed 0x04||X||Y
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(point.as_bytes()))
 }

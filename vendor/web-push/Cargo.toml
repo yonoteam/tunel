@@ -1,0 +1,104 @@
+# Locally modified: HTTP dates and the pure Rust VAPID signing backend. See UPSTREAM.md.
+[package]
+edition = "2021"
+name = "web-push"
+version = "0.10.4"
+authors = [
+    "Julius de Bruijn <julius+github@nauk.io>",
+    "Andrew Ealovega <Andrew@Ealovega.dev>",
+]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Web push notification client with support for http-ece encryption and VAPID authentication."
+homepage = "https://github.com/pimeys/rust-web-push"
+documentation = "https://docs.rs/web-push/"
+readme = "README.md"
+keywords = [
+    "web-push",
+    "http-ece",
+    "vapid",
+]
+categories = [
+    "web-programming",
+    "asynchronous",
+]
+license = "Apache-2.0"
+repository = "https://github.com/pimeys/rust-web-push"
+
+[features]
+default = ["isahc-client"]
+hyper-client = [
+    "hyper",
+    "hyper-tls",
+]
+isahc-client = [
+    "isahc",
+    "futures-lite/futures-io",
+]
+
+[lib]
+name = "web_push"
+path = "src/lib.rs"
+
+[dependencies.async-trait]
+version = "^0.1"
+
+[dependencies.base64]
+version = "^0.13"
+
+[dependencies.httpdate]
+version = "=1.0.3"
+
+[dependencies.ece]
+version = "^2.2"
+
+[dependencies.futures-lite]
+version = "2.5.0"
+optional = true
+
+[dependencies.http]
+version = "^0.2"
+
+[dependencies.hyper]
+version = "^0.14"
+features = [
+    "client",
+    "http1",
+]
+optional = true
+
+[dependencies.hyper-tls]
+version = "^0.5"
+optional = true
+
+[dependencies.isahc]
+version = "^1.4.0"
+optional = true
+
+[dependencies.jwt-simple]
+version = "=0.13.0"
+default-features = false
+features = ["pure-rust"]
+
+[dependencies.log]
+version = "^0.4"
+
+[dependencies.pem]
+version = "3.0.4"
+
+[dependencies.sec1_decode]
+version = "^0.1.0"
+
+[dependencies.serde]
+version = "^1.0"
+
+[dependencies.serde_derive]
+version = "^1.0"
+
+[dependencies.serde_json]
+version = "^1.0"
+

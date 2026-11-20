@@ -144,22 +144,29 @@ test('a request the server held resets the wait', async () => {
 });
 
 test('a pairing the app could not store says so and asks again', async () => {
-  const onPaired = vi.fn<(s: PairedState) => Promise<void>>()
-    .mockRejectedValueOnce(new Error('storage is full'))
-    .mockResolvedValueOnce(undefined);
-  const { root, deps, asks } = harness({ onPaired });
-  const h = renderPairing(root, deps);
-  await settle();
-  asks[0]!.answer.resolve(PAIRED);
-  await settle();
-  // P3, with nothing technical on the phone.
-  expect(root.querySelector('[data-pair-status]')!.textContent).toBe('Pairing failed. Try again.');
-  expect(text(root)).not.toContain('storage is full');
-  expect(asks).toHaveLength(2);
-  expect(asks[1]!.code).toBe('482913');
-  asks[1]!.answer.resolve(PAIRED);
-  await h.settled;
-  expect(onPaired).toHaveBeenCalledTimes(2);
+  const diagnostic = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const failure = new Error('storage is full');
+    const onPaired = vi.fn<(s: PairedState) => Promise<void>>()
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce(undefined);
+    const { root, deps, asks } = harness({ onPaired });
+    const h = renderPairing(root, deps);
+    await settle();
+    asks[0]!.answer.resolve(PAIRED);
+    await settle();
+    // P3, with nothing technical on the phone.
+    expect(root.querySelector('[data-pair-status]')!.textContent).toBe('Pairing failed. Try again.');
+    expect(text(root)).not.toContain('storage is full');
+    expect(asks).toHaveLength(2);
+    expect(asks[1]!.code).toBe('482913');
+    asks[1]!.answer.resolve(PAIRED);
+    await h.settled;
+    expect(onPaired).toHaveBeenCalledTimes(2);
+    expect(diagnostic.mock.calls).toEqual([['pairing failed', failure]]);
+  } finally {
+    diagnostic.mockRestore();
+  }
 });
 
 // P3 on the code screen: once the computer approves, Pairing… while the app
@@ -290,20 +297,27 @@ test('isStandalone reads display-mode and navigator.standalone', () => {
 // P3 on the paste screen. Mutation: put the error's message back in the
 // status; the second assertion fails.
 test('the paste screen says Pairing… and then Pairing failed. Try again., and nothing technical', async () => {
-  const answer = later<PairedState>();
-  const { root, deps } = harness({
-    fetchServerKey: vi.fn(async () => 'old-server' as const),
-    pairByPaste: vi.fn(() => answer.promise),
-  });
-  await renderPairing(root, deps).settled;
-  (root.querySelector('[data-pair-name]') as HTMLInputElement).value = 'iPad';
-  (root.querySelector('[data-pair-submit]') as HTMLButtonElement).click();
-  await settle();
-  const status = root.querySelector('[data-pair-status]')!;
-  expect(status.textContent).toBe('Pairing…');
-  answer.reject(new Error('the pairing text is not JSON'));
-  await settle();
-  expect(status.textContent).toBe('Pairing failed. Try again.');
+  const diagnostic = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const answer = later<PairedState>();
+    const { root, deps } = harness({
+      fetchServerKey: vi.fn(async () => 'old-server' as const),
+      pairByPaste: vi.fn(() => answer.promise),
+    });
+    await renderPairing(root, deps).settled;
+    (root.querySelector('[data-pair-name]') as HTMLInputElement).value = 'iPad';
+    (root.querySelector('[data-pair-submit]') as HTMLButtonElement).click();
+    await settle();
+    const status = root.querySelector('[data-pair-status]')!;
+    expect(status.textContent).toBe('Pairing…');
+    const failure = new Error('the pairing text is not JSON');
+    answer.reject(failure);
+    await settle();
+    expect(status.textContent).toBe('Pairing failed. Try again.');
+    expect(diagnostic.mock.calls).toEqual([['pairing failed', failure]]);
+  } finally {
+    diagnostic.mockRestore();
+  }
 });
 
 test('a #pair= link pairs under the name Device', () => {

@@ -21,6 +21,8 @@ into a short path such as `~/tunel`, or use a git worktree of such a clone.
 
 - Node 22.19 or newer, with npm 11.20.0. CI uses Node 26.12.0, which bundles
   that npm version, to match the toolchain used to validate the lockfile.
+  CI also denies Rust compiler warnings and rejects dependency advisories at
+  every severity; npm install-script approval is limited to reviewed versions.
 - A C toolchain and perl.
 - `minisign`, for release signature tests: `sudo apt-get install minisign`.
 - `micromamba`, with an environment named `tunel`. Create it with:

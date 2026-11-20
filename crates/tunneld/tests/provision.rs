@@ -48,6 +48,42 @@ fn ca_has_critical_name_constraints_and_signs_server_cert() {
     let (cert_pem, key_pem) = provision::generate_server_cert(&ca, "10.7.0.1").unwrap();
     assert!(cert_pem.contains("BEGIN CERTIFICATE"));
     assert!(key_pem.contains("PRIVATE KEY"));
+    let (_, leaf_pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).unwrap();
+    let leaf = leaf_pem.parse_x509().unwrap();
+    let subject_key = |certificate: &x509_parser::certificate::X509Certificate<'_>| {
+        certificate
+            .extensions()
+            .iter()
+            .find_map(|extension| match extension.parsed_extension() {
+                ParsedExtension::SubjectKeyIdentifier(key) => Some(key.0.to_vec()),
+                _ => None,
+            })
+            .expect("CA subject key identifier")
+    };
+    let authority_key = leaf
+        .extensions()
+        .iter()
+        .find_map(|extension| match extension.parsed_extension() {
+            ParsedExtension::AuthorityKeyIdentifier(key) => {
+                key.key_identifier.as_ref().map(|key| key.0.to_vec())
+            }
+            _ => None,
+        })
+        .expect("leaf authority key identifier");
+    assert_eq!(
+        authority_key,
+        subject_key(&der),
+        "leaf identifies its actual issuer key"
+    );
+    let second = provision::generate_ca("10.7.0.1").unwrap();
+    let (_, second_pem) = x509_parser::pem::parse_x509_pem(second.ca_cert_pem.as_bytes()).unwrap();
+    let second_ca = second_pem.parse_x509().unwrap();
+    assert_eq!(der.subject(), second_ca.subject());
+    assert_ne!(
+        authority_key,
+        subject_key(&second_ca),
+        "same name must not confuse different CA keys"
+    );
 }
 
 #[test]

@@ -220,7 +220,7 @@ npm||--prefix pwa run test:unit
 npm|1|--prefix pwa run test:walkthrough
 npm||--prefix pwa run check:targets
 npm||--prefix pwa run test:device
-npm||--prefix pwa audit --audit-level=high
+npm||--prefix pwa audit --audit-level=low
 node||scripts/check-rust-advisories.mjs
 EOF
 )
@@ -257,7 +257,7 @@ if run_gate "$repo" "$out" cargo-audit --everything; then
     exit 1
 fi
 assert_equal "adapter-failure manifest" "$(everything_manifest cargo-audit)" "$(manifest_from "$out")"
-assert_contains "adapter-failure diagnostic" 'cargo audit exited 7, not the expected 1' "$out"
+assert_contains "adapter-failure diagnostic" 'cargo audit exited 7, not the expected 0' "$out"
 
 out="$test_root/no-nextest.out"
 if run_gate "$repo" "$out" no-nextest --everything; then

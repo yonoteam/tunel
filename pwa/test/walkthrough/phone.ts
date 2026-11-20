@@ -33,20 +33,18 @@ import { testWindow } from '../helpers/test-window.js';
 // is a real one, still doing real jsdom-over-loopback I/O — the wrapper only
 // keeps a reference to the side.
 const RealWebSocket = globalThis.WebSocket;
-// This runtime leaves `localStorage` undefined inside the jsdom document, so
-// a phone has none to keep the app's remembered ids in. The global stands in
-// for the storage of whichever `Phone` opened last (`open()` points it at that
-// phone's own `storage`), so two phones are two devices unless a story hands
-// one the other's map, which is a reload of the same device. Only one phone at
-// a time should be live in a story that depends on this.
+// Each Phone owns its browser storage. Select that map on open/reload even
+// when jsdom supplies localStorage; using jsdom's single store would merge two
+// phones into one device. Only one phone at a time is active in these stories.
 let activeStorage = new Map<string, string>();
-if (typeof (globalThis as { localStorage?: unknown }).localStorage === 'undefined') {
-  (globalThis as { localStorage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> }).localStorage = {
-    getItem: (k) => activeStorage.get(k) ?? null,
-    setItem: (k, v) => { activeStorage.set(k, String(v)); },
-    removeItem: (k) => { activeStorage.delete(k); },
-  };
-}
+Object.defineProperty(globalThis, 'localStorage', {
+  configurable: true,
+  value: {
+    getItem: (k: string) => activeStorage.get(k) ?? null,
+    setItem: (k: string, v: string) => { activeStorage.set(k, String(v)); },
+    removeItem: (k: string) => { activeStorage.delete(k); },
+  },
+});
 // Every fetch the app makes in a story goes over HTTP/1.1, never HTTP/2.
 //
 // The app runs here on Node's own fetch, which offers `h2` and gets it from the

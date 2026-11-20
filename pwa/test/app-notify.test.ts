@@ -352,43 +352,55 @@ test('the browser answering the tap reaches the screen on its own', async () => 
 // a rejection has to actually leave `models` untouched and say so on
 // screen, not merely have a parser somewhere that would have caught it.
 test('an activity map whose models is not a list of rows is ignored, and the list keeps what it had', async () => {
-  const { cache } = await openApp();
-  const good = [{ id: 'm1', state: 'running', last_activity: 1_700_000_000_000 }];
-  deliver(cache, modelsFrame(good, 1));
-  expect(lastRender().models).toEqual(asRendered(good));
-  expect(lastRender().list.frameError).toBeFalsy();
+  const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const { cache } = await openApp();
+    const good = [{ id: 'm1', state: 'running', last_activity: 1_700_000_000_000 }];
+    deliver(cache, modelsFrame(good, 1));
+    expect(lastRender().models).toEqual(asRendered(good));
+    expect(lastRender().list.frameError).toBeFalsy();
 
-  deliver(cache, modelsFrame('not an array', 2));
-  expect(lastRender().models).toEqual(asRendered(good)); // unchanged, not emptied
-  expect(lastRender().list.frameError).toBe(true);
+    deliver(cache, modelsFrame('not an array', 2));
+    expect(lastRender().models).toEqual(asRendered(good)); // unchanged, not emptied
+    expect(lastRender().list.frameError).toBe(true);
 
-  // A later, valid map both updates the list and retires the notice — the
-  // rejection does not stick around past the frame that actually failed.
-  const updated = [{ id: 'm1', state: 'stopped', last_activity: 1_700_000_000_900 }];
-  deliver(cache, modelsFrame(updated, 3));
-  expect(lastRender().models).toEqual(asRendered(updated));
-  expect(lastRender().list.frameError).toBeFalsy();
+    // A later, valid map both updates the list and retires the notice — the
+    // rejection does not stick around past the frame that actually failed.
+    const updated = [{ id: 'm1', state: 'stopped', last_activity: 1_700_000_000_900 }];
+    deliver(cache, modelsFrame(updated, 3));
+    expect(lastRender().models).toEqual(asRendered(updated));
+    expect(lastRender().list.frameError).toBeFalsy();
+    expect(diagnostic.mock.calls).toEqual([["the session list could not be read: models must be an array"]]);
+  } finally {
+    diagnostic.mockRestore();
+  }
 });
 
 // Same guarantee, for `parseNotifyState`: a `models` that is present but not
 // a list of ids must leave the bells exactly as they were, not clear them or
 // crash trying to build a `Set` out of them.
 test('a notify_state whose models is not a list of ids is ignored, and the bells keep what they had', async () => {
-  const { cache } = await openApp();
-  deliver(cache, notifyStateFrame(['m1']));
-  expect([...lastRender().list.notify]).toEqual(['m1']);
-  expect(lastRender().list.frameError).toBeFalsy();
+  const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const { cache } = await openApp();
+    deliver(cache, notifyStateFrame(['m1']));
+    expect([...lastRender().list.notify]).toEqual(['m1']);
+    expect(lastRender().list.frameError).toBeFalsy();
 
-  deliver(cache, {
-    v: 1, channel: 'control', seq: 0, ts: 1_700_000_000_001, type: 'notify_state',
-    content_type: 'application/json', body: { models: [1, 2] },
-  });
-  expect([...lastRender().list.notify]).toEqual(['m1']); // unchanged
-  expect(lastRender().list.frameError).toBe(true);
+    deliver(cache, {
+      v: 1, channel: 'control', seq: 0, ts: 1_700_000_000_001, type: 'notify_state',
+      content_type: 'application/json', body: { models: [1, 2] },
+    });
+    expect([...lastRender().list.notify]).toEqual(['m1']); // unchanged
+    expect(lastRender().list.frameError).toBe(true);
 
-  deliver(cache, notifyStateFrame(['m1', 'm2']));
-  expect([...lastRender().list.notify].sort()).toEqual(['m1', 'm2']);
-  expect(lastRender().list.frameError).toBeFalsy();
+    deliver(cache, notifyStateFrame(['m1', 'm2']));
+    expect([...lastRender().list.notify].sort()).toEqual(['m1', 'm2']);
+    expect(lastRender().list.frameError).toBeFalsy();
+    expect(diagnostic.mock.calls).toEqual([["this device's alerts could not be read: models must be a list of session ids"]]);
+  } finally {
+    diagnostic.mockRestore();
+  }
 });
 
 // The third rejection, and the only one whose screen is not the list. `Conn`
@@ -403,31 +415,43 @@ test('a notify_state whose models is not a list of ids is ignored, and the bells
 // this reads the browse screen's own DOM rather than an argument passed to a
 // spy.
 test('a listing the app cannot read says so on the browse screen it was asked for from', async () => {
-  const { h, root } = await openApp();
-  h.onOpenBrowser();
-  expect(root.querySelector('[data-browse-error]')).toBeNull();
+  const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const { h, root } = await openApp();
+    h.onOpenBrowser();
+    expect(root.querySelector('[data-browse-error]')).toBeNull();
 
-  mocks.onCb!({ kind: 'error', message: 'a listing could not be read: entries must be an array', about: 'listing' });
-  const shown = root.querySelector('[data-browse-error]');
-  expect(shown?.textContent).toBe('This folder could not be read.');
+    mocks.onCb!({ kind: 'error', message: 'a listing could not be read: entries must be an array', about: 'listing' });
+    const shown = root.querySelector('[data-browse-error]');
+    expect(shown?.textContent).toBe('This folder could not be read.');
 
-  // And the list behind it carries the same news, for a rejection that
-  // arrives while the browser is not open at all.
-  h.onCloseBrowser();
-  expect(lastRender().list.frameError).toBe(true);
+    // And the list behind it carries the same news, for a rejection that
+    // arrives while the browser is not open at all.
+    h.onCloseBrowser();
+    expect(lastRender().list.frameError).toBe(true);
+    expect(diagnostic.mock.calls).toEqual([["a listing could not be read: entries must be an array"]]);
+  } finally {
+    diagnostic.mockRestore();
+  }
 });
 
 test('a server error that is not about a listing does not blame the folder', async () => {
-  // The server reports several things through this same event — a lagged
-  // stream, a refused frame kind, an unsupported version — and none of them
-  // says anything about the directory the user happens to be looking at.
-  // Captioning them there accuses a folder that read perfectly well.
-  const { h, root } = await openApp();
-  h.onOpenBrowser();
+  const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    // The server reports several things through this same event — a lagged
+    // stream, a refused frame kind, an unsupported version — and none of them
+    // says anything about the directory the user happens to be looking at.
+    // Captioning them there accuses a folder that read perfectly well.
+    const { h, root } = await openApp();
+    h.onOpenBrowser();
 
-  mocks.onCb!({ kind: 'error', message: 'live stream lagged; resubscribe' });
+    mocks.onCb!({ kind: 'error', message: 'live stream lagged; resubscribe' });
 
-  expect(root.querySelector('[data-browse-error]')).toBeNull();
+    expect(root.querySelector('[data-browse-error]')).toBeNull();
+    expect(diagnostic.mock.calls).toEqual([["live stream lagged; resubscribe"]]);
+  } finally {
+    diagnostic.mockRestore();
+  }
 });
 
 // The boot's own race, and the reason the `subscribe-push` await is hoisted

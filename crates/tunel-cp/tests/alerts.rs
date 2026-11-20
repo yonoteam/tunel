@@ -1,3 +1,6 @@
+#[path = "support/residents.rs"]
+mod owned_residents;
+use owned_residents::Residents;
 use proto::link::CpToTun;
 use proto::payload::ServerPayload as _;
 use proto::testing::{wait, wait_past, window, PROCESS_START, WAIT};
@@ -22,9 +25,10 @@ fn start_one(cp: &Arc<Cp>, dir: &std::path::Path) -> String {
 fn a_resident_finishing_on_its_own_notifies_the_phone() {
     let dir = tempfile::tempdir().unwrap();
     let listener = std::os::unix::net::UnixListener::bind(dir.path().join("cp.sock")).unwrap();
-    let cp = CpBuilder::new(dir.path())
-        .launcher(Arc::new(ChildLauncher::default()))
-        .bind();
+    let launcher = Arc::new(ChildLauncher::default());
+    let builder = CpBuilder::new(dir.path()).launcher(launcher.clone());
+    let _residents = Residents::new(launcher.clone(), builder.config().registry_path);
+    let cp = builder.bind();
 
     let runner = cp.clone();
     std::thread::spawn(move || {
@@ -52,6 +56,13 @@ fn a_resident_finishing_on_its_own_notifies_the_phone() {
                 "an exit alert with no model_id would reach every subscribed \
                  device instead of just the ones who asked about this session"
             );
+            wait_past(PROCESS_START, "the resident to finish naturally", || {
+                Ok(matches!(
+                    launcher.liveness(&tunel_cp::launcher::unit_for(&id)),
+                    Liveness::Gone
+                )
+                .then_some(()))
+            });
             return;
         }
     }
@@ -62,7 +73,9 @@ fn a_resident_finishing_on_its_own_notifies_the_phone() {
 fn a_trace_that_cannot_be_stored_stops_the_resident_and_alerts() {
     let dir = tempfile::tempdir().unwrap();
     let listener = std::os::unix::net::UnixListener::bind(dir.path().join("cp.sock")).unwrap();
-    let builder = CpBuilder::new(dir.path()).launcher(Arc::new(ChildLauncher::default()));
+    let launcher = Arc::new(ChildLauncher::default());
+    let builder = CpBuilder::new(dir.path()).launcher(launcher.clone());
+    let _residents = Residents::new(launcher.clone(), builder.config().registry_path);
     let store_dir = builder.config().store_dir;
     let cp = builder.bind();
     let link = tunel_cp::testing::collect(cp.clone(), listener);
@@ -550,9 +563,10 @@ fn a_resident_that_reports_its_own_exit_is_announced_once() {
     // otherwise be recorded twice and push two banners for one session.
     let dir = tempfile::tempdir().unwrap();
     let listener = std::os::unix::net::UnixListener::bind(dir.path().join("cp.sock")).unwrap();
-    let cp = CpBuilder::new(dir.path())
-        .launcher(Arc::new(ChildLauncher::default()))
-        .bind();
+    let launcher = Arc::new(ChildLauncher::default());
+    let builder = CpBuilder::new(dir.path()).launcher(launcher.clone());
+    let _residents = Residents::new(launcher.clone(), builder.config().registry_path);
+    let cp = builder.bind();
     // The collector accumulates everything ever sent rather than snapshotting
     // a queue that empties once drained, so — unlike the outbox this replaced
     // — reading it here cannot under-count by racing its own consumption.
@@ -596,6 +610,13 @@ fn a_resident_that_reports_its_own_exit_is_announced_once() {
         vec![("resident_exited".to_string(), Some(id.clone()))],
         "a later pass pushed a harness's own exit a second time"
     );
+    wait_past(PROCESS_START, "the resident to finish naturally", || {
+        Ok(matches!(
+            launcher.liveness(&tunel_cp::launcher::unit_for(&id)),
+            Liveness::Gone
+        )
+        .then_some(()))
+    });
 }
 
 #[test]
@@ -821,7 +842,7 @@ fn an_interrupted_session_is_not_announced_as_ended() {
 /// confirms the kill, so it cannot exercise this path on its own.
 #[derive(Default)]
 struct UnconfirmedStopLauncher {
-    inner: ChildLauncher,
+    inner: Arc<ChildLauncher>,
 }
 
 impl ResidentLauncher for UnconfirmedStopLauncher {
@@ -851,7 +872,9 @@ impl ResidentLauncher for UnconfirmedStopLauncher {
 fn a_trace_that_cannot_be_stored_does_not_claim_an_unconfirmed_stop() {
     let dir = tempfile::tempdir().unwrap();
     let listener = std::os::unix::net::UnixListener::bind(dir.path().join("cp.sock")).unwrap();
-    let builder = CpBuilder::new(dir.path()).launcher(Arc::new(UnconfirmedStopLauncher::default()));
+    let launcher = Arc::new(UnconfirmedStopLauncher::default());
+    let builder = CpBuilder::new(dir.path()).launcher(launcher.clone());
+    let _residents = Residents::new(launcher.inner.clone(), builder.config().registry_path);
     let store_dir = builder.config().store_dir;
     let cp = builder.bind();
     let link = tunel_cp::testing::collect(cp.clone(), listener);

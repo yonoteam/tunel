@@ -38,6 +38,7 @@ vi.mock('../src/conn.js', () => ({
 const OURS = 'tunel-shell-under-test';
 
 beforeEach(() => {
+  localStorage.removeItem('tunel-installed-seen');
   mocks.onCb = undefined;
   mocks.commits = [];
   vi.useFakeTimers();

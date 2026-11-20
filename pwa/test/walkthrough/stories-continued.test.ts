@@ -1359,69 +1359,76 @@ runIf('a blank answer to a question decides nothing, and leaves the card waiting
 // unsigned at all — so a malformed one from anybody else is about somebody
 // else's bell and could not reproduce this.
 runIf('a malformed notify is refused, and the bell does not move', async () => {
-  await story('malformed-notify', async (stack) => {
-    const phone = new Phone(stack);
-    await phone.open();
-    const modelId = await stack.startResident('iota');
-    await phone.until('the session is listed', () => phone.$(`[data-model="${modelId}"]`), 10000);
+  const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await story('malformed-notify', async (stack) => {
+      const phone = new Phone(stack);
+      await phone.open();
+      const modelId = await stack.startResident('iota');
+      await phone.until('the session is listed', () => phone.$(`[data-model="${modelId}"]`), 10000);
 
-    const bell = (): string | null | undefined =>
-      phone.$(`[data-model="${modelId}"] [data-bell]`)?.getAttribute('data-bell');
-    expect(bell()).toBe('off');
+      const bell = (): string | null | undefined =>
+        phone.$(`[data-model="${modelId}"] [data-bell]`)?.getAttribute('data-bell');
+      expect(bell()).toBe('off');
 
-    // Asked for properly first, and confirmed by the server: the bell is drawn
-    // only from the `notify_state` echo, so this is a round trip that landed.
-    // What follows has to leave it exactly here.
-    phone.tap(`[data-model="${modelId}"] [data-bell]`);
-    await phone.until('the server confirms the session may wake this phone',
-      () => bell() === 'on', 10000);
-
-    const said = latchPresence(phone, '[data-frame-error]');
-    try {
-      // `"true"` and `1`: the two shapes a client one version out sends, and
-      // the two `as_bool()` answers `None` for. Both used to be read as *off*.
-      for (const on of ['true', 1]) {
-        phone.asThisDevice((conn) => conn.sendNotify(modelId, on as unknown as boolean));
-      }
-
-      // Said, rather than swallowed. The sentence on this banner is the app's
-      // generic one and names nothing about alerts — that is a known gap and
-      // not this story's to assert away — but a refusal the operator is never
-      // told about is precisely the state that made the original defect
-      // invisible, and this is the screen saying something happened.
-      await until('the app says the server refused something', () => said.seen, 15000);
-
-      // The durable half, and the one a person can still read tomorrow: the
-      // refusal is a mark in the session's own trace, in the phone's words.
-      // Two of them, because two frames were refused — a boundary that refused
-      // the first and then quietly accepted the rest would pass a check for
-      // "at least one".
-      phone.openResident(modelId);
-      await phone.until('the session screen is open', () => phone.$('[data-chat]'));
-      await phone.until(
-        'both refusals are in the trace',
-        () => phone.all('[data-lifecycle="refused"]').length >= 2,
-        25000,
-      );
-      const mark = phone.$('[data-lifecycle="refused"]')!;
-      expect(mark.textContent).toContain('Alerts');
-      expect(mark.textContent).toContain('a value was of the wrong kind');
-
-      // The whole of the symptom, on the screen it appeared on: the bell is
-      // where the operator left it. Not defaulted off, and not written at all.
-      phone.tap('[data-back]');
-      await phone.until('the list is back', () => phone.$(`[data-model="${modelId}"]`), 10000);
-      expect(bell()).toBe('on');
-
-      // And nothing is wedged: the control still moves when it is asked
-      // properly, which is what tells "refused and left alone" apart from
-      // "refused and broken".
+      // Asked for properly first, and confirmed by the server: the bell is drawn
+      // only from the `notify_state` echo, so this is a round trip that landed.
+      // What follows has to leave it exactly here.
       phone.tap(`[data-model="${modelId}"] [data-bell]`);
-      await phone.until('the server confirms it may not', () => bell() === 'off', 10000);
-    } finally {
-      said.stop();
-    }
-  });
+      await phone.until('the server confirms the session may wake this phone',
+        () => bell() === 'on', 10000);
+
+      const said = latchPresence(phone, '[data-frame-error]');
+      try {
+        // `"true"` and `1`: the two shapes a client one version out sends, and
+        // the two `as_bool()` answers `None` for. Both used to be read as *off*.
+        for (const on of ['true', 1]) {
+          phone.asThisDevice((conn) => conn.sendNotify(modelId, on as unknown as boolean));
+        }
+
+        // Said, rather than swallowed. The sentence on this banner is the app's
+        // generic one and names nothing about alerts — that is a known gap and
+        // not this story's to assert away — but a refusal the operator is never
+        // told about is precisely the state that made the original defect
+        // invisible, and this is the screen saying something happened.
+        await until('the app says the server refused something', () => said.seen, 15000);
+
+        // The durable half, and the one a person can still read tomorrow: the
+        // refusal is a mark in the session's own trace, in the phone's words.
+        // Two of them, because two frames were refused — a boundary that refused
+        // the first and then quietly accepted the rest would pass a check for
+        // "at least one".
+        phone.openResident(modelId);
+        await phone.until('the session screen is open', () => phone.$('[data-chat]'));
+        await phone.until(
+          'both refusals are in the trace',
+          () => phone.all('[data-lifecycle="refused"]').length >= 2,
+          25000,
+        );
+        await phone.until('both refusal diagnostics arrive', () => diagnostic.mock.calls.length === 2);
+        const mark = phone.$('[data-lifecycle="refused"]')!;
+        expect(mark.textContent).toContain('Alerts');
+        expect(mark.textContent).toContain('a value was of the wrong kind');
+
+        // The whole of the symptom, on the screen it appeared on: the bell is
+        // where the operator left it. Not defaulted off, and not written at all.
+        phone.tap('[data-back]');
+        await phone.until('the list is back', () => phone.$(`[data-model="${modelId}"]`), 10000);
+        expect(bell()).toBe('on');
+
+        // And nothing is wedged: the control still moves when it is asked
+        // properly, which is what tells "refused and left alone" apart from
+        // "refused and broken".
+        phone.tap(`[data-model="${modelId}"] [data-bell]`);
+        await phone.until('the server confirms it may not', () => bell() === 'off', 10000);
+      } finally {
+        said.stop();
+      }
+    });
+    expect(diagnostic.mock.calls).toEqual([["a notify's `on` must be true or false"], ["a notify's `on` must be true or false"]]);
+  } finally {
+    diagnostic.mockRestore();
+  }
 }, 120000);
 
 // `PROTO_V` is 2. A client greeting with 1 — or with no version field at all,

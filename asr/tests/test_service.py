@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import os
 import socket
 import struct
@@ -87,12 +88,15 @@ class ServiceTest(unittest.TestCase):
         third, c = self.connect(); write_packet(c, start_header("three")); third.close()
 
     def test_wrong_ingress_or_sequence_closes_without_echo_or_file(self):
-        client, stream = self.connect(); write_packet(stream, start_header("fixed"))
-        write_packet(stream, {"op": "append", "ingress_id": "other", "chunk_seq": 0}, b"\0\0")
-        client.settimeout(1)
-        self.assertEqual(client.recv(1), b"")
-        self.assertEqual(list(Path(self.temp.name).iterdir()), [self.path])
-        client.close()
+        with self.assertLogs("tunel_asr", logging.WARNING) as captured:
+            client, stream = self.connect(); write_packet(stream, start_header("fixed"))
+            write_packet(stream, {"op": "append", "ingress_id": "other", "chunk_seq": 0}, b"\0\0")
+            client.settimeout(1)
+            self.assertEqual(client.recv(1), b"")
+            self.assertEqual(list(Path(self.temp.name).iterdir()), [self.path])
+            client.close()
+        self.assertEqual(captured.output, ["WARNING:tunel_asr:dictation request refused"])
+
 
     def test_final_result_uses_whole_span_and_socket_is_owner_only(self):
         client, stream = self.connect(); write_packet(stream, start_header("fixed"))
@@ -234,61 +238,69 @@ class SocketSafetyTest(unittest.TestCase):
             service.shutdown(); thread.join(2)
 
     def test_pre_start_clients_are_bounded_expire_and_release_for_valid_request(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "asr.sock"
-            service = AsrService(path, ImmediateWorker(), prestart_limit=2,
-                                 start_timeout=.05)
-            thread = threading.Thread(target=service.serve, daemon=True); thread.start()
-            self.assertTrue(service.ready.wait(2))
-            stalled = []
-            for _ in range(12):
-                client = socket.socket(socket.AF_UNIX); client.connect(str(path)); stalled.append(client)
-            deadline = time.monotonic() + 1
-            while service.handler_count < 2 and time.monotonic() < deadline: time.sleep(.005)
-            self.assertLessEqual(service.handler_count, 2)
-            deadline = time.monotonic() + 1
-            while service.handler_count and time.monotonic() < deadline: time.sleep(.005)
-            self.assertEqual(service.handler_count, 0)
-            valid = socket.socket(socket.AF_UNIX); valid.connect(str(path))
-            stream = valid.makefile("rwb", buffering=0)
-            write_packet(stream, start_header("valid"))
-            write_packet(stream, {"op": "append", "ingress_id": "valid", "chunk_seq": 0}, b"\0\0")
-            write_packet(stream, {"op": "finish", "ingress_id": "valid"})
-            event, _ = read_packet(stream, validate="event")
-            self.assertEqual(event["op"], "final")
-            for client in stalled: client.close()
-            stream.close(); valid.close(); service.shutdown(); thread.join(2)
-            self.assertFalse(thread.is_alive()); self.assertEqual(service.handler_count, 0)
+        with self.assertLogs("tunel_asr", logging.WARNING) as captured:
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "asr.sock"
+                service = AsrService(path, ImmediateWorker(), prestart_limit=2,
+                                     start_timeout=.05)
+                thread = threading.Thread(target=service.serve, daemon=True); thread.start()
+                self.assertTrue(service.ready.wait(2))
+                stalled = []
+                for _ in range(12):
+                    client = socket.socket(socket.AF_UNIX); client.connect(str(path)); stalled.append(client)
+                deadline = time.monotonic() + 1
+                while service.handler_count < 2 and time.monotonic() < deadline: time.sleep(.005)
+                self.assertLessEqual(service.handler_count, 2)
+                deadline = time.monotonic() + 1
+                while service.handler_count and time.monotonic() < deadline: time.sleep(.005)
+                self.assertEqual(service.handler_count, 0)
+                valid = socket.socket(socket.AF_UNIX); valid.connect(str(path))
+                stream = valid.makefile("rwb", buffering=0)
+                write_packet(stream, start_header("valid"))
+                write_packet(stream, {"op": "append", "ingress_id": "valid", "chunk_seq": 0}, b"\0\0")
+                write_packet(stream, {"op": "finish", "ingress_id": "valid"})
+                event, _ = read_packet(stream, validate="event")
+                self.assertEqual(event["op"], "final")
+                for client in stalled: client.close()
+                stream.close(); valid.close(); service.shutdown(); thread.join(2)
+                self.assertFalse(thread.is_alive()); self.assertEqual(service.handler_count, 0)
+        self.assertGreaterEqual(len(captured.output), 1)
+        self.assertTrue(all(line == "WARNING:tunel_asr:dictation request refused"
+                            for line in captured.output), captured.output)
+
 
     def test_pre_start_slow_drip_cannot_refresh_absolute_deadline(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "asr.sock"
-            service = AsrService(path, ImmediateWorker(), prestart_limit=1,
-                                 start_timeout=.12)
-            thread = threading.Thread(target=service.serve, daemon=True); thread.start()
-            self.assertTrue(service.ready.wait(2))
-            stalled = socket.socket(socket.AF_UNIX); stalled.connect(str(path))
-            deadline = time.monotonic() + .5
-            while service.handler_count != 1 and time.monotonic() < deadline:
-                time.sleep(.005)
-            self.assertEqual(service.handler_count, 1)
-            sender = threading.Thread(target=drip,
-                args=(stalled, packet_bytes(start_header("drip")), .04), daemon=True)
-            started = time.monotonic(); sender.start()
-            deadline = started + .6
-            while service.handler_count and time.monotonic() < deadline: time.sleep(.005)
-            self.assertEqual(service.handler_count, 0)
-            self.assertLess(time.monotonic() - started, .5)
-            stalled.close()
+        with self.assertLogs("tunel_asr", logging.WARNING) as captured:
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "asr.sock"
+                service = AsrService(path, ImmediateWorker(), prestart_limit=1,
+                                     start_timeout=.12)
+                thread = threading.Thread(target=service.serve, daemon=True); thread.start()
+                self.assertTrue(service.ready.wait(2))
+                stalled = socket.socket(socket.AF_UNIX); stalled.connect(str(path))
+                deadline = time.monotonic() + .5
+                while service.handler_count != 1 and time.monotonic() < deadline:
+                    time.sleep(.005)
+                self.assertEqual(service.handler_count, 1)
+                sender = threading.Thread(target=drip,
+                    args=(stalled, packet_bytes(start_header("drip")), .04), daemon=True)
+                started = time.monotonic(); sender.start()
+                deadline = started + .6
+                while service.handler_count and time.monotonic() < deadline: time.sleep(.005)
+                self.assertEqual(service.handler_count, 0)
+                self.assertLess(time.monotonic() - started, .5)
+                stalled.close()
 
-            valid = socket.socket(socket.AF_UNIX); valid.connect(str(path))
-            stream = valid.makefile("rwb", buffering=0)
-            write_packet(stream, start_header("after-drip"))
-            write_packet(stream, {"op": "append", "ingress_id": "after-drip", "chunk_seq": 0}, b"\0\0")
-            write_packet(stream, {"op": "finish", "ingress_id": "after-drip"})
-            event, _ = read_packet(stream, validate="event")
-            self.assertEqual(event["op"], "final")
-            stream.close(); valid.close(); service.shutdown(); thread.join(2)
+                valid = socket.socket(socket.AF_UNIX); valid.connect(str(path))
+                stream = valid.makefile("rwb", buffering=0)
+                write_packet(stream, start_header("after-drip"))
+                write_packet(stream, {"op": "append", "ingress_id": "after-drip", "chunk_seq": 0}, b"\0\0")
+                write_packet(stream, {"op": "finish", "ingress_id": "after-drip"})
+                event, _ = read_packet(stream, validate="event")
+                self.assertEqual(event["op"], "final")
+                stream.close(); valid.close(); service.shutdown(); thread.join(2)
+        self.assertEqual(captured.output, ["WARNING:tunel_asr:dictation request refused"])
+
 
     def test_post_finish_slow_drip_cannot_outlive_final_deadline(self):
         with tempfile.TemporaryDirectory() as temp:

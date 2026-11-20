@@ -30,10 +30,8 @@
 // ...process.env, ... }`, captured once, synchronously, near the top of
 // `startStack()` — so a story opts in by setting `process.env` before calling
 // `story()` and clearing it once that call has settled. That is process-wide
-// state for the life of this worker, exactly as `stories.test.ts`'s own
-// `NODE_TLS_REJECT_UNAUTHORIZED` comment already accepts for the same
-// structural reason: vitest can share a worker across test files. The window
-// here is narrower — set immediately before `story()`, cleared in the
+// state for the life of this worker: vitest can share a worker across test
+// files. The window here is narrower — set immediately before `story()`, cleared in the
 // `finally` right after it settles — and the exposure if it were ever read by
 // another file's stack in that window is small on both sides: an unsolicited
 // `ContextUsage` reading is folded into an activity-map field no other

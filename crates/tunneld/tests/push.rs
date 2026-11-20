@@ -3,7 +3,7 @@ use aes_gcm::{Aes128Gcm, Nonce};
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use hkdf::Hkdf;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::{sec1::ToSec1Point, Generate as _};
 use sha2::Sha256;
 use tunneld::push::{PushKind, PushPayload};
 
@@ -13,8 +13,8 @@ use tunneld::push::{PushKind, PushPayload};
 /// the subscriber's private key (kept only by the "receiver" side, i.e. this
 /// test), and the raw auth secret.
 fn fake_subscription(endpoint: &str) -> (String, p256::SecretKey, [u8; 16]) {
-    let sub_priv = p256::SecretKey::random(&mut rand::rngs::OsRng);
-    let ua_public = sub_priv.public_key().to_encoded_point(false);
+    let sub_priv = p256::SecretKey::generate();
+    let ua_public = sub_priv.public_key().to_sec1_point(false);
     let p256dh = URL_SAFE.encode(ua_public.as_bytes());
 
     let mut auth_secret = [0u8; 16];
@@ -37,7 +37,7 @@ fn fake_subscription(endpoint: &str) -> (String, p256::SecretKey, [u8; 16]) {
 /// test's independent decrypt path agree on.
 fn gen_vapid_pem() -> Vec<u8> {
     use p256::pkcs8::EncodePrivateKey;
-    let key = p256::SecretKey::random(&mut rand::rngs::OsRng);
+    let key = p256::SecretKey::generate();
     key.to_pkcs8_pem(Default::default())
         .unwrap()
         .as_bytes()
@@ -71,7 +71,7 @@ fn decrypt_aes128gcm(
     let ecdh_secret =
         p256::ecdh::diffie_hellman(sub_priv.to_nonzero_scalar(), as_public.as_affine());
 
-    let ua_public = sub_priv.public_key().to_encoded_point(false);
+    let ua_public = sub_priv.public_key().to_sec1_point(false);
     let ua_public_bytes = ua_public.as_bytes();
 
     let mut info = Vec::with_capacity(14 + 65 + 65);
@@ -173,6 +173,16 @@ async fn push_message_encrypts_payload_for_the_subscriber() {
             .expect("base64url JWT claims"),
     )
     .expect("JSON JWT claims");
+    assert_eq!(header, serde_json::json!({"alg": "ES256", "typ": "JWT"}));
+    assert_eq!(
+        claims
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["aud", "exp", "iat", "nbf", "sub"]
+    );
     assert_eq!(claims["aud"], "https://web.push.apple.com");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -190,7 +200,7 @@ async fn push_message_encrypts_payload_for_the_subscriber() {
     let configured_key =
         p256::SecretKey::from_pkcs8_pem(std::str::from_utf8(&vapid_pem).expect("PEM is UTF-8"))
             .expect("configured VAPID key");
-    let expected_public = configured_key.public_key().to_encoded_point(false);
+    let expected_public = configured_key.public_key().to_sec1_point(false);
     assert_eq!(
         URL_SAFE_NO_PAD
             .decode(advertised_key)
@@ -210,6 +220,34 @@ async fn push_message_encrypts_payload_for_the_subscriber() {
             &signature,
         )
         .expect("VAPID JWT is signed by the configured P-256 key");
+    // Verify with the independent system implementation as well as RustCrypto.
+    use p256::pkcs8::EncodePublicKey as _;
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public.pem");
+    let signed = dir.path().join("signed.txt");
+    let der = dir.path().join("signature.der");
+    std::fs::write(
+        &public,
+        configured_key
+            .public_key()
+            .to_public_key_pem(Default::default())
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&signed, format!("{}.{}", segments[0], segments[1])).unwrap();
+    std::fs::write(&der, signature.to_der().as_bytes()).unwrap();
+    let verified = std::process::Command::new("openssl")
+        .args(["dgst", "-sha256", "-verify"])
+        .arg(public)
+        .arg("-signature")
+        .arg(der)
+        .arg(signed)
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "OpenSSL verification: {verified:?}"
+    );
 }
 
 /// Builds an `App` with no live listeners — just the pieces `push::targets_for`

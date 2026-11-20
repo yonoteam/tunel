@@ -11,13 +11,16 @@ jobs:
     runs-on: ubuntu-24.04
     # Keep disposable test builds within the private runner's disk budget.
     env:
+      RUSTFLAGS: '-Dwarnings'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Release packaging checks sign with throwaway keys and need minisign.
-      - run: sudo apt-get update && sudo apt-get install -y minisign
+      - run: |
+          echo 'debconf debconf/frontend select Noninteractive' | sudo debconf-set-selections
+          sudo apt-get update && sudo apt-get install -y minisign
       # The real-sandbox tests run the build under `target/`, which has no AppArmor profile (`CONTRIBUTING.md`). The runner is disposable.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # The gate's capped runner and resident tests need the runner account's user manager.
@@ -37,11 +40,11 @@ jobs:
             printf "memory.max=%s memory.swap.max=%s\n" "$memory" "$swap"
             [[ $memory =~ ^[0-9]+$ && $swap == 0 ]]
           '
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.97.1
           components: rustfmt, clippy
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26.12.0'
           cache: npm
@@ -57,25 +60,22 @@ jobs:
           free -h
           df -h .
       - run: npm --prefix pwa ci
-      - run: npm --prefix pwa run install:browser
-      # WebKit won't launch on system libraries alone (measured missing:
-      # libevent-2.1-7t64, libavif16). `install-deps` only installs those
-      # system packages via apt — it does not redownload the browser, which
-      # the line above already fetched. It needs root, which `ubuntu-24.04`
-      # grants passwordlessly; a developer's own machine does not get this
-      # step, only `install:browser`, so nothing here asks for root on a
-      # machine that hasn't opted into it.
+      # Install host libraries before Playwright downloads and validates browsers.
       - run: npm --prefix pwa run install:browser:ci
+      - run: npm --prefix pwa run install:browser
       - run: cargo install cargo-audit --version 0.22.2 --locked
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
         with:
           tool: cargo-nextest@0.9.148
-      - uses: mamba-org/setup-micromamba@v2
-      - run: micromamba create -y -n tunel python=3.14.6 pip=26.1.2
+      - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
+        with:
+          micromamba-version: '2.10.0-0'
+      # These pinned Python/pip packages require no link scripts.
+      - run: micromamba create -y --skip-run-link-scripts -n tunel python=3.14.6 pip=26.1.2
       - run: make check-everything
       - name: Save Quality failure evidence
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quality-failure-${{ github.run_id }}-${{ github.run_attempt }}
           include-hidden-files: true
@@ -84,6 +84,7 @@ jobs:
             .git/tunel-run/logs/**/run.txt
             .git/tunel-run/logs/**/manifest
             target/nextest/default/junit.xml
+            tmp/pairing-*.log
             tmp/device-*/**/*.log
             tmp/device-*/**/*.png
             tmp/device-*/**/*.html

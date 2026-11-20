@@ -12,7 +12,7 @@ jobs:
   precheck:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: tag matches workspace version
         shell: bash
         run: |
@@ -45,13 +45,14 @@ jobs:
   build:
     needs: quality
     runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: '-Dwarnings'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.97.1
-          components: rustfmt, clippy
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26.12.0'
           cache: npm
@@ -69,10 +70,11 @@ jobs:
           TUNEL_RELEASE_TAG: ${{ github.ref_name }}
       - run: cargo build --release --locked -p tunneld -p tunel-cp -p tunel-updated -p tunel-wg-helper -p tunel-sandbox
       - run: scripts/release-assets.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/assets"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-assets
           path: ${{ runner.temp }}/assets
+          if-no-files-found: error
 
   publish:
     needs: build
@@ -80,12 +82,14 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unsigned-assets
           path: ${{ runner.temp }}/assets
-      - run: sudo apt-get update && sudo apt-get install -y minisign
+      - run: |
+          echo 'debconf debconf/frontend select Noninteractive' | sudo debconf-set-selections
+          sudo apt-get update && sudo apt-get install -y minisign
       - name: write release signing key
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}

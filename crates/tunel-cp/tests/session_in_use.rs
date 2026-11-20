@@ -5,6 +5,9 @@
 //! command line is undetectable — but it must not answer "held" for a process
 //! that merely mentions the id.
 
+#[path = "support/group.rs"]
+mod owned_group;
+use owned_group::Group;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use tunel_cp::daemon::{session_in_use, HolderRule};
@@ -12,12 +15,17 @@ use tunel_cp::daemon::{session_in_use, HolderRule};
 /// Waits until `/proc` shows `child` running the command line under test —
 /// its argv ending in `tail` — rather than the test binary it forked from.
 #[track_caller]
-fn exec_shown(child: &mut Child, tail: &[&str]) {
+fn exec_shown(child: &Child, tail: &[&str]) {
     let path = format!("/proc/{}/cmdline", child.id());
     let shown: String = tail.iter().map(|a| format!("\0{a}")).collect::<String>() + "\0";
     proto::testing::wait(&format!("{tail:?} to show in {path}"), || {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!("the child exited first: {status}"));
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id()))
+            .map_err(|error| error.to_string())?;
+        if stat
+            .rsplit_once(')')
+            .is_some_and(|(_, tail)| tail.trim_start().starts_with('Z'))
+        {
+            return Err("the holder exited before its expected command line".into());
         }
         let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
         Ok(raw.ends_with(&shown).then_some(()))
@@ -34,19 +42,18 @@ fn fake_harness() -> PathBuf {
 #[test]
 fn a_process_that_merely_mentions_the_session_is_not_holding_it() {
     let session_id = "mentions-only-9c41-not-a-harness";
-    let mut mentioner = std::process::Command::new("sh")
-        .arg("-c")
-        .arg("sleep 5 & wait")
-        .arg("mentioner")
-        .arg(session_id)
-        .spawn()
-        .expect("failed to spawn a process that mentions the session");
-    exec_shown(&mut mentioner, &[session_id]);
+    let mentioner = Group::spawn(
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 5 & wait")
+            .arg("mentioner")
+            .arg(session_id),
+    );
+    exec_shown(&mentioner, &[session_id]);
 
     let held = session_in_use(session_id, &fake_harness(), HolderRule::IdNamed);
 
-    let _ = mentioner.kill();
-    let _ = mentioner.wait();
+    drop(mentioner);
     assert!(
         !held,
         "a process that only names the session was read as holding it"
@@ -58,12 +65,12 @@ fn a_process_that_merely_mentions_the_session_is_not_holding_it() {
 fn the_harness_resumed_onto_a_session_is_holding_it() {
     let session_id = "harness-holds-4b7e-this-session";
     let harness = fake_harness();
-    let mut held_by = std::process::Command::new(&harness)
-        .arg("--resume")
-        .arg(session_id)
-        .arg("--hold-open")
-        .spawn()
-        .expect("failed to spawn the fake harness");
+    let held_by = Group::spawn(
+        std::process::Command::new(&harness)
+            .arg("--resume")
+            .arg(session_id)
+            .arg("--hold-open"),
+    );
     // `env` execs the interpreter after the first exec, so `/proc` showing
     // the arguments is not yet the harness: the scan itself is the signal.
     let held = proto::testing::try_wait("the scan to see the harness holding it", || {
@@ -71,8 +78,7 @@ fn the_harness_resumed_onto_a_session_is_holding_it() {
     })
     .is_ok();
 
-    let _ = held_by.kill();
-    let _ = held_by.wait();
+    drop(held_by);
     assert!(held, "the harness holding the session was not detected");
 }
 
@@ -83,12 +89,12 @@ fn a_session_whose_id_is_a_prefix_of_another_is_not_confused_with_it() {
     let held_id = "prefix-8ad2-long-form-of-the-id";
     let asked_id = "prefix-8ad2";
     let harness = fake_harness();
-    let mut holder = std::process::Command::new(&harness)
-        .arg("--resume")
-        .arg(held_id)
-        .arg("--hold-open")
-        .spawn()
-        .expect("failed to spawn the fake harness");
+    let holder = Group::spawn(
+        std::process::Command::new(&harness)
+            .arg("--resume")
+            .arg(held_id)
+            .arg("--hold-open"),
+    );
     // Seen holding its own id first, so a "not held" below is about the
     // prefix and not about a harness that has not finished starting.
     proto::testing::wait("the scan to see the harness holding its own id", || {
@@ -97,8 +103,7 @@ fn a_session_whose_id_is_a_prefix_of_another_is_not_confused_with_it() {
 
     let held = session_in_use(asked_id, &harness, HolderRule::IdNamed);
 
-    let _ = holder.kill();
-    let _ = holder.wait();
+    drop(holder);
     assert!(
         !held,
         "a longer id was matched as though it were the one asked about"
@@ -121,15 +126,15 @@ fn a_session_no_process_names_is_free() {
 #[test]
 fn a_different_binary_resumed_onto_the_session_is_not_the_harness() {
     let session_id = "other-binary-71fc-holds-this";
-    let mut other = std::process::Command::new("sh")
-        .arg("-c")
-        .arg("sleep 5 & wait")
-        .arg("sh")
-        .arg("--resume")
-        .arg(session_id)
-        .spawn()
-        .expect("failed to spawn the other binary");
-    exec_shown(&mut other, &[session_id]);
+    let other = Group::spawn(
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 5 & wait")
+            .arg("sh")
+            .arg("--resume")
+            .arg(session_id),
+    );
+    exec_shown(&other, &[session_id]);
 
     let held = session_in_use(
         session_id,
@@ -137,8 +142,7 @@ fn a_different_binary_resumed_onto_the_session_is_not_the_harness() {
         HolderRule::IdNamed,
     );
 
-    let _ = other.kill();
-    let _ = other.wait();
+    drop(other);
     assert!(!held, "an unrelated binary was read as the harness");
 }
 
@@ -179,24 +183,23 @@ fn thread_id(tag: &str) -> String {
 /// and `arg0` supplies the harness's own name. What `/proc` then shows is the
 /// command line under test and nothing else — no `-c`, no script text, none of
 /// the noise a spawning shell would otherwise add.
-fn spawn_command(dir: &Path, arg0: &str, verb: &str, args: &[&str]) -> Child {
+fn spawn_command(dir: &Path, arg0: &str, verb: &str, args: &[&str]) -> Group {
     use std::os::unix::process::CommandExt as _;
     std::fs::write(dir.join(verb), "sleep 30\n").expect("write the stand-in subcommand");
-    let mut child = std::process::Command::new("sh")
-        .arg0(arg0)
-        .arg(verb)
-        .args(args)
-        .current_dir(dir)
-        .spawn()
-        .unwrap_or_else(|e| panic!("failed to spawn the stand-in for `{arg0} {verb}`: {e}"));
+    let child = Group::spawn(
+        std::process::Command::new("sh")
+            .arg0(arg0)
+            .arg(verb)
+            .args(args)
+            .current_dir(dir),
+    );
     let shown: Vec<&str> = std::iter::once(verb).chain(args.iter().copied()).collect();
-    exec_shown(&mut child, &shown);
+    exec_shown(&child, &shown);
     child
 }
 
-fn reap(mut child: Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+fn reap(child: Group) {
+    drop(child);
 }
 
 /// **The expensive mistake this rule could make.** The tunnel runs its own
@@ -401,4 +404,42 @@ fn a_codex_resume_that_names_this_session_is_a_holder_under_either_rule() {
         under_pickup,
         "the pick-up rule stopped seeing a thread id typed out in full"
     );
+}
+
+#[test]
+fn owned_holder_group_is_reaped_when_an_assertion_panics() {
+    let group = Group::spawn(std::process::Command::new(fake_harness()).arg("--hold-open"));
+    let leader = group.id();
+    let child = proto::testing::wait_past(
+        proto::testing::PROCESS_START,
+        "the holder's sleeping child",
+        || {
+            let children =
+                std::fs::read_to_string(format!("/proc/{leader}/task/{leader}/children"))
+                    .map_err(|error| error.to_string())?;
+            Ok(children.split_whitespace().find_map(|pid| {
+                (std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .ok()?
+                    .trim()
+                    == "sleep")
+                    .then(|| pid.parse::<u32>().unwrap())
+            }))
+        },
+    );
+    let failed = std::panic::catch_unwind(move || {
+        let _owned = group;
+        panic!("exercise fixture cleanup on assertion failure");
+    });
+    assert!(failed.is_err());
+    assert!(
+        !std::path::Path::new(&format!("/proc/{leader}")).exists(),
+        "leader was not reaped"
+    );
+    proto::testing::wait("the owned descendant to stop", || {
+        let stat = std::fs::read_to_string(format!("/proc/{child}/stat")).unwrap_or_default();
+        let state = stat
+            .rsplit_once(')')
+            .map(|(_, tail)| tail.trim_start().chars().next());
+        Ok((stat.is_empty() || state == Some(Some('Z'))).then_some(()))
+    });
 }

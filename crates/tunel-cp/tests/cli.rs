@@ -1,3 +1,6 @@
+#[path = "support/residents.rs"]
+mod owned_residents;
+use owned_residents::Residents;
 use proto::testing::{wait, wait_past, PROCESS_START};
 use std::sync::{Arc, Mutex};
 use tunel_cp::daemon::{Cp, CpConfig};
@@ -17,6 +20,9 @@ fn leak_tunnel_socket(builder: &CpBuilder) {
     );
 }
 
+#[path = "support/group.rs"]
+mod owned_group;
+
 /// A child process killed and reaped when the test ends, passing or not, so a
 /// failed wait does not leave it running.
 struct Reap(std::process::Child);
@@ -28,11 +34,13 @@ impl Drop for Reap {
     }
 }
 
-fn cp(dir: &std::path::Path) -> (Arc<Cp>, std::path::PathBuf) {
-    let builder = CpBuilder::new(dir).launcher(Arc::new(ChildLauncher::default()));
+fn cp(dir: &std::path::Path) -> (Arc<Cp>, std::path::PathBuf, Residents) {
+    let launcher = Arc::new(ChildLauncher::default());
+    let builder = CpBuilder::new(dir).launcher(launcher.clone());
     leak_tunnel_socket(&builder);
     let registry_path = builder.config().registry_path;
-    (builder.bind(), registry_path)
+    let residents = Residents::new(launcher, registry_path.clone());
+    (builder.bind(), registry_path, residents)
 }
 
 /// Launches through `ChildLauncher` like every other test here, but its
@@ -43,7 +51,7 @@ fn cp(dir: &std::path::Path) -> (Arc<Cp>, std::path::PathBuf) {
 /// Reused from the same pattern in `tests/alerts.rs`.
 #[derive(Default)]
 struct UnconfirmedStopLauncher {
-    inner: ChildLauncher,
+    inner: Arc<ChildLauncher>,
 }
 
 impl ResidentLauncher for UnconfirmedStopLauncher {
@@ -76,7 +84,7 @@ impl ResidentLauncher for UnconfirmedStopLauncher {
 /// itself.
 #[derive(Default)]
 struct RecordingLauncher {
-    inner: ChildLauncher,
+    inner: Arc<ChildLauncher>,
     last_resume: Mutex<Option<String>>,
 }
 
@@ -172,7 +180,7 @@ fn every_subcommand_refuses_a_config_the_daemon_would_refuse() {
 #[test]
 fn handoff_stops_the_resident_and_prints_the_resume_line() {
     let dir = tempfile::tempdir().unwrap();
-    let (cp, _) = cp(dir.path());
+    let (cp, _, _residents) = cp(dir.path());
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     let mandate = proj.join("mandate.md");
@@ -208,7 +216,7 @@ fn handoff_stops_the_resident_and_prints_the_resume_line() {
 #[test]
 fn handoff_refuses_a_resident_with_no_session_yet() {
     let dir = tempfile::tempdir().unwrap();
-    let (cp, _) = cp(dir.path());
+    let (cp, _, _residents) = cp(dir.path());
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     let mandate = proj.join("mandate.md");
@@ -225,6 +233,7 @@ fn resume_brings_a_handed_off_resident_back_on_its_session() {
     let dir = tempfile::tempdir().unwrap();
     let launcher = Arc::new(RecordingLauncher::default());
     let builder = CpBuilder::new(dir.path()).launcher(launcher.clone());
+    let _residents = Residents::new(launcher.inner.clone(), builder.config().registry_path);
     leak_tunnel_socket(&builder);
     let cp = builder.bind();
     let proj = dir.path().join("proj");
@@ -272,7 +281,7 @@ fn age_record(registry_path: &std::path::Path, model_id: &str) {
 #[test]
 fn a_cli_resumed_resident_survives_the_startup_sweep_before_its_shim_reconnects() {
     let dir = tempfile::tempdir().unwrap();
-    let (cp, registry_path) = cp(dir.path());
+    let (cp, registry_path, _residents) = cp(dir.path());
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     let mandate = proj.join("mandate.md");
@@ -314,7 +323,7 @@ fn a_session_with_no_live_process_is_not_reported_in_use() {
 #[test]
 fn start_allows_a_second_resident_in_the_same_directory() {
     let dir = tempfile::tempdir().unwrap();
-    let (cp, _) = cp(dir.path());
+    let (cp, _, _residents) = cp(dir.path());
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     let mandate = proj.join("mandate.md");
@@ -334,7 +343,7 @@ fn start_allows_a_second_resident_in_the_same_directory() {
 #[test]
 fn a_second_start_through_the_canonical_spelling_shares_the_same_workspace() {
     let dir = tempfile::tempdir().unwrap();
-    let (cp, _) = cp(dir.path());
+    let (cp, _, _residents) = cp(dir.path());
     let real = dir.path().join("real");
     std::fs::create_dir_all(&real).unwrap();
     let linked = dir.path().join("linked");
@@ -366,7 +375,7 @@ fn a_second_start_through_the_canonical_spelling_shares_the_same_workspace() {
 #[test]
 fn start_is_allowed_again_once_the_previous_resident_is_stopped() {
     let dir = tempfile::tempdir().unwrap();
-    let (cp, _) = cp(dir.path());
+    let (cp, _, _residents) = cp(dir.path());
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     let mandate = proj.join("mandate.md");
@@ -438,7 +447,9 @@ fn a_one_shot_cp_open_works_alongside_a_running_daemons_singleton_guard() {
 
     // But the CLI's one-shot path must not be turned away by the same guard:
     // it never touches the adapter socket at all.
-    let cli = Cp::open(cfg, Arc::new(ChildLauncher::default()))
+    let launcher = Arc::new(ChildLauncher::default());
+    let _residents = Residents::new(launcher.clone(), cfg.registry_path.clone());
+    let cli = Cp::open(cfg, launcher)
         .expect("a one-shot CLI command must not collide with a running daemon's singleton guard");
 
     let proj = dir.path().join("proj");
@@ -460,7 +471,9 @@ fn a_one_shot_cp_open_works_alongside_a_running_daemons_singleton_guard() {
 #[test]
 fn handoff_refuses_when_the_stop_cannot_be_confirmed() {
     let dir = tempfile::tempdir().unwrap();
-    let builder = CpBuilder::new(dir.path()).launcher(Arc::new(UnconfirmedStopLauncher::default()));
+    let launcher = Arc::new(UnconfirmedStopLauncher::default());
+    let builder = CpBuilder::new(dir.path()).launcher(launcher.clone());
+    let _residents = Residents::new(launcher.inner.clone(), builder.config().registry_path);
     leak_tunnel_socket(&builder);
     let cp = builder.bind();
     let proj = dir.path().join("proj");
@@ -505,7 +518,7 @@ fn handoff_refuses_when_the_stop_cannot_be_confirmed() {
 /// deadline. Everything else is the real `ChildLauncher`.
 struct StopRecordedElsewhere {
     registry_path: std::path::PathBuf,
-    inner: ChildLauncher,
+    inner: Arc<ChildLauncher>,
 }
 
 impl ResidentLauncher for StopRecordedElsewhere {
@@ -556,10 +569,12 @@ fn an_unconfirmed_handoff_does_not_put_back_a_state_something_else_has_moved_on(
     let dir = tempfile::tempdir().unwrap();
     let builder = CpBuilder::new(dir.path());
     let registry_path = builder.config().registry_path;
-    let builder = builder.launcher(Arc::new(StopRecordedElsewhere {
+    let launcher = Arc::new(StopRecordedElsewhere {
         registry_path,
-        inner: ChildLauncher::default(),
-    }));
+        inner: Arc::new(ChildLauncher::default()),
+    });
+    let _residents = Residents::new(launcher.inner.clone(), builder.config().registry_path);
+    let builder = builder.launcher(launcher);
     leak_tunnel_socket(&builder);
     let cp = builder.bind();
     let proj = dir.path().join("proj");
@@ -590,7 +605,7 @@ fn an_unconfirmed_handoff_does_not_put_back_a_state_something_else_has_moved_on(
 #[test]
 fn resume_refuses_a_still_running_resident() {
     let dir = tempfile::tempdir().unwrap();
-    let (cp, registry_path) = cp(dir.path());
+    let (cp, registry_path, _residents) = cp(dir.path());
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     let mandate = proj.join("mandate.md");
@@ -655,6 +670,7 @@ fn a_pick_up_is_not_refused_for_an_untargeted_codex_resume_in_the_directory() {
     let builder = CpBuilder::new(dir.path())
         .launcher(launcher.clone())
         .codex_bin(codex_bin.to_str().unwrap());
+    let _residents = Residents::new(launcher.inner.clone(), builder.config().registry_path);
     leak_tunnel_socket(&builder);
     let registry_path = builder.config().registry_path;
     let cp = builder.bind();
@@ -704,14 +720,12 @@ fn a_pick_up_is_not_refused_for_an_untargeted_codex_resume_in_the_directory() {
     // directory, so this is a process whose argv is exactly `codex resume
     // --last` and whose `cwd` is exactly the resident's worktree.
     std::fs::write(proj.join("resume"), "sleep 30\n").unwrap();
-    let _keyboard = Reap(
+    let _keyboard = owned_group::Group::spawn(
         std::process::Command::new("sh")
             .arg0("codex")
             .arg("resume")
             .arg("--last")
-            .current_dir(&proj)
-            .spawn()
-            .expect("failed to spawn the stand-in for a Codex keyboard holder"),
+            .current_dir(&proj),
     );
     // Until it does, this test would pass with the pick-up's narrow rule
     // widened.

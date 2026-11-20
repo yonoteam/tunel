@@ -142,9 +142,24 @@ hold_cmd() {
 # Prints the next line from FIFO, or `exited` when PID ends first, so a run
 # that dies early fails the test instead of blocking it.
 await() {
-    local fifo=$1 pid=$2 line
-    { tail --pid="$pid" -f /dev/null; printf 'exited\n' 1<>"$fifo"; } >/dev/null 2>&1 &
+    local fifo=$1 pid=$2 line ready="$scratch/watcher-ready-$BASHPID"
+    fifo "$ready"
+    {
+        trap 'exit' TERM INT
+        tail --pid="$pid" -f /dev/null &
+        local tail_pid=$!
+        trap 'kill "$tail_pid" 2>/dev/null || true; wait "$tail_pid" 2>/dev/null || true' EXIT
+        printf 'ready\n' >"$ready"
+        wait "$tail_pid"
+        trap - EXIT
+        printf 'exited\n' 1<>"$fifo"
+    } >/dev/null 2>&1 &
+    local watcher=$!
+    # Cancellation starts only after the watcher owns its tail and EXIT trap.
+    read -r _ <"$ready"
     read -r line <"$fifo"
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
     printf '%s' "$line"
 }
 
@@ -152,11 +167,26 @@ await() {
 # ends first. Lines before it are skipped: on a host without a user manager
 # the run says `running uncapped` before anything else.
 await_line() {
-    local fifo=$1 pid=$2 needle=$3 line
-    { tail --pid="$pid" -f /dev/null; printf 'exited\n' 1<>"$fifo"; } >/dev/null 2>&1 &
+    local fifo=$1 pid=$2 needle=$3 line ready="$scratch/watcher-ready-$BASHPID"
+    fifo "$ready"
+    {
+        trap 'exit' TERM INT
+        tail --pid="$pid" -f /dev/null &
+        local tail_pid=$!
+        trap 'kill "$tail_pid" 2>/dev/null || true; wait "$tail_pid" 2>/dev/null || true' EXIT
+        printf 'ready\n' >"$ready"
+        wait "$tail_pid"
+        trap - EXIT
+        printf 'exited\n' 1<>"$fifo"
+    } >/dev/null 2>&1 &
+    local watcher=$!
+    # Cancellation starts only after the watcher owns its tail and EXIT trap.
+    read -r _ <"$ready"
     while read -r line <"$fifo"; do
         [[ $line == *"$needle"* || $line == exited ]] && break
     done
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
     printf '%s' "$line"
 }
 

@@ -9,6 +9,9 @@
 //! systemd, and `CpBuilder::open` (`Cp::open` underneath), which touches the
 //! registry and the trace store but binds no socket.
 
+#[path = "support/group.rs"]
+mod owned_group;
+use owned_group::Group;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -333,18 +336,17 @@ fn a_handed_off_session_with_a_live_terminal_is_refused_as_in_use() {
         Some(session_id),
     );
 
-    let mut terminal = std::process::Command::new(FAKE_CLAUDE)
-        .arg("--resume")
-        .arg(session_id)
-        .arg("--hold-open")
-        .spawn()
-        .expect("failed to spawn a stand-in for an attached terminal");
+    let terminal = Group::spawn(
+        std::process::Command::new(FAKE_CLAUDE)
+            .arg("--resume")
+            .arg(session_id)
+            .arg("--hold-open"),
+    );
     held_in_proc(session_id, FAKE_CLAUDE);
 
     let result = cp.forget_resident("m1").unwrap();
 
-    let _ = terminal.kill();
-    let _ = terminal.wait();
+    drop(terminal);
     assert_eq!(result, "in-use");
     assert!(cp.record("m1").is_some(), "the record was removed anyway");
 }
@@ -399,18 +401,17 @@ fn a_stopped_session_with_a_live_terminal_is_refused() {
         Some(session_id),
     );
 
-    let mut terminal = std::process::Command::new(FAKE_CLAUDE)
-        .arg("--resume")
-        .arg(session_id)
-        .arg("--hold-open")
-        .spawn()
-        .expect("failed to spawn a stand-in for an attached terminal");
+    let terminal = Group::spawn(
+        std::process::Command::new(FAKE_CLAUDE)
+            .arg("--resume")
+            .arg(session_id)
+            .arg("--hold-open"),
+    );
     held_in_proc(session_id, FAKE_CLAUDE);
 
     let result = cp.forget_resident("m1").unwrap();
 
-    let _ = terminal.kill();
-    let _ = terminal.wait();
+    drop(terminal);
     assert_eq!(result, "in-use");
 }
 
@@ -643,16 +644,16 @@ fn codex_thread_id(tag: &str) -> String {
 /// written there called `resume` or `app-server` puts that word in argv exactly
 /// where the real harness puts its subcommand, and `arg0` supplies the harness
 /// name the control plane is configured with.
-fn spawn_codex(dir: &Path, verb: &str, args: &[&str]) -> std::process::Child {
+fn spawn_codex(dir: &Path, verb: &str, args: &[&str]) -> Group {
     use std::os::unix::process::CommandExt as _;
     std::fs::write(dir.join(verb), "sleep 30\n").expect("write the stand-in subcommand");
-    let child = std::process::Command::new("sh")
-        .arg0("codex")
-        .arg(verb)
-        .args(args)
-        .current_dir(dir)
-        .spawn()
-        .unwrap_or_else(|e| panic!("failed to spawn the stand-in for `codex {verb}`: {e}"));
+    let child = Group::spawn(
+        std::process::Command::new("sh")
+            .arg0("codex")
+            .arg(verb)
+            .args(args)
+            .current_dir(dir),
+    );
     // Exec'd once `/proc` shows the command line under test, not the test's.
     let cmdline = format!("/proc/{}/cmdline", child.id());
     let shown: String = std::iter::once(&verb)
@@ -696,12 +697,11 @@ fn a_codex_session_with_an_untargeted_resume_in_its_directory_is_refused_as_mayb
         proto::harness::Harness::Codex,
         &dir,
     );
-    let mut keyboard = spawn_codex(&dir, "resume", &["--last"]);
+    let keyboard = spawn_codex(&dir, "resume", &["--last"]);
 
     let result = cp.forget_resident("m1").unwrap();
 
-    let _ = keyboard.kill();
-    let _ = keyboard.wait();
+    drop(keyboard);
     assert_eq!(
         result, "maybe-in-use",
         "a forget deleted a Codex trace while a keyboard was resumed onto that worktree"
@@ -727,12 +727,11 @@ fn a_codex_app_server_in_the_directory_does_not_block_a_forget() {
         proto::harness::Harness::Codex,
         &dir,
     );
-    let mut resident = spawn_codex(&dir, "app-server", &[]);
+    let resident = spawn_codex(&dir, "app-server", &[]);
 
     let result = cp.forget_resident("m1").unwrap();
 
-    let _ = resident.kill();
-    let _ = resident.wait();
+    drop(resident);
     assert_eq!(
         result, "forgotten",
         "the tunnel's own resident was read as a second writer on the transcript it wrote"
@@ -760,12 +759,11 @@ fn a_codex_session_named_in_a_terminals_argv_is_refused_as_in_use() {
         proto::harness::Harness::Codex,
         &dir,
     );
-    let mut keyboard = spawn_codex(&dir, "resume", &[&session_id]);
+    let keyboard = spawn_codex(&dir, "resume", &[&session_id]);
 
     let result = cp.forget_resident("m1").unwrap();
 
-    let _ = keyboard.kill();
-    let _ = keyboard.wait();
+    drop(keyboard);
     assert_eq!(
         result, "in-use",
         "a terminal holding this very thread was reported under the hedged word"

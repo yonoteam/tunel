@@ -1089,23 +1089,29 @@ describe('the App switch', () => {
   });
 
   test('an_unreadable_source_answer_after_closing_source_is_ignored', async () => {
-    const { root } = await openAppFromFiles('page.html');
-    answer('o1', true);
-    appOff(root);
-    appOn(root);
-    mocks.onCb!({ kind: 'error', message: 'a file window could not be read: bad', about: 'files' });
-    expect(root.querySelector('[data-app-source-error]')).toBeNull();
-    tap(root, '[data-app-back]');
-    expect(root.querySelector('[data-files-shell]')?.getAttribute('data-files-mode')).toBe('listing');
-    expect(root.querySelector('[data-files-error]')).toBeNull();
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { root } = await openAppFromFiles('page.html');
+      answer('o1', true);
+      appOff(root);
+      appOn(root);
+      mocks.onCb!({ kind: 'error', message: 'a file window could not be read: bad', about: 'files' });
+      expect(root.querySelector('[data-app-source-error]')).toBeNull();
+      tap(root, '[data-app-back]');
+      expect(root.querySelector('[data-files-shell]')?.getAttribute('data-files-mode')).toBe('listing');
+      expect(root.querySelector('[data-files-error]')).toBeNull();
 
-    const listed = fileListing(openFiles(initialNavigation, 'm1', 'Programs/yearly').state, {
-      kind: 'file-listing', modelId: 'm1', path: 'Programs/yearly', entries: LISTING,
-    }).state;
-    const withApp = appOpenSent(openApp(listed, 'm1', PAGE, SCREEN).state, SCREEN, 'n1');
-    const closed = closeAppSource(openAppSource(withApp).state).state;
-    expect(filesError(closed).state.files).toBe(listed.files);
-    expect(closeApp(filesError(closed).state).state.files?.error).toBeUndefined();
+      const listed = fileListing(openFiles(initialNavigation, 'm1', 'Programs/yearly').state, {
+        kind: 'file-listing', modelId: 'm1', path: 'Programs/yearly', entries: LISTING,
+      }).state;
+      const withApp = appOpenSent(openApp(listed, 'm1', PAGE, SCREEN).state, SCREEN, 'n1');
+      const closed = closeAppSource(openAppSource(withApp).state).state;
+      expect(filesError(closed).state.files).toBe(listed.files);
+      expect(closeApp(filesError(closed).state).state.files?.error).toBeUndefined();
+      expect(diagnostic.mock.calls).toEqual([['a file window could not be read: bad']]);
+    } finally {
+      diagnostic.mockRestore();
+    }
   });
 
   // A new ask from the explorer supersedes the old read on the wire, so the

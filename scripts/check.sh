@@ -69,7 +69,7 @@ gates=(
     pwa-walkthrough      'TUNEL_REQUIRE_WALKTHROUGH=1 npm --prefix pwa run test:walkthrough'
     pwa-targets          'npm --prefix pwa run check:targets'
     pwa-device           'TUNEL_REQUIRE_DEVICE=1 npm --prefix pwa run test:device'
-    npm-audit            'npm --prefix pwa audit --audit-level=high'
+    npm-audit            'npm --prefix pwa audit --audit-level=low'
     cargo-audit          'cargo_audit_db_env node scripts/check-rust-advisories.mjs'
 )
 

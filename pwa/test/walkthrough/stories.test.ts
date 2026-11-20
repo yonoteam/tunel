@@ -1614,85 +1614,91 @@ runIf('the breadcrumb survives browsing into a folder that has just vanished', a
 }, 60000);
 
 runIf('a frame the app cannot read does not take the screen with it', async () => {
-  await story('bad-frame', async (stack) => {
-    const modelId = await stack.startResident('nu');
-    const phone = new Phone(stack);
-    await phone.open();
+  const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await story('bad-frame', async (stack) => {
+      const modelId = await stack.startResident('nu');
+      const phone = new Phone(stack);
+      await phone.open();
 
-    await phone.until('the running session is listed', () => phone.$(`[data-model="${modelId}"]`), 10000);
-    expect(phone.screen()).toContain('nu');
-    // The row being listed is the *first* of a burst of map frames, not the
-    // last: the control plane re-publishes it as the resident's first output
-    // moves `last_activity`. A valid map frame clears the frame-error flag by
-    // design, so a bad frame injected inside that burst has its banner erased
-    // before a coalesced redraw can paint it whenever the machine is slow —
-    // this story passed alone and failed under a parallel full run on exactly
-    // that, twice. Let the burst end so the injected frame is the map's last
-    // word until the assertions below have read the screen.
-    await phone.activityMapSettled();
+      await phone.until('the running session is listed', () => phone.$(`[data-model="${modelId}"]`), 10000);
+      expect(phone.screen()).toContain('nu');
+      // The row being listed is the *first* of a burst of map frames, not the
+      // last: the control plane re-publishes it as the resident's first output
+      // moves `last_activity`. A valid map frame clears the frame-error flag by
+      // design, so a bad frame injected inside that burst has its banner erased
+      // before a coalesced redraw can paint it whenever the machine is slow —
+      // this story passed alone and failed under a parallel full run on exactly
+      // that, twice. Let the burst end so the injected frame is the map's last
+      // word until the assertions below have read the screen.
+      await phone.activityMapSettled();
 
-    // A real server's own types make this shape impossible to send — this is
-    // what a version skew across a deploy looks like, not a hostile message
-    // — so the only way to prove the app survives one is to hand it one
-    // directly. `models` is present but not a list of rows, which is the
-    // shape `?? []` used to let straight through.
-    //
-    // The seq is the channel's real next one, not an arbitrary jump: `Conn`
-    // records a gap purely from `seq`, before it knows anything about
-    // whether the frame it belongs to is even readable, and a jump ahead
-    // would leave that bookkeeping believing frames are missing that were
-    // never sent.
-    phone.deliverRawFrame({
-      op: 'frame',
-      frame: {
-        v: 1, channel: 'control', seq: phone.nextSeq('control'), ts: Date.now(),
-        type: 'models', content_type: 'application/json', body: { models: 'not an array' },
-      },
+      // A real server's own types make this shape impossible to send — this is
+      // what a version skew across a deploy looks like, not a hostile message
+      // — so the only way to prove the app survives one is to hand it one
+      // directly. `models` is present but not a list of rows, which is the
+      // shape `?? []` used to let straight through.
+      //
+      // The seq is the channel's real next one, not an arbitrary jump: `Conn`
+      // records a gap purely from `seq`, before it knows anything about
+      // whether the frame it belongs to is even readable, and a jump ahead
+      // would leave that bookkeeping believing frames are missing that were
+      // never sent.
+      phone.deliverRawFrame({
+        op: 'frame',
+        frame: {
+          v: 1, channel: 'control', seq: phone.nextSeq('control'), ts: Date.now(),
+          type: 'models', content_type: 'application/json', body: { models: 'not an array' },
+        },
+      });
+
+      // The rerender a `models` frame triggers is coalesced onto the next
+      // animation frame (render-schedule.ts), not run synchronously — so the
+      // screen has to be given a real tick to actually redraw from whatever
+      // `models` ended up holding before either assertion below means anything.
+      //
+      // Waited for rather than slept through. A fixed 200ms is a bet on how
+      // long a coalesced frame takes, and it is a bet this file loses whenever
+      // the suite is run in parallel: this story passed alone and failed on
+      // every full run of the walkthrough, always on the banner below and never
+      // on the two assertions above it. The wait is bounded, so a banner that
+      // genuinely never arrives still fails here rather than hanging.
+      await phone.until('the screen redraws from the frame it could not read',
+        () => phone.$('[data-frame-error]'), 10000);
+
+      // The session list is what the activity map *is* — ignoring the bad
+      // frame has to mean the screen still shows what it had, not a blank
+      // list and not a screen that threw.
+      expect(phone.$(`[data-model="${modelId}"]`)).not.toBeNull();
+      expect(phone.screen()).toContain('nu');
+      // And it is not silent about it either: console.error reaches nobody on
+      // an installed PWA, so the screen itself has to say something was skipped.
+      expect(phone.$('[data-frame-error]')).not.toBeNull();
+
+      // A second, valid activity map — delivered the same way, through the
+      // real connection — proves the banner is not stuck: parsing cleanly is
+      // what retires it, not a timeout or a dismissal this app does not
+      // otherwise have. A real one is not guaranteed within any fixed window
+      // here: the control plane only publishes a fresh map when something
+      // about it changes, and nothing does in this story, so
+      // this is delivered the same way the bad one was rather than waited for.
+      phone.deliverRawFrame({
+        op: 'frame',
+        frame: {
+          v: 1, channel: 'control', seq: phone.nextSeq('control'), ts: Date.now(),
+          type: 'models', content_type: 'application/json',
+          body: { models: [{ id: modelId, state: 'running', last_activity: Date.now() }] },
+        },
+      });
+      await phone.until('the valid map has retired the banner', () => !phone.$('[data-frame-error]'));
+
+      expect(phone.$('[data-frame-error]')).toBeNull();
+      expect(phone.$(`[data-model="${modelId}"]`)).not.toBeNull();
     });
-
-    // The rerender a `models` frame triggers is coalesced onto the next
-    // animation frame (render-schedule.ts), not run synchronously — so the
-    // screen has to be given a real tick to actually redraw from whatever
-    // `models` ended up holding before either assertion below means anything.
-    //
-    // Waited for rather than slept through. A fixed 200ms is a bet on how
-    // long a coalesced frame takes, and it is a bet this file loses whenever
-    // the suite is run in parallel: this story passed alone and failed on
-    // every full run of the walkthrough, always on the banner below and never
-    // on the two assertions above it. The wait is bounded, so a banner that
-    // genuinely never arrives still fails here rather than hanging.
-    await phone.until('the screen redraws from the frame it could not read',
-      () => phone.$('[data-frame-error]'), 10000);
-
-    // The session list is what the activity map *is* — ignoring the bad
-    // frame has to mean the screen still shows what it had, not a blank
-    // list and not a screen that threw.
-    expect(phone.$(`[data-model="${modelId}"]`)).not.toBeNull();
-    expect(phone.screen()).toContain('nu');
-    // And it is not silent about it either: console.error reaches nobody on
-    // an installed PWA, so the screen itself has to say something was skipped.
-    expect(phone.$('[data-frame-error]')).not.toBeNull();
-
-    // A second, valid activity map — delivered the same way, through the
-    // real connection — proves the banner is not stuck: parsing cleanly is
-    // what retires it, not a timeout or a dismissal this app does not
-    // otherwise have. A real one is not guaranteed within any fixed window
-    // here: the control plane only publishes a fresh map when something
-    // about it changes, and nothing does in this story, so
-    // this is delivered the same way the bad one was rather than waited for.
-    phone.deliverRawFrame({
-      op: 'frame',
-      frame: {
-        v: 1, channel: 'control', seq: phone.nextSeq('control'), ts: Date.now(),
-        type: 'models', content_type: 'application/json',
-        body: { models: [{ id: modelId, state: 'running', last_activity: Date.now() }] },
-      },
-    });
-    await phone.until('the valid map has retired the banner', () => !phone.$('[data-frame-error]'));
-
-    expect(phone.$('[data-frame-error]')).toBeNull();
-    expect(phone.$(`[data-model="${modelId}"]`)).not.toBeNull();
-  });
+    expect(diagnostic.mock.calls).toEqual([['the session list could not be read: models must be an array']]);
+  } finally {
+    diagnostic.mockRestore();
+  }
 }, 60000);
 
 // A session handed to a terminal is the one path where a terminal and the

@@ -106,6 +106,7 @@ async function untilStored(stack: Stack, modelId: string, prompt: string): Promi
 /** A phone holding the end of a long working conversation, with the marker. */
 async function openLongConversation(stack: Parameters<Parameters<typeof story>[1]>[0], name: string) {
   const modelId = await stack.startResident(name);
+  await stack.waitForResidentSession(modelId);
   await stack.emitRecord(modelId, 'work-a-long-time');
   await untilStored(stack, modelId, 'work-a-long-time');
   const phone = new Phone(stack);
@@ -278,6 +279,7 @@ runIf('a tap whose page is lost to a dropped link still brings its page once the
 runIf('taps walk back through a conversation holding a record split across frames', async () => {
   await story('load-more-split-record', async (stack) => {
     const modelId = await stack.startResident('delta');
+    await stack.waitForResidentSession(modelId);
     await stack.emitRecord(modelId, 'say-something-enormous');
     await stack.emitRecord(modelId, 'say-a-lot');
     await untilStored(stack, modelId, 'say-a-lot');

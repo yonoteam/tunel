@@ -383,6 +383,7 @@ async function twoLinkedLines(
   await screen.open();
   await screen.tap('alpha');
   await screen.waitForSelector('[data-chat]');
+  await stack.waitForResidentSession(modelId);
   await stack.emitRecord(modelId,
     `[x](${path.join(stack.dir, 'work', 'alpha', 'serve-app', 'server.mjs')})\n\`pages/notes.md\``);
   const upper = '.tline.is-model [data-path-link="serve-app/server.mjs"]';
@@ -463,6 +464,7 @@ runIf('path-link-opens-app: a path link to a page opens it as the app, with the 
     await screen.open();
     await screen.tap('alpha');
     await screen.waitForSelector('[data-chat]');
+    await stack.waitForResidentSession(modelId);
     await stack.emitRecord(modelId, 'open `pages/page.html`');
     const link = '.tline.is-model [data-path-link="pages/page.html"]';
     await screen.waitForSelector(link);

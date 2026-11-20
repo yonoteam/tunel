@@ -14,7 +14,7 @@ import { TraceCache } from '../../src/cache.js';
 import { wsTransport } from '../integration/ws-transport.js';
 import { slide as slideTrack, tapKnob as brushTrack } from '../gesture.js';
 import { stateWord } from '../../src/views/parts.js';
-import { until, type Stack } from './server.js';
+import { RESIDENT_START_WAIT_MS, until, type Stack } from './server.js';
 import { testWindow } from '../helpers/test-window.js';
 
 // The app builds its own transport from the document's `WebSocket`, and that
@@ -65,11 +65,6 @@ Object.defineProperty(globalThis, 'localStorage', {
 // Process-wide, which is the point: no fetch in a walkthrough worker may take
 // the HTTP/2 path. `fetch-protocol.test.ts` pins the negotiated protocol.
 setGlobalDispatcher(new Agent({ allowH2: false }));
-
-/** How long `untilTakesMessages` gives a resident to start. Start-up was
- *  measured from 77 ms to 1.6 s on a loaded machine; the margin is for a
- *  heavier one, and a wait that runs out is a resident that never spoke. */
-const RESIDENT_START_WAIT_MS = 30_000;
 
 let fetchBase: PropertyDescriptor | null = null;
 const fetchOwners: { active: boolean; wrapper: typeof fetch }[] = [];
@@ -480,6 +475,9 @@ export class Phone {
   openSocketCount(): number {
     return this.sockets.filter((s) => s.readyState !== WebSocket.CLOSED).length;
   }
+
+  /** The real app returned the stop handle that dispose() owns. */
+  appStarted(): boolean { return this.app !== null; }
 
   connectionState(): 'connecting' | 'live' | 'reconnecting' | 'unpaired' | undefined {
     return this.connEvents.filter((event): event is Extract<ConnEvent, { kind: 'status' }> =>

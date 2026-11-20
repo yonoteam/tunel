@@ -100,6 +100,7 @@ function channelFile(traceDir: string, channel: string): string {
 /** Sends a message and waits for the resident's answer on the screen. A
  *  refused send fails here with the server's reason (`emitRecord`). */
 async function untilAnswered(stack: Stack, screen: Screen, modelId: string, text: string): Promise<void> {
+  await stack.waitForResidentSession(modelId);
   await stack.emitRecord(modelId, text);
   await screen.waitForText(`echo: ${text}`);
 }
@@ -192,6 +193,7 @@ runIf('a sub-agent that read a screenshot shows one line for it', async () => {
 runIf('an old stored refusal reads as one line', async () => {
   await deviceStory('subagent-content-refusal', async (stack, screen) => {
     const ownerId = await stack.startResident('refusal-row');
+    await stack.waitForResidentSession(ownerId);
     await stack.emitRecord(ownerId, 'before the refusal');
     await stack.withControlPlaneStopped(({ traceDir }) => {
       const file = channelFile(traceDir, `trace/${ownerId}`);
@@ -222,6 +224,7 @@ runIf('an old stored refusal reads as one line', async () => {
 runIf('a link to a child named only by its long id stays on the phone', async () => {
   await deviceStory('subagent-content-child-link', async (stack, screen) => {
     const ownerId = await stack.startResident('long-link');
+    await stack.waitForResidentSession(ownerId);
     await stack.emitRecord(ownerId, 'before the link');
     const childId = `native-${'22421f3571f1e9a6a006bdaa8b689222'.repeat(2)}`;
     expect(childId).toHaveLength(71);

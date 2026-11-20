@@ -6,4 +6,6 @@ set -euo pipefail
 # A minute, not an hour: far longer than any probe deadline worth having, and
 # short enough that a test which fails to kill this does not leave it behind
 # for the rest of the day.
-sleep 60
+# Replace the shell so the probe owns the process that stays silent.
+# A separate sleep would survive killing and reaping only the shell.
+exec sleep 60

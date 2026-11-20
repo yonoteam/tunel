@@ -21,7 +21,7 @@ function nativeId(owner: string, session: string, agent: string): string {
 
 async function ownerWithFinished(stack: Stack, name: string): Promise<string> {
   const owner = await stack.startResident(name);
-  await stack.emitRecord(owner, 'remove-tree-device-fixture-ready');
+  await stack.waitForResidentSession(owner);
   await stack.withControlPlaneStopped(({ registryPath, traceDir }) => {
     const registry = JSON.parse(readFileSync(registryPath, 'utf8')) as Record<string, { session_id?: string }>;
     const session = registry[owner]!.session_id!;

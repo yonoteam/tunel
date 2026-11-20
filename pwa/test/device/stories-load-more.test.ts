@@ -56,6 +56,7 @@ function view(page: Page): Promise<View> {
 runIf('Load 100 more on a long working session shows the earlier page', async () => {
   await deviceStory('load-more-visible', async (stack, screen) => {
     const modelId = await stack.startResident('worker');
+    await stack.waitForResidentSession(modelId);
     await stack.emitRecord(modelId, 'work-a-long-time');
     // `emitRecord` returns on delivery, not once the harness has answered; the
     // story is about a conversation already in the store when it is opened.

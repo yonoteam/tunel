@@ -11,11 +11,7 @@ use tunel_cp::spawn::{
 };
 
 fn scratch(test_name: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tmp/spawn-store");
-    std::fs::create_dir_all(&root).unwrap();
-    let leaf = root.join(test_name);
-    std::fs::create_dir_all(&leaf).unwrap();
-    leaf
+    tunel_cp::testing::scratch_dir(&format!("spawn-store-{test_name}-")).keep()
 }
 
 fn run_id(label: &str) -> String {
@@ -101,6 +97,36 @@ fn persisted_refusal_fact_summaries(dir: &Path) -> Option<Vec<serde_json::Value>
     let store = persisted_store(dir);
     let facts = store.get("pending_bound_refusal_events")?.as_array()?;
     Some(facts.iter().map(refusal_fact_summary).collect())
+}
+
+#[test]
+fn separate_fixture_allocations_start_fresh_and_preserve_the_first_store() {
+    let label = run_id("fixture-isolation");
+    let first = scratch(&label);
+    let operation = {
+        let mut store = SpawnStore::open(&first).unwrap();
+        store
+            .insert_or_get(request("Protocol review", "Review the API", "authority-7"))
+            .unwrap()
+    };
+
+    let second = scratch(&label);
+    assert_ne!(
+        first, second,
+        "separate fixtures must not reuse a directory"
+    );
+    let fresh = SpawnStore::open(&second).unwrap();
+    assert!(
+        fresh.all().is_empty(),
+        "a new fixture inherited stored state"
+    );
+
+    let reopened = SpawnStore::open(&first).unwrap();
+    assert_eq!(reopened.all().len(), 1);
+    assert_eq!(
+        reopened.get(&operation.operation_id).unwrap().key,
+        operation.key
+    );
 }
 
 #[test]

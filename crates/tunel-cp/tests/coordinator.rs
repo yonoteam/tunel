@@ -147,7 +147,7 @@ fn seed_transport_accepted_message(
         .transition_outcome(
             &record.message_id,
             MessageOutcome::TransportAccepted,
-            created_at_ms + 1,
+            created_at_ms,
         )
         .unwrap();
     let accepted_reservation_bytes = journal.reserved_capacity_bytes_for_test();
@@ -974,8 +974,9 @@ fn retirement_capacity_preflight_serializes_harness_and_deadline_outcomes() {
     };
     let journal =
         testing::open_message_journal_with_limits(&cfg.store_dir, message_limits).unwrap();
+    // Capacity must work when the seeded events share one clock tick.
     journal
-        .ensure_retirement_capacity("planner", proto::frame::now_ms())
+        .ensure_retirement_capacity("planner", seeded.created_at_ms)
         .expect("retirement fits beside the reserved HarnessAccepted outcome");
     drop(journal);
 

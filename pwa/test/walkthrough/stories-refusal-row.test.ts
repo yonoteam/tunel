@@ -32,6 +32,7 @@ function channelFile(traceDir: string, channel: string): string {
 runIf('old refusal rows read as one line', async () => {
   await story('refusal-row', async (stack) => {
     const ownerId = await stack.startResident('refusal-row');
+    await stack.waitForResidentSession(ownerId);
     await stack.emitRecord(ownerId, 'before the refusal');
 
     await stack.withControlPlaneStopped(({ traceDir }) => {

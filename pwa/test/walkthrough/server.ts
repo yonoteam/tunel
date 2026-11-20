@@ -54,6 +54,10 @@ const FAKE_UPDATER = crossStackBinaries.fakeUpdater;
  *  once, short enough that a story can wait it out. */
 export const USAGE_CACHE_MS = 10_000;
 
+/** Shared with the phone fixture: a wait expiring means the resident never
+ * spoke, rather than that a launch acknowledgement arrived too soon. */
+export const RESIDENT_START_WAIT_MS = 30_000;
+
 /** How often a stack started with `foundScan` looks for Claude Code
  *  processes a resident started (`TUNEL_TEST_ONLY_FOUND_SCAN_MS`), on top of
  *  its sweep. Not free: under `--no-systemd` each resident's process list is
@@ -713,6 +717,10 @@ export interface Stack {
    *  inline launch composition, so a story that wants one launches it the way a person
    *  does rather than through a seam that exists only in a test. */
   startResident(name: string): Promise<string>;
+  /** Waits for a fresh resident's registered, running harness session before
+   * positive fixture setup. Launch acknowledgement alone does not imply this.
+   * Does not retry a chat or establish readiness after a reconnect. */
+  waitForResidentSession(modelId: string): Promise<void>;
   /** Sends one chat message to a resident as a genuine second device, and
    *  returns once the control plane has acked its delivery. The fake harness
    *  echoes whatever text it is sent back into the trace
@@ -1849,6 +1857,26 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
           // The resident inherits stderr. Keep the bounded listener draining
           // after its id arrives; closing it can break later reconnect logging.
           return id;
+        },
+        async waitForResidentSession(modelId: string): Promise<void> {
+          await until(`${modelId} has a running harness session`, () => {
+            let raw: string;
+            try { raw = readFileSync(path.join(dir, 'residents.json'), 'utf8'); }
+            catch (error) {
+              if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+              throw error;
+            }
+            const rows: unknown = JSON.parse(raw);
+            if (!rows || typeof rows !== 'object' || Array.isArray(rows)) {
+              throw new Error(`${modelId} has an invalid resident registry`);
+            }
+            const row = (rows as Record<string, { state?: string; session_id?: string } | null>)[modelId];
+            if (row === undefined || row?.state === 'starting') return false;
+            if (row?.state !== 'running') {
+              throw new Error(`${modelId} cannot register a running session: state ${String(row?.state)}`);
+            }
+            return typeof row.session_id === 'string' && row.session_id.length > 0;
+          }, RESIDENT_START_WAIT_MS);
         },
         async emitRecord(modelId: string, text: string): Promise<void> {
           if (!emitConn) {

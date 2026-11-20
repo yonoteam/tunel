@@ -77,9 +77,7 @@ async function openOwner(stack: Parameters<Parameters<typeof story>[1]>[0], owne
 
 async function startOwner(stack: Parameters<Parameters<typeof story>[1]>[0], name: string): Promise<string> {
   const owner = await stack.startResident(name);
-  // Registration is the signal that the durable harness-session identity the
-  // native store keys include has reached the registry.
-  await stack.emitRecord(owner, 'ready-for-finished-children-fixture');
+  await stack.waitForResidentSession(owner);
   return owner;
 }
 

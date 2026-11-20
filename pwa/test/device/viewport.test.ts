@@ -87,6 +87,7 @@ runIf('the trace pane is sized by what the reader can see, not by the CSS viewpo
     // Enough that the pane genuinely overflows: the point of the pane is that
     // it scrolls inside itself, and a pane with nothing to scroll would pass
     // every assertion below while proving nothing about a reader's screen.
+    await stack.waitForResidentSession(modelId);
     for (let i = 0; i < 40; i++) await stack.emitRecord(modelId, `line ${i}`);
     await screen.waitForText('line 39', 30_000);
 
@@ -203,6 +204,7 @@ runIf('the keyboard leaves the top anchored to the top and the sliders on the ke
     await screen.tap('typey');
     // Enough conversation that the pane is a size something decides, not a
     // box that happens to fit its two records whatever the rule says.
+    await stack.waitForResidentSession(modelId);
     for (let i = 0; i < 30; i++) await stack.emitRecord(modelId, `line ${i}`);
     await screen.waitForText('line 29', 30_000);
 

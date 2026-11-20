@@ -2099,10 +2099,30 @@ fn a_shim_launched_as_claude_is_still_a_claude_shim() {
         Ok(started) => started,
         Err(failure) => panic!("claude's arm did not run: {:#}", failure.error),
     };
-    assert!(
-        started.source.next_message().is_none(),
-        "the claude arm spoke the codex protocol"
-    );
+    // The initial context poll can hit the deliberately closed stdin. That
+    // adapter notice is allowed here; protocol and session events must fail.
+    let first = started.source.next_message();
+    match first {
+        None => {}
+        Some(ShimToCp::Trace { model_id, record }) => {
+            assert_eq!(model_id, "tunel-abcd");
+            assert_eq!(
+                record,
+                serde_json::json!({
+                    "type": "tunel",
+                    "subtype": "harness_input_unavailable",
+                    "detail": "The resident stopped because its harness stopped accepting input.",
+                }),
+                "the claude arm returned an unexpected trace"
+            );
+            let after_notice = started.source.next_message();
+            assert!(
+                after_notice.is_none(),
+                "expected EOF after the input-failure notice, got {after_notice:?}"
+            );
+        }
+        other => panic!("the claude arm spoke the codex protocol: {other:?}"),
+    }
 }
 
 #[test]

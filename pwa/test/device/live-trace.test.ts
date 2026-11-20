@@ -64,6 +64,7 @@ runIf('a reader scrolled back holds their place while the cache turns over', asy
     // `emitRecord`: the fake harness answers a single message with 600
     // numbered records, where 600 round trips would be unpaced and
     // unconfirmed.
+    await stack.waitForResidentSession(modelId);
     await stack.emitRecord(modelId, 'say-a-lot');
     await screen.waitForText('record-600', 60_000);
     // The tail is pinned to the bottom and the flood is still landing when the

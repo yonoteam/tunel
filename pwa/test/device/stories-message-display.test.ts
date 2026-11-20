@@ -59,17 +59,9 @@ runIf('a Codex table reply scrolls inside its bubble, and the gears come and go'
     await screen.waitForSelector('[data-chat]', 30_000);
     const modelId = (await page.locator('[data-session]').getAttribute('data-session'))!;
 
-    // The control plane acks a launch before the shim has dialled in, and a
-    // message in that window is refused; ask again until one is answered.
-    for (let attempt = 1; ; attempt += 1) {
-      try {
-        await stack.emitRecord(modelId, 'still there');
-        await screen.waitForText('echo: still there', 4_000);
-        break;
-      } catch (e) {
-        if (attempt >= 8) throw e;
-      }
-    }
+    await stack.waitForResidentSession(modelId);
+    await stack.emitRecord(modelId, 'still there');
+    await screen.waitForText('echo: still there');
     expect((await gearsBox(screen)).height, 'no gears while idle').toBe(0);
 
     await stack.emitRecord(modelId, 'think-slowly');

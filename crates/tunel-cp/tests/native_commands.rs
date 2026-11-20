@@ -1,6 +1,5 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,16 +49,12 @@ impl ResidentLauncher for CountingLauncher {
 }
 
 fn scratch() -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let path = PathBuf::from("../../tmp/native-commands");
-    std::fs::create_dir_all(&path).unwrap();
-    let path = path.join(format!(
-        "t{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&path).unwrap();
-    path
+    // tempfile adds the absolute cwd prefix; Unix socket names must stay short.
+    tunel_cp::testing::scratch_dir("native-commands-")
+        .keep()
+        .strip_prefix(std::env::current_dir().unwrap())
+        .expect("scratch_dir returns a path below the current-directory prefix")
+        .to_path_buf()
 }
 
 fn config(tunnel: &FakeTunnel, dir: &Path) -> CpConfig {

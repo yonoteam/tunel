@@ -167,6 +167,7 @@ runIf('approval-replacement-sandbox-out-of-date: a write grant whose restart is 
       return Boolean(authority?.launch_generation && authority.effective_generation === authority.launch_generation);
     };
 
+    await stack.waitForResidentSession(ownerId);
     await stack.emitRecord(ownerId, 'fixture relay readiness');
     await screen.waitForText('echo: fixture relay readiness', 30_000);
     await screen.waitFor(async () => authorityRegistered(), 'the resident to register its launch authority', 15_000);
@@ -185,17 +186,23 @@ runIf('approval-replacement-sandbox-out-of-date: a write grant whose restart is 
     await approve.tap();
     const reason = `[data-grant-phase="awaiting-registration"][data-grant-operation="${operationId}"] [data-grant-reason]`;
     await screen.waitForSelector(reason, 30_000);
-    expect(await page.locator(reason).last().innerText()).toBe(SANDBOX);
-    const row = page.locator(`[data-grant-phase="awaiting-registration"][data-grant-operation="${operationId}"]`).last();
-    await row.evaluate((r) => r.scrollIntoView({ block: 'center' }));
+    const phase = `[data-grant-phase="awaiting-registration"][data-grant-operation="${operationId}"]`;
+    const row = page.locator(phase).last();
+    const key = await row.getAttribute('data-key');
+    if (!key) throw new Error('the grant phase row has no trace record identity');
+    // Capture the selected record, so a redraw preserves the measurement's
+    // identity even when it replaces the DOM node between geometry and style.
+    const measured = `${phase}[data-key=${JSON.stringify(key)}]`;
+    await page.locator(measured).evaluate((r) => r.scrollIntoView({ block: 'center' }));
     await screen.waitForScrollSettle('[data-tail]:not([hidden])');
     await screen.nextFrame();
-    await row.evaluate((r) => r.setAttribute('data-shot-row', ''));
-    await expectOnPhone(screen, '[data-shot-row]', '[data-shot-row] [data-grant-reason]');
+    expect(await page.locator(measured).count()).toBe(1);
+    expect(await page.locator(`${measured} [data-grant-reason]`).innerText()).toBe(SANDBOX);
+    await expectOnPhone(screen, measured, `${measured} [data-grant-reason]`);
     // The operator's ruling: the sentence reads in the row's normal text,
     // like the phase copy above it, not in the grey monospace of evidence.
-    expect(await textStyle(screen, '[data-shot-row] [data-grant-reason]'))
-      .toEqual(await textStyle(screen, '[data-shot-row] [data-grant-phase-copy]'));
+    expect(await textStyle(screen, `${measured} [data-grant-reason]`))
+      .toEqual(await textStyle(screen, `${measured} [data-grant-phase-copy]`));
     console.log(`WebKit screenshot: ${await screen.shot('approval-replacement-sandbox-out-of-date', { fullPage: false })}`);
   }, { syntheticMcp: true }, { device: DEVICE });
 }, 180_000);
@@ -203,6 +210,7 @@ runIf('approval-replacement-sandbox-out-of-date: a write grant whose restart is 
 runIf('approval-rollback-sandbox-out-of-date: the rollback row reads its reason on the phone', async () => {
   await deviceStory('sandbox-rollback', async (stack, screen) => {
     const ownerId = await stack.startResident('rollback');
+    await stack.waitForResidentSession(ownerId);
     await stack.emitRecord(ownerId, 'before the rollback');
     await stack.withControlPlaneStopped(({ traceDir }) => {
       const file = channelFile(traceDir, `trace/${ownerId}`);

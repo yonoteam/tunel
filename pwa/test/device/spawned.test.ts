@@ -26,6 +26,7 @@ runIf('a child\'s message survives a tail rebuild and a quiet window', async () 
     await screen.open();
     await screen.tap('parent');
     await screen.waitForSelector('[data-chat]');
+    await stack.waitForResidentSession(ownerId);
     await stack.emitRecord(ownerId, 'spawn-two-children');
     await screen.waitForText('launching two');
 

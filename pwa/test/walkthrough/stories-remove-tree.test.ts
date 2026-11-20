@@ -54,7 +54,7 @@ async function seedTree(stack: Stack, owner: string, seeds: Seed[]): Promise<Rec
 
 async function stoppedOwner(stack: Stack, name: string, seeds: Seed[]) {
   const owner = await stack.startResident(name);
-  await stack.emitRecord(owner, 'tree-removal-fixture-ready');
+  await stack.waitForResidentSession(owner);
   const ids = await seedTree(stack, owner, seeds);
   const phone = new Phone(stack); await phone.open();
   await phone.until('owner is listed', () => phone.$(`[data-resident-open="${owner}"]`), 10_000);

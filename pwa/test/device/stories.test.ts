@@ -271,6 +271,7 @@ runIf('a record with no break opportunity stays inside its own bubble', async ()
     // record is already in the store when the tail loads, matching the other
     // `emitRecord`-seeded stories in this file rather than driving the
     // composer and racing the fake harness live.
+    await stack.waitForResidentSession(modelId);
     await stack.emitRecord(modelId, 'say-something-enormous');
     await screen.open();
     await screen.tap('alpha');
@@ -424,6 +425,7 @@ runIf('the trace tail stays scrollable after loading earlier records', async () 
     // same numbering (`record-001`..`record-600` twice), which does not
     // matter to anything this story reads: `earliestRecordNumber` below only
     // ever needs the *smallest* number on screen, not a unique one.
+    await stack.waitForResidentSession(modelId);
     await stack.emitRecord(modelId, 'say-a-lot');
     await stack.emitRecord(modelId, 'say-a-lot');
     await screen.open();
@@ -578,6 +580,7 @@ runIf('a record arriving costs one row, not the whole conversation', async () =>
     // would be what this measured rather than the cost of a redraw. Seeded
     // before the session is opened so the records are in the store and the
     // opening tail draws its 100 rows from there.
+    await stack.waitForResidentSession(modelId);
     await stack.emitRecord(modelId, 'say-a-lot');
     await screen.open();
     await screen.tap('costly');
@@ -636,6 +639,7 @@ runIf('the trace tail can be scrolled and its rebuilds counted', async () => {
     const modelId = await stack.startResident('scrolly');
     await screen.open();
     await screen.tap('scrolly');
+    await stack.waitForResidentSession(modelId);
     for (let i = 0; i < 60; i++) await stack.emitRecord(modelId, `line ${i}`);
     await screen.waitForText('line 59', 30_000);
 
@@ -747,6 +751,7 @@ runIf('a command refused with no session to name collects at the top of the list
       // — measured here first, against exactly this stack: the reason shut
       // itself in front of the reader.
       const modelId = await stack.startResident('beta');
+      await stack.waitForResidentSession(modelId);
       for (let i = 0; i < 3; i++) await stack.emitRecord(modelId, `line ${i}`);
       await screen.waitForText('beta');
       expect(await screen.text()).toContain('a value was of the wrong kind');

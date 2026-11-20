@@ -177,6 +177,7 @@ runIf('add-device pairs a phone by the code it shows, names it, and trusts the d
     const calls = desk.wgCalls();
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatch(/^set wg0 peer \S+ allowed-ips 10\.7\.0\.2\/32$/);
+    await phone.until('the paired app has finished startup', () => phone.appStarted());
   }, { fakeTunnelAddresses: true });
 }, 120_000);
 
@@ -203,6 +204,7 @@ runIf('a wrong code is refused with the tries left, and the right one still pair
     await desk.waitFor('Done. iPad is added.');
     expect(await desk.exited).toBe(0);
     expect(desk.trustCalls()).toEqual([]);
+    await phone.until('the paired app has finished startup', () => phone.appStarted());
   }, { fakeTunnelAddresses: true });
 }, 120_000);
 
@@ -250,6 +252,7 @@ runIf('a Safari tab says to open Tunel from the Home Screen, asks nothing, and s
     expect(enrolledNames(stack)).toEqual(['Tab iPad']);
     expect(phone.serverKeyAsks).toBe(0);
     expect(phone.pairRequestsMade()).toBe(0);
+    await phone.until('the paired app has finished startup', () => phone.appStarted());
   });
 }, 120_000);
 
@@ -276,5 +279,6 @@ runIf('the paste fallback pairs with the text the computer printed and the name 
     await phone.until('the devices list marks this device', () => phone.$('[data-device] [data-this-one]'), 10_000);
     const own = phone.$('[data-device] [data-this-one]')!.closest('[data-device]') as HTMLElement;
     expect(own.querySelector('.name')?.textContent).toBe('Spare iPad');
+    await phone.until('the paired app has finished startup', () => phone.appStarted());
   });
 }, 120_000);

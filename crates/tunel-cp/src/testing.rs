@@ -17,6 +17,7 @@ use proto::link::{CpToTun, TunToCp};
 
 use crate::adapter::CpToShim;
 use crate::approval::{ApprovalRequest, Decision};
+use crate::daemon::disk_guard::{DiskInputs, FsProbe, FsStats, ProcMounts, SystemProbe};
 use crate::daemon::{Answered, Cp, CpConfig, Listing, Resolution};
 use crate::exchange::{CoordinatorPrincipal, ReplyPrincipal, VerifiedToolOrigin};
 use crate::launcher::{ChildLauncher, ResidentLauncher};
@@ -214,6 +215,41 @@ pub fn try_set_disk_admission(
     decision: crate::resident_slice::DiskDecision,
 ) -> anyhow::Result<()> {
     resident_safety(cp).publish_disk(decision)
+}
+
+/// Keeps unrelated daemon-loop tests independent of the host's free space.
+/// Paths, permissions and mounts remain real; only capacity is controlled.
+/// Disk-policy tests may replace these inputs before starting their loops.
+pub fn use_healthy_disk(cp: &Cp) {
+    cp.set_disk_inputs_for_test(DiskInputs {
+        probe: Arc::new(HealthyDiskProbe),
+        mounts: Arc::new(ProcMounts),
+    });
+}
+
+struct HealthyDiskProbe;
+
+impl FsProbe for HealthyDiskProbe {
+    fn existing_ancestor(&self, path: &Path) -> std::io::Result<PathBuf> {
+        SystemProbe.existing_ancestor(path)
+    }
+
+    fn authority_root(&self, path: &Path) -> std::io::Result<Option<PathBuf>> {
+        SystemProbe.authority_root(path)
+    }
+
+    fn stats(&self, _path: &Path) -> std::io::Result<FsStats> {
+        Ok(FsStats {
+            blocks: 100 * 1024 * 1024 * 1024 / 4096,
+            available: 90 * 1024 * 1024 * 1024 / 4096,
+            free: 90 * 1024 * 1024 * 1024 / 4096,
+            block_size: 4096,
+        })
+    }
+
+    fn writable(&self, path: &Path) -> bool {
+        SystemProbe.writable(path)
+    }
 }
 
 pub fn apply_disk_state(cp: &Cp, state: &crate::daemon::disk_guard::DiskState) {
@@ -1384,9 +1420,10 @@ impl CpBuilder {
             Cp::new_with_apps(self.cfg.clone(), self.launcher.clone(), self.apps.clone())
         };
         let cp = self.with_found_scan(cp?);
-        // Builder-only daemons do not run the disk loop. Model its completed
-        // healthy initial observation explicitly, without probing host storage.
+        // Start admitted, and keep unrelated tests healthy if they run loops.
+        // Dedicated disk-policy tests replace these inputs explicitly.
         cp.set_disk_admission_for_test(crate::resident_slice::DiskDecision::Allowed);
+        use_healthy_disk(&cp);
         Ok(Arc::new(cp))
     }
 

@@ -1397,7 +1397,7 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
       // resident's Codex catalog is written there, so it goes with the stack
       // rather than accumulating in the machine's own.
       TMPDIR: path.join(dir, 'tmp'),
-      ...(opts.diskStats === undefined ? {} : { TUNEL_TEST_ONLY_DISK_STATS: path.join(dir, 'disk-stats.json') }),
+      TUNEL_TEST_ONLY_DISK_STATS: path.join(dir, 'disk-stats.json'),
       // A file that, while it exists, makes every launch the control plane
       // makes refused as if the server's sandbox helper were missing (a debug
       // build reads this; a release build never does). Named on every stack
@@ -1446,7 +1446,14 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
     };
 
     const adapterSocket = path.join(dir, 'adapter.sock');
-    if (opts.diskStats !== undefined) writeFileSync(path.join(dir, 'disk-stats.json'), opts.diskStats);
+    // Unrelated stories do not inherit the machine's disk warnings or stops.
+    // Resource stories supply their own observation and may update this file.
+    writeFileSync(path.join(dir, 'disk-stats.json'), opts.diskStats ?? JSON.stringify({
+      blocks: 100 * 1024 ** 3 / 4096,
+      available: 90 * 1024 ** 3 / 4096,
+      free: 90 * 1024 ** 3 / 4096,
+      block_size: 4096,
+    }));
     const cpToml = path.join(dir, 'cp.toml');
     writeFileSync(cpToml, [
       `registry_path = ${JSON.stringify(path.join(dir, 'residents.json'))}`,

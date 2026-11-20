@@ -414,6 +414,7 @@ fn a_stop_frame_from_the_tunnel_stops_the_resident_and_acks_the_signed_mode() {
     let mandate = proj.join("mandate.md");
     std::fs::write(&mandate, "x").unwrap();
     let id = cp.start_resident(&proj, &mandate, Some("x")).unwrap();
+    tunel_cp::testing::use_healthy_disk(&cp);
     std::thread::spawn(move || cp.run().unwrap());
 
     let (stream, _) = listener.accept().unwrap();
@@ -489,6 +490,7 @@ fn a_signed_payload_for_another_action_does_not_stop_anything() {
     let mandate = proj.join("mandate.md");
     std::fs::write(&mandate, "x").unwrap();
     let id = cp.start_resident(&proj, &mandate, Some("x")).unwrap();
+    tunel_cp::testing::use_healthy_disk(&cp);
     std::thread::spawn(move || cp.run().unwrap());
 
     let (stream, _) = listener.accept().unwrap();
@@ -750,6 +752,7 @@ fn repeat_stops_on_one_model_do_not_take_the_kill_switch_from_the_others() {
     // Held for the rest of the test: the release opens when it is dropped.
     let (_entered, _release) = launcher.hold(&unit_for(&wedged));
 
+    tunel_cp::testing::use_healthy_disk(&cp);
     std::thread::spawn(move || cp.run().unwrap());
     let (stream, _) = listener.accept().unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());

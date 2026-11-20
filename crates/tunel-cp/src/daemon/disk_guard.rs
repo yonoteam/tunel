@@ -727,6 +727,11 @@ fn probe_request(request: ProbeRequest, inputs: &DiskInputs) -> io::Result<Probe
 }
 
 impl super::Cp {
+    #[cfg(feature = "testing")]
+    pub(crate) fn set_disk_inputs_for_test(&self, inputs: DiskInputs) {
+        *self.disk_inputs_override.lock().expect("disk inputs") = Some(inputs);
+    }
+
     pub(super) fn disk_loop(&self) {
         #[cfg(feature = "testing")]
         let inputs = self

@@ -1561,6 +1561,7 @@ fn launch_without_card(harness: Harness) {
         let cp = tunel_cp::testing::CpBuilder::new(temp.path())
             .browse_root(Some(root.clone()))
             .claude_bin(bin.to_string_lossy())
+            .codex_bin("/bin/true")
             .launcher(launcher.clone())
             .bind();
         // This exercises mechanics, not a model-selected compatibility claim.

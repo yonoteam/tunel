@@ -49,6 +49,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.97.1
           components: rustfmt, clippy
       - uses: actions/setup-node@v4
         with:
@@ -56,10 +57,12 @@ jobs:
           cache: npm
           cache-dependency-path: pwa/package-lock.json
       # This Node release bundles npm 11.20.0, used to validate the lockfile.
-      - name: Node and npm versions
+      - name: Toolchain versions
         run: |
           node --version
           npm --version
+          rustc --version
+          cargo --version
       - run: npm --prefix pwa ci
       - run: npm --prefix pwa run build
         env:

@@ -10,10 +10,10 @@ into a short path such as `~/tunel`, or use a git worktree of such a clone.
 
 ## What you need
 
-- Rust, stable toolchain.
+- Rust with rustfmt and clippy. CI uses the tested toolchain 1.97.1.
 - `cargo-nextest`, which runs the Rust tests:
 
-      cargo install --locked cargo-nextest
+      cargo install --locked cargo-nextest --version 0.9.148
 
 - `cargo-audit`, which checks the Rust dependencies for advisories:
 

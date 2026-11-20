@@ -365,6 +365,7 @@ fn the_daemon_streams_heartbeat_models_and_resident_traces_to_the_tunnel() {
     let model_id = cp
         .start_resident(&proj, &mandate, Some("be useful"))
         .unwrap();
+    tunel_cp::testing::use_healthy_disk(&cp);
     std::thread::spawn(move || cp.run().unwrap());
 
     let (stream, _) = tunnel.listener.accept().unwrap();
@@ -765,6 +766,7 @@ fn a_resident_cannot_report_another_residents_exit() {
     let mandate2 = proj2.join("mandate.md");
     std::fs::write(&mandate2, "x").unwrap();
     let liar = cp.start_resident(&proj2, &mandate2, Some("x")).unwrap();
+    tunel_cp::testing::use_healthy_disk(&cp);
     std::thread::spawn(move || cp.run().unwrap());
 
     let (stream, _) = tunnel.listener.accept().unwrap();
@@ -2621,6 +2623,7 @@ fn a_burst_of_stops_is_bounded_and_every_one_of_them_is_answered() {
         tunel_cp::testing::register_resident_at(&registry_path, &id, ResidentState::Running);
         ids.push(id);
     }
+    tunel_cp::testing::use_healthy_disk(&cp);
     std::thread::spawn(move || cp.run().unwrap());
 
     let (stream, _) = tunnel.listener.accept().unwrap();
@@ -2717,6 +2720,7 @@ fn a_browse_that_arrives_with_every_worker_slot_taken_is_still_answered() {
         tunel_cp::testing::register_resident_at(&registry_path, &id, ResidentState::Running);
         ids.push(id);
     }
+    tunel_cp::testing::use_healthy_disk(&cp);
     std::thread::spawn(move || cp.run().unwrap());
 
     let (stream, _) = tunnel.listener.accept().unwrap();
@@ -2835,6 +2839,7 @@ fn a_resume_that_arrives_with_every_worker_slot_taken_is_acked_busy_not_failed()
         tunel_cp::testing::register_resident_at(&registry_path, &id, ResidentState::Running);
         ids.push(id);
     }
+    tunel_cp::testing::use_healthy_disk(&cp);
     std::thread::spawn(move || cp.run().unwrap());
 
     let (stream, _) = tunnel.listener.accept().unwrap();
@@ -2953,6 +2958,7 @@ fn a_chat_that_arrives_with_every_worker_slot_taken_is_still_answered() {
         tunel_cp::testing::register_resident_at(&registry_path, &id, ResidentState::Running);
         ids.push(id);
     }
+    tunel_cp::testing::use_healthy_disk(&cp);
     std::thread::spawn(move || cp.run().unwrap());
 
     let (stream, _) = tunnel.listener.accept().unwrap();
@@ -3060,6 +3066,7 @@ fn a_compact_and_a_model_switch_refused_for_capacity_read_as_sentences() {
         tunel_cp::testing::register_resident_at(&registry_path, &id, ResidentState::Running);
         ids.push(id);
     }
+    tunel_cp::testing::use_healthy_disk(&cp);
     std::thread::spawn(move || cp.run().unwrap());
 
     let (stream, _) = tunnel.listener.accept().unwrap();
@@ -5067,6 +5074,7 @@ fn the_heartbeat_keeps_its_cadence_while_reconciliation_probes() {
         age_record(&registry_path, &id);
     }
 
+    tunel_cp::testing::use_healthy_disk(&cp);
     std::thread::spawn(move || cp.run().unwrap());
     let (stream, _) = tunnel.listener.accept().unwrap();
     let mut reader = BufReader::new(stream);

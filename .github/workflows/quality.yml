@@ -9,10 +9,37 @@ on:
 jobs:
   quality:
     runs-on: ubuntu-24.04
+    # Keep disposable test builds within the private runner's disk budget.
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
+      # Release packaging checks sign with throwaway keys and need minisign.
+      - run: sudo apt-get update && sudo apt-get install -y minisign
+      # The real-sandbox tests run the build under `target/`, which has no AppArmor profile (`CONTRIBUTING.md`). The runner is disposable.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The gate's capped runner and resident tests need the runner account's user manager.
+      - run: |
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      # Exercise the same scope and limits the gate uses, before installing tools.
+      - name: capped user scope works
+        run: |
+          scripts/capped.sh bash -eu -c '
+            cat /proc/self/cgroup
+            group=$(sed -n "s/^0:://p" /proc/self/cgroup)
+            memory=$(cat "/sys/fs/cgroup${group}/memory.max")
+            swap=$(cat "/sys/fs/cgroup${group}/memory.swap.max")
+            printf "memory.max=%s memory.swap.max=%s\n" "$memory" "$swap"
+            [[ $memory =~ ^[0-9]+$ && $swap == 0 ]]
+          '
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.97.1
           components: rustfmt, clippy
       - uses: actions/setup-node@v4
         with:
@@ -20,10 +47,15 @@ jobs:
           cache: npm
           cache-dependency-path: pwa/package-lock.json
       # This Node release bundles npm 11.20.0, used to validate the lockfile.
-      - name: Node and npm versions
+      - name: Toolchain and runner resources
         run: |
           node --version
           npm --version
+          rustc --version
+          cargo --version
+          nproc
+          free -h
+          df -h .
       - run: npm --prefix pwa ci
       - run: npm --prefix pwa run install:browser
       # WebKit won't launch on system libraries alone (measured missing:
@@ -37,20 +69,32 @@ jobs:
       - run: cargo install cargo-audit --version 0.22.2 --locked
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.148
       - uses: mamba-org/setup-micromamba@v2
       - run: micromamba create -y -n tunel python=3.14.6 pip=26.1.2
-      # Release packaging checks sign with throwaway keys and need minisign.
-      - run: sudo apt-get update && sudo apt-get install -y minisign
-      # The real-sandbox tests run the build under `target/`, which has no AppArmor profile (`CONTRIBUTING.md`). The runner is disposable.
-      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      # The gate's capped runner and resident tests need the runner account's user manager.
-      - run: |
-          sudo loginctl enable-linger "$USER"
-          sudo systemctl start "user@$(id -u).service"
-          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
-          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
-      # Fail at the manager probe before a test needs to launch a user unit.
-      - name: user manager answers
-        run: systemd-run --user --wait --quiet true
       - run: make check-everything
+      - name: Save Quality failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: |
+            .git/tunel-run/logs/**/output.log
+            .git/tunel-run/logs/**/run.txt
+            .git/tunel-run/logs/**/manifest
+            target/nextest/default/junit.xml
+            tmp/device-*/**/*.log
+            tmp/device-*/**/*.png
+            tmp/device-*/**/*.html
+            tmp/device-*/**/trace.zip
+            tmp/device/**/*.png
+            tmp/device/**/trace.zip
+            tmp/walkthrough-*/**/*.log
+            tmp/walkthrough-*/**/*.png
+            tmp/walkthrough-*/**/*.html
+            tmp/walkthrough-*/**/trace.zip
+            tmp/target-check/light/dump.html
+            tmp/target-check/light/harness.html
+            tmp/target-check/dark/dump.html
+            tmp/target-check/dark/harness.html

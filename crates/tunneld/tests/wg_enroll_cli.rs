@@ -6,6 +6,7 @@ fn render_config(dir: &std::path::Path) {
     let status = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("CLAUDE_BIN", "/opt/harness/claude")
         .env("PREFIX", dir)
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")

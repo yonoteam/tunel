@@ -195,7 +195,7 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 /* At the narrowest supported phone width, a removable tree adds one more
    header action beside Files. Preserve every target while letting the title
    absorb the squeeze; the inter-item air is the only expendable width. */
-@media (max-width:340px){.session-top{gap:4px;}}
+@media (max-width:340px){.session-top{gap:2px;}}
 /* The way out is a fixed affordance, not a thing that yields. A flex item
    shrinks by default, and its automatic minimum is its *min-content* width —
    for this label that is the word `Sessions`, so the bar was free to squeeze

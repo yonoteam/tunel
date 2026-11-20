@@ -586,7 +586,10 @@ t_equal 'exit, typed a full SHA' 0 "$?" || cat "$scratch/log-base.err" >&2
 t_equal 'base:, typed a full SHA' "$short" "$(field "$(log_of "$scratch/log-base.err")" base)"
 # An annotated tag names a tag object; the base is the commit it points at.
 # Made once and kept, so expected is read through it rather than assumed.
-git -C "$repo" tag -a -m base base-tag main 2>/dev/null
+if ! git -C "$repo" show-ref --verify --quiet refs/tags/base-tag; then
+    git -C "$repo" -c user.name=t -c user.email=t@t tag -a -m base base-tag main ||
+        t_fail 'could not create the annotated tag fixture'
+fi
 owned "$repo/scripts/run.sh" --affected base-tag >"$scratch/log-base.out" 2>"$scratch/log-base.err"
 t_equal 'exit, typed an annotated tag' 0 "$?" || cat "$scratch/log-base.err" >&2
 t_equal 'base:, typed an annotated tag' "$(git -C "$repo" rev-parse --short 'base-tag^{commit}')" \

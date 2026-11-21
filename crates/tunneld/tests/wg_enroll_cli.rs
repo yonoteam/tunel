@@ -1,3 +1,6 @@
+#[path = "common/install.rs"]
+mod installer_fixture;
+
 use std::process::Command;
 
 /// Renders a tunneld.toml into `dir` via the installer's dry run.
@@ -6,11 +9,15 @@ fn render_config(dir: &std::path::Path) {
     let status = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("CLAUDE_BIN", "/opt/harness/claude")
         .env("PREFIX", dir)
+        .env("SHARE_DIR", dir.join("share"))
+        .env("UPDATER_STORE", dir.join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
-        .env("TUNNELD_BIN", env!("CARGO_BIN_EXE_tunneld"))
+        .env("TUNNELD_BIN", installer_fixture::binaries())
         .env("SKIP_PWA_BUILD", "1")
         .status()
         .expect("run install.sh");
@@ -23,7 +30,7 @@ fn render_config(dir: &std::path::Path) {
 /// printed, and the on-disk wg0.conf must be left untouched.
 #[test]
 fn wg_enroll_dry_run_allocates_next_ip_and_prints_client_config() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
 
     let wg_conf = dir.path().join("wg0.conf");
@@ -76,7 +83,7 @@ fn wg_enroll_dry_run_allocates_next_ip_and_prints_client_config() {
 /// so it would never be repaired.
 #[test]
 fn wg_enroll_refuses_a_conf_without_an_interface_section() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
 
     let wg_conf = dir.path().join("wg0.conf");
@@ -115,7 +122,7 @@ fn wg_enroll_refuses_a_conf_without_an_interface_section() {
 /// keypair nobody holds.
 #[test]
 fn wg_enroll_rolls_back_the_append_when_wg_cannot_be_spawned() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     // An empty dir as the whole PATH: `wg` cannot be found, so spawning it
     // fails before it can exit non-zero.
@@ -161,7 +168,7 @@ fn wg_enroll_rolls_back_the_append_when_wg_cannot_be_spawned() {
 /// before running it on a live interface.
 #[test]
 fn wg_revoke_dry_run_names_the_peer_and_the_file_and_touches_neither() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     let empty_path = dir.path().join("no-bins");
     std::fs::create_dir_all(&empty_path).unwrap();
@@ -210,7 +217,7 @@ fn wg_revoke_dry_run_names_the_peer_and_the_file_and_touches_neither() {
 /// one.
 #[test]
 fn wg_revoke_dry_run_says_when_the_file_names_no_block() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     let wg_conf = dir.path().join("wg0.conf");
     std::fs::write(&wg_conf, "[Interface]\nAddress = 10.7.0.1/24\n").unwrap();
@@ -323,7 +330,7 @@ fn assert_enrolment_bytes(
 /// ran before `--wg-command` existed and how it runs by default still.
 #[test]
 fn wg_enroll_prints_and_writes_exactly_what_it_always_has() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     write_recording_wg(dir.path());
     let wg_conf = dir.path().join("wg0.conf");
@@ -347,7 +354,7 @@ fn wg_enroll_prints_and_writes_exactly_what_it_always_has() {
 /// own tests) can drive a real enrolment with a stub and an empty `PATH`.
 #[test]
 fn wg_enroll_runs_the_wg_command_it_is_given() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     let stub = write_recording_wg(dir.path());
     let empty_path = dir.path().join("no-bins");
@@ -376,7 +383,7 @@ fn wg_enroll_runs_the_wg_command_it_is_given() {
 /// removal racing an enrolment writes the new block away.
 #[test]
 fn wg_revoke_waits_for_the_wg_conf_lock() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     let stub = write_recording_wg(dir.path());
     let wg_conf = dir.path().join("wg0.conf");

@@ -13,25 +13,22 @@
 # Usage:
 #   WG_ENDPOINT=myhouse.duckdns.org:51820 ./install.sh   # install to /etc/tunel
 #   PREFIX=/opt/tunel WG_ENDPOINT=... ./install.sh       # custom prefix
-#   DRY_RUN=1 PREFIX=/tmp/x HOST=10.7.0.1 WG_ENDPOINT=vpn.example.com:51820 \
+#   DRY_RUN=1 PREFIX=./tmp/install SHARE_DIR=./tmp/share \
+#     HOST=10.7.0.1 WG_ENDPOINT=vpn.example.com:51820 \
 #     ./install.sh                     # generate files only, no privileged steps
 #
 # Env vars:
 #   PREFIX        install/state directory (default /etc/tunel)
 #   WG_ADDR       the wg interface address the control/PWA ports bind to
 #                 (default 10.7.0.1); only 51820/udp is ever public. If
-#                 overridden, it must be the .1 host inside the wg subnet
-#                 configured as subnet_base in tunneld.toml (default
-#                 10.7.0) — that value, not WG_ADDR, is what `tunneld
-#                 wg-enroll` uses to allocate peer addresses, so the two
-#                 must agree or the bind address and enrollment subnet
-#                 diverge
+#                 overridden, it must be the .1 host inside its /24.
+#                 subnet_base is rendered from this address too
 #   HOST          the TLS SAN used during `tunneld provision` and the host
 #                 embedded in ws_url_hint (default: $WG_ADDR). This is the
 #                 address the phone reaches the daemon at *through* the
 #                 tunnel; it is NOT the wg endpoint — that is WG_ENDPOINT's
 #                 job
-#   WG_ENDPOINT   REQUIRED. host:port the phone's WireGuard client dials from
+#   WG_ENDPOINT   REQUIRED on first install. host:port the phone's client dials from
 #                 OUTSIDE the tunnel — your public IP or dyndns name plus the
 #                 UDP port forwarded to this host, e.g.
 #                 myhouse.duckdns.org:51820. There is no default: an endpoint
@@ -45,6 +42,14 @@
 #                 login shell, so a bare name does not resolve there — while
 #                 the launch still succeeds, leaving a resident that dies at
 #                 once with nothing explaining why
+#   CODEX_BIN     absolute path to Codex, resolved the same way as CLAUDE_BIN.
+#                 A first install needs either harness. An update uses the
+#                 existing configuration without resolving either one
+#   DYNDNS        install a dynamic DNS timer only when set to 1 on first install
+#   SHARE_DIR     installed release tree (default /usr/local/share/tunel).
+#                 Required explicitly under DRY_RUN, alongside scratch PREFIX
+#   UPDATER_STORE updater state (default /var/lib/tunel-updated). Updates refuse
+#                 while its watchdog.json exists. Dry runs name a scratch store
 #   OPERATOR      the account the control plane and every resident run as
 #                 (default: $SUDO_USER, i.e. whoever ran `sudo ./install.sh`;
 #                 when not running as root, the invoking user). tunel-cp is
@@ -80,6 +85,12 @@
 #                 previously-built pwa/dist (or a manually staged pwa_dir)
 #                 keeps working
 #
+# A RELEASE file beside this script selects prebuilt mode, using the release's
+# target/release binaries and pwa/dist without cargo or npm. A complete prefix
+# (vapid_pub.txt, both configs and state-cp) selects update mode unless
+# REPROVISION is set. Updates keep settings and identity, ignoring all
+# provisioning and harness inputs.
+#
 #   There is no CP_PEER_CHECK variable any more. The control-plane socket's
 #   peer check is ON unless tunneld.toml says cp_peer_check = false, and the
 #   default lives in the binary rather than in a rendered config line. The
@@ -94,6 +105,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 PREFIX="${PREFIX:-/etc/tunel}"
+MODE=first-install
+if [ -f "$PREFIX/vapid_pub.txt" ] && [ -f "$PREFIX/tunneld.toml" ] \
+   && [ -f "$PREFIX/cp.toml" ] && [ -d "$PREFIX/state-cp" ] \
+   && [ -z "${REPROVISION:-}" ]; then
+    MODE=update
+fi
+PREBUILT=0
+if [ -f "$SCRIPT_DIR/RELEASE" ]; then
+    PREBUILT=1
+    TUNNELD_BIN="$SCRIPT_DIR/target/release/tunneld"
+    SKIP_PWA_BUILD=1
+fi
+SHARE_DIR="${SHARE_DIR:-}"
+UPDATER_STORE="${UPDATER_STORE:-/var/lib/tunel-updated}"
 WG_ADDR="${WG_ADDR:-10.7.0.1}"
 HOST="${HOST:-$WG_ADDR}"
 # No default: see the WG_ENDPOINT validation below.
@@ -129,11 +154,22 @@ if [ -z "$OPERATOR" ] && [ "$(id -u)" -ne 0 ]; then
 fi
 echo "== tunel install =="
 echo "PREFIX      = $PREFIX"
-echo "HOST        = $HOST"
-echo "WG_ADDR     = $WG_ADDR"
-echo "WG_ENDPOINT = ${WG_ENDPOINT:-<unset>}"
+echo "MODE        = $MODE"
+if [ "$MODE" = first-install ]; then
+    echo "HOST        = $HOST"
+    echo "WG_ADDR     = $WG_ADDR"
+    echo "WG_ENDPOINT = ${WG_ENDPOINT:-<unset>}"
+fi
 echo "OPERATOR    = ${OPERATOR:-<unset>}"
 echo "DRY_RUN     = ${DRY_RUN:-<unset>}"
+
+if [ -n "${DRY_RUN:-}" ] && [ -z "$SHARE_DIR" ]; then
+    echo "error: DRY_RUN needs SHARE_DIR" >&2
+    exit 1
+fi
+SHARE_DIR="${SHARE_DIR:-/usr/local/share/tunel}"
+# Shared, checked additions only. Updates never render the operator's configs.
+source "$SCRIPT_DIR/scripts/lib/config-keys.sh"
 
 # Never run untrusted build tooling as root. `cargo build` executes each
 # dependency's build.rs / proc-macros, and `npm ci` runs package lifecycle
@@ -165,8 +201,8 @@ if [ -z "$OPERATOR" ]; then
 fi
 if [ "$OPERATOR" = "root" ]; then
     echo "error: OPERATOR must not be root." >&2
-    echo "       The control plane and every resident run as this account;" >&2
-    echo "       root would run models as root against /root/.claude, which" >&2
+    echo "       The control plane and every resident run as this account." >&2
+    echo "       Root would run models as root against /root/.claude, which" >&2
     echo "       holds neither the credential nor the session transcripts." >&2
     exit 1
 fi
@@ -174,6 +210,16 @@ if ! printf '%s' "$OPERATOR" | grep -Eq '^[A-Za-z0-9._][A-Za-z0-9._-]{0,31}$'; t
     echo "error: OPERATOR=$OPERATOR is not a valid account name:" >&2
     echo "       use 1 to 32 letters, digits, '.', '_' or '-', not starting with '-'." >&2
     exit 1
+fi
+
+if [ "$MODE" = update ]; then
+    existing_operator="$(stat -c %U "$PREFIX/state-cp")"
+    if [ "$OPERATOR" != "$existing_operator" ]; then
+        echo "error: this install belongs to $existing_operator, not $OPERATOR. Nothing has been changed." >&2
+        exit 1
+    fi
+    refuse_if_deploy_pending "$UPDATER_STORE"
+    config_keys_preflight "$PREFIX"
 fi
 
 # --- 0. WG_ENDPOINT must be dialable from OUTSIDE the tunnel -----------------
@@ -191,6 +237,7 @@ wg_endpoint_error() {
     echo "         WG_ENDPOINT=myhouse.duckdns.org:51820 ./install.sh" >&2
     exit 1
 }
+if [ "$MODE" = first-install ]; then
 if [ -z "$WG_ENDPOINT" ]; then
     wg_endpoint_error "WG_ENDPOINT is not set, and there is no usable default."
 fi
@@ -203,7 +250,8 @@ case "${WG_ENDPOINT##*:}" in
 esac
 WG_ENDPOINT_HOST="${WG_ENDPOINT%:*}"
 if [ "${WG_ENDPOINT_HOST%.*}" = "$WG_SUBNET_BASE" ]; then
-    wg_endpoint_error "WG_ENDPOINT host $WG_ENDPOINT_HOST is inside the wg subnet ${WG_SUBNET_BASE}.0/24 — reachable only through the tunnel it is supposed to establish."
+    wg_endpoint_error "WG_ENDPOINT host $WG_ENDPOINT_HOST is inside the wg subnet ${WG_SUBNET_BASE}.0/24, reachable only through the tunnel it is supposed to establish."
+fi
 fi
 
 mkdir -p "$PREFIX"
@@ -269,9 +317,12 @@ fi
 # interrupted partway through as complete, leaving a half-written prefix that
 # every later run "preserves" and then fails on (e.g. a missing
 # wg_server.pub below).
-if [ -f "$PREFIX/vapid_pub.txt" ] && [ -z "${REPROVISION:-}" ]; then
+if [ "$MODE" = update ]; then
+    echo "-- preserving the existing server identity"
+    ensure_config_keys "$PREFIX" "$PREVIEW_SOCKET"
+elif [ -f "$PREFIX/vapid_pub.txt" ] && [ -z "${REPROVISION:-}" ]; then
     echo "-- $PREFIX already provisioned: preserving the existing server identity"
-    echo "   (CA, TLS cert, wg server key, VAPID key kept as-is; set REPROVISION=1"
+    echo "   (CA, TLS cert, wg server key, VAPID key kept as-is. Set REPROVISION=1"
     echo "    to regenerate them, which retires every existing enrollment)"
 
     # The preserved tls.crt is NOT regenerated here, so if HOST has drifted
@@ -306,15 +357,22 @@ else
     "$TUNNELD_BIN" provision --host "$HOST" --out-dir "$PREFIX"
 fi
 
-WG_SERVER_PUB="$(cat "$PREFIX/wg_server.pub")"
+if [ "$MODE" = first-install ]; then
+    WG_SERVER_PUB="$(cat "$PREFIX/wg_server.pub")"
+fi
 
 # --- 2b. Build the PWA and stage it into pwa_dir -----------------------------
 # Build the PWA (needs node/npm — documented build dep).
-if [ -z "${SKIP_PWA_BUILD:-}" ]; then
+PWA_STAGED=0
+if [ "$PREBUILT" -eq 1 ]; then
+    cp -R "$SCRIPT_DIR/pwa/dist/." "$PREFIX/pwa/"
+    PWA_STAGED=1
+elif [ -z "${SKIP_PWA_BUILD:-}" ]; then
     echo "-- building the PWA (npm ci && npm run build in pwa/)"
     ( cd "$SCRIPT_DIR/pwa" && npm ci && npm run build )
     install -d "$PREFIX/pwa"
     cp -R "$SCRIPT_DIR/pwa/dist/." "$PREFIX/pwa/"
+    PWA_STAGED=1
 fi
 # The SW fetches /vapid-pub.txt: place the provisioned public key in pwa_dir.
 cp "$PREFIX/vapid_pub.txt" "$PREFIX/pwa/vapid-pub.txt"
@@ -331,12 +389,14 @@ cp "$PREFIX/vapid_pub.txt" "$PREFIX/pwa/vapid-pub.txt"
 # line this script writes is a line a phone-updated server never gets. The
 # example file leaves the key commented out, which is the shape that means
 # "on at the default".
+if [ "$MODE" = first-install ]; then
 echo "-- cp_peer_check: on by default (set cp_peer_check = false in tunneld.toml to turn it off)"
 
 echo "-- rendering $PREFIX/tunneld.toml"
 sed \
     -e "s#__HOST__#${HOST}#g" \
     -e "s#__WG_ADDR__#${WG_ADDR}#g" \
+    -e "s#__WG_SUBNET_BASE__#${WG_SUBNET_BASE}#g" \
     -e "s#__WG_SERVER_PUB__#${WG_SERVER_PUB}#g" \
     -e "s#__WG_ENDPOINT__#${WG_ENDPOINT}#g" \
     -e "s#__PREFIX__#${PREFIX}#g" \
@@ -344,6 +404,7 @@ sed \
     -e 's|^# card_socket = |card_socket = |' \
     "$SCRIPT_DIR/deploy/tunneld.toml.example" \
     > "$PREFIX/tunneld.toml"
+fi
 
 # --- 4. Render tunneld.service -----------------------------------------------
 echo "-- rendering $PREFIX/tunneld.service"
@@ -384,6 +445,7 @@ sed \
 # resolves perfectly for whoever runs this script, and the failure is
 # invisible: systemd-run still succeeds, so a resident starts, and only the
 # shim inside it dies. Resolved here, once, to an absolute path.
+if [ "$MODE" = first-install ]; then
 if [ -z "${CLAUDE_BIN:-}" ]; then
     # Looked up as the operator rather than as root: the harness is normally
     # installed per-user, and this script usually runs under sudo, where root's
@@ -395,18 +457,8 @@ if [ -z "${CLAUDE_BIN:-}" ]; then
     [ -n "${CLAUDE_BIN:-}" ] || CLAUDE_BIN="$(command -v claude 2>/dev/null || true)"
     unset _op
 fi
-if [ -z "$CLAUDE_BIN" ]; then
-    echo "error: could not find the 'claude' harness binary." >&2
-    echo "       Set it explicitly and re-run:" >&2
-    echo "         sudo CLAUDE_BIN=/absolute/path/to/claude ... ./install.sh" >&2
-    echo "       A resident is a systemd *user* unit, whose PATH excludes" >&2
-    echo "       ~/.local/bin and, under lingering, is inherited from no login" >&2
-    echo "       shell at all. A config left saying 'claude' therefore produces" >&2
-    echo "       residents that appear to start and die immediately, with" >&2
-    echo "       nothing on the activity map explaining why." >&2
-    exit 1
-fi
 case "$CLAUDE_BIN" in
+    "") ;;
     /*) ;;
     *)
         echo "error: CLAUDE_BIN must be an absolute path (got '$CLAUDE_BIN')." >&2
@@ -414,16 +466,13 @@ case "$CLAUDE_BIN" in
         exit 1
         ;;
 esac
-echo "-- harness binary: $CLAUDE_BIN"
+[ -z "$CLAUDE_BIN" ] || echo "-- harness binary: $CLAUDE_BIN"
 
 # The second harness, resolved the same way and for the same reason: a bare
 # name does not resolve in a resident's unit, so a config left saying "codex"
 # produces a Codex resident that appears to start and dies immediately.
 #
-# Unlike CLAUDE_BIN this is not fatal when missing. Codex is optional — a
-# server whose operator only uses Claude should still install — so an absent
-# binary leaves the configured default alone and says so, rather than refusing
-# to install over a harness nobody asked for.
+# Either harness is enough. An absent binary leaves its shipped default alone.
 if [ -z "${CODEX_BIN:-}" ]; then
     _op="${OPERATOR:-}"
     if [ -n "$_op" ] && command -v runuser >/dev/null 2>&1; then
@@ -434,9 +483,10 @@ if [ -z "${CODEX_BIN:-}" ]; then
 fi
 case "${CODEX_BIN:-}" in
     "")
-        echo "-- second harness: codex not found; leaving codex_bin as shipped." >&2
+        echo "-- second harness: codex not found. Leaving codex_bin as shipped." >&2
         echo "   A phone that chooses Codex will start a resident that dies at once." >&2
-        echo "   Re-run with CODEX_BIN=/absolute/path/to/codex to enable it." >&2
+        echo "   To enable Codex, set codex_bin to its absolute path in $PREFIX/cp.toml." >&2
+        echo "   Then run systemctl --user restart tunel-cp as $OPERATOR." >&2
         ;;
     /*) echo "-- second harness: $CODEX_BIN" ;;
     *)
@@ -445,6 +495,10 @@ case "${CODEX_BIN:-}" in
         exit 1
         ;;
 esac
+if [ -z "$CLAUDE_BIN" ] && [ -z "${CODEX_BIN:-}" ]; then
+    echo "error: no harness found. Set CLAUDE_BIN or CODEX_BIN to an absolute path and run this again." >&2
+    exit 1
+fi
 
 # BROWSE_ROOT is what lets a paired phone start a resident. Unset leaves the
 # key commented out in the template, which reads as "no browsing" rather than
@@ -469,10 +523,11 @@ fi
 echo "-- rendering $PREFIX/cp.toml"
 sed -e "s#__PREFIX__#${PREFIX}#g" \
     -e "s#__PREVIEW_SOCKET__#${PREVIEW_SOCKET}#g" \
-    -e "s#^claude_bin = .*#claude_bin = \"${CLAUDE_BIN}\"#" \
+    ${CLAUDE_BIN:+-e "s#^claude_bin = .*#claude_bin = \"${CLAUDE_BIN}\"#"} \
     ${CODEX_BIN:+-e "s#^codex_bin = .*#codex_bin = \"${CODEX_BIN}\"#"} \
     -e "s|^# browse_root = .*|${browse_root_line}|" \
     "$SCRIPT_DIR/deploy/cp.toml.example" > "$PREFIX/cp.toml"
+fi
 echo "-- rendering $PREFIX/tunel-cp.service"
 sed -e "s#__PREFIX__#${PREFIX}#g" "$SCRIPT_DIR/deploy/tunel-cp.service" > "$PREFIX/tunel-cp.service"
 
@@ -486,13 +541,15 @@ if [ -n "${DRY_RUN:-}" ]; then
         "$SCRIPT_DIR/scripts/install-sandbox.sh"
 else
     EXPECTED_INTERFACE="$("$(dirname "$TUNNELD_BIN")/tunel-cp" sandbox-interface)" || {
-        echo "error: the built tunel-cp does not answer sandbox-interface; rebuild it" >&2
+        echo "error: the built tunel-cp does not answer sandbox-interface. Rebuild it" >&2
         exit 1
     }
     OPERATOR="$OPERATOR" SRC="$TUNEL_SANDBOX_BIN" EXPECTED_INTERFACE="$EXPECTED_INTERFACE" \
         "$SCRIPT_DIR/scripts/install-sandbox.sh"
 fi
 
+WG_HELPER_OK=1
+RELOGIN_NEEDED=0
 if [ -z "${DRY_RUN:-}" ]; then
     # The operator has to be a real, non-root account: the control plane runs
     # as it, and so does every resident. Root would mean AI models running as
@@ -508,7 +565,7 @@ if [ -z "${DRY_RUN:-}" ]; then
     if [ -z "$OPERATOR_HOME" ] || [ ! -d "$OPERATOR_HOME" ]; then
         echo "error: OPERATOR=$OPERATOR has no home directory on this host." >&2
         echo "       Residents read the credential and the session transcripts" >&2
-        echo "       from \$HOME/.claude; without a home there is nothing to read." >&2
+        echo "       from \$HOME/.claude. Without a home there is nothing to read." >&2
         exit 1
     fi
 
@@ -522,7 +579,7 @@ if [ -z "${DRY_RUN:-}" ]; then
             exit 1
         fi
         if [ "$1" -ef "$2" ]; then
-            echo "-- $2 is already the built binary; leaving it in place"
+            echo "-- $2 is already the built binary. Leaving it in place"
             chmod 755 "$2"
         else
             install -m 755 "$1" "$2"
@@ -601,6 +658,7 @@ if [ -z "${DRY_RUN:-}" ]; then
         [ -f "$PREFIX/$pub" ] && chmod 644 "$PREFIX/$pub"
     done
 
+    if [ "$MODE" = first-install ]; then
     echo "-- creating wg interface (wg0)"
     if command -v wg-quick >/dev/null 2>&1; then
         WG_PRIV="$(cat "$PREFIX/wg_server.key")"
@@ -622,7 +680,7 @@ if [ -z "${DRY_RUN:-}" ]; then
         if [ -f "$WG_CONF" ] && [ -n "${REPROVISION:-}" ]; then
             WG_CONF_BAK="$WG_CONF.superseded-$(date +%Y%m%d%H%M%S)"
             echo "-- rewriting $WG_CONF for the regenerated server key"
-            echo "   (previous file kept at $WG_CONF_BAK; every device must re-enroll)"
+            echo "   (previous file kept at $WG_CONF_BAK. Every device must re-enroll)"
             cp -a "$WG_CONF" "$WG_CONF_BAK"
             # Take the interface down under the OLD config first — bringing it
             # up again below is what loads the new key. `wg-quick down` is
@@ -644,7 +702,8 @@ EOF
         fi
         systemctl enable --now wg-quick@wg0
     else
-        echo "warning: wg-quick not found; skipping wg interface setup (install wireguard-tools)" >&2
+        echo "warning: wg-quick not found. Skipping wg interface setup (install wireguard-tools)" >&2
+    fi
     fi
 
     echo "-- enabling wg0 firewall"
@@ -653,7 +712,7 @@ EOF
         systemctl daemon-reload
         systemctl enable --now wg0-firewall.service
     else
-        echo "warning: nft not found; skipping wg0 firewall (install nftables, then: systemctl enable --now wg0-firewall.service)" >&2
+        echo "warning: nft not found. Skipping wg0 firewall (install nftables, then: systemctl enable --now wg0-firewall.service)" >&2
     fi
 
     echo "-- installing systemd unit"
@@ -698,8 +757,9 @@ EOF
     echo "-- installing tunel-wg-helper"
     if ! PREFIX="$PREFIX" BIN_DIR=/usr/local/bin SRC="$TUNEL_WG_HELPER_BIN" \
             "$SCRIPT_DIR/scripts/install-wg-helper.sh"; then
+        WG_HELPER_OK=0
         echo "warning: tunel-wg-helper was not installed, so removing a device from a phone" >&2
-        echo "         will not work yet. Retry with: sudo PREFIX=$PREFIX scripts/install-wg-helper.sh" >&2
+        echo "         will not work yet. Retry with: sudo PREFIX=$PREFIX /usr/local/share/tunel/scripts/install-wg-helper.sh" >&2
     fi
 
     # The control plane's own state (registry-residents.json, the trace store,
@@ -805,15 +865,7 @@ EOF
             --property=MainPID --value 2>/dev/null)"
         if [ -n "$LINK_GID" ] && [ -n "$MANAGER_PID" ] && [ "$MANAGER_PID" != "0" ] \
            && ! bash "$SCRIPT_DIR/deploy/proc-has-group.sh" "$MANAGER_PID" "$LINK_GID"; then
-            echo "warning: $OPERATOR's user manager (pid $MANAGER_PID) does not carry the" >&2
-            echo "         tunel-link group, so the control plane it launched cannot open" >&2
-            echo "         $PREFIX/state/cp.sock and will retry forever while appearing" >&2
-            echo "         active. Supplementary groups are fixed at process start, so" >&2
-            echo "         restarting the service is not enough -- the manager itself" >&2
-            echo "         has to be replaced:" >&2
-            echo "           loginctl terminate-user $OPERATOR" >&2
-            echo "         (this also ends that account's other user services; logging" >&2
-            echo "          out and back in does the same thing)" >&2
+            RELOGIN_NEEDED=1
         fi
     else
         echo "warning: $OPERATOR_RUNTIME_DIR did not appear, so the control plane" >&2
@@ -821,6 +873,7 @@ EOF
         echo "           systemctl --user enable --now tunel-cp.service" >&2
     fi
 
+    if [ "$MODE" = first-install ] && [ "${DYNDNS:-0}" = 1 ]; then
     echo "-- installing dyndns updater + timer"
     install -m 755 "$SCRIPT_DIR/deploy/dyndns-update.sh" "$PREFIX/dyndns-update.sh"
     install -m 644 "$SCRIPT_DIR/deploy/dyndns-update.service" /etc/systemd/system/dyndns-update.service
@@ -837,14 +890,100 @@ EOF
     fi
     systemctl daemon-reload
     systemctl enable --now dyndns-update.timer
+    fi
 else
-    echo "-- DRY_RUN set: skipping wg interface, systemd install/enable, tunel-wg-helper install, dyndns timer install"
+    install -d -m 700 "$PREFIX/state-cp"
+    echo "-- DRY_RUN set: skipping wg interface and systemd install/enable"
+    if [ "$MODE" = first-install ]; then
+        echo "-- DRY_RUN: would create wg0 with Address = $WG_ADDR/24"
+        if [ "${DYNDNS:-0}" = 1 ]; then
+            echo "-- DRY_RUN: would install and enable dyndns-update.timer"
+        fi
+    fi
+    echo "-- DRY_RUN: would install tunel-wg-helper"
+    if [ "${TUNEL_TEST_ONLY_WG_HELPER_FAIL:-0}" = 1 ]; then
+        WG_HELPER_OK=0
+    fi
+    if [ "${TUNEL_TEST_ONLY_MANAGER_LACKS_GROUP:-0}" = 1 ]; then
+        RELOGIN_NEEDED=1
+    fi
 fi
 
-# --- 6. Next manual steps -----------------------------------------------------
-cat <<EOF
+# Keep the installed helpers beside their binaries. Copy without preserving
+# source ownership: this tree is subsequently executed by root via sudo.
+if [ "$SCRIPT_DIR" -ef "$SHARE_DIR" ]; then
+    echo "-- share copy skipped: already running from $SHARE_DIR"
+else
+    share_stage="$SHARE_DIR.new.$$"
+    install -d -m 755 "$share_stage/target/release"
+    cp "$SCRIPT_DIR/install.sh" "$share_stage/install.sh"
+    cp -R "$SCRIPT_DIR/scripts" "$SCRIPT_DIR/deploy" "$share_stage/"
+    for binary in tunneld tunel-cp tunel-resident tunel-updated tunel-wg-helper tunel-sandbox; do
+        install -m 755 "$(dirname "$TUNNELD_BIN")/$binary" "$share_stage/target/release/$binary"
+    done
+    if [ "$PREBUILT" -eq 1 ]; then
+        cp "$SCRIPT_DIR/RELEASE" "$share_stage/RELEASE"
+    fi
+    if [ "$PWA_STAGED" -eq 1 ]; then
+        install -d -m 755 "$share_stage/pwa"
+        cp -R "$SCRIPT_DIR/pwa/dist" "$share_stage/pwa/dist"
+    fi
+    if [ -z "${DRY_RUN:-}" ]; then
+        chown -R root:root "$share_stage"
+    fi
+    chmod -R go-w "$share_stage"
+    if [ -e "$SHARE_DIR" ]; then
+        mv "$SHARE_DIR" "$SHARE_DIR.previous.$(date +%Y%m%d-%H%M%S).$$"
+    fi
+    mv "$share_stage" "$SHARE_DIR"
+    echo "-- installed release tree in $SHARE_DIR"
+fi
 
-== install.sh done ==
+# Written last, after every part and the manager-group check has completed.
+source "$SCRIPT_DIR/deploy/desk-parts.env"
+if [ "$PREBUILT" -eq 1 ]; then
+    VERSION="$(cat "$SCRIPT_DIR/RELEASE")"
+else
+    VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$SCRIPT_DIR/Cargo.toml")+checkout"
+fi
+if [ -n "${DRY_RUN:-}" ]; then
+    SANDBOX_INTERFACE="$("$(dirname "$TUNNELD_BIN")/tunel-cp" sandbox-interface)"
+else
+    SANDBOX_INTERFACE="$(/usr/local/bin/tunel-cp sandbox-interface)"
+fi
+if [ "$WG_HELPER_OK" -eq 0 ]; then
+    WG_HELPER=0
+fi
+python3 - "$PREFIX/installed.json" "$VERSION" "$OPERATOR" "$SANDBOX_INTERFACE" \
+    "$UPDATER" "$WG_HELPER" "$UNITS" "$CONFIG" <<'PY'
+import json
+import sys
+
+path, version, operator, *parts = sys.argv[1:]
+names = ("sandbox_interface", "updater", "wg_helper", "units", "config")
+with open(path, "w", encoding="utf-8") as stream:
+    json.dump({"schema": 1, "version": version, "operator": operator,
+               "parts": dict(zip(names, map(int, parts)))}, stream)
+    stream.write("\n")
+PY
+chmod 644 "$PREFIX/installed.json"
+
+# --- 6. Next manual steps -----------------------------------------------------
+echo
+echo "== install.sh done =="
+if [ "$WG_HELPER_OK" -eq 0 ]; then
+    echo "Retry the device helper: sudo PREFIX=$PREFIX /usr/local/share/tunel/scripts/install-wg-helper.sh"
+fi
+if [ "$RELOGIN_NEEDED" -eq 1 ]; then
+    echo "Restart this computer before launching a resident from your phone."
+fi
+if [ "$MODE" = update ]; then
+    echo "The configs were kept as they are. Change settings in $PREFIX/cp.toml and $PREFIX/tunneld.toml."
+else
+if [ -z "$CLAUDE_BIN" ]; then
+    echo "Claude Code was not found. Its config was left as shipped."
+fi
+cat <<EOF
 
 Next steps (manual):
   1. Forward UDP ${WG_ENDPOINT##*:} on your router to this host.
@@ -855,3 +994,7 @@ Next steps (manual):
        /usr/local/bin/tunel-cp --config $PREFIX/cp.toml start --dir /path/to/project
      Check the control plane with: systemctl --user status tunel-cp.service
 EOF
+fi
+if [ "$RELOGIN_NEEDED" -eq 1 ]; then
+    exit 10
+fi

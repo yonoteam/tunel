@@ -3,7 +3,7 @@
 //! Only the supervisor selects recipients and wins terminal transitions.
 
 use super::{commands, frame, Cp};
-use crate::registry::ResidentRecord;
+use crate::registry::{Registry, ResidentRecord};
 use proto::action::SignedAction;
 use proto::command::CommandKind;
 use proto::dictation::*;
@@ -474,19 +474,46 @@ fn admission(
         return refuse(relay, Refused);
     }
     if sessions.len() >= DICTATION_MAX_ACTIVE_CAPABILITIES {
+        tracing::info!(
+            stage = "admission",
+            reason = "busy",
+            source = "capacity",
+            "dictation admission refused"
+        );
         return refuse(relay, Busy);
     }
-    let record = cp
-        .registry
-        .try_with(|registry| Ok(registry.get(&begin.model_id).cloned()));
+    let record = Registry::read_committed_record(&cp.cfg.registry_path, &begin.model_id);
     let record = match record {
-        Ok(Some(Some(record))) => record,
-        Ok(Some(None)) => return refuse(relay, Refused),
-        _ => return refuse(relay, Busy),
+        Ok(Some(record)) => record,
+        Ok(None) => return refuse(relay, Refused),
+        Err(error) => {
+            if let Some(error) = error.downcast_ref::<io::Error>() {
+                tracing::info!(stage = "admission", reason = "busy", source = "registry_read", class = ?error.kind(), "dictation admission refused");
+            } else if let Some(error) = error.downcast_ref::<serde_json::Error>() {
+                tracing::info!(stage = "admission", reason = "busy", source = "registry_read", class = ?error.classify(), "dictation admission refused");
+            } else {
+                tracing::info!(
+                    stage = "admission",
+                    reason = "busy",
+                    source = "registry_read",
+                    class = "other",
+                    "dictation admission refused"
+                );
+            }
+            return refuse(relay, Busy);
+        }
     };
     let stream = match connect(&asr_socket_under(&cp.cfg.store_dir)) {
         Ok(stream) => stream,
-        Err(_) => return refuse(relay, Unavailable),
+        Err(_) => {
+            tracing::info!(
+                stage = "admission",
+                reason = "unavailable",
+                source = "asr_connect",
+                "dictation admission refused"
+            );
+            return refuse(relay, Unavailable);
+        }
     };
     let start = AsrCommand::Start {
         ingress_id: ingress_id.clone(),
@@ -508,6 +535,12 @@ fn admission(
             Ok(())
         }
         Err(_) => {
+            tracing::info!(
+                stage = "admission",
+                reason = "unavailable",
+                source = "asr_session_open",
+                "dictation admission refused"
+            );
             terminal(relay, &ingress_id)?;
             failed(cp, &binding, Admission, Unavailable);
             Ok(())

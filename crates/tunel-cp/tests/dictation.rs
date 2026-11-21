@@ -8,7 +8,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tunel_cp::daemon::{frame, Cp};
-use tunel_cp::registry::ResidentState;
+use tunel_cp::registry::{Registry, ResidentRecord, ResidentState};
 use tunel_cp::testing::{self, CollectedLink, CpBuilder, Vocabulary};
 
 struct Rig {
@@ -204,6 +204,316 @@ fn channel_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
                 .then(|| (p.clone(), std::fs::read(p).unwrap()))
         })
         .collect()
+}
+
+fn begin_vocabulary(rig: &mut Rig, id: &str) -> (UnixStream, Vec<String>) {
+    rig.send(start(id, "phone", id), &[]);
+    let mut service = accept(&rig.asr);
+    let (command, body): (AsrCommand, _) = packet(&mut service);
+    let AsrCommand::Start {
+        ingress_id,
+        vocabulary,
+        ..
+    } = command
+    else {
+        panic!("expected ASR Start with vocabulary");
+    };
+    assert_eq!(ingress_id, id);
+    assert!(body.is_empty());
+    (service, vocabulary)
+}
+
+fn cancel(rig: &mut Rig, id: &str, service: &mut UnixStream) {
+    rig.send(
+        DictationIngress::Cancel {
+            ingress_id: id.into(),
+        },
+        &[],
+    );
+    rig.terminal(id);
+    eof(service);
+}
+
+fn exact_registry_failure(rig: &mut Rig, id: &str, reason: &str) {
+    rig.terminal(id);
+    rig.failure("same", "admission", reason);
+    let failures: Vec<_> = rig
+        .link
+        .sent()
+        .into_iter()
+        .filter_map(|message| match message {
+            CpToTun::Direct { device_id, frame } if frame.kind == DICTATION_FAILED => {
+                Some((device_id, frame))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1);
+    let (device, frame) = &failures[0];
+    assert_eq!(device, "phone");
+    assert_eq!(frame.model_id.as_deref(), Some("resident"));
+    assert_eq!(
+        frame.body.as_ref().unwrap(),
+        &serde_json::json!({
+            "model_id": "resident", "request_id": "same", "stage": "admission", "reason": reason,
+        })
+    );
+    rig.asr.set_nonblocking(true).unwrap();
+    assert_eq!(
+        rig.asr.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn bare_registry_lock_reads_legacy_vocabulary_without_writing_and_matches_locked_loader() {
+    let mut rig = Rig::new();
+    let held = proto::lockfile::exclusive(
+        &proto::lockfile::sibling(&rig.cfg.registry_path, ".lock"),
+        true,
+    )
+    .unwrap();
+    let mut raw: BTreeMap<String, ResidentRecord> =
+        serde_json::from_slice(&std::fs::read(&rig.cfg.registry_path).unwrap()).unwrap();
+    let directory = rig.cfg.store_dir.join("legacy-workspace");
+    std::fs::create_dir(&directory).unwrap();
+    for row in raw.values_mut() {
+        row.name = "Legacy Polyglot".into();
+        row.dir = directory.clone();
+    }
+    assert_eq!(
+        raw.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["other", "resident"]
+    );
+    assert_eq!(
+        raw.values()
+            .filter(|row| row.name == "Legacy Polyglot")
+            .count(),
+        2
+    );
+    let expected_name = "Legacy Polyglot · dent";
+    let operator = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join(".config/tunel/dictation-vocabulary.txt");
+    let raw_record = &raw["resident"];
+    assert!(
+        !Vocabulary::for_request(raw_record, &operator, "Arc<Cp>", "stop_ack")
+            .0
+            .iter()
+            .any(|term| term == expected_name),
+        "legacy suffix must not come from any raw vocabulary source"
+    );
+    let mut expected_record = raw_record.clone();
+    expected_record.name = expected_name.into();
+    expected_record.dir = std::fs::canonicalize(&directory).unwrap();
+    let expected = Vocabulary::for_request(&expected_record, &operator, "Arc<Cp>", "stop_ack").0;
+    let bytes = serde_json::to_string_pretty(&raw).unwrap();
+    proto::lockfile::write_replacing(&rig.cfg.registry_path, &bytes).unwrap();
+    let (mut service, actual) = begin_vocabulary(&mut rig, "legacy-held");
+    assert_eq!(
+        actual, expected,
+        "whole-map migration must contribute the duplicate-name suffix"
+    );
+    assert_eq!(
+        std::fs::read(&rig.cfg.registry_path).unwrap(),
+        bytes.as_bytes(),
+        "committed read must leave legacy bytes untouched"
+    );
+    cancel(&mut rig, "legacy-held", &mut service);
+    drop(held);
+    let reference = Registry::load_or_create(&rig.cfg.registry_path).unwrap();
+    assert_eq!(
+        actual,
+        Vocabulary::for_request(
+            reference.get("resident").unwrap(),
+            &operator,
+            "Arc<Cp>",
+            "stop_ack"
+        )
+        .0
+    );
+}
+
+#[test]
+fn next_dictation_press_observes_published_name_and_directory_with_writer_held() {
+    let mut rig = Rig::new();
+    let mut writer = Registry::load_or_create(&rig.cfg.registry_path).unwrap();
+    let mut record = writer.get("resident").unwrap().clone();
+    record.name = "Old dictation name".into();
+    record.dir = rig.cfg.store_dir.join("old-vocabulary-directory");
+    std::fs::create_dir(&record.dir).unwrap();
+    writer.insert(record.clone()).unwrap();
+    drop(writer);
+    let (mut first, old) = begin_vocabulary(&mut rig, "old-metadata");
+    assert!(old.iter().any(|term| term == "Old dictation name"));
+    assert!(old.iter().any(|term| term == "old-vocabulary-directory"));
+    cancel(&mut rig, "old-metadata", &mut first);
+    let mut writer = Registry::load_or_create(&rig.cfg.registry_path).unwrap();
+    record.name = "New dictation name".into();
+    record.dir = rig.cfg.store_dir.join("new-vocabulary-directory");
+    std::fs::create_dir(&record.dir).unwrap();
+    writer.insert(record.clone()).unwrap();
+    let operator = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join(".config/tunel/dictation-vocabulary.txt");
+    record.dir = std::fs::canonicalize(&record.dir).unwrap();
+    let expected = Vocabulary::for_request(&record, &operator, "Arc<Cp>", "stop_ack").0;
+    let (mut second, new) = begin_vocabulary(&mut rig, "new-metadata");
+    assert_eq!(
+        new, expected,
+        "the next press must see published name and directory"
+    );
+    cancel(&mut rig, "new-metadata", &mut second);
+    drop(writer);
+}
+
+#[test]
+fn published_registry_removal_refuses_dictation_before_asr() {
+    let mut rig = Rig::new();
+    let mut service = rig.begin("before-removal", "phone", "before-removal");
+    cancel(&mut rig, "before-removal", &mut service);
+    let mut writer = Registry::load_or_create(&rig.cfg.registry_path).unwrap();
+    assert!(writer.remove("resident").unwrap());
+    rig.send(start("after-removal", "phone", "after-removal"), &[]);
+    rig.asr.set_nonblocking(true).unwrap();
+    wait(
+        "a refusal or unexpected ASR admission after published removal",
+        || {
+            match rig.asr.accept() {
+                Ok(_) => return Err("unexpected ASR admission after published removal".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            Ok(rig.link.sent().iter().any(|message| matches!(message, CpToTun::Direct { frame, .. } if frame.kind == DICTATION_FAILED)).then_some(()))
+        },
+    );
+    exact_registry_failure(&mut rig, "after-removal", "refused");
+    drop(writer);
+}
+
+#[test]
+fn absent_registry_row_is_exact_correlated_refused() {
+    let mut rig = Rig::new();
+    let mut writer = Registry::load_or_create(&rig.cfg.registry_path).unwrap();
+    assert!(writer.remove("resident").unwrap());
+    rig.send(start("absent-row", "phone", "absent-row"), &[]);
+    exact_registry_failure(&mut rig, "absent-row", "refused");
+}
+
+#[test]
+fn missing_registry_file_is_exact_correlated_refused_without_creation() {
+    let mut rig = Rig::new();
+    let _held = proto::lockfile::exclusive(
+        &proto::lockfile::sibling(&rig.cfg.registry_path, ".lock"),
+        true,
+    )
+    .unwrap();
+    std::fs::rename(
+        &rig.cfg.registry_path,
+        rig.cfg.registry_path.with_extension("saved"),
+    )
+    .unwrap();
+    rig.send(start("missing-file", "phone", "missing-file"), &[]);
+    exact_registry_failure(&mut rig, "missing-file", "refused");
+    assert!(!rig.cfg.registry_path.exists());
+}
+
+#[test]
+fn invalid_registry_json_is_exact_correlated_busy() {
+    let mut rig = Rig::new();
+    let _held = proto::lockfile::exclusive(
+        &proto::lockfile::sibling(&rig.cfg.registry_path, ".lock"),
+        true,
+    )
+    .unwrap();
+    proto::lockfile::write_replacing(
+        &rig.cfg.registry_path,
+        r#"{"resident":{"created_at":"PRIVATE_CORRUPT_SENTINEL"}}"#,
+    )
+    .unwrap();
+    rig.send(start("invalid-json", "phone", "invalid-json"), &[]);
+    exact_registry_failure(&mut rig, "invalid-json", "busy");
+}
+
+#[test]
+fn registry_io_error_is_exact_correlated_busy() {
+    let mut rig = Rig::new();
+    let _held = proto::lockfile::exclusive(
+        &proto::lockfile::sibling(&rig.cfg.registry_path, ".lock"),
+        true,
+    )
+    .unwrap();
+    std::fs::rename(
+        &rig.cfg.registry_path,
+        rig.cfg.registry_path.with_extension("saved"),
+    )
+    .unwrap();
+    std::fs::create_dir(&rig.cfg.registry_path).unwrap();
+    rig.send(start("io-error", "phone", "io-error"), &[]);
+    exact_registry_failure(&mut rig, "io-error", "busy");
+}
+
+#[test]
+fn dictation_progress_and_cancel_complete_while_local_registry_gate_is_held() {
+    let mut rig = Rig::new();
+    let held = testing::hold_registry_lock(&rig.cp);
+    let mut service = rig.begin("held", "phone", "held-nonce");
+    rig.send(
+        DictationIngress::Chunk {
+            ingress_id: "held".into(),
+            chunk_seq: 0,
+        },
+        &[0; 64],
+    );
+    assert_eq!(
+        packet::<AsrCommand>(&mut service),
+        (
+            AsrCommand::Append {
+                ingress_id: "held".into(),
+                chunk_seq: 0,
+            },
+            vec![0; 64],
+        )
+    );
+    write_packet(
+        &mut service,
+        &AsrEvent::Partial {
+            ingress_id: "held".into(),
+            revision: 1,
+            text: "held progress".into(),
+            audio_through_ms: 2,
+        },
+        &[],
+    )
+    .unwrap();
+    rig.wait_for_direct(DICTATION_PARTIAL, "same");
+    let results = rig.link.sent();
+    let partials: Vec<_> = results
+        .iter()
+        .filter_map(|message| match message {
+            CpToTun::Direct { device_id, frame } if frame.kind == DICTATION_PARTIAL => {
+                Some((device_id, frame))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(partials.len(), 1);
+    assert_eq!(partials[0].0, "phone");
+    assert_eq!(partials[0].1.model_id.as_deref(), Some("resident"));
+    assert_eq!(
+        partials[0].1.body.as_ref().unwrap(),
+        &serde_json::json!({
+            "model_id": "resident", "request_id": "same", "revision": 1,
+            "text": "held progress", "audio_through_ms": 2,
+        })
+    );
+    rig.send(
+        DictationIngress::Cancel {
+            ingress_id: "held".into(),
+        },
+        &[],
+    );
+    rig.terminal("held");
+    eof(&mut service);
+    drop(held);
 }
 
 #[test]

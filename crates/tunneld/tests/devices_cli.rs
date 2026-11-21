@@ -13,6 +13,9 @@
 //! that says a record went is saying the file the daemon reads no longer
 //! holds it.
 
+#[path = "common/install.rs"]
+mod installer_fixture;
+
 use proto::testing::{wait_past, PROCESS_START};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
@@ -23,15 +26,20 @@ use std::process::{Command, Output};
 /// fixture `wg_enroll_cli.rs` uses, copied rather than imported because a
 /// module shared between integration tests is a second compilation of it.
 fn render_config(dir: &Path) {
+    let dir = installer_fixture::relative(dir);
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let status = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("CLAUDE_BIN", "/opt/harness/claude")
-        .env("PREFIX", dir)
+        .env("PREFIX", &dir)
+        .env("SHARE_DIR", dir.join("share"))
+        .env("UPDATER_STORE", dir.join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
-        .env("TUNNELD_BIN", env!("CARGO_BIN_EXE_tunneld"))
+        .env("TUNNELD_BIN", installer_fixture::binaries())
         .env("SKIP_PWA_BUILD", "1")
         .status()
         .expect("run install.sh");
@@ -103,7 +111,9 @@ fn wg_calls(dir: &Path) -> Vec<String> {
 /// at all: a blocking accept would turn that into a test that hangs for ever
 /// instead of one that says which assertion went.
 fn fake_admin_socket(path: &Path) -> std::thread::JoinHandle<Option<String>> {
-    let listener = UnixListener::bind(path).expect("bind the fake admin socket");
+    let path = installer_fixture::relative(path);
+    assert!(path.is_relative(), "socket path must be relative: {path:?}");
+    let listener = UnixListener::bind(&path).expect("bind the fake admin socket");
     listener.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
         let stream = wait_past(
@@ -143,7 +153,7 @@ fn stdout_of(out: &Output) -> String {
 /// whether the phone could have done it instead, even when they say nothing.
 #[test]
 fn devices_prints_a_row_per_enrolment_with_the_fingerprint_the_phone_shows() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     let registry = dir.path().join("state/registry.json");
     write_registry(
@@ -197,7 +207,7 @@ fn devices_prints_a_row_per_enrolment_with_the_fingerprint_the_phone_shows() {
 
 #[test]
 fn an_empty_registry_says_so_rather_than_printing_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     let out = run(&[
         "devices".as_ref(),
@@ -221,7 +231,7 @@ fn an_empty_registry_says_so_rather_than_printing_nothing() {
 /// told to hang up on it.
 #[test]
 fn a_desk_revoke_takes_the_peer_the_identity_and_the_connection() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     let registry = dir.path().join("state/registry.json");
     write_registry(
@@ -305,7 +315,7 @@ fn a_desk_revoke_takes_the_peer_the_identity_and_the_connection() {
 /// operator's own next step.
 #[test]
 fn a_record_with_no_tunnel_address_is_still_removed_and_says_what_is_left() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     let registry = dir.path().join("state/registry.json");
     write_registry(
@@ -372,7 +382,7 @@ fn a_record_with_no_tunnel_address_is_still_removed_and_says_what_is_left() {
 /// nothing could ever clear.
 #[test]
 fn a_peer_the_interface_no_longer_holds_does_not_stop_the_revoke() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     let registry = dir.path().join("state/registry.json");
     write_registry(
@@ -432,7 +442,7 @@ fn a_peer_the_interface_no_longer_holds_does_not_stop_the_revoke() {
 /// string, and a search that succeeds on part of it is a different act.
 #[test]
 fn a_prefix_of_a_fingerprint_is_not_a_match() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     let registry = dir.path().join("state/registry.json");
     let devices = serde_json::json!([{
@@ -503,7 +513,7 @@ fn a_prefix_of_a_fingerprint_is_not_a_match() {
 /// dead-record instruction points the operator at.
 #[test]
 fn wg_revoke_by_ip_removes_the_peer_the_interface_names() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
     let wg_conf = dir.path().join("wg0.conf");
     std::fs::write(

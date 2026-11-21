@@ -21,6 +21,7 @@
 #                 This is NOT the wg endpoint — that's WG_ENDPOINT's job
 #   WG_ADDR       the wg interface address the control/PWA ports bind to
 #                 (default 10.7.0.1)
+#   WG_SUBNET_BASE the /24 base derived from WG_ADDR
 #   WG_SERVER_PUB contents of the prefix's wg_server.pub, from `tunneld provision`
 #   WG_ENDPOINT   host:port the phone's WireGuard client dials (public dyndns
 #                 name or IP + the UDP port forwarded on the router)
@@ -169,7 +170,7 @@ endpoint = "__WG_ENDPOINT__"
 
 # Base of the /24 the server hands out client addresses from (server is
 # always .1; devices get .2, .3, ...).
-subnet_base = "10.7.0"
+subnet_base = "__WG_SUBNET_BASE__"
 
 # Optional DNS server pushed to WireGuard clients. Leave unset to omit.
 # dns = "1.1.1.1"

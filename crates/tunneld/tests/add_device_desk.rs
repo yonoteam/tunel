@@ -3,6 +3,9 @@
 //! and the daemon's `admin.sock` answered by the test. Nothing here runs the
 //! real `wg` or touches `/etc`.
 
+#[path = "common/install.rs"]
+mod installer_fixture;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,11 +17,15 @@ fn render_config(dir: &Path) {
     let status = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("CLAUDE_BIN", "/opt/harness/claude")
         .env("PREFIX", dir)
+        .env("SHARE_DIR", dir.join("share"))
+        .env("UPDATER_STORE", dir.join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
-        .env("TUNNELD_BIN", env!("CARGO_BIN_EXE_tunneld"))
+        .env("TUNNELD_BIN", installer_fixture::binaries())
         .env("SKIP_PWA_BUILD", "1")
         .stdout(Stdio::null())
         .status()
@@ -71,8 +78,8 @@ struct Desk {
 }
 
 fn desk(handshakes: bool) -> Desk {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().to_path_buf();
+    let tmp = installer_fixture::scratch().unwrap();
+    let dir = installer_fixture::relative(tmp.path());
     render_config(&dir);
     let conf = dir.join("wg0.conf");
     let before = format!(
@@ -375,6 +382,10 @@ fn ctrl_c_while_waiting_for_the_handshake_removes_the_new_peer() {
 fn ctrl_c_at_the_code_closes_the_session_over_the_socket_then_removes_the_peer() {
     let d = desk(true);
     let socket = d.host.cfg.admin_socket_path();
+    assert!(
+        socket.is_relative(),
+        "socket path must be relative: {socket:?}"
+    );
     // The dry-run installer renders the config without making its state
     // directory, which is where the socket is derived.
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
@@ -494,6 +505,10 @@ fn ctrl_c_during_a_child_command_is_a_stop_not_its_failure() {
 fn ctrl_c_during_the_approve_call_is_honoured_after_it() {
     let d = desk(true);
     let socket = d.host.cfg.admin_socket_path();
+    assert!(
+        socket.is_relative(),
+        "socket path must be relative: {socket:?}"
+    );
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let heard = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));

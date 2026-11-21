@@ -22,57 +22,32 @@
 //! (install.sh's rendering and flow control) without also depending on
 //! workspace build order.
 
+#[path = "common/install.rs"]
+mod installer_fixture;
+
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// See the module doc above. Builds (once) a scratch directory holding a
-/// real, executable copy of `tunneld` and a placeholder executable file
-/// named `tunel-updated` beside it, and one named `tunel-wg-helper` — `install.sh`'s pre-flight only checks
-/// `[ -x ]` on the sibling, under `DRY_RUN` or not, and never executes it,
-/// so a placeholder is sufficient for every test in this file.
 fn tunneld_bin_with_updated_sibling() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = tempfile::tempdir().expect("create scratch bin dir").keep(); // leaked deliberately: reused for this whole process's lifetime
-        let tunneld_dst = dir.join("tunneld");
-        std::fs::copy(env!("CARGO_BIN_EXE_tunneld"), &tunneld_dst)
-            .expect("copy the real tunneld binary into the scratch bin dir");
-        std::fs::set_permissions(&tunneld_dst, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let updated_dst = dir.join("tunel-updated");
-        std::fs::write(
-            &updated_dst,
-            b"#!/bin/sh
-exit 0
-",
-        )
-        .expect("write the tunel-updated placeholder");
-        std::fs::set_permissions(&updated_dst, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // The pre-flight checks tunel-wg-helper's sibling the same way.
-        let helper_dst = dir.join("tunel-wg-helper");
-        std::fs::write(&helper_dst, b"#!/bin/sh\nexit 0\n")
-            .expect("write the tunel-wg-helper placeholder");
-        std::fs::set_permissions(&helper_dst, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // And tunel-sandbox's, which is only ever copied under DRY_RUN.
-        let sandbox_dst = dir.join("tunel-sandbox");
-        std::fs::write(&sandbox_dst, b"#!/bin/sh\nexit 0\n")
-            .expect("write the tunel-sandbox placeholder");
-        std::fs::set_permissions(&sandbox_dst, std::fs::Permissions::from_mode(0o755)).unwrap();
-        tunneld_dst
-    })
+    installer_fixture::binaries()
 }
 
 #[test]
 fn install_sh_dry_run_generates_all_artifacts() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let install_sh = format!("{repo_root}/install.sh");
 
     let output = Command::new("bash")
         .arg(&install_sh)
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -119,13 +94,17 @@ fn install_sh_dry_run_generates_all_artifacts() {
 /// bundle points the client at an unreachable port.
 #[test]
 fn rendered_config_ws_url_and_https_listen_ports_agree() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let install_sh = format!("{repo_root}/install.sh");
     let output = Command::new("bash")
         .arg(&install_sh)
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "vpn.example.com")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -172,11 +151,15 @@ fn installer_rejects_missing_or_in_subnet_wg_endpoint() {
     let install_sh = format!("{repo_root}/install.sh");
 
     let run = |endpoint: Option<&str>| {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = installer_fixture::scratch().unwrap();
         let mut cmd = Command::new("bash");
         cmd.arg(&install_sh)
             .env("DRY_RUN", "1")
+            .env("PATH", installer_fixture::path())
+            .env("APPARMOR_KERNEL", "1")
             .env("PREFIX", dir.path())
+            .env("SHARE_DIR", dir.path().join("share"))
+            .env("UPDATER_STORE", dir.path().join("updater-store"))
             .env("HOST", "10.7.0.1")
             .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
             .env("CLAUDE_BIN", "/opt/harness/claude")
@@ -314,14 +297,18 @@ fn installer_creates_the_shared_link_group_and_adds_both_sides() {
 /// interface no longer holds. `REPROVISION=1` is the explicit opt-in.
 #[test]
 fn rerunning_the_installer_preserves_the_server_identity_unless_reprovision_is_set() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let install_sh = format!("{repo_root}/install.sh");
     let run = |reprovision: bool| {
         let mut cmd = Command::new("bash");
         cmd.arg(&install_sh)
             .env("DRY_RUN", "1")
+            .env("PATH", installer_fixture::path())
+            .env("APPARMOR_KERNEL", "1")
             .env("PREFIX", dir.path())
+            .env("SHARE_DIR", dir.path().join("share"))
+            .env("UPDATER_STORE", dir.path().join("updater-store"))
             .env("HOST", "10.7.0.1")
             .env("WG_ENDPOINT", "vpn.example.com:51820")
             .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -382,7 +369,7 @@ fn rerunning_the_installer_preserves_the_server_identity_unless_reprovision_is_s
 /// root. Simulated with a fake `id -u` returning 0 on PATH.
 #[test]
 fn installer_refuses_to_build_as_root_without_prebuilt_artifacts() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let fake_id = bin.join("id");
@@ -406,7 +393,14 @@ fn installer_refuses_to_build_as_root_without_prebuilt_artifacts() {
     let output = Command::new("bash")
         .arg(&install_sh)
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path().join("prefix"))
+        .env("SHARE_DIR", dir.path().join("prefix").join("share"))
+        .env(
+            "UPDATER_STORE",
+            dir.path().join("prefix").join("updater-store"),
+        )
         .env("HOST", "vpn.example.com")
         .env("PATH", path)
         .env_remove("TUNNELD_BIN")
@@ -490,13 +484,17 @@ fn tunneld_unit_is_ordered_after_wg_quick_and_installer_enables_it() {
 /// is the guard against that whole class of ordering bug.)
 #[test]
 fn rendered_config_deserializes_into_config_struct() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let install_sh = format!("{repo_root}/install.sh");
     let output = Command::new("bash")
         .arg(&install_sh)
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "vpn.example.com")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -699,12 +697,16 @@ fn wg0_firewall_sh_names_the_app_ports_everywhere_it_names_ports() {
 /// units it creates live in a manager the operator already owns.
 #[test]
 fn dry_run_install_stages_the_control_plane_as_an_unprivileged_user_unit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let status = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -784,12 +786,16 @@ fn dry_run_install_stages_the_control_plane_as_an_unprivileged_user_unit() {
 
 #[test]
 fn dry_run_install_stages_the_wg0_firewall_unit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let status = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -813,14 +819,18 @@ fn dry_run_install_stages_the_wg0_firewall_unit() {
 /// dies with nothing explaining why. The install resolves it once, here.
 #[test]
 fn the_rendered_config_names_the_harness_by_absolute_path() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let install_sh = format!("{repo_root}/install.sh");
 
     let output = Command::new("bash")
         .arg(&install_sh)
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -847,14 +857,18 @@ fn the_rendered_config_names_the_harness_by_absolute_path() {
 
 #[test]
 fn the_install_refuses_a_harness_path_that_is_not_absolute() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let install_sh = format!("{repo_root}/install.sh");
 
     let output = Command::new("bash")
         .arg(&install_sh)
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -882,12 +896,16 @@ fn the_install_refuses_a_harness_path_that_is_not_absolute() {
 /// `install.sh` renders the browsable root when one is asked for.
 #[test]
 fn install_sh_writes_the_browse_root_it_is_given() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let output = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -913,12 +931,16 @@ fn install_sh_writes_the_browse_root_it_is_given() {
 /// chosen a root must not acquire the ability by upgrading.
 #[test]
 fn install_sh_leaves_the_browse_root_unset_when_none_is_given() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let output = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -997,12 +1019,16 @@ fn tunel_updated_service_declares_traversable_runtime_dir_and_hardened_state_dir
 #[test]
 fn dry_run_install_stages_tunel_updated_service_with_prefix_substituted() {
     let operator = "ci_runner-2";
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let output = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("OPERATOR", operator)
         .env("WG_ENDPOINT", "vpn.example.com:51820")
@@ -1053,11 +1079,15 @@ fn dry_run_install_refuses_an_operator_the_updater_would_refuse() {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let long = "a".repeat(33);
     for bad in ["root", "a b", "-x", "a#b", long.as_str()] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = installer_fixture::scratch().unwrap();
         let output = Command::new("bash")
             .arg(format!("{repo_root}/install.sh"))
             .env("DRY_RUN", "1")
+            .env("PATH", installer_fixture::path())
+            .env("APPARMOR_KERNEL", "1")
             .env("PREFIX", dir.path())
+            .env("SHARE_DIR", dir.path().join("share"))
+            .env("UPDATER_STORE", dir.path().join("updater-store"))
             .env("HOST", "10.7.0.1")
             .env("OPERATOR", bad)
             .env("WG_ENDPOINT", "vpn.example.com:51820")
@@ -1112,13 +1142,13 @@ fn dry_run_install_refuses_an_operator_the_updater_would_refuse() {
 /// fails, because provisioning ran first.
 #[test]
 fn dry_run_install_requires_the_tunel_updated_sibling_before_provisioning() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
     // A bin dir holding ONLY tunneld -- no tunel-updated sibling at all --
     // built fresh here (never sharing `tunneld_bin_with_updated_sibling`'s
     // own scratch dir, which deliberately DOES carry one).
-    let bin_only_dir = tempfile::tempdir().unwrap();
+    let bin_only_dir = installer_fixture::scratch().unwrap();
     let tunneld_only = bin_only_dir.path().join("tunneld");
     std::fs::copy(env!("CARGO_BIN_EXE_tunneld"), &tunneld_only).unwrap();
     std::fs::set_permissions(&tunneld_only, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1126,7 +1156,11 @@ fn dry_run_install_requires_the_tunel_updated_sibling_before_provisioning() {
     let output = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", &tunneld_only)
@@ -1173,12 +1207,16 @@ fn dry_run_install_requires_the_tunel_updated_sibling_before_provisioning() {
 /// the second fails.
 #[test]
 fn dry_run_install_enables_card_socket_and_writes_no_cp_peer_check_line() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let output = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -1218,12 +1256,16 @@ fn dry_run_install_enables_card_socket_and_writes_no_cp_peer_check_line() {
 /// this fails.
 #[test]
 fn a_rendered_config_resolves_the_peer_check_on_by_default() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let output = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -1257,11 +1299,15 @@ fn a_rendered_config_resolves_the_peer_check_on_by_default() {
 fn the_retired_cp_peer_check_variable_no_longer_changes_the_rendered_config() {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let render = |value: Option<&str>| {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = installer_fixture::scratch().unwrap();
         let mut cmd = Command::new("bash");
         cmd.arg(format!("{repo_root}/install.sh"))
             .env("DRY_RUN", "1")
+            .env("PATH", installer_fixture::path())
+            .env("APPARMOR_KERNEL", "1")
             .env("PREFIX", dir.path())
+            .env("SHARE_DIR", dir.path().join("share"))
+            .env("UPDATER_STORE", dir.path().join("updater-store"))
             .env("HOST", "10.7.0.1")
             .env("WG_ENDPOINT", "vpn.example.com:51820")
             .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -1342,13 +1388,17 @@ fn install_sh_never_creates_tunel_updated_state_or_runtime_dirs_by_hand() {
 /// material above them.
 #[test]
 fn dry_run_install_of_tunel_updated_artifacts_is_idempotent_across_reruns() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let run = || {
         let output = Command::new("bash")
             .arg(format!("{repo_root}/install.sh"))
             .env("DRY_RUN", "1")
+            .env("PATH", installer_fixture::path())
+            .env("APPARMOR_KERNEL", "1")
             .env("PREFIX", dir.path())
+            .env("SHARE_DIR", dir.path().join("share"))
+            .env("UPDATER_STORE", dir.path().join("updater-store"))
             .env("HOST", "10.7.0.1")
             .env("WG_ENDPOINT", "vpn.example.com:51820")
             .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -1402,7 +1452,11 @@ fn dry_run_install(prefix: &Path) {
     let output = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", prefix)
+        .env("SHARE_DIR", prefix.join("share"))
+        .env("UPDATER_STORE", prefix.join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
@@ -1435,7 +1489,11 @@ fn try_update_deploy_with_store(
     Command::new("bash")
         .arg(script)
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", prefix)
+        .env("SHARE_DIR", prefix.join("share"))
+        .env("UPDATER_STORE", prefix.join("updater-store"))
         .env("UPDATER_STORE", updater_store)
         .env("OPERATOR", current_user())
         .env("PATH", path_with(passing_parser_dir()))
@@ -1469,7 +1527,7 @@ fn updater_watchdog_file_name() -> String {
 #[test]
 fn update_deploy_refuses_while_a_phone_deploy_is_being_checked() {
     let script = update_deploy_sh();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     dry_run_install(dir.path());
     let cp_toml = dir.path().join("cp.toml");
     strip_preview_socket(&cp_toml);
@@ -1584,7 +1642,7 @@ fn strip_preview_socket(path: &Path) {
 /// fails, while the file still contains the string.
 #[test]
 fn dry_run_install_writes_the_preview_socket_into_both_configs_at_top_level() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     dry_run_install(dir.path());
 
     let expected = dir.path().join("state/preview.sock");
@@ -1627,7 +1685,7 @@ fn dry_run_install_writes_the_preview_socket_into_both_configs_at_top_level() {
 #[test]
 fn update_deploy_adds_the_preview_socket_to_both_configs_when_it_is_absent() {
     let script = update_deploy_sh();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     dry_run_install(dir.path());
 
     let tunneld_toml = dir.path().join("tunneld.toml");
@@ -1676,7 +1734,7 @@ fn update_deploy_adds_the_preview_socket_to_both_configs_when_it_is_absent() {
 #[test]
 fn update_deploy_leaves_an_operator_chosen_preview_socket_alone() {
     let script = update_deploy_sh();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     dry_run_install(dir.path());
 
     let tunneld_toml = dir.path().join("tunneld.toml");
@@ -1721,7 +1779,7 @@ fn update_deploy_leaves_an_operator_chosen_preview_socket_alone() {
 #[test]
 fn update_deploy_adds_a_missing_browse_root_only_as_a_comment() {
     let script = update_deploy_sh();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     dry_run_install(dir.path());
 
     let cp_toml = dir.path().join("cp.toml");
@@ -1769,7 +1827,7 @@ fn update_deploy_adds_a_missing_browse_root_only_as_a_comment() {
 #[test]
 fn update_deploy_refuses_a_tunneld_config_it_cannot_insert_into() {
     let script = update_deploy_sh();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     dry_run_install(dir.path());
 
     let tunneld_toml = dir.path().join("tunneld.toml");
@@ -1828,7 +1886,7 @@ fn update_deploy_refuses_a_prefix_it_cannot_write() {
         eprintln!("skipping: running as root, which can write an unwritable directory");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     dry_run_install(dir.path());
 
     let cp_toml = dir.path().join("cp.toml");
@@ -1896,7 +1954,7 @@ fn update_deploy_refuses_a_prefix_it_cannot_write() {
 /// this fails on the equality below rather than on either value alone.
 #[test]
 fn both_daemons_default_the_preview_socket_to_one_path_when_neither_config_names_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     dry_run_install(dir.path());
 
     let tunneld_toml = dir.path().join("tunneld.toml");
@@ -1940,11 +1998,11 @@ fn both_daemons_default_the_preview_socket_to_one_path_when_neither_config_names
 /// provisions, and both assertions fail.
 #[test]
 fn dry_run_install_requires_the_tunel_wg_helper_sibling_before_provisioning() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
     // tunneld and a tunel-updated placeholder, but no tunel-wg-helper.
-    let bin_dir = tempfile::tempdir().unwrap();
+    let bin_dir = installer_fixture::scratch().unwrap();
     let tunneld = bin_dir.path().join("tunneld");
     std::fs::copy(env!("CARGO_BIN_EXE_tunneld"), &tunneld).unwrap();
     std::fs::set_permissions(&tunneld, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1955,7 +2013,11 @@ fn dry_run_install_requires_the_tunel_wg_helper_sibling_before_provisioning() {
     let output = Command::new("bash")
         .arg(format!("{repo_root}/install.sh"))
         .env("DRY_RUN", "1")
+        .env("PATH", installer_fixture::path())
+        .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", &tunneld)
@@ -2005,7 +2067,7 @@ fn current_group() -> String {
 /// A directory holding an `apparmor_parser` that exits with `status`, to put
 /// first on `PATH`. The real one's answer depends on the host.
 fn parser_stub(status: i32) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let stub = dir.path().join("apparmor_parser");
     std::fs::write(
         &stub,
@@ -2035,6 +2097,8 @@ fn dry_run_install_with_parser(prefix: &Path, stub: &Path) -> std::process::Outp
         .env("PATH", path_with(stub))
         .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", prefix)
+        .env("SHARE_DIR", prefix.join("share"))
+        .env("UPDATER_STORE", prefix.join("updater-store"))
         .env("HOST", "10.7.0.1")
         .env("OPERATOR", current_user())
         .env("WG_ENDPOINT", "vpn.example.com:51820")
@@ -2056,6 +2120,8 @@ fn dry_run_update_with_parser(
         .env("PATH", path_with(stub))
         .env("APPARMOR_KERNEL", "1")
         .env("PREFIX", prefix)
+        .env("SHARE_DIR", prefix.join("share"))
+        .env("UPDATER_STORE", prefix.join("updater-store"))
         .env("UPDATER_STORE", prefix.join("no-updater-store"))
         .env_remove("SUDO_USER")
         .env_remove("OPERATOR");
@@ -2077,7 +2143,7 @@ fn both_installers_render_the_sandbox_profile_and_its_mode_and_group() {
     let stub = parser_stub(0);
     let expected_line = format!("install -m 0750 -o root -g {} ", current_group());
 
-    let install_dir = tempfile::tempdir().unwrap();
+    let install_dir = installer_fixture::scratch().unwrap();
     let out = dry_run_install_with_parser(install_dir.path(), stub.path());
     assert!(
         out.status.success(),
@@ -2085,7 +2151,7 @@ fn both_installers_render_the_sandbox_profile_and_its_mode_and_group() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let update_dir = tempfile::tempdir().unwrap();
+    let update_dir = installer_fixture::scratch().unwrap();
     dry_run_install(update_dir.path());
     let out_update =
         dry_run_update_with_parser(update_dir.path(), stub.path(), Some(&current_user()));
@@ -2127,7 +2193,7 @@ fn both_installers_render_the_sandbox_profile_and_its_mode_and_group() {
 fn a_parser_that_fails_stops_both_installers_before_any_restart() {
     let stub = parser_stub(1);
 
-    let install_dir = tempfile::tempdir().unwrap();
+    let install_dir = installer_fixture::scratch().unwrap();
     let out = dry_run_install_with_parser(install_dir.path(), stub.path());
     assert!(
         !out.status.success(),
@@ -2139,7 +2205,7 @@ fn a_parser_that_fails_stops_both_installers_before_any_restart() {
         "install.sh finished despite the failed load"
     );
 
-    let update_dir = tempfile::tempdir().unwrap();
+    let update_dir = installer_fixture::scratch().unwrap();
     dry_run_install(update_dir.path());
     strip_preview_socket(&update_dir.path().join("cp.toml"));
     strip_preview_socket(&update_dir.path().join("tunneld.toml"));
@@ -2178,7 +2244,7 @@ fn the_sandbox_helper_checks_the_new_profile_before_replacing_anything() {
     );
     for status in [0, 1] {
         // A parser that writes down how it was called, then answers `status`.
-        let stub = tempfile::tempdir().unwrap();
+        let stub = installer_fixture::scratch().unwrap();
         let calls = stub.path().join("calls");
         let parser = stub.path().join("apparmor_parser");
         std::fs::write(
@@ -2190,13 +2256,15 @@ fn the_sandbox_helper_checks_the_new_profile_before_replacing_anything() {
         )
         .unwrap();
         std::fs::set_permissions(&parser, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = installer_fixture::scratch().unwrap();
         let out = Command::new("bash")
             .arg(helper)
             .env("DRY_RUN", "1")
             .env("PATH", path_with(stub.path()))
             .env("APPARMOR_KERNEL", "1")
             .env("PREFIX", dir.path())
+            .env("SHARE_DIR", dir.path().join("share"))
+            .env("UPDATER_STORE", dir.path().join("updater-store"))
             .env("OPERATOR", current_user())
             .output()
             .unwrap();
@@ -2247,7 +2315,7 @@ fn the_sandbox_helper_checks_the_new_profile_before_replacing_anything() {
 fn update_deploy_refuses_without_an_operator_or_with_root() {
     let stub = parser_stub(0);
     for operator in [None, Some("root")] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = installer_fixture::scratch().unwrap();
         dry_run_install(dir.path());
         strip_preview_socket(&dir.path().join("cp.toml"));
         strip_preview_socket(&dir.path().join("tunneld.toml"));
@@ -2274,7 +2342,7 @@ fn update_deploy_refuses_without_an_operator_or_with_root() {
 /// the output reaches `== web app ==` and `== restarting tunneld ==`.
 #[test]
 fn update_deploy_dry_run_stops_before_the_web_app_and_the_restart() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     dry_run_install(dir.path());
     let out = try_update_deploy(&update_deploy_sh(), dir.path());
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -2305,7 +2373,7 @@ fn update_deploy_dry_run_stops_before_the_web_app_and_the_restart() {
 #[test]
 fn the_sandbox_helper_skips_a_kernel_without_apparmor_and_pins_its_real_paths() {
     let stub = parser_stub(1);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = installer_fixture::scratch().unwrap();
     let helper = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../scripts/install-sandbox.sh"
@@ -2316,6 +2384,8 @@ fn the_sandbox_helper_skips_a_kernel_without_apparmor_and_pins_its_real_paths() 
         .env("PATH", path_with(stub.path()))
         .env("APPARMOR_KERNEL", "0")
         .env("PREFIX", dir.path())
+        .env("SHARE_DIR", dir.path().join("share"))
+        .env("UPDATER_STORE", dir.path().join("updater-store"))
         .env("OPERATOR", current_user())
         .output()
         .unwrap();
@@ -2390,4 +2460,530 @@ fn update_deploy_ends_by_naming_the_control_plane_restart() {
         tail.contains("launching a resident or an app may be refused"),
         "{tail}"
     );
+}
+
+// ------------------------------------------------------ release installation
+
+fn copy_tree(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let target = destination.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Runtime tools only, so a fallback to either harness or build tool is visible.
+fn runtime_path(destination: &Path) {
+    std::fs::create_dir_all(destination).unwrap();
+    for name in [
+        "bash",
+        "sh",
+        "env",
+        "cat",
+        "cp",
+        "mv",
+        "mkdir",
+        "install",
+        "chmod",
+        "chown",
+        "find",
+        "sed",
+        "awk",
+        "grep",
+        "date",
+        "id",
+        "stat",
+        "sha256sum",
+        "python3",
+        "getent",
+        "dirname",
+    ] {
+        let source = Path::new("/usr/bin").join(name);
+        assert!(source.is_file(), "runtime tool {name} missing");
+        std::os::unix::fs::symlink(source, destination.join(name)).unwrap();
+    }
+    installer_fixture::executable(&destination.join("apparmor_parser"), "#!/bin/sh\nexit 0\n");
+}
+
+struct ReleaseInstall {
+    _scratch: tempfile::TempDir,
+    tree: PathBuf,
+    prefix: PathBuf,
+    share: PathBuf,
+    store: PathBuf,
+    path: PathBuf,
+}
+
+impl ReleaseInstall {
+    fn new() -> Self {
+        let scratch = installer_fixture::scratch().unwrap();
+        let tree = scratch.path().join("release");
+        let repo = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        for name in ["scripts", "deploy"] {
+            copy_tree(&repo.join(name), &tree.join(name));
+        }
+        std::fs::copy(repo.join("install.sh"), tree.join("install.sh")).unwrap();
+        std::fs::write(tree.join("RELEASE"), "0.1.0\n").unwrap();
+        copy_tree(
+            installer_fixture::binaries().parent().unwrap(),
+            &tree.join("target/release"),
+        );
+        std::fs::create_dir_all(tree.join("pwa/dist")).unwrap();
+        std::fs::write(tree.join("pwa/dist/app.js"), "release app\n").unwrap();
+        std::fs::write(tree.join("pwa/dist/sw.js"), "release worker\n").unwrap();
+        let path = scratch.path().join("runtime");
+        runtime_path(&path);
+        Self {
+            tree,
+            prefix: scratch.path().join("prefix"),
+            share: scratch.path().join("share"),
+            store: scratch.path().join("updater-store"),
+            path,
+            _scratch: scratch,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new("/bin/bash");
+        command
+            .arg(self.tree.join("install.sh"))
+            .env_clear()
+            .env("PATH", &self.path)
+            .env("DRY_RUN", "1")
+            .env("PREFIX", &self.prefix)
+            .env("SHARE_DIR", &self.share)
+            .env("UPDATER_STORE", &self.store)
+            .env("APPARMOR_KERNEL", "1")
+            .env("OPERATOR", current_user())
+            .env("WG_ENDPOINT", "vpn.example.com:51820")
+            .env("CLAUDE_BIN", "/opt/harness/claude");
+        command
+    }
+
+    fn install(&self) -> std::process::Output {
+        successful(self.command())
+    }
+}
+
+fn successful(mut command: Command) -> std::process::Output {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn identity_hashes(prefix: &Path) -> Vec<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    ["ca.crt", "tls.key", "wg_server.key", "vapid.pem"]
+        .iter()
+        .map(|name| Sha256::digest(std::fs::read(prefix.join(name)).unwrap()).to_vec())
+        .collect()
+}
+
+fn tree_hash(path: &Path) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    fn append(path: &Path, hash: &mut Sha256) {
+        let metadata = std::fs::metadata(path).unwrap();
+        hash.update(metadata.permissions().mode().to_le_bytes());
+        if metadata.is_dir() {
+            let mut entries: Vec<_> = std::fs::read_dir(path)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                hash.update(entry.file_name().as_encoded_bytes());
+                append(&entry.path(), hash);
+            }
+        } else {
+            hash.update(std::fs::read(path).unwrap());
+        }
+    }
+    let mut hash = Sha256::new();
+    append(path, &mut hash);
+    hash.finalize().to_vec()
+}
+
+#[test]
+fn prebuilt_tree_installs_without_cargo_or_npm() {
+    let install = ReleaseInstall::new();
+    for name in ["cargo", "npm"] {
+        installer_fixture::executable(
+            &install.path.join(name),
+            &format!(
+                "#!/bin/sh\necho called > '{}'\nexit 97\n",
+                install.tree.join(name).display()
+            ),
+        );
+    }
+    let output = install.install();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "set codex_bin to its absolute path in {}/cp.toml",
+            install.prefix.display()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "systemctl --user restart tunel-cp as {}",
+            current_user()
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Re-run with CODEX_BIN="), "{stderr}");
+    assert_eq!(
+        std::fs::read(install.prefix.join("pwa/app.js")).unwrap(),
+        b"release app\n"
+    );
+    assert_eq!(
+        std::fs::read(install.prefix.join("pwa/sw.js")).unwrap(),
+        b"release worker\n"
+    );
+    assert!(!install.tree.join("cargo").exists());
+    assert!(!install.tree.join("npm").exists());
+}
+
+#[test]
+fn update_mode_keeps_both_configs_and_the_identity() {
+    let install = ReleaseInstall::new();
+    install.install();
+    for name in ["cp.toml", "tunneld.toml"] {
+        use std::io::Write as _;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(install.prefix.join(name))
+                .unwrap(),
+            "# operator line"
+        )
+        .unwrap();
+    }
+    let hashes = identity_hashes(&install.prefix);
+    let configs: Vec<_> = ["cp.toml", "tunneld.toml"]
+        .iter()
+        .map(|name| std::fs::read(install.prefix.join(name)).unwrap())
+        .collect();
+    // Set invalid first-install inputs too: update must ignore, not validate, them.
+    let mut command = install.command();
+    command
+        .env("WG_ENDPOINT", "invalid")
+        .env("HOST", "changed")
+        .env("WG_ADDR", "bad")
+        .env("BROWSE_ROOT", "bad|root")
+        .env("CLAUDE_BIN", "bad")
+        .env("CODEX_BIN", "bad")
+        .env("DYNDNS", "1");
+    let output = successful(command);
+    assert_eq!(identity_hashes(&install.prefix), hashes);
+    for (name, before) in ["cp.toml", "tunneld.toml"].iter().zip(configs) {
+        assert_eq!(std::fs::read(install.prefix.join(name)).unwrap(), before);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("configs were kept as they are"), "{stdout}");
+    for name in ["cp.toml", "tunneld.toml"] {
+        assert!(
+            stdout.contains(install.prefix.join(name).to_str().unwrap()),
+            "{stdout}"
+        );
+    }
+    assert!(!stdout.contains("dyndns-update.timer"), "{stdout}");
+}
+
+#[test]
+fn update_needs_no_provisioning_input() {
+    let install = ReleaseInstall::new();
+    install.install();
+    let mut command = install.command();
+    for name in [
+        "WG_ENDPOINT",
+        "HOST",
+        "WG_ADDR",
+        "BROWSE_ROOT",
+        "CLAUDE_BIN",
+        "CODEX_BIN",
+    ] {
+        command.env_remove(name);
+    }
+    successful(command);
+}
+
+#[test]
+fn update_adds_a_missing_key_without_touching_the_rest() {
+    let install = ReleaseInstall::new();
+    install.install();
+    let config = install.prefix.join("cp.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    strip_preview_socket(&config);
+    let stripped = std::fs::read_to_string(&config).unwrap();
+    install.install();
+    assert_eq!(
+        top_level_string(&config, "preview_socket"),
+        Some(
+            install
+                .prefix
+                .join("state/preview.sock")
+                .display()
+                .to_string()
+        )
+    );
+    let after = std::fs::read_to_string(&config).unwrap();
+    assert!(after.starts_with(&stripped), "existing lines changed");
+    assert_ne!(before, stripped);
+}
+
+#[test]
+fn update_refuses_while_a_phone_deploy_is_being_checked() {
+    let install = ReleaseInstall::new();
+    install.install();
+    std::fs::create_dir_all(&install.store).unwrap();
+    std::fs::write(install.store.join("watchdog.json"), "{}").unwrap();
+    let before = (tree_hash(&install.prefix), tree_hash(&install.share));
+    let output = install.command().output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("a phone-approved deploy is still being checked"),
+        "{stderr}"
+    );
+    assert_eq!(
+        (tree_hash(&install.prefix), tree_hash(&install.share)),
+        before
+    );
+}
+
+#[test]
+fn update_refuses_another_operator() {
+    let install = ReleaseInstall::new();
+    install.install();
+    let before = (tree_hash(&install.prefix), tree_hash(&install.share));
+    let other = if current_user() == "nobody" {
+        "daemon"
+    } else {
+        "nobody"
+    };
+    let output = install.command().env("OPERATOR", other).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(other) && stderr.contains(&current_user()),
+        "{stderr}"
+    );
+    assert_eq!(
+        (tree_hash(&install.prefix), tree_hash(&install.share)),
+        before
+    );
+}
+
+#[test]
+fn a_partial_first_install_is_resumed() {
+    let install = ReleaseInstall::new();
+    let status = Command::new(env!("CARGO_BIN_EXE_tunneld"))
+        .args(["provision", "--host", "10.7.0.1", "--out-dir"])
+        .arg(&install.prefix)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let hashes = identity_hashes(&install.prefix);
+    let output = install.install();
+    assert_eq!(identity_hashes(&install.prefix), hashes);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("preserving the existing server identity")
+    );
+    for name in ["cp.toml", "tunneld.toml", "state-cp"] {
+        assert!(install.prefix.join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn reprovision_is_a_first_install() {
+    let install = ReleaseInstall::new();
+    install.install();
+    let hashes = identity_hashes(&install.prefix);
+    let output = install
+        .command()
+        .env("REPROVISION", "1")
+        .env_remove("WG_ENDPOINT")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("WG_ENDPOINT is not set"));
+    assert_eq!(identity_hashes(&install.prefix), hashes);
+}
+
+#[test]
+fn codex_only_host_installs() {
+    let install = ReleaseInstall::new();
+    let mut command = install.command();
+    command
+        .env_remove("CLAUDE_BIN")
+        .env("CODEX_BIN", "/opt/harness/codex");
+    let output = successful(command);
+    assert_eq!(
+        top_level_string(&install.prefix.join("cp.toml"), "codex_bin").as_deref(),
+        Some("/opt/harness/codex")
+    );
+    assert_eq!(
+        top_level_string(&install.prefix.join("cp.toml"), "claude_bin").as_deref(),
+        Some("claude")
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Claude Code was not found"));
+}
+
+#[test]
+fn no_harness_at_all_is_refused() {
+    let install = ReleaseInstall::new();
+    let output = install
+        .command()
+        .env_remove("CLAUDE_BIN")
+        .env_remove("CODEX_BIN")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("CLAUDE_BIN") && stderr.contains("CODEX_BIN"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn subnet_base_follows_wg_addr() {
+    let install = ReleaseInstall::new();
+    let mut command = install.command();
+    command.env("WG_ADDR", "10.8.0.1");
+    let output = successful(command);
+    let config = tunneld::config::Config::load(&install.prefix.join("tunneld.toml")).unwrap();
+    assert_eq!(config.wg.subnet_base, "10.8.0");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("10.8.0.1/24"));
+}
+
+#[test]
+fn installed_json_records_the_parts() {
+    let install = ReleaseInstall::new();
+    install.install();
+    let path = install.prefix.join("installed.json");
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        record,
+        serde_json::json!({"schema":1, "version":"0.1.0", "operator":current_user(), "parts":{"sandbox_interface":1,"updater":1,"wg_helper":1,"units":1,"config":1}})
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    let output = install
+        .command()
+        .env("TUNEL_TEST_ONLY_WG_HELPER_FAIL", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(record["parts"]["wg_helper"], 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let closing = stdout
+        .split("== install.sh done ==\n")
+        .nth(1)
+        .unwrap()
+        .trim_start();
+    assert!(
+        closing
+            .lines()
+            .next()
+            .unwrap()
+            .contains("/usr/local/share/tunel/scripts/install-wg-helper.sh"),
+        "{closing}"
+    );
+}
+
+#[test]
+fn installed_helpers_find_their_binaries() {
+    let install = ReleaseInstall::new();
+    install.install();
+    for name in ["install-wg-helper.sh", "install-updater.sh"] {
+        assert!(install.share.join("scripts").join(name).is_file());
+    }
+    for name in ["tunel-wg-helper", "tunel-updated"] {
+        assert_eq!(
+            std::fs::metadata(install.share.join("target/release").join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+    }
+}
+
+#[test]
+fn running_from_share_dir_skips_the_copy() {
+    let install = ReleaseInstall::new();
+    install.install();
+    let before = tree_hash(&install.share);
+    let command = install.command();
+    // A new command selects the installed entry point instead of the download.
+    let mut installed = Command::new("/bin/bash");
+    installed.arg(install.share.join("install.sh"));
+    installed.env_clear();
+    installed.envs(
+        command
+            .get_envs()
+            .filter_map(|(name, value)| value.map(|value| (name, value))),
+    );
+    let output = successful(installed);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("share copy skipped"));
+    assert_eq!(tree_hash(&install.share), before);
+}
+
+#[test]
+fn dry_run_needs_share_dir() {
+    let install = ReleaseInstall::new();
+    let output = install.command().env_remove("SHARE_DIR").output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("DRY_RUN needs SHARE_DIR"));
+    assert!(!install.prefix.exists());
+}
+
+#[test]
+fn dyndns_only_when_asked() {
+    let install = ReleaseInstall::new();
+    let output = install.install();
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("dyndns"));
+    assert!(!install.prefix.join("dyndns-update.sh").exists());
+    assert!(!install.prefix.join("dyndns-update.env").exists());
+    let asked = ReleaseInstall::new();
+    let mut command = asked.command();
+    command.env("DYNDNS", "1");
+    let output = successful(command);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("dyndns-update.timer"));
+}
+
+#[test]
+fn relogin_needed_exits_10() {
+    let install = ReleaseInstall::new();
+    let output = install
+        .command()
+        .env("TUNEL_TEST_ONLY_MANAGER_LACKS_GROUP", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(10),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(install.prefix.join("installed.json").is_file());
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("Restart this computer before launching a resident from your phone."));
 }

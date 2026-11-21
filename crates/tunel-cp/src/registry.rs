@@ -595,16 +595,35 @@ impl Registry {
         }
     }
 
-    fn read_under(path: &Path, lock: FileLock) -> anyhow::Result<Self> {
-        let mut records: BTreeMap<String, ResidentRecord> = match std::fs::read_to_string(path) {
+    fn read_records(path: &Path) -> anyhow::Result<BTreeMap<String, ResidentRecord>> {
+        Ok(match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(anyhow::Error::from(e)),
-        };
+        })
+    }
+
+    /// Read one published image for dictation's existence/vocabulary lookup,
+    /// without taking a transaction lock or writing migrations/missing files.
+    /// This depends on every publication atomically replacing the file: the
+    /// open selects one inode, including intermediate publications within a
+    /// multi-save transaction. Unsuitable for transaction-ordered controls.
+    pub(crate) fn read_committed_record(
+        path: &Path,
+        model_id: &str,
+    ) -> anyhow::Result<Option<ResidentRecord>> {
+        let mut records = Self::read_records(path)?;
+        migrate_records(&mut records);
+        Ok(records.remove(model_id))
+    }
+
+    fn read_under(path: &Path, lock: FileLock) -> anyhow::Result<Self> {
+        let mut records = Self::read_records(path)?;
         let before = serde_json::to_vec(&records)?;
         migrate_records(&mut records);
         if serde_json::to_vec(&records)? != before {
             let text = serde_json::to_string_pretty(&records)?;
+            // The committed dictation reader depends on atomic replacement.
             lockfile::write_replacing(path, &text)?;
         }
         Ok(Self {
@@ -1715,6 +1734,7 @@ impl Registry {
         // registry holds every project path, mandate path and session id, and
         // a torn or world-readable one is a defect on its own. See
         // `lockfile::write_replacing` for why each of those matters.
+        // The committed dictation reader depends on this atomic replacement.
         lockfile::write_replacing(&self.path, &text)?;
         #[cfg(feature = "testing")]
         {

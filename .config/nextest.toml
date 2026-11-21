@@ -7,6 +7,29 @@ fail-fast = false
 failure-output = "immediate-final"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
+# These cases each copy, strip, package and verify a real daemon. Admit one
+# at a time so their fixture preparation does not compete for CPU and IO.
+# The early refusals and fake-binary release tests keep default scheduling.
+[test-groups.bootstrap-assets]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = '''
+package(=tunneld) & binary(=get_tunel) & (
+    test(=first_install_runs_install_sh_with_the_answers) |
+    test(=harness_paths_cross_sudo) |
+    test(=add_device_follows_a_first_install) |
+    test(=refuses_a_tampered_tarball) |
+    test(=refuses_a_signature_from_another_key) |
+    test(=an_installed_host_is_updated_without_questions) |
+    test(=update_needs_no_harness_on_path) |
+    test(=exit_10_puts_the_restart_sentence_first) |
+    test(=relative_prefix_first_install_and_pairing_keep_the_callers_directory) |
+    test(=relative_prefix_update_keeps_the_same_configs_and_identity_without_questions)
+)
+'''
+test-group = 'bootstrap-assets'
+
 # Keep a complete machine-readable failure record even when a controller's
 # terminal capture is clipped. This resolves under target/nextest/default/.
 [profile.default.junit]

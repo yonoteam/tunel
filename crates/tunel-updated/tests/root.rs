@@ -1277,9 +1277,20 @@ fn deploy_approval(meta: &StagedMeta, serial: u64, key: &SigningKey) -> Value {
     })
 }
 
+/// A positive result waits for protocol completion: a durable install can
+/// outlast the ordinary absence-probe interval. Nextest bounds a true hang.
 async fn deploy_result(card: &mut Card) -> proto::update::DeployResult {
     loop {
-        match card.recv().await.expect("a deploy result") {
+        let mut line = String::new();
+        let n = card
+            .reader
+            .read_line(&mut line)
+            .await
+            .expect("reading a deploy result");
+        assert!(n > 0, "card connection closed before a deploy result");
+        let frame = serde_json::from_str(line.trim())
+            .unwrap_or_else(|error| panic!("decoding a deploy result: {error}; line: {line:?}"));
+        match frame {
             UpdaterToTun::Result(result) => return result,
             _ => continue,
         }
@@ -1322,7 +1333,7 @@ async fn a_deploy_approval_while_the_unit_is_active_is_refused() {
 ///
 /// Mutation: in `RootSlot::blocks_install`, consult only `active()`. Run:
 /// the deploy installs. Second mutation: run the command inline in the card
-/// reader. Run: the commit's answer never arrives inside `WAIT`.
+/// reader. Run: the commit's answer never arrives.
 #[tokio::test(flavor = "multi_thread")]
 async fn while_a_root_command_runs_deploys_wait_and_the_reader_does_not() {
     let k = key();
@@ -1496,6 +1507,8 @@ async fn a_deploy_card_and_a_root_card_each_verify_against_their_own_record() {
     })
     .await;
     let result = deploy_result(&mut card).await;
+    assert_eq!(result.request_id, meta.request_id, "{result:?}");
+    assert_eq!(result.serial, serial, "{result:?}");
     assert_eq!(result.outcome, DeployOutcome::AwaitingCommit, "{result:?}");
 }
 

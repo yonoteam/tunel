@@ -345,6 +345,7 @@ cases=(
     'pwa/test/walkthrough/fixtures/fake.mjs'  "$pwa cargo-test"
     'deploy/tunneld.service'                  'unit-claims cargo-test'
     'install.sh'                              'unit-claims cargo-test'
+    'scripts/lib/config-keys.sh'               'unit-claims cargo-test'
     'scripts/check-registry-closures.mjs'     'registry-closures'
     'scripts/check-model-purity.mjs'          'model-purity'
     'scripts/check-units.mjs'                 'unit-claims'

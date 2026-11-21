@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs::File;
+use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,12 +19,13 @@ const BINARIES: [&str; 6] = [
     "tunel-wg-helper",
     "tunel-sandbox",
 ];
-const INSTALL_SCRIPTS: [&str; 5] = [
+const INSTALL_SCRIPTS: [&str; 6] = [
     "install-sandbox.sh",
     "install-updater.sh",
     "install-wg-helper.sh",
     "update-deploy.sh",
     "preflight-cp-peer-check.sh",
+    "uninstall.sh",
 ];
 
 fn repo_root() -> PathBuf {
@@ -63,6 +65,19 @@ fn build_fake_tree(dir: &Path, with_resident: bool) {
         cmd.arg("-R").arg(repo_root().join(source)).arg(dir);
         success(run_with_timeout(cmd, "copy release input", "killed"));
     }
+    for source in [
+        "docs/development.md",
+        "docs/operations.md",
+        "docs/security.md",
+        "docs/images/tunel-home.png",
+    ] {
+        let destination = dir.join(source);
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        std::fs::copy(repo_root().join(source), destination).unwrap();
+    }
+    let (public, _) = keypair(dir, "fixture");
+    std::fs::copy(public, dir.join("minisign.pub")).unwrap();
+    std::fs::copy(repo_root().join("get-tunel.sh"), dir.join("get-tunel.sh")).unwrap();
     std::fs::write(
         dir.join("Cargo.toml"),
         "[workspace.package]\nversion = \"0.1.0\"\n",
@@ -152,7 +167,8 @@ fn release(dir: &Path, version: &str, out: &Path) -> std::process::Output {
         .env("REPO_ROOT", dir)
         .env("BIN_DIR", dir.join("target/release"))
         .env("PWA_DIR", dir.join("pwa/dist"))
-        .env("COMMIT", "abc1234");
+        .env("COMMIT", "abc1234")
+        .env("PUBKEY_FILE", dir.join("minisign.pub"));
     run_with_timeout(cmd, "release-assets.sh", "killed")
 }
 
@@ -216,6 +232,7 @@ fn assets_have_the_names_and_sums_the_spec_gives() {
             "tunel-v0.1.0-x86_64-linux.tar.gz",
             "tunel-v0.1.0-bundle.tar",
             "requirements.json",
+            "get-tunel.sh",
             "SHA256SUMS"
         ]
         .map(str::to_owned)
@@ -231,11 +248,12 @@ fn assets_have_the_names_and_sums_the_spec_gives() {
         [
             "tunel-v0.1.0-x86_64-linux.tar.gz",
             "tunel-v0.1.0-bundle.tar",
-            "requirements.json"
+            "requirements.json",
+            "get-tunel.sh"
         ]
         .into()
     );
-    assert_eq!(sums.lines().count(), 3);
+    assert_eq!(sums.lines().count(), 4);
     let mut cmd = Command::new("sha256sum");
     cmd.args(["-c", "SHA256SUMS"]).current_dir(&out);
     success(run_with_timeout(cmd, "check release sums", "killed"));
@@ -244,6 +262,11 @@ fn assets_have_the_names_and_sums_the_spec_gives() {
 #[test]
 fn tarball_holds_the_required_files() {
     let dir = fixture();
+    std::fs::set_permissions(
+        dir.path().join("scripts/uninstall.sh"),
+        std::fs::Permissions::from_mode(0o770),
+    )
+    .unwrap();
     for binary in BINARIES {
         std::fs::set_permissions(
             dir.path().join("target/release").join(binary),
@@ -281,6 +304,9 @@ fn tarball_holds_the_required_files() {
             {
                 assert_eq!(entry.header().mode().unwrap(), 0o755, "{name}");
             }
+            if name == "tunel-0.1.0/scripts/uninstall.sh" {
+                assert_eq!(entry.header().mode().unwrap(), 0o755, "{name}");
+            }
             files.insert(name.clone());
         } else {
             assert!(entry.header().entry_type().is_dir(), "{name}");
@@ -291,7 +317,17 @@ fn tarball_holds_the_required_files() {
     sorted.sort();
     assert_eq!(all_names, sorted);
     let mut expected = BTreeSet::new();
-    for file in ["install.sh", "LICENSE", "README.md", "CONTRIBUTING.md"] {
+    for file in [
+        "install.sh",
+        "LICENSE",
+        "README.md",
+        "CONTRIBUTING.md",
+        "RELEASE",
+        "docs/development.md",
+        "docs/operations.md",
+        "docs/security.md",
+        "docs/images/tunel-home.png",
+    ] {
         expected.insert(format!("tunel-0.1.0/{file}"));
     }
     for binary in BINARIES {
@@ -300,6 +336,7 @@ fn tarball_holds_the_required_files() {
     for script in INSTALL_SCRIPTS {
         expected.insert(format!("tunel-0.1.0/scripts/{script}"));
     }
+    expected.insert("tunel-0.1.0/scripts/lib/config-keys.sh".to_owned());
     files_under(
         &dir.path().join("pwa/dist"),
         "tunel-0.1.0/pwa/dist",
@@ -311,6 +348,42 @@ fn tarball_holds_the_required_files() {
         &mut expected,
     );
     assert_eq!(files, expected);
+}
+
+#[test]
+fn tarball_carries_the_release_marker() {
+    let dir = fixture();
+    let out = dir.path().join("out");
+    success(release(dir.path(), "0.1.0", &out));
+    let mut cmd = Command::new("gzip");
+    cmd.arg("-dc")
+        .arg(out.join("tunel-v0.1.0-x86_64-linux.tar.gz"));
+    let bytes = success(run_with_timeout(
+        cmd,
+        "decompress release tarball",
+        "killed",
+    ))
+    .stdout;
+    let mut archive = tar::Archive::new(bytes.as_slice());
+    let mut marker = None;
+    let mut library_present = false;
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let name = entry.path().unwrap().to_str().unwrap().to_owned();
+        if name == "tunel-0.1.0/RELEASE" {
+            let mut contents = String::new();
+            entry.read_to_string(&mut contents).unwrap();
+            marker = Some(contents);
+        }
+        if name == "tunel-0.1.0/scripts/lib/config-keys.sh" {
+            library_present = entry.header().entry_type().is_file();
+        }
+    }
+    assert_eq!(marker.as_deref(), Some("0.1.0\n"));
+    assert!(
+        library_present,
+        "the release must ship the shared config library"
+    );
 }
 
 #[test]
@@ -516,4 +589,69 @@ fn signing_refuses_missing_sums_and_an_existing_signature() {
         std::fs::read_to_string(out.join("SHA256SUMS.minisig")).unwrap(),
         "keep"
     );
+}
+
+#[test]
+fn get_tunel_asset_carries_the_given_key() {
+    let dir = fixture();
+    let (public, _) = keypair(dir.path(), "explicit");
+    let out = dir.path().join("out");
+    let mut cmd = Command::new("bash");
+    cmd.arg(repo_root().join("scripts/release-assets.sh"))
+        .arg("0.1.0")
+        .arg(&out)
+        .env("REPO_ROOT", dir.path())
+        .env("COMMIT", "fixture")
+        .env("PUBKEY_FILE", &public);
+    success(run_with_timeout(cmd, "release with explicit key", "killed"));
+    let script = std::fs::read_to_string(out.join("get-tunel.sh")).unwrap();
+    let keyfile = std::fs::read_to_string(public).unwrap();
+    let key = keyfile.lines().nth(1).unwrap();
+    assert!(
+        script.contains(&format!("TUNEL_MINISIGN_PUBKEY='{key}'")),
+        "{script}"
+    );
+    assert!(!script.contains("__TUNEL_MINISIGN_PUBKEY__"));
+    let mut cmd = Command::new("sha256sum");
+    cmd.args(["-c", "SHA256SUMS"]).current_dir(&out);
+    success(run_with_timeout(cmd, "check keyed bootstrap sum", "killed"));
+}
+
+#[test]
+fn a_missing_key_file_is_refused() {
+    let dir = fixture();
+    std::fs::rename(dir.path().join("minisign.pub"), dir.path().join("held.pub")).unwrap();
+    let out = dir.path().join("out");
+    let output = release(dir.path(), "0.1.0", &out);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains(dir.path().join("minisign.pub").to_str().unwrap()));
+    assert_eq!(String::from_utf8_lossy(&output.stderr).lines().count(), 1);
+    assert!(output_names(&out).is_empty());
+}
+
+#[test]
+fn an_invalid_key_file_is_refused() {
+    let dir = fixture();
+    for (name, key) in [
+        ("base64", "not base64!"),
+        ("short", "YWJj"),
+        (
+            "long",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+        ),
+    ] {
+        std::fs::write(
+            dir.path().join("minisign.pub"),
+            format!("untrusted comment: fixture\n{key}\n"),
+        )
+        .unwrap();
+        let out = dir.path().join(name);
+        let output = release(dir.path(), "0.1.0", &out);
+        assert!(!output.status.success(), "{name}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains(dir.path().join("minisign.pub").to_str().unwrap()));
+        assert_eq!(String::from_utf8_lossy(&output.stderr).lines().count(), 1);
+        assert!(output_names(&out).is_empty());
+    }
 }

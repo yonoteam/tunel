@@ -138,6 +138,7 @@ select_for_path() {
         pwa/test/walkthrough/fixtures/*) select_gates cargo-test ;;&
         asr/*) matched=1; select_gates asr-unit ;;&
         deploy/* | install.sh) matched=1; select_gates unit-claims cargo-test ;;&
+        scripts/lib/*) matched=1; select_gates unit-claims cargo-test ;;&
         deploy/tunel-asr.service) select_gates asr-unit ;;&
         scripts/check-registry-closures.mjs) matched=1; select_gates registry-closures ;;&
         scripts/check-model-purity.mjs) matched=1; select_gates model-purity ;;&

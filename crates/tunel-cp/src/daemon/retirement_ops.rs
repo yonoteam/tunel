@@ -464,7 +464,8 @@ impl Cp {
         // allowed only for one that is down, so whatever its launches left
         // in the store goes with it.
         if answer == "forgotten" {
-            crate::sandbox_policy::remove_unit_launch_dirs(
+            crate::sandbox_policy::remove_unit_launch_dirs_in(
+                self.launcher.private_tmp_base(),
                 &self.cfg.store_dir,
                 &crate::launcher::unit_for(model_id),
                 None,

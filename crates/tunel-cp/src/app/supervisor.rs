@@ -797,9 +797,12 @@ impl Inner {
     fn stop_unit(&self, unit: &str, public_port: u16) -> bool {
         let stopped = self.launcher.stop(unit);
         match &stopped {
-            Ok(()) => {
-                crate::sandbox_policy::remove_unit_launch_dirs(&self.units.store_dir, unit, None)
-            }
+            Ok(()) => crate::sandbox_policy::remove_unit_launch_dirs_in(
+                self.launcher.private_tmp_base(),
+                &self.units.store_dir,
+                unit,
+                None,
+            ),
             Err(e) => tracing::warn!(unit, error = %e, "an app could not be stopped"),
         }
         (self.stopped)(public_port);
@@ -812,15 +815,18 @@ impl Inner {
     /// them behind. Opens wait for the startup sweep, so no launch can be
     /// preparing one meanwhile.
     fn sweep_app_launch_dirs(&self, still_running: &[String]) {
-        crate::sandbox_policy::sweep_launch_dirs(&self.units.store_dir, |unit| {
-            is_app_unit(unit) && !still_running.iter().any(|u| u == unit)
-        });
+        crate::sandbox_policy::sweep_launch_dirs_in(
+            self.launcher.private_tmp_base(),
+            &self.units.store_dir,
+            |unit| is_app_unit(unit) && !still_running.iter().any(|u| u == unit),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt as _;
 
     struct EmergencyApps {
         fail: bool,
@@ -894,11 +900,15 @@ mod tests {
 
     /// Lists `listed`; a stop of any unit in `failing` fails.
     struct SweepApps {
+        base: PathBuf,
         listed: Vec<String>,
         failing: Vec<String>,
     }
 
     impl AppLauncher for SweepApps {
+        fn private_tmp_base(&self) -> &Path {
+            &self.base
+        }
         fn start(&self, _: &AppLaunch) -> anyhow::Result<()> {
             panic!("no start")
         }
@@ -938,10 +948,16 @@ mod tests {
 
     /// A launch directory with something in its tmp, as a running app leaves.
     fn leave_launch_dir(store: &Path, unit: &str) -> PathBuf {
-        let dir = crate::sandbox_policy::unit_dir(store, unit).join("1-a");
-        std::fs::create_dir_all(dir.join("tmp")).unwrap();
+        let dir = crate::sandbox_policy::unit_dir_in(store, store, unit)
+            .unwrap()
+            .join("1-a");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir.join("tmp"))
+            .unwrap();
         std::fs::write(dir.join("tmp/left"), "x").unwrap();
-        crate::sandbox_policy::unit_dir(store, unit)
+        crate::sandbox_policy::unit_dir_in(store, store, unit).unwrap()
     }
 
     /// The unit's name is reused by the next app opened on its port, so a
@@ -955,6 +971,7 @@ mod tests {
         let app = sweep_app(
             store.path(),
             SweepApps {
+                base: store.path().to_path_buf(),
                 listed: vec![],
                 failing: vec![unit_for_port(8602)],
             },
@@ -981,6 +998,7 @@ mod tests {
         let app = sweep_app(
             store.path(),
             SweepApps {
+                base: store.path().to_path_buf(),
                 listed: vec![unit_for_port(8601), unit_for_port(8602)],
                 failing: vec![unit_for_port(8602)],
             },

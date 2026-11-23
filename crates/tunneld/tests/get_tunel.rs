@@ -184,9 +184,11 @@ fi
             fs::create_dir_all(destination.parent().unwrap()).unwrap();
             fs::copy(repo().join(source), destination).unwrap();
         }
+        let source = Path::new(env!("CARGO_BIN_EXE_tunneld"));
+        assert!(source.is_absolute());
+        let source_before = fs::metadata(source).unwrap();
         let binary = installer_fixture::binaries();
         for name in [
-            "tunneld",
             "tunel-cp",
             "tunel-resident",
             "tunel-updated",
@@ -200,15 +202,14 @@ fi
             )
             .unwrap();
         }
-        // Debug symbols do not affect provisioning. Strip only the automatic copy
-        // so concurrently packaging fixtures does not gzip hundreds of MB each.
-        let source_before = fs::metadata(binary).unwrap();
-        let copy = tree.join("target/release/tunneld");
-        assert_ne!(source_before.ino(), fs::metadata(&copy).unwrap().ino());
-        let mut strip = Command::new("strip");
-        strip.arg("--strip-debug").arg(&copy);
-        checked(strip, "strip fixture copy debug symbols");
-        let source_after = fs::metadata(binary).unwrap();
+        // Provision through the real daemon without packaging the debug ELF.
+        // This behavior fixture is not a self-contained release artifact.
+        let packaged = tree.join("target/release/tunneld");
+        installer_fixture::executable(
+            &packaged,
+            &format!("#!/bin/sh\nexec {} \"$@\"\n", quote(source)),
+        );
+        let source_after = fs::metadata(source).unwrap();
         assert_eq!(
             (
                 source_before.ino(),
@@ -218,12 +219,8 @@ fi
             (source_after.ino(), source_after.mode(), source_after.len()),
             "the shared test-built binary must stay unchanged"
         );
-        let stripped = fs::metadata(&copy).unwrap();
-        println!(
-            "strip --strip-debug <TempDir>/tree/target/release/tunneld: source inode={} mode={:o} bytes={} before and after, copy inode={} mode={:o} bytes={}",
-            source_after.ino(), source_after.mode() & 0o777, source_after.len(),
-            stripped.ino(), stripped.mode() & 0o777, stripped.len()
-        );
+        let forwarding = fs::metadata(&packaged).unwrap();
+        assert_ne!(source_after.ino(), forwarding.ino());
         fs::create_dir_all(tree.join("pwa/dist")).unwrap();
         fs::write(tree.join("pwa/dist/index.html"), "fixture").unwrap();
         let mut cmd = Command::new("bash");
@@ -235,6 +232,13 @@ fi
             .env("PUBKEY_FILE", &self.public)
             .env("COMMIT", "fixture");
         checked(cmd, "package local assets");
+        println!(
+            "forwarding fixture <TempDir>/tree/target/release/tunneld: source inode={} mode={:o} bytes={} before and after, script inode={} mode={:o} bytes={}, tarball bytes={}, bundle bytes={}",
+            source_after.ino(), source_after.mode() & 0o777, source_after.len(),
+            forwarding.ino(), forwarding.mode() & 0o777, forwarding.len(),
+            fs::metadata(self.root.join("assets/tunel-v0.1.0-x86_64-linux.tar.gz")).unwrap().len(),
+            fs::metadata(self.root.join("assets/tunel-v0.1.0-bundle.tar")).unwrap().len()
+        );
         self.sign(&self.secret, &self.public);
     }
     fn sign(&self, secret: &Path, public: &Path) {

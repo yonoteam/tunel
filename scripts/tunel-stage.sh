@@ -166,6 +166,12 @@ if [ -z "$(find "$PWA_DIR" -type f -print -quit)" ]; then
     exit 1
 fi
 
+if ! "$BIN_DIR/tunel-cp" check-private-tmp; then
+    echo "error: private temporary backing is not protected; run the desk installer before staging." >&2
+    echo "         cargo build --release -p tunneld -p tunel-cp -p tunel-sandbox && sudo scripts/update-deploy.sh" >&2
+    exit 1
+fi
+
 prepare_transport
 
 # `git describe`, not a bare `rev-parse HEAD`: HEAD names the working tree's

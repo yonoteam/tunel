@@ -78,17 +78,20 @@ impl Host {
         let listener = UnixListener::bind(&adapter).unwrap();
         let connections: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
         let held = connections.clone();
-        // Accepted and held, so a shim's hello lands and it stays up.
+        // Hold the trace connection; harness read loops keep their I/O alive.
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 held.lock().unwrap().push(stream);
             }
         });
+        let launcher = SystemdLauncher::new()
+            .with_private_tmp_base(dir.path().to_path_buf())
+            .with_private_tmp_reader(protected_private_tmp);
         Host {
             dir,
             adapter,
             connections,
-            launcher: SystemdLauncher::new(),
+            launcher,
             units: Mutex::new(Vec::new()),
         }
     }
@@ -142,10 +145,14 @@ impl Host {
     }
 
     fn launch_dirs(&self, unit: &str) -> Vec<String> {
-        match std::fs::read_dir(tunel_cp::sandbox_policy::unit_dir(
-            &self.path("store"),
-            unit,
-        )) {
+        match std::fs::read_dir(
+            tunel_cp::sandbox_policy::unit_dir_in(
+                self.launcher.private_tmp_base(),
+                &self.path("store"),
+                unit,
+            )
+            .unwrap(),
+        ) {
             Ok(entries) => entries
                 .flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -177,7 +184,7 @@ impl Drop for Host {
 
 /// Answers `--version` as a Claude Code the shim gives an MCP relay to, then
 /// stays up on its input.
-const RELAY_HARNESS: &str = "#!/bin/sh\ncase \"$1\" in --version) echo '1.0.0 (Claude Code)'; exit 0;; esac\nexec cat >/dev/null\n";
+const RELAY_HARNESS: &str = "#!/bin/sh\ncase \"$1\" in --version) echo '1.0.0 (Claude Code)'; exit 0;; esac\nwhile IFS= read -r line; do :; done\n";
 
 /// A relaunch after an interrupt is a new start of the same unit. Each start
 /// gets a tmp of its own, so the new shim never meets the relay socket the
@@ -189,9 +196,14 @@ fn a_relaunch_gets_a_fresh_tmp_and_its_shim_passes_the_peer_check() {
     let host = Host::new();
     let spec = host.spec("relaunch", RELAY_HARNESS, None);
     let relay = |launch: &str| {
-        tunel_cp::sandbox_policy::unit_dir(&host.path("store"), &spec.unit)
-            .join(launch)
-            .join("tmp/tunel-mcp-relay.sock")
+        tunel_cp::sandbox_policy::unit_dir_in(
+            host.launcher.private_tmp_base(),
+            &host.path("store"),
+            &spec.unit,
+        )
+        .unwrap()
+        .join(launch)
+        .join("tmp/tunel-mcp-relay.sock")
     };
 
     host.launch(&spec);
@@ -259,7 +271,7 @@ while IFS= read -r target; do
   fi
 done < \"$PWD/targets\"
 echo done >> \"$PWD/out\"
-exec cat >/dev/null
+while IFS= read -r line; do :; done
 ";
 
 /// Releases a probe harness and returns what it recorded.
@@ -337,4 +349,10 @@ fn a_prompt_is_readable_by_its_own_resident_and_by_no_other() {
             "a resident started {who} the prompted one read its prompt"
         );
     }
+}
+
+fn protected_private_tmp() -> anyhow::Result<String> {
+    Ok(format!("x /tmp/tunel-sandbox-{}-* - - - -\n", unsafe {
+        libc::geteuid()
+    }))
 }

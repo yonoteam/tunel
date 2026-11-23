@@ -1339,6 +1339,8 @@ describe('constants', () => {
     const stopMargin = rustSecs(LAUNCH, 'STOP_MARGIN');
     const query = rustSecs(LAUNCH, 'QUERY_DEADLINE');
     const start = rustSecs(LAUNCH, 'START_DEADLINE');
+    const interfaceCheck = rustSecs(LAUNCH, 'INTERFACE_DEADLINE');
+    const privateTmpCheck = rustSecs('crates/tunel-cp/src/sandbox_policy.rs', 'PRIVATE_TMP_QUERY_DEADLINE');
     const ready = rustSecs('crates/tunel-cp/src/app/supervisor.rs', 'APP_READY_DEADLINE');
     const probe = rustSecs(PROBE, 'APP_PROBE_TIMEOUT');
     const poll = rustSecs(PROBE, 'READY_POLL');
@@ -1354,6 +1356,7 @@ describe('constants', () => {
       + stop                      // the previous app stopped
       + query                     // is anything left on this app's unit
       + stop                      // a unit left there stopped
+      + interfaceCheck + privateTmpCheck // sequential launch prerequisites
       + start                     // systemd-run reports the unit started
       + ready + poll + probe + query // the ready loop, and its last pass's overshoot
       + probe                     // every address beyond loopback, at once

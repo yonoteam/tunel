@@ -211,6 +211,9 @@ pub fn app_run_argv(l: &AppLaunch, layout: &SandboxLayout) -> anyhow::Result<Vec
 }
 
 pub trait AppLauncher: Send + Sync {
+    fn private_tmp_base(&self) -> &Path {
+        Path::new("/tmp")
+    }
     /// Startup admission cannot mistake a failed manager listing for no Apps.
     fn units_for_rollout(&self) -> anyhow::Result<Vec<String>> {
         Ok(self.running_units())
@@ -230,12 +233,16 @@ use crate::launcher::CommandRunner;
 /// Apps as transient units in the operator's user manager.
 pub struct SystemdAppLauncher {
     run: CommandRunner,
+    private_tmp_reader: Box<dyn Fn() -> anyhow::Result<String> + Send + Sync>,
+    private_tmp_base: PathBuf,
 }
 
 impl Default for SystemdAppLauncher {
     fn default() -> Self {
         Self {
             run: Box::new(run_bounded),
+            private_tmp_reader: Box::new(crate::sandbox_policy::read_host_private_tmp_config),
+            private_tmp_base: PathBuf::from("/tmp"),
         }
     }
 }
@@ -245,11 +252,27 @@ impl SystemdAppLauncher {
         Self::default()
     }
 
+    pub fn with_private_tmp_reader(
+        mut self,
+        read: impl Fn() -> anyhow::Result<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.private_tmp_reader = Box::new(read);
+        self
+    }
+
+    pub fn with_private_tmp_base(mut self, base: PathBuf) -> Self {
+        self.private_tmp_base = base;
+        self
+    }
+
     pub fn with_runner<F>(run: F) -> Self
     where
         F: Fn(&[String], Instant) -> anyhow::Result<Ran> + Send + Sync + 'static,
     {
-        Self { run: Box::new(run) }
+        Self {
+            run: Box::new(run),
+            ..Self::default()
+        }
     }
 
     fn systemctl(&self, rest: &[&str], within: Duration) -> anyhow::Result<Ran> {
@@ -302,6 +325,9 @@ impl SystemdAppLauncher {
 }
 
 impl AppLauncher for SystemdAppLauncher {
+    fn private_tmp_base(&self) -> &Path {
+        &self.private_tmp_base
+    }
     /// Asks the sandbox which interface it speaks, prepares this launch's
     /// own directory, and starts the unit. A start that fails or times out
     /// removes that directory once nothing can be running in it; a confirmed
@@ -317,33 +343,61 @@ impl AppLauncher for SystemdAppLauncher {
             (self.run)(argv, Instant::now() + INTERFACE_DEADLINE)
         })
         .map_err(anyhow::Error::new)?;
+        sandbox::check_private_tmp_protection(|| (self.private_tmp_reader)())
+            .map_err(anyhow::Error::new)?;
+        let private_root = sandbox::private_root_in(
+            &self.private_tmp_base,
+            unsafe { libc::geteuid() },
+            &l.store_dir,
+        )?;
         let launch_id = sandbox::new_launch_id();
         let layout = SandboxLayout::new(
-            &l.store_dir,
+            &private_root,
             &l.unit,
             &launch_id,
             &crate::launcher::runtime_dir(),
-        );
+        )?;
         let argv = app_run_argv(l, &layout)?;
-        // The hide needs something to cover even before the manager has ever
-        // placed a credential.
-        sandbox::ensure_credentials_tree(&layout.credentials)?;
         if let Err(err) = sandbox::prepare_launch_dir(&layout, &sandbox::app_policy(l, &layout)) {
-            sandbox::remove_launch_dir(&l.store_dir, &l.unit, &launch_id);
+            sandbox::remove_launch_dir_in(
+                &self.private_tmp_base,
+                &l.store_dir,
+                &l.unit,
+                &launch_id,
+            );
             return Err(err.context(format!("{} was not started", l.unit)));
+        }
+        if let Err(err) = sandbox::ensure_credentials_tree(&layout.credentials) {
+            sandbox::remove_launch_dir_in(
+                &self.private_tmp_base,
+                &l.store_dir,
+                &l.unit,
+                &launch_id,
+            );
+            return Err(err);
         }
         let ran = match (self.run)(&argv, Instant::now() + START_DEADLINE) {
             Ok(ran) => ran,
             Err(err) => {
                 // `systemd-run` itself could not be started, so no unit was.
-                sandbox::remove_launch_dir(&l.store_dir, &l.unit, &launch_id);
+                sandbox::remove_launch_dir_in(
+                    &self.private_tmp_base,
+                    &l.store_dir,
+                    &l.unit,
+                    &launch_id,
+                );
                 return Err(err);
             }
         };
         if ran.ok() {
             // The manager confirmed this start, so the unit's name belongs to
             // this launch alone: whatever an earlier one left can go.
-            sandbox::remove_unit_launch_dirs(&l.store_dir, &l.unit, Some(&launch_id));
+            sandbox::remove_unit_launch_dirs_in(
+                &self.private_tmp_base,
+                &l.store_dir,
+                &l.unit,
+                Some(&launch_id),
+            );
             return Ok(());
         }
         if ran.did_time_out() {
@@ -351,7 +405,12 @@ impl AppLauncher for SystemdAppLauncher {
             // still be activating; it is stopped before the open answers, so
             // a refused open never leaves an app coming up behind it.
             match self.stop(&l.unit) {
-                Ok(()) => sandbox::remove_launch_dir(&l.store_dir, &l.unit, &launch_id),
+                Ok(()) => sandbox::remove_launch_dir_in(
+                    &self.private_tmp_base,
+                    &l.store_dir,
+                    &l.unit,
+                    &launch_id,
+                ),
                 Err(err) => tracing::warn!(
                     unit = %l.unit, error = %err,
                     "an app start that did not finish in time could not be stopped"
@@ -363,7 +422,7 @@ impl AppLauncher for SystemdAppLauncher {
             );
         }
         // A start the manager refused leaves no process behind.
-        sandbox::remove_launch_dir(&l.store_dir, &l.unit, &launch_id);
+        sandbox::remove_launch_dir_in(&self.private_tmp_base, &l.store_dir, &l.unit, &launch_id);
         match self.sandbox_journal(&l.unit) {
             Some(sandbox::SandboxJournal::Namespace(line)) => {
                 Err(anyhow::Error::new(sandbox::SandboxUnavailable {

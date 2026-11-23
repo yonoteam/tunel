@@ -1123,3 +1123,35 @@ fn sandbox_interface_prints_the_sandbox_crates_version_without_a_config() {
         tunel_sandbox::policy::INTERFACE_VERSION.to_string()
     );
 }
+
+#[test]
+fn private_tmp_prerequisite_is_available_without_a_config() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tunel-cp"))
+        .args([
+            "--config",
+            "/nonexistent/cp.toml",
+            "check-private-tmp",
+            "--help",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "private tmp protection command absent: {out:?}"
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("check-private-tmp"));
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tunel-cp"))
+        .args(["--config", "/nonexistent/cp.toml", "check-private-tmp"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("reading the config at"),
+        "private tmp prerequisite loaded the config: {stderr}"
+    );
+    assert!(
+        out.status.success() || stderr.contains("the sandbox cannot be used:"),
+        "expected protection success or SandboxUnavailable refusal: {out:?}"
+    );
+}

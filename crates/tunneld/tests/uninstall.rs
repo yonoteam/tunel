@@ -68,6 +68,8 @@ if name == 'systemctl':
             print('injected service failure', file=sys.stderr)
             sys.exit(23)
         if args[0] == 'stop':
+            uid = pathlib.Path(os.environ['EXPECTED_RUNTIME']).name
+            assert (root / 'fs/etc/tmpfiles.d' / ('tunel-sandbox-' + uid + '.conf')).exists(), 'rule removed before stop'
             (state / unit).unlink()
     else:
         assert args == ['daemon-reload'], args
@@ -202,6 +204,10 @@ impl Fixture {
         ] {
             put(&fs.join(path), text);
         }
+        put(
+            &fs.join(format!("etc/tmpfiles.d/tunel-sandbox-{}.conf", uid.trim())),
+            "x /tmp/tunel-sandbox-fixture-* - - - -\n",
+        );
         put(&root.join("tunel-table"), "Tunel rules\n");
         put(&root.join("unrelated-table"), "keep\n");
         put(&root.join("actions.jsonl"), "");
@@ -293,6 +299,13 @@ fn uninstall_then_purge_both_run_to_the_end() {
         );
     }
     assert!(!f.user_unit.exists());
+    assert!(!f
+        .fs
+        .join(format!(
+            "etc/tmpfiles.d/tunel-sandbox-{}.conf",
+            f.runtime.file_name().unwrap().to_string_lossy()
+        ))
+        .exists());
     for binary in BINARIES {
         assert!(
             !f.fs.join("usr/local/bin").join(binary).exists(),

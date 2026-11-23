@@ -62,6 +62,8 @@ enum Cmd {
     /// Print the sandbox interface version this build was written against.
     /// The staging script compares it with the installed `tunel-sandbox`.
     SandboxInterface,
+    /// Refuse launches unless system tmpfiles protects their private backing.
+    CheckPrivateTmp,
     /// Serve a static app's folder on loopback. What a static app's unit
     /// runs; not meant to be typed.
     ServeStatic {
@@ -136,6 +138,10 @@ fn main() -> anyhow::Result<()> {
     if let Cmd::SandboxInterface = &cli.cmd {
         println!("{}", tunel_sandbox::policy::INTERFACE_VERSION);
         return Ok(());
+    }
+    if let Cmd::CheckPrivateTmp = &cli.cmd {
+        return tunel_cp::sandbox_policy::check_host_private_tmp_protection()
+            .map_err(anyhow::Error::new);
     }
     let cfg = load(&cli.config)?;
     let launcher: Arc<dyn ResidentLauncher> = if cli.no_systemd {
@@ -218,7 +224,7 @@ fn main() -> anyhow::Result<()> {
             };
             println!("{}", cp.stop_resident(&model_id, mode)?);
         }
-        Cmd::ServeStatic { .. } | Cmd::SandboxInterface => {
+        Cmd::ServeStatic { .. } | Cmd::SandboxInterface | Cmd::CheckPrivateTmp => {
             unreachable!("answered before the config is read")
         }
     }

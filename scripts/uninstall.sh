@@ -118,6 +118,8 @@ main() {
         absent 'AppArmor profile tunel-sandbox'
     fi
     remove_path "$profile"
+    # Every resident, app and control plane is stopped before dropping protection.
+    remove_path "$fs_root/etc/tmpfiles.d/tunel-sandbox-${operator_uid}.conf"
 
     echo 'Kept the tunneld user, tunel-link group and linger settings.'
     if [ "$purge" -eq 0 ]; then

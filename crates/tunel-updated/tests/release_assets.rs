@@ -337,6 +337,7 @@ fn tarball_holds_the_required_files() {
         expected.insert(format!("tunel-0.1.0/scripts/{script}"));
     }
     expected.insert("tunel-0.1.0/scripts/lib/config-keys.sh".to_owned());
+    expected.insert("tunel-0.1.0/scripts/lib/sandbox-tmp.sh".to_owned());
     files_under(
         &dir.path().join("pwa/dist"),
         "tunel-0.1.0/pwa/dist",
@@ -419,7 +420,7 @@ fn requirements_json_has_the_parts() {
         serde_json::from_slice(&std::fs::read(out.join("requirements.json")).unwrap()).unwrap();
     assert_eq!(
         doc,
-        serde_json::json!({"schema":1,"version":"0.1.0","requires":{"sandbox_interface":1,"updater":1,"wg_helper":1,"units":1,"config":1}})
+        serde_json::json!({"schema":1,"version":"0.1.0","requires":{"sandbox_interface":1,"updater":1,"wg_helper":1,"units":2,"config":1}})
     );
     // The binary and desk levels are read, rather than fixed in the builder.
     std::fs::write(

@@ -978,10 +978,14 @@ impl Cp {
         // of residents that are no longer running. Only a unit the launcher
         // positively reports gone loses its own; one whose state cannot be
         // read keeps them.
-        crate::sandbox_policy::sweep_launch_dirs(&cp.cfg.store_dir, |unit| {
-            crate::launcher::validate_unit_name(unit).is_ok()
-                && cp.launcher.liveness(unit) == Liveness::Gone
-        });
+        crate::sandbox_policy::sweep_launch_dirs_in(
+            cp.launcher.private_tmp_base(),
+            &cp.cfg.store_dir,
+            |unit| {
+                crate::launcher::validate_unit_name(unit).is_ok()
+                    && cp.launcher.liveness(unit) == Liveness::Gone
+            },
+        );
         cp.resident_safety.begin_rollout();
         // Here and never in `build`: a one-shot command must not stop the
         // operator's app. On a thread of its own, so a deploy with an app
@@ -2484,7 +2488,12 @@ impl Cp {
     pub(crate) fn stop_unit(&self, unit: &str) -> anyhow::Result<StopOutcome> {
         let stopped = self.launcher.stop(unit);
         if let Ok(StopOutcome::Stopped | StopOutcome::NotFound) = &stopped {
-            crate::sandbox_policy::remove_unit_launch_dirs(&self.cfg.store_dir, unit, None);
+            crate::sandbox_policy::remove_unit_launch_dirs_in(
+                self.launcher.private_tmp_base(),
+                &self.cfg.store_dir,
+                unit,
+                None,
+            );
         }
         stopped
     }

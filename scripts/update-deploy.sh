@@ -76,12 +76,12 @@ config_keys_preflight "$PREFIX"
 # it, and a failure here must leave the running daemons and their binaries as
 # they were.
 if [ -n "${DRY_RUN:-}" ]; then
-    OPERATOR="$OPERATOR" PREFIX="$PREFIX" DRY_RUN=1 "$ROOT/scripts/install-sandbox.sh" ||
+    OPERATOR="$OPERATOR" PREFIX="$PREFIX" CP_BIN="$ROOT/target/release/tunel-cp" DRY_RUN=1 "$ROOT/scripts/install-sandbox.sh" ||
         die "the sandbox could not be installed. Nothing has been restarted."
 else
     EXPECTED_INTERFACE="$("$ROOT/target/release/tunel-cp" sandbox-interface)" ||
         die "the built tunel-cp does not answer sandbox-interface; rebuild it. Nothing has been changed."
-    OPERATOR="$OPERATOR" SRC="$ROOT/target/release/tunel-sandbox" EXPECTED_INTERFACE="$EXPECTED_INTERFACE" \
+    OPERATOR="$OPERATOR" CP_BIN="$ROOT/target/release/tunel-cp" SRC="$ROOT/target/release/tunel-sandbox" EXPECTED_INTERFACE="$EXPECTED_INTERFACE" \
         "$ROOT/scripts/install-sandbox.sh" ||
         die "the sandbox could not be installed. Nothing has been restarted."
 fi

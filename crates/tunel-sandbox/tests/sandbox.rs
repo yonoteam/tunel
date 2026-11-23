@@ -678,3 +678,38 @@ fn a_pin_inside_a_private_tmp_source_is_refused() {
     );
     assert_eq!(fs::read_to_string(fx.path("t/pinned")).unwrap(), "pinned");
 }
+
+/// The direct helper shares the test's mount namespace before unshare, so
+/// these host-/tmp sources are the same paths on both sides of the boundary.
+#[test]
+fn host_tmp_sources_keep_their_marker_correspondence() {
+    let fx = Fx::new("host-tmp");
+    let host = tempfile::Builder::new()
+        .prefix("tunel-sandbox-marker-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let tmp = host.path().join("tmp");
+    let var_tmp = host.path().join("var-tmp");
+    fs::create_dir(&tmp).unwrap();
+    fs::create_dir(&var_tmp).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o1777)).unwrap();
+    fs::set_permissions(&var_tmp, fs::Permissions::from_mode(0o1777)).unwrap();
+    fs::write(tmp.join("before"), "host-tmp").unwrap();
+    fs::write(var_tmp.join("before"), "host-var-tmp").unwrap();
+    let policy = fx.policy(&format!(
+        "private-tmp {} {}\nro-cgroup\n",
+        tmp.display(),
+        var_tmp.display()
+    ));
+    let file = fx.path("policy");
+    fs::write(&file, policy).unwrap();
+    let out = Command::new(sandbox()).arg("--policy").arg(file)
+        .args(["--", "/bin/sh", "-c", "test \"$(cat /tmp/before)\" = host-tmp && test \"$(cat /var/tmp/before)\" = host-var-tmp && printf target-tmp > /tmp/after && printf target-var-tmp > /var/tmp/after"])
+        .stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(tmp.join("after")).unwrap(), "target-tmp");
+    assert_eq!(
+        fs::read_to_string(var_tmp.join("after")).unwrap(),
+        "target-var-tmp"
+    );
+}

@@ -2259,6 +2259,13 @@ fn the_sandbox_helper_checks_the_new_profile_before_replacing_anything() {
         let dir = installer_fixture::scratch().unwrap();
         let out = Command::new("bash")
             .arg(helper)
+            .env(
+                "CP_BIN",
+                installer_fixture::binaries()
+                    .parent()
+                    .unwrap()
+                    .join("tunel-cp"),
+            )
             .env("DRY_RUN", "1")
             .env("PATH", path_with(stub.path()))
             .env("APPARMOR_KERNEL", "1")
@@ -2380,6 +2387,13 @@ fn the_sandbox_helper_skips_a_kernel_without_apparmor_and_pins_its_real_paths() 
     );
     let out = Command::new("bash")
         .arg(helper)
+        .env(
+            "CP_BIN",
+            installer_fixture::binaries()
+                .parent()
+                .unwrap()
+                .join("tunel-cp"),
+        )
         .env("DRY_RUN", "1")
         .env("PATH", path_with(stub.path()))
         .env("APPARMOR_KERNEL", "0")
@@ -2658,6 +2672,11 @@ fn prebuilt_tree_installs_without_cargo_or_npm() {
 fn update_mode_keeps_both_configs_and_the_identity() {
     let install = ReleaseInstall::new();
     install.install();
+    let metadata = install.prefix.join("installed.json");
+    let mut previous: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
+    previous["parts"]["units"] = serde_json::json!(1);
+    std::fs::write(&metadata, serde_json::to_vec(&previous).unwrap()).unwrap();
     for name in ["cp.toml", "tunneld.toml"] {
         use std::io::Write as _;
         writeln!(
@@ -2698,6 +2717,13 @@ fn update_mode_keeps_both_configs_and_the_identity() {
         );
     }
     assert!(!stdout.contains("dyndns-update.timer"), "{stdout}");
+    assert!(
+        stdout.find("would atomically publish").unwrap()
+            < stdout.find("check-private-tmp").unwrap()
+    );
+    let updated: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(metadata).unwrap()).unwrap();
+    assert_eq!(updated["parts"]["units"], 2);
 }
 
 #[test]
@@ -2876,7 +2902,7 @@ fn installed_json_records_the_parts() {
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(
         record,
-        serde_json::json!({"schema":1, "version":"0.1.0", "operator":current_user(), "parts":{"sandbox_interface":1,"updater":1,"wg_helper":1,"units":1,"config":1}})
+        serde_json::json!({"schema":1, "version":"0.1.0", "operator":current_user(), "parts":{"sandbox_interface":1,"updater":1,"wg_helper":1,"units":2,"config":1}})
     );
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,

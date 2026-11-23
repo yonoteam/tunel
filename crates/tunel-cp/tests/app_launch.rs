@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,7 +44,13 @@ fn launch(folder: &Path, kind: AppKind) -> AppLaunch {
 }
 
 fn layout(l: &AppLaunch) -> SandboxLayout {
-    SandboxLayout::new(&l.store_dir, &l.unit, "L", Path::new("/run/user/1000"))
+    SandboxLayout::new(
+        Path::new("/tmp/tunel-sandbox-1000-test"),
+        &l.unit,
+        "L",
+        Path::new("/run/user/1000"),
+    )
+    .unwrap()
 }
 
 fn argv_of(l: &AppLaunch) -> anyhow::Result<Vec<String>> {
@@ -132,7 +139,7 @@ fn an_app_gets_exactly_the_boundary_it_had_under_systemd() {
         Path::new("/var/lib/tunel/state-cp/store"),
         Path::new("/var/lib/tunel/state-cp/adapter.sock"),
     );
-    let launch_dir = "/var/lib/tunel/state-cp/store/sandbox/tunel-app-8612.service/L";
+    let launch_dir = "/tmp/tunel-sandbox-1000-test/tunel-app-8612.service/L";
     let policy = app_policy(&l, &layout(&l));
     assert_eq!(
         policy,
@@ -173,7 +180,7 @@ fn a_static_app_writes_nothing_and_gets_no_credential() {
         PathBuf::from("/tmp/stack/cp.sock"),
         PathBuf::from("/srv/state/registry.json"),
     ];
-    let launch_dir = "/home/op/.local/state/tunel-cp/store/sandbox/tunel-app-8612.service/L";
+    let launch_dir = "/tmp/tunel-sandbox-1000-test/tunel-app-8612.service/L";
     let policy = app_policy(&l, &layout(&l));
     assert_eq!(
         policy,
@@ -279,7 +286,7 @@ fn app_argv_confines_the_unit() {
             [
                 "/usr/local/bin/tunel-sandbox",
                 "--policy",
-                "/home/op/.local/state/tunel-cp/store/sandbox/tunel-app-8612.service/L/policy",
+                "/tmp/tunel-sandbox-1000-test/tunel-app-8612.service/L/policy",
                 "--"
             ],
             "{label}"
@@ -367,7 +374,9 @@ fn recording_launcher(
     let launcher = SystemdAppLauncher::with_runner(move |argv: &[String], _| {
         log.lock().unwrap().push(argv.to_vec());
         Ok(answer(argv))
-    });
+    })
+    .with_private_tmp_reader(protected_private_tmp)
+    .with_private_tmp_base(private_tmp_base());
     (launcher, seen)
 }
 
@@ -395,7 +404,9 @@ fn scratch() -> tempfile::TempDir {
 }
 
 fn launch_dirs(store: &Path, unit: &str) -> Vec<String> {
-    match std::fs::read_dir(tunel_cp::sandbox_policy::unit_dir(store, unit)) {
+    match std::fs::read_dir(
+        tunel_cp::sandbox_policy::unit_dir_in(&private_tmp_base(), store, unit).unwrap(),
+    ) {
         Ok(entries) => entries
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -488,8 +499,14 @@ fn systemd_start_asks_the_sandbox_then_runs_the_app_argv() {
     let mut l = launch(Path::new("/srv/a"), serve_kind(Vec::new()));
     l.store_dir = store.path().to_path_buf();
     // Left by an earlier launch of the same unit, on the same port.
-    let stale = tunel_cp::sandbox_policy::unit_dir(&l.store_dir, &l.unit).join("0-stale");
-    std::fs::create_dir_all(stale.join("tmp")).unwrap();
+    let stale = tunel_cp::sandbox_policy::unit_dir_in(&private_tmp_base(), &l.store_dir, &l.unit)
+        .unwrap()
+        .join("0-stale");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(stale.join("tmp"))
+        .unwrap();
 
     let (launcher, seen) = recording_launcher(current_sandbox(|_| Ran::exited(0, "")));
     launcher.start(&l).unwrap();
@@ -506,11 +523,17 @@ fn systemd_start_asks_the_sandbox_then_runs_the_app_argv() {
     );
     assert_ne!(dirs[0], "0-stale");
     let this = SandboxLayout::new(
-        &l.store_dir,
+        &tunel_cp::sandbox_policy::private_root_in(
+            &private_tmp_base(),
+            unsafe { libc::geteuid() },
+            &l.store_dir,
+        )
+        .unwrap(),
         &l.unit,
         &dirs[0],
         &tunel_cp::launcher::runtime_dir(),
-    );
+    )
+    .unwrap();
     assert_eq!(seen[1], app_run_argv(&l, &this).unwrap());
     assert_eq!(
         tunel_sandbox::policy::parse(&std::fs::read_to_string(this.policy()).unwrap()).unwrap(),
@@ -1440,4 +1463,45 @@ fn the_development_app_launcher_follows_the_sandbox_refusal_switch() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn protected_private_tmp() -> anyhow::Result<String> {
+    Ok(format!("x /tmp/tunel-sandbox-{}-* - - - -\n", unsafe {
+        libc::geteuid()
+    }))
+}
+
+fn private_tmp_base() -> std::path::PathBuf {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/private-tmp-app_launch");
+    std::fs::create_dir_all(&path).unwrap();
+    path.canonicalize().unwrap()
+}
+
+#[test]
+fn private_tmp_prerequisite_refuses_before_app_state_or_start() {
+    for text in [
+        None,
+        Some(String::new()),
+        Some(protected_private_tmp().unwrap().replacen('x', "X", 1)),
+    ] {
+        let store = scratch();
+        let mut l = launch(Path::new("/srv/a"), serve_kind(Vec::new()));
+        l.store_dir = store.path().to_path_buf();
+        let (launcher, seen) = recording_launcher(current_sandbox(|_| Ran::exited(0, "")));
+        let launcher = launcher.with_private_tmp_reader(move || {
+            text.clone().ok_or_else(|| anyhow::anyhow!("query failed"))
+        });
+        let error = launcher.start(&l).unwrap_err();
+        assert!(
+            error.chain().any(|cause| cause.is::<SandboxUnavailable>()),
+            "{error:#}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "only the interface query ran"
+        );
+        assert!(launch_dirs(&l.store_dir, &l.unit).is_empty());
+    }
 }

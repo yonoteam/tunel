@@ -537,14 +537,14 @@ sed -e "s#__PREFIX__#${PREFIX}#g" "$SCRIPT_DIR/deploy/tunel-cp.service" > "$PREF
 # here. Under DRY_RUN the helper renders the profile and prints what it would
 # run, and installs nothing.
 if [ -n "${DRY_RUN:-}" ]; then
-    OPERATOR="$OPERATOR" PREFIX="$PREFIX" SRC="$TUNEL_SANDBOX_BIN" DRY_RUN=1 \
+    OPERATOR="$OPERATOR" PREFIX="$PREFIX" CP_BIN="$(dirname "$TUNNELD_BIN")/tunel-cp" SRC="$TUNEL_SANDBOX_BIN" DRY_RUN=1 \
         "$SCRIPT_DIR/scripts/install-sandbox.sh"
 else
     EXPECTED_INTERFACE="$("$(dirname "$TUNNELD_BIN")/tunel-cp" sandbox-interface)" || {
         echo "error: the built tunel-cp does not answer sandbox-interface. Rebuild it" >&2
         exit 1
     }
-    OPERATOR="$OPERATOR" SRC="$TUNEL_SANDBOX_BIN" EXPECTED_INTERFACE="$EXPECTED_INTERFACE" \
+    OPERATOR="$OPERATOR" CP_BIN="$(dirname "$TUNNELD_BIN")/tunel-cp" SRC="$TUNEL_SANDBOX_BIN" EXPECTED_INTERFACE="$EXPECTED_INTERFACE" \
         "$SCRIPT_DIR/scripts/install-sandbox.sh"
 fi
 

@@ -9,6 +9,7 @@
 #
 # Inputs (environment):
 #   SRC        the built tunel-sandbox (required unless DRY_RUN)
+#   CP_BIN     the candidate tunel-cp, for the closing protection check
 #   OPERATOR   the account the control plane runs as; its primary group owns
 #              the installed binary, so only that account can run it
 #   PREFIX     where DRY_RUN renders the profile (default /etc/tunel)
@@ -22,6 +23,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${PREFIX:-/etc/tunel}"
+source "$HERE/lib/sandbox-tmp.sh" || { echo "error: cannot load sandbox tmpfiles rule helper" >&2; exit 1; }
 BIN=/usr/local/bin/tunel-sandbox
 # A real install reads the shipped profile and writes the one AppArmor path;
 # neither is overridable, so what root installs is always the constrained text.
@@ -41,16 +43,25 @@ OPERATOR="${OPERATOR:-${SUDO_USER:-}}"
 [ -n "$OPERATOR" ] || die "OPERATOR is not set and \$SUDO_USER is empty — run install.sh or scripts/update-deploy.sh with: sudo OPERATOR=<account>"
 [ "$OPERATOR" != "root" ] || die "OPERATOR must not be root: it is the account that runs tunel-cp"
 [ -f "$PROFILE_SRC" ] || die "no AppArmor profile at $PROFILE_SRC"
+[ -n "${CP_BIN:-}" ] || die "CP_BIN must name the built candidate tunel-cp"
 
 if [ -n "${DRY_RUN:-}" ]; then
     GROUP="$(id -gn "$OPERATOR" 2>/dev/null || echo "<primary group of $OPERATOR>")"
 else
     [ "$(id -u)" -eq 0 ] || die "must run as root"
+    [ -x "$CP_BIN" ] || die "candidate tunel-cp is not executable: $CP_BIN"
     [ -x "${SRC:-}" ] || die "no built tunel-sandbox at ${SRC:-<SRC unset>} — run: cargo build --release -p tunel-sandbox"
     [ -n "$EXPECTED" ] || die "EXPECTED_INTERFACE is not set (the caller reads it from the built tunel-cp: tunel-cp sandbox-interface)"
     id "$OPERATOR" >/dev/null 2>&1 || die "OPERATOR=$OPERATOR is not an account on this host"
+    runuser -u "$OPERATOR" -- test -x "$CP_BIN" ||
+        die "$OPERATOR cannot run candidate tunel-cp $CP_BIN. Nothing has been installed or restarted."
     GROUP="$(id -gn "$OPERATOR")"
 fi
+
+OPERATOR_UID="$(id -u "$OPERATOR" 2>/dev/null)" || {
+    if [ -n "${DRY_RUN:-}" ]; then OPERATOR_UID="<uid of $OPERATOR>"; else die "cannot read operator uid"; fi
+}
+TMP_RULE="/etc/tmpfiles.d/tunel-sandbox-${OPERATOR_UID}.conf"
 
 # AppArmor is judged by the running kernel, not by files that may be left
 # behind. A kernel with it and no parser is a failure, not a skip.
@@ -83,6 +94,8 @@ if [ -n "${DRY_RUN:-}" ]; then
     else
         echo "   DRY_RUN: would keep the current $BIN aside, and put it back if the interface check fails"
     fi
+    echo "   DRY_RUN: would back up $TMP_RULE before managed changes, restoring it on failure"
+    echo "   DRY_RUN: would atomically publish (0644) $TMP_RULE: x /tmp/tunel-sandbox-${OPERATOR_UID}-* - - - -"
     echo "   DRY_RUN: would run: install -m 0750 -o root -g $GROUP ${SRC:-<built tunel-sandbox>} $BIN"
     if [ "$have_apparmor" -eq 1 ]; then
         echo "   DRY_RUN: would run: install -m 0644 -o root -g root $PROFILE_SRC $PROFILE_DST"
@@ -91,6 +104,7 @@ if [ -n "${DRY_RUN:-}" ]; then
         echo "   DRY_RUN: this kernel has no AppArmor; the profile would be skipped"
     fi
     echo "   DRY_RUN: would run: runuser -u $OPERATOR -- $BIN --interface-version"
+    echo "   DRY_RUN: would run: runuser -u $OPERATOR -- $CP_BIN check-private-tmp"
     exit 0
 fi
 
@@ -107,6 +121,10 @@ aside="$(mktemp -d)" || die "could not make a directory to keep the current sand
 trap 'rm -rf "$aside"' EXIT
 had_bin=0
 had_profile=0
+had_tmp_rule=0
+[ ! -e "$TMP_RULE" ] || had_tmp_rule=1
+sandbox_tmp_rule_backup "$TMP_RULE" "$aside/tmp-rule" ||
+    die "could not back up $TMP_RULE. Nothing has been installed or restarted."
 if [ -e "$BIN" ]; then
     cp -p "$BIN" "$aside/bin" || die "could not keep $BIN aside. Nothing has been installed or restarted."
     had_bin=1
@@ -121,6 +139,8 @@ loaded=0
 # run placed, then ends the script with `$1` and what the restore did.
 restore_and_die() {
     local cause="$1" note=""
+    sandbox_tmp_rule_restore "$TMP_RULE" "$aside/tmp-rule" "$had_tmp_rule" ||
+        note="$note The previous $TMP_RULE could not be restored."
     if [ "$had_bin" -eq 1 ]; then
         # A new inode, never a write into the running file: a sandbox
         # between its start and its exec holds it open.
@@ -153,6 +173,9 @@ restore_and_die() {
     die "$cause.$note Nothing has been restarted."
 }
 
+sandbox_tmp_rule_publish "$TMP_RULE" "$OPERATOR_UID" ||
+    restore_and_die "could not publish $TMP_RULE"
+
 # Binary first, then profile: the profile is attached by path at the moment
 # the binary is next executed, so either order works, and both are put back
 # together if anything after this fails.
@@ -179,3 +202,8 @@ if [ "$got" != "$EXPECTED" ]; then
     restore_and_die "$BIN reports interface version '$got', expected '$EXPECTED'"
 fi
 echo "   $BIN --interface-version -> $got, run as $OPERATOR"
+
+# The candidate uses the effective system configuration as the operator sees it.
+runuser -u "$OPERATOR" -- "$CP_BIN" check-private-tmp ||
+    restore_and_die "$CP_BIN check-private-tmp refused the effective tmpfiles configuration"
+echo "   private temporary backing protected for $OPERATOR"

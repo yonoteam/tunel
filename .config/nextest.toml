@@ -7,8 +7,8 @@ fail-fast = false
 failure-output = "immediate-final"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
-# These cases each copy, strip, package and verify a real daemon. Admit one
-# at a time so their fixture preparation does not compete for CPU and IO.
+# These cases package and verify a forwarding fixture for the real daemon.
+# Admit one at a time so fixture preparation does not compete for CPU and IO.
 # The early refusals and fake-binary release tests keep default scheduling.
 [test-groups.bootstrap-assets]
 max-threads = 1

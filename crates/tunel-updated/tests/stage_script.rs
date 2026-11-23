@@ -68,7 +68,7 @@ fn build_fake_repo(dir: &Path) {
         // tunel-cp answers the interface question the script asks it.
         std::fs::write(
             &p,
-            b"#!/bin/sh\n[ \"$1\" = sandbox-interface ] && { echo 1; exit 0; }\necho fake\n",
+            b"#!/bin/sh\ncase \"$1\" in sandbox-interface) echo 1;; check-private-tmp) exit 0;; *) exit 1;; esac\n",
         )
         .unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -682,4 +682,34 @@ fn tunel_stage_sh_local_diagnostics_do_not_require_socat() {
 #[test]
 fn tunel_stage_sh_local_diagnostics_do_not_require_python3() {
     assert_local_contracts_without("python3");
+}
+
+#[test]
+fn private_tmp_refusal_never_connects_to_the_stage_socket() {
+    use std::os::unix::net::UnixListener;
+    for reason in [
+        "missing lowercase x",
+        "uppercase X",
+        "tmpfiles command failed",
+    ] {
+        let dir = tempfile::tempdir_in(Path::new("../../tmp")).unwrap();
+        build_fake_repo(dir.path());
+        let cp = dir.path().join("target/release/tunel-cp");
+        std::fs::write(&cp, format!("#!/bin/sh\ncase \"$1\" in sandbox-interface) echo 1;; check-private-tmp) echo '{reason}' >&2; exit 97;; *) exit 91;; esac\n")).unwrap();
+        let socket = Path::new("../../tmp")
+            .join(dir.path().file_name().unwrap())
+            .join("stage.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let out = run_stage_script(dir.path(), &socket, "refuse unsafe temporary backing");
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }

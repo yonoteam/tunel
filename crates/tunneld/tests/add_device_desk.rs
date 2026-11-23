@@ -242,6 +242,7 @@ struct Run {
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
     out: Arc<Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
 /// A run that fails its test must not outlive it.
@@ -284,18 +285,20 @@ impl Run {
         let stdout = child.stdout.take().unwrap();
         let out = Arc::new(Mutex::new(String::new()));
         let sink = Arc::clone(&out);
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || -> std::io::Result<()> {
             for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
+                let line = line?;
                 let mut s = sink.lock().unwrap();
                 s.push_str(&line);
                 s.push('\n');
             }
+            Ok(())
         });
         Run {
             child,
             stdin: Some(stdin),
             out,
+            reader: Some(reader),
         }
     }
 
@@ -340,10 +343,40 @@ impl Run {
                 self.child.try_wait().map_err(|e| e.to_string())
             });
         let out = Arc::clone(&self.out);
-        let text = proto::testing::wait("the last of the output", || {
-            let seen = out.lock().unwrap().clone();
-            Ok(seen.ends_with('\n').then_some(seen))
+        let reader = self.reader.as_ref().expect("stdout reader is present");
+        proto::testing::try_wait("the stdout reader to finish", || {
+            let observed = reader.is_finished().then_some(());
+            Ok(observed)
+        })
+        .unwrap_or_else(|failure| {
+            panic!(
+                "{failure}; status={status:?}; output={}",
+                out.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            )
         });
+        self.reader
+            .take()
+            .expect("stdout reader is present")
+            .join()
+            .unwrap_or_else(|_| {
+                panic!(
+                    "stdout reader panicked; status={status:?}; output={}",
+                    out.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                )
+            })
+            .unwrap_or_else(|error| {
+                panic!(
+                    "reading stdout: {error}; status={status:?}; output={}",
+                    out.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                )
+            });
+        let text = out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         (status, text)
     }
 }
@@ -359,10 +392,10 @@ fn ctrl_c_while_waiting_for_the_handshake_removes_the_new_peer() {
     run.wait_for("Waiting for the device to connect…");
     run.ctrl_c();
     let (status, out) = run.finish();
-    assert!(!status.success());
+    assert!(!status.success(), "status={status:?}; output={out}");
     assert!(
         out.ends_with("Stopped. The WireGuard entry for this device was removed.\n"),
-        "{out}"
+        "status={status:?}\n{out}"
     );
     assert_eq!(
         settled(&std::fs::read_to_string(&d.conf).unwrap()),
@@ -428,10 +461,10 @@ fn ctrl_c_at_the_code_closes_the_session_over_the_socket_then_removes_the_peer()
     run.wait_for("Type the code shown in your device's Tunel app:");
     run.ctrl_c();
     let (status, out) = run.finish();
-    assert!(!status.success());
+    assert!(!status.success(), "status={status:?}; output={out}");
     assert!(
         out.ends_with("Stopped. The WireGuard entry for this device was removed.\n"),
-        "{out}"
+        "status={status:?}\n{out}"
     );
     let heard = heard.lock().unwrap().clone();
     assert_eq!(heard.len(), 2, "{heard:?}");
@@ -461,13 +494,15 @@ fn ctrl_c_during_a_child_command_is_a_stop_not_its_failure() {
     let path = std::ffi::CString::new(fifo.display().to_string()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     let started = d.dir.join("list-started");
+    // The marker certifies the child has a readable FIFO descriptor, so the
+    // release can buffer before read.
     executable(
         std::path::Path::new(&d.host.updated_command),
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = list ]; then\n: > {}\nread x < {}\n\
+            "#!/bin/sh\nif [ \"$1\" = list ]; then\nexec 3<> {}\n: > {}\nread x <&3\n\
              printf 'candidates awaiting `trust`:\\n  none\\n'\nexit 0\nfi\nexit 1\n",
-            started.display(),
-            fifo.display()
+            fifo.display(),
+            started.display()
         ),
     );
 
@@ -491,10 +526,10 @@ fn ctrl_c_during_a_child_command_is_a_stop_not_its_failure() {
         }
     }
     let (status, out) = run.finish();
-    assert!(!status.success());
+    assert!(!status.success(), "status={status:?}; output={out}");
     assert!(
         out.ends_with("Set one up now? (yes/no)\nStopped.\n"),
-        "the stop was not honoured as a stop: {out}"
+        "the stop was not honoured as a stop: status={status:?}\n{out}"
     );
 }
 
@@ -549,13 +584,13 @@ fn ctrl_c_during_the_approve_call_is_honoured_after_it() {
     run.wait_for("Type the code shown in your device's Tunel app:");
     run.type_line("111111");
     let (status, out) = run.finish();
-    assert!(!status.success());
+    assert!(!status.success(), "status={status:?}; output={out}");
     assert!(
         out.ends_with(
             "That code does not match. 2 tries left.\nType the code shown in your device's Tunel app:\n\
              Stopped. The WireGuard entry for this device was removed.\n"
         ),
-        "{out}"
+        "status={status:?}\n{out}"
     );
     let heard = heard.lock().unwrap().clone();
     assert_eq!(heard.len(), 3, "{heard:?}");
@@ -581,10 +616,10 @@ fn end_of_input_on_the_terminal_is_a_stop() {
     run.wait_for("Step 3 of 6. Certificate.");
     run.close_stdin();
     let (status, out) = run.finish();
-    assert!(!status.success());
+    assert!(!status.success(), "status={status:?}; output={out}");
     assert!(
         out.ends_with("Stopped. The WireGuard entry for this device was removed.\n"),
-        "{out}"
+        "status={status:?}\n{out}"
     );
     assert!(wg_calls(&d.dir).contains(" remove"));
     assert_eq!(

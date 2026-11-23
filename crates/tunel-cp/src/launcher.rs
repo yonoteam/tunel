@@ -375,6 +375,9 @@ pub enum Liveness {
 }
 
 pub trait ResidentLauncher: Send + Sync {
+    fn private_tmp_base(&self) -> &Path {
+        Path::new("/tmp")
+    }
     fn stop_resident_slice(&self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -1320,6 +1323,8 @@ pub(crate) type CommandRunner =
 
 pub struct SystemdLauncher {
     run: CommandRunner,
+    private_tmp_reader: Box<dyn Fn() -> anyhow::Result<String> + Send + Sync>,
+    private_tmp_base: PathBuf,
     slice_setup: std::sync::OnceLock<Result<(), String>>,
     /// Where the unified cgroup hierarchy is mounted. A unit's `ControlGroup`
     /// is a path under it.
@@ -1333,6 +1338,8 @@ impl Default for SystemdLauncher {
     fn default() -> Self {
         Self {
             run: Box::new(run_bounded),
+            private_tmp_reader: Box::new(crate::sandbox_policy::read_host_private_tmp_config),
+            private_tmp_base: PathBuf::from("/tmp"),
             slice_setup: std::sync::OnceLock::new(),
             cgroup_root: PathBuf::from(CGROUP_ROOT),
         }
@@ -1344,14 +1351,26 @@ impl SystemdLauncher {
         Self::default()
     }
 
+    pub fn with_private_tmp_reader(
+        mut self,
+        read: impl Fn() -> anyhow::Result<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.private_tmp_reader = Box::new(read);
+        self
+    }
+
+    pub fn with_private_tmp_base(mut self, base: PathBuf) -> Self {
+        self.private_tmp_base = base;
+        self
+    }
+
     pub fn with_runner<F>(run: F) -> Self
     where
         F: Fn(&[String], Instant) -> anyhow::Result<Ran> + Send + Sync + 'static,
     {
         Self {
             run: Box::new(run),
-            slice_setup: std::sync::OnceLock::new(),
-            cgroup_root: PathBuf::from(CGROUP_ROOT),
+            ..Self::default()
         }
     }
 
@@ -1446,6 +1465,9 @@ impl SystemdLauncher {
 }
 
 impl ResidentLauncher for SystemdLauncher {
+    fn private_tmp_base(&self) -> &Path {
+        &self.private_tmp_base
+    }
     fn stop_resident_slice(&self) -> anyhow::Result<()> {
         let argv = [
             "systemctl",
@@ -1529,19 +1551,37 @@ impl ResidentLauncher for SystemdLauncher {
             (self.run)(argv, Instant::now() + PEER_CHECK_DEADLINE)
         })
         .map_err(anyhow::Error::new)?;
+        sandbox::check_private_tmp_protection(|| (self.private_tmp_reader)())
+            .map_err(anyhow::Error::new)?;
+        let private_root = sandbox::private_root_in(
+            &self.private_tmp_base,
+            unsafe { libc::geteuid() },
+            &spec.store_dir,
+        )?;
+        let launch_id = sandbox::new_launch_id();
+        let layout =
+            sandbox::SandboxLayout::new(&private_root, &spec.unit, &launch_id, &runtime_dir())?;
+        let policy = sandbox::resident_policy(spec, &layout);
+        if let Err(err) = sandbox::prepare_launch_dir(&layout, &policy) {
+            sandbox::remove_launch_dir_in(
+                &self.private_tmp_base,
+                &spec.store_dir,
+                &spec.unit,
+                &launch_id,
+            );
+            return Err(err.context(format!("{} was not started", spec.unit)));
+        }
         // Attempt optional configuration-directory creation before the
         // sandbox evaluates their read-only entries.
         ensure_operator_config_dirs(&spec.home, spec.harness);
-        let launch_id = sandbox::new_launch_id();
-        let layout =
-            sandbox::SandboxLayout::new(&spec.store_dir, &spec.unit, &launch_id, &runtime_dir());
-        // The hide needs something to cover even before the manager has ever
-        // placed a credential.
-        sandbox::ensure_credentials_tree(&layout.credentials)?;
-        let policy = sandbox::resident_policy(spec, &layout);
-        if let Err(err) = sandbox::prepare_launch_dir(&layout, &policy) {
-            sandbox::remove_launch_dir(&spec.store_dir, &spec.unit, &launch_id);
-            return Err(err.context(format!("{} was not started", spec.unit)));
+        if let Err(err) = sandbox::ensure_credentials_tree(&layout.credentials) {
+            sandbox::remove_launch_dir_in(
+                &self.private_tmp_base,
+                &spec.store_dir,
+                &spec.unit,
+                &launch_id,
+            );
+            return Err(err);
         }
         // Staged before `systemd-run` and removed the moment it returns.
         // `Type=notify` is what makes that safe: the manager does not report
@@ -1549,7 +1589,12 @@ impl ResidentLauncher for SystemdLauncher {
         // itself read the file before `execve`. The file is 0600, inside
         // `store_dir`, which every unit's policy hides.
         if let Err(err) = stage_prompt(spec) {
-            sandbox::remove_launch_dir(&spec.store_dir, &spec.unit, &launch_id);
+            sandbox::remove_launch_dir_in(
+                &self.private_tmp_base,
+                &spec.store_dir,
+                &spec.unit,
+                &launch_id,
+            );
             return Err(err);
         }
         let argv = systemd_run_argv(spec, &layout);
@@ -1567,7 +1612,12 @@ impl ResidentLauncher for SystemdLauncher {
             Ok(ran) => ran,
             Err(err) => {
                 // `systemd-run` itself could not be started, so no unit was.
-                sandbox::remove_launch_dir(&spec.store_dir, &spec.unit, &launch_id);
+                sandbox::remove_launch_dir_in(
+                    &self.private_tmp_base,
+                    &spec.store_dir,
+                    &spec.unit,
+                    &launch_id,
+                );
                 return Err(err);
             }
         };
@@ -1575,7 +1625,12 @@ impl ResidentLauncher for SystemdLauncher {
             // The manager confirmed this start, so the unit's name now
             // belongs to this launch alone: whatever an earlier launch of it
             // left behind can go.
-            sandbox::remove_unit_launch_dirs(&spec.store_dir, &spec.unit, Some(&launch_id));
+            sandbox::remove_unit_launch_dirs_in(
+                &self.private_tmp_base,
+                &spec.store_dir,
+                &spec.unit,
+                Some(&launch_id),
+            );
             return Ok(());
         }
         if ran.status.is_none() {
@@ -1584,7 +1639,12 @@ impl ResidentLauncher for SystemdLauncher {
             // so a refused launch never leaves a resident coming up behind it.
             match self.stop(&spec.unit) {
                 Ok(StopOutcome::Stopped | StopOutcome::NotFound) => {
-                    sandbox::remove_launch_dir(&spec.store_dir, &spec.unit, &launch_id);
+                    sandbox::remove_launch_dir_in(
+                        &self.private_tmp_base,
+                        &spec.store_dir,
+                        &spec.unit,
+                        &launch_id,
+                    );
                 }
                 Ok(StopOutcome::Failed(why)) => tracing::warn!(
                     unit = %spec.unit, reason = %why,
@@ -1601,7 +1661,12 @@ impl ResidentLauncher for SystemdLauncher {
             );
         }
         // A start the manager refused leaves no process behind.
-        sandbox::remove_launch_dir(&spec.store_dir, &spec.unit, &launch_id);
+        sandbox::remove_launch_dir_in(
+            &self.private_tmp_base,
+            &spec.store_dir,
+            &spec.unit,
+            &launch_id,
+        );
         match self.sandbox_journal(&spec.unit, deadline) {
             Some(sandbox::SandboxJournal::Namespace(line)) => {
                 return Err(anyhow::Error::new(sandbox::SandboxUnavailable {
@@ -2230,11 +2295,12 @@ mod tests {
     /// also true when it is hidden, which is the opposite of what these check.
     fn policy_paths(spec: &LaunchSpec, rw: bool) -> Vec<String> {
         let layout = crate::sandbox_policy::SandboxLayout::new(
-            &spec.store_dir,
+            Path::new("/tmp/tunel-sandbox-1000-test"),
             &spec.unit,
             "1",
             Path::new("/run/user/1000"),
-        );
+        )
+        .unwrap();
         crate::sandbox_policy::resident_policy(spec, &layout)
             .into_iter()
             .filter_map(|d| match d {

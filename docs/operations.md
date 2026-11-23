@@ -352,6 +352,22 @@ identity or state:
 are user units and a caller's own systemd manager already owns what it creates —
 that is what keeps the launch and stop paths unprivileged.
 
+The desk update also installs `/etc/tmpfiles.d/tunel-sandbox-<operator uid>.conf`
+and checks the candidate CP's `check-private-tmp` command as the operator before
+any daemon restart. A failed check restores the previous rule together with the
+sandbox binary/profile. Phone staging performs the same prerequisite check;
+install the desk update before staging a CP that requires it. Ordinary uninstall
+removes the rule after resident, app and CP units stop, preserving server identity.
+
+Private temporary directories use the host's `/tmp` filesystem and survive CP
+restarts and age-based cleanup while their unit may still be running. If an
+administrator mounts `/tmp` as tmpfs, temporary bytes therefore count against
+memory. A reboot recreates backing on demand. Explicit administrator removal is
+outside this lifetime guarantee. A local account can deny a launch by
+pre-creating its predictable `/tmp/tunel-sandbox-<uid>-<store hash>` root; CP
+refuses unsafe roots without repairing or following them. Rolling back to an
+older CP may leave new-layout backing until a later new CP or boot.
+
 An existing server needs one desk update (`scripts/update-deploy.sh`) before
 its next phone deploy. A phone bundle never carries the sandbox, and
 `scripts/tunel-stage.sh` refuses until it is installed.

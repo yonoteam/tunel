@@ -206,6 +206,15 @@ and zero advisory warnings, including unmaintained, unsound and yanked packages.
 There are no ignored advisories or accepted exceptions. The npm gate fails on
 any advisory severity as well.
 
+### Resolved 23 November 2026: URL parsing dependencies
+
+`RUSTSEC-2026-0592` affected `url 2.5.8`; the lock now resolves the patched
+`url 2.5.9`. The production path is `url ← isahc ← web-push ← tunneld`;
+`reqwest` also uses it in tests. The update requires `form_urlencoded 1.2.3`,
+replacing 1.2.2. That companion also reaches production through
+`form_urlencoded ← serde_urlencoded ← axum ← tunneld`. Only these two packages'
+versions and checksums changed; no manifest or advisory exception changed.
+
 ### Resolved 20 November 2026: Web Push signing dependencies
 
 The operator included the previously deferred cryptography migration in the
@@ -370,12 +379,28 @@ unit's command and starts the real target. systemd still owns the unit, its
 cgroup, its ceilings and the stop path. The sandbox builds the view that
 systemd's own namespace properties gave before: the whole filesystem
 read-only except the paths the launch names, nested read-only pins, hidden
-paths, a private disk-backed `/tmp` and `/var/tmp`, and a read-only cgroup
+paths, private `/tmp` and `/var/tmp` backed by the host’s `/tmp` filesystem, and a read-only cgroup
 tree. It does not fork the target. It executes the target in place, so the
 sandbox process itself becomes the target and stays the unit's main process.
 For apps it also starts a short-lived readiness helper, which confirms that
 the app started. The server needs systemd 254 or later, because the launch
 uses `systemd-run --expand-environment=no` and the helper uses `NOTIFYACCESS=`.
+
+Each launch owns fresh backing under a mode-0700 root
+`/tmp/tunel-sandbox-<uid>-<SHA256 of canonical store pathname>`. The root and
+unit parents must be real directories owned by the operator with mode 0700;
+unsafe pre-existing paths are refused without repair or traversal. A local
+account can deny a launch by pre-creating that predictable root. This is a
+local denial of service within the dedicated-host trust boundary.
+
+The desk installer publishes a mode-0644 system tmpfiles exclusion for that
+UID. Launches and phone staging refuse unless the effective system
+configuration contains the exact plain lowercase `x` rule and no conflicting
+namespace rule. This preserves backing through age-based cleanup and CP
+restarts; explicit administrator `r`/`R` removal remains outside the guarantee.
+Only confirmed-gone units lose their backing, including legacy store backing;
+live or unknown units retain it. A rollback to an older CP can leave new
+backing until the next new CP or boot. No live backing is migrated.
 
 **Why it exists.** On Ubuntu 24.04 an unprivileged program may not create a
 namespace unless an AppArmor profile allows it. The installer loads a

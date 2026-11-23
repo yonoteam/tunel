@@ -57,7 +57,7 @@ pub fn binaries() -> &'static Path {
         }
         executable(
             &dir.join("tunel-cp"),
-            "#!/bin/sh\n[ \"$1\" = sandbox-interface ] || exit 1\nprintf '1\\n'\n",
+            "#!/bin/sh\ncase \"$1\" in sandbox-interface) printf '1\\n';; check-private-tmp) exit 0;; *) exit 1;; esac\n",
         );
         executable(&dir.join("apparmor_parser"), "#!/bin/sh\nexit 0\n");
         tunneld

@@ -62,7 +62,9 @@ fn fifo(path: &Path) {
 }
 
 fn launch_dirs(store: &Path, unit: &str) -> Vec<String> {
-    match std::fs::read_dir(tunel_cp::sandbox_policy::unit_dir(store, unit)) {
+    match std::fs::read_dir(
+        tunel_cp::sandbox_policy::unit_dir_in(store.parent().unwrap(), store, unit).unwrap(),
+    ) {
         Ok(entries) => entries
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -125,7 +127,9 @@ fn a_running_app_is_acknowledged_and_one_that_cannot_run_is_refused() {
         "#!/bin/sh\nexec tail -f /dev/null\n",
     );
     executable(&folder.join("broken.sh"), "#!/nonexistent/interpreter\n");
-    let launcher = SystemdAppLauncher::new();
+    let launcher = SystemdAppLauncher::new()
+        .with_private_tmp_base(dir.path().to_path_buf())
+        .with_private_tmp_reader(protected_private_tmp);
 
     let running = app(&store, &folder, 13900, &["./run.sh"], &[]);
     let broken = app(&store, &folder, 13901, &["./broken.sh"], &[]);
@@ -182,7 +186,11 @@ fn close_then_reopen_gets_a_fresh_tmp() {
     let port = 13902;
     let unit = unit_for_port(port);
     let _stop = StopOnDrop(vec![unit.clone()]);
-    let launcher = Arc::new(SystemdAppLauncher::new());
+    let launcher = Arc::new(
+        SystemdAppLauncher::new()
+            .with_private_tmp_base(dir.path().to_path_buf())
+            .with_private_tmp_reader(protected_private_tmp),
+    );
     let mut config = AppConfig::new(launcher.clone(), port..=port);
     config.sandbox_bin = proto::testing::workspace_bin("tunel-sandbox");
     let apps = AppSupervisor::new(
@@ -291,7 +299,7 @@ fn probe_folder(root: &Path, name: &str) -> PathBuf {
 
 /// Answers `--version`, then stays up on its input.
 const RESIDENT_HARNESS: &str =
-    "#!/bin/sh\ncase \"$1\" in --version) echo '1.0.0 (Claude Code)'; exit 0;; esac\nexec cat >/dev/null\n";
+    "#!/bin/sh\ncase \"$1\" in --version) echo '1.0.0 (Claude Code)'; exit 0;; esac\nwhile IFS= read -r line; do :; done\n";
 
 /// The operator's opening words reach only the resident they were written
 /// to. An app, sharing the operator's uid, cannot read them at their path,
@@ -305,7 +313,7 @@ fn an_app_cannot_read_a_prompted_residents_credential() {
     for sub in ["home/.claude", "home/.codex"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }
-    // The resident's shim connects here and is held, so it stays up.
+    // Hold the trace connection; the harness read loop keeps its I/O alive.
     let adapter = dir.path().join("adapter.sock");
     let listener = UnixListener::bind(&adapter).unwrap();
     let held: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
@@ -369,8 +377,12 @@ fn an_app_cannot_read_a_prompted_residents_credential() {
         after.unit.clone(),
         resident.unit.clone(),
     ]);
-    let apps = SystemdAppLauncher::new();
-    let residents = SystemdLauncher::new();
+    let apps = SystemdAppLauncher::new()
+        .with_private_tmp_base(dir.path().to_path_buf())
+        .with_private_tmp_reader(protected_private_tmp);
+    let residents = SystemdLauncher::new()
+        .with_private_tmp_base(dir.path().to_path_buf())
+        .with_private_tmp_reader(protected_private_tmp);
 
     apps.start(&before)
         .unwrap_or_else(|e| panic!("the app opened before did not start: {e:#}"));
@@ -418,4 +430,10 @@ fn an_app_cannot_read_a_prompted_residents_credential() {
         );
     }
     let _ = residents.stop(&resident.unit);
+}
+
+fn protected_private_tmp() -> anyhow::Result<String> {
+    Ok(format!("x /tmp/tunel-sandbox-{}-* - - - -\n", unsafe {
+        libc::geteuid()
+    }))
 }

@@ -1,4 +1,5 @@
 use proto::testing::{wait, wait_past, PROCESS_START};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,11 +46,12 @@ fn spec(dir: &std::path::Path, sock: &std::path::Path) -> LaunchSpec {
 /// The layout a launch of `s` would use, under a fixed launch id.
 fn layout(s: &LaunchSpec) -> SandboxLayout {
     SandboxLayout::new(
-        &s.store_dir,
+        std::path::Path::new("/tmp/tunel-sandbox-1000-test"),
         &s.unit,
         "launch-1",
         std::path::Path::new("/run/user/1000"),
     )
+    .unwrap()
 }
 
 /// The `systemd-run` command for `s`.
@@ -247,7 +249,9 @@ fn slice_configuration_uses_the_existing_runner_and_remembers_failure() {
     let launcher = SystemdLauncher::with_runner(move |argv, _| {
         recorded.lock().unwrap().push(argv.to_vec());
         Ok(Ran::exited(1, ""))
-    });
+    })
+    .with_private_tmp_reader(protected_private_tmp)
+    .with_private_tmp_base(private_tmp_base());
     assert!(launcher.configure_resident_slice().is_err());
     assert!(launcher.configure_resident_slice().is_err());
     assert_eq!(calls.lock().unwrap().len(), 1);
@@ -268,10 +272,14 @@ fn a_failed_boundary_keeps_the_control_plane_available_and_refuses_launch_and_pi
     drop(ready);
     let calls = Arc::new(Mutex::new(Vec::new()));
     let recorded = calls.clone();
-    let launcher = Arc::new(SystemdLauncher::with_runner(move |argv, _| {
-        recorded.lock().unwrap().push(argv.to_vec());
-        Ok(Ran::exited(1, ""))
-    }));
+    let launcher = Arc::new(
+        SystemdLauncher::with_runner(move |argv, _| {
+            recorded.lock().unwrap().push(argv.to_vec());
+            Ok(Ran::exited(1, ""))
+        })
+        .with_private_tmp_reader(protected_private_tmp)
+        .with_private_tmp_base(private_tmp_base()),
+    );
     let cp = CpBuilder::new(dir.path())
         .browse_root(Some(dir.path().to_owned()))
         .launcher(launcher)
@@ -353,11 +361,12 @@ fn apps_share_the_resident_slice_and_retain_their_individual_limits() {
         sandbox_bin: "/usr/local/bin/tunel-sandbox".into(),
     };
     let layout = tunel_cp::sandbox_policy::SandboxLayout::new(
-        &launch.store_dir,
+        std::path::Path::new("/tmp/tunel-sandbox-1000-test"),
         &launch.unit,
         "L",
         std::path::Path::new("/run/user/1000"),
-    );
+    )
+    .unwrap();
     let argv = app_run_argv(&launch, &layout).unwrap();
     for arg in [
         "--slice=tunel-residents.slice",
@@ -497,7 +506,9 @@ fn a_failed_boundary_refuses_an_app_before_the_launcher_is_entered() {
     let launcher = tunel_cp::app::launch::SystemdAppLauncher::with_runner(move |_, _| {
         recorded.fetch_add(1, Ordering::SeqCst);
         panic!("a refused App must not contact the manager");
-    });
+    })
+    .with_private_tmp_reader(protected_private_tmp)
+    .with_private_tmp_base(private_tmp_base());
     let apps = AppSupervisor::new(
         AppConfig::new(Arc::new(launcher), proto::app::APP_PORTS),
         AppUnits {
@@ -645,7 +656,9 @@ fn disk_refusals_reach_apps_before_process_creation() {
     std::fs::write(temp.path().join("index.html"), "hello").unwrap();
     let launcher = tunel_cp::app::launch::SystemdAppLauncher::with_runner(|_, _| {
         panic!("refused App entered launcher")
-    });
+    })
+    .with_private_tmp_reader(protected_private_tmp)
+    .with_private_tmp_base(private_tmp_base());
     let apps = AppSupervisor::new(
         AppConfig::new(Arc::new(launcher), proto::app::APP_PORTS),
         AppUnits {
@@ -713,7 +726,9 @@ fn final_emergency_containment_targets_only_the_shared_resident_slice() {
     let launcher = SystemdLauncher::with_runner(move |argv, _| {
         recorded.lock().unwrap().push(argv.to_vec());
         Ok(Ran::exited(0, ""))
-    });
+    })
+    .with_private_tmp_reader(protected_private_tmp)
+    .with_private_tmp_base(private_tmp_base());
     launcher.stop_resident_slice().unwrap();
     assert_eq!(
         *calls.lock().unwrap(),
@@ -1053,12 +1068,16 @@ fn daemon_restart_invalidates_readiness_before_slice_configuration_can_block() {
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
     let release = Mutex::new(release_rx);
-    let launcher = Arc::new(SystemdLauncher::with_runner(move |argv, _| {
-        assert_eq!(verb(argv), "set-property");
-        entered_tx.send(()).unwrap();
-        release.lock().unwrap().recv().unwrap();
-        Ok(Ran::exited(0, ""))
-    }));
+    let launcher = Arc::new(
+        SystemdLauncher::with_runner(move |argv, _| {
+            assert_eq!(verb(argv), "set-property");
+            entered_tx.send(()).unwrap();
+            release.lock().unwrap().recv().unwrap();
+            Ok(Ran::exited(0, ""))
+        })
+        .with_private_tmp_reader(protected_private_tmp)
+        .with_private_tmp_base(private_tmp_base()),
+    );
     let path = dir.path().to_owned();
     let restarting = std::thread::spawn(move || CpBuilder::new(&path).launcher(launcher).bind());
     entered_rx.recv_timeout(proto::testing::WAIT).unwrap();
@@ -1088,7 +1107,11 @@ fn daemon_restart_invalidates_readiness_before_slice_configuration_can_block() {
 fn a_one_shot_cannot_override_the_daemons_failed_slice_setup() {
     use tunel_cp::testing::CpBuilder;
     let dir = tempfile::tempdir().unwrap();
-    let failed = Arc::new(SystemdLauncher::with_runner(|_, _| Ok(Ran::exited(1, ""))));
+    let failed = Arc::new(
+        SystemdLauncher::with_runner(|_, _| Ok(Ran::exited(1, "")))
+            .with_private_tmp_reader(protected_private_tmp)
+            .with_private_tmp_base(private_tmp_base()),
+    );
     let daemon = CpBuilder::new(dir.path()).launcher(failed).bind();
     assert!(!daemon.resident_slice_established());
     let launcher = Arc::new(RolloutLauncher {
@@ -1890,7 +1913,9 @@ fn scripted(
             }
             other => others(other),
         })
-    });
+    })
+    .with_private_tmp_reader(protected_private_tmp)
+    .with_private_tmp_base(private_tmp_base());
     (launcher, seen)
 }
 
@@ -2135,7 +2160,9 @@ fn scripted_launch(
             _ if verb(argv) == "show" => Ran::exited(0, show),
             _ => Ran::exited(0, ""),
         })
-    });
+    })
+    .with_private_tmp_reader(protected_private_tmp)
+    .with_private_tmp_base(private_tmp_base());
     (launcher, seen)
 }
 
@@ -2147,13 +2174,16 @@ fn scratch_spec(dir: &std::path::Path, sandbox: std::path::PathBuf) -> LaunchSpe
     s.tunnel_socket = dir.join("cp.sock");
     s.registry_path = dir.join("registry.json");
     s.store_dir = dir.join("store");
+    std::fs::create_dir_all(&s.store_dir).unwrap();
     s.home = dir.join("home");
     s.sandbox_bin = sandbox;
     s
 }
 
 fn launch_dirs(s: &LaunchSpec) -> Vec<String> {
-    match std::fs::read_dir(tunel_cp::sandbox_policy::unit_dir(&s.store_dir, &s.unit)) {
+    match std::fs::read_dir(
+        tunel_cp::sandbox_policy::unit_dir_in(&private_tmp_base(), &s.store_dir, &s.unit).unwrap(),
+    ) {
         Ok(entries) => entries
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -2317,7 +2347,9 @@ fn a_namespace_line_the_journal_had_not_taken_in_yet_is_read_on_the_second_try()
             _ if verb(argv) == "show" => Ran::exited(0, DEAD),
             _ => Ran::exited(0, ""),
         })
-    });
+    })
+    .with_private_tmp_reader(protected_private_tmp)
+    .with_private_tmp_base(private_tmp_base());
     let err = launcher
         .launch(&scratch_spec(dir.path(), sandbox))
         .expect_err("the start was refused");
@@ -2385,15 +2417,23 @@ fn a_started_launch_keeps_its_own_directory_and_drops_older_ones() {
     let sandbox = fake_sandbox(dir.path(), "1", 0);
     let (launcher, _) = scripted_launch(sandbox.clone(), Ran::exited(0, ""), "", RUNNING);
     let s = scratch_spec(dir.path(), sandbox);
-    let stale = tunel_cp::sandbox_policy::unit_dir(&s.store_dir, &s.unit).join("0-stale");
-    std::fs::create_dir_all(stale.join("tmp")).unwrap();
+    let stale = tunel_cp::sandbox_policy::unit_dir_in(&private_tmp_base(), &s.store_dir, &s.unit)
+        .unwrap()
+        .join("0-stale");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(stale.join("tmp"))
+        .unwrap();
 
     launcher.launch(&s).unwrap();
 
     let dirs = launch_dirs(&s);
     assert_eq!(dirs.len(), 1, "{dirs:?}");
     assert_ne!(dirs[0], "0-stale");
-    let own = tunel_cp::sandbox_policy::unit_dir(&s.store_dir, &s.unit).join(&dirs[0]);
+    let own = tunel_cp::sandbox_policy::unit_dir_in(&private_tmp_base(), &s.store_dir, &s.unit)
+        .unwrap()
+        .join(&dirs[0]);
     for (name, mode) in [("tmp", 0o1777), ("var-tmp", 0o1777), ("policy", 0o600)] {
         let meta = std::fs::metadata(own.join(name)).unwrap();
         assert_eq!(meta.permissions().mode() & 0o7777, mode, "{name}");
@@ -3173,6 +3213,8 @@ fn systemd_unit_processes_reads_the_named_groups_procs() {
         seen.lock().unwrap().push(argv.to_vec());
         Ok(Ran::exited(0, &show))
     })
+    .with_private_tmp_reader(protected_private_tmp)
+    .with_private_tmp_base(private_tmp_base())
     .with_cgroup_root(root.path());
 
     assert_eq!(
@@ -3191,8 +3233,10 @@ fn systemd_unit_processes_reads_the_named_groups_procs() {
     );
 
     // A manager that cannot answer is no list, not an empty one.
-    let failing =
-        SystemdLauncher::with_runner(|_, _| Ok(Ran::exited(1, ""))).with_cgroup_root(root.path());
+    let failing = SystemdLauncher::with_runner(|_, _| Ok(Ran::exited(1, "")))
+        .with_private_tmp_reader(protected_private_tmp)
+        .with_private_tmp_base(private_tmp_base())
+        .with_cgroup_root(root.path());
     assert_eq!(failing.unit_processes("resident-m1.service"), None);
 }
 
@@ -3287,41 +3331,45 @@ fn scripted_manager(
 ) -> Arc<SystemdLauncher> {
     let running: Arc<Mutex<std::collections::HashSet<String>>> =
         Arc::new(Mutex::new(live.iter().map(|u| u.to_string()).collect()));
-    Arc::new(SystemdLauncher::with_runner(move |argv: &[String], _| {
-        if std::path::Path::new(&argv[0]) == sandbox {
-            return run_for_real(argv);
-        }
-        let unit = argv
-            .iter()
-            .find(|a| a.starts_with("resident-"))
-            .cloned()
-            .or_else(|| {
-                argv.iter()
-                    .find_map(|a| a.strip_prefix("--unit=").map(str::to_string))
-            });
-        Ok(match argv[0].as_str() {
-            "systemd-run" => {
-                if started == 0 {
-                    running.lock().unwrap().insert(unit.unwrap());
-                }
-                Ran::exited(started, "")
+    Arc::new(
+        SystemdLauncher::with_runner(move |argv: &[String], _| {
+            if std::path::Path::new(&argv[0]) == sandbox {
+                return run_for_real(argv);
             }
-            "journalctl" => Ran::exited(0, journal),
-            _ => match verb(argv) {
-                "show" => {
-                    let up = unit.is_some_and(|u| running.lock().unwrap().contains(&u));
-                    Ran::exited(0, if up { RUNNING } else { GONE })
-                }
-                "kill" => {
-                    if let Some(u) = unit {
-                        running.lock().unwrap().remove(&u);
+            let unit = argv
+                .iter()
+                .find(|a| a.starts_with("resident-"))
+                .cloned()
+                .or_else(|| {
+                    argv.iter()
+                        .find_map(|a| a.strip_prefix("--unit=").map(str::to_string))
+                });
+            Ok(match argv[0].as_str() {
+                "systemd-run" => {
+                    if started == 0 {
+                        running.lock().unwrap().insert(unit.unwrap());
                     }
-                    Ran::exited(0, "")
+                    Ran::exited(started, "")
                 }
-                _ => Ran::exited(0, ""),
-            },
+                "journalctl" => Ran::exited(0, journal),
+                _ => match verb(argv) {
+                    "show" => {
+                        let up = unit.is_some_and(|u| running.lock().unwrap().contains(&u));
+                        Ran::exited(0, if up { RUNNING } else { GONE })
+                    }
+                    "kill" => {
+                        if let Some(u) = unit {
+                            running.lock().unwrap().remove(&u);
+                        }
+                        Ran::exited(0, "")
+                    }
+                    _ => Ran::exited(0, ""),
+                },
+            })
         })
-    }))
+        .with_private_tmp_reader(protected_private_tmp)
+        .with_private_tmp_base(private_tmp_base()),
+    )
 }
 
 /// A daemon under `launcher`, once its startup rollout has made launching
@@ -3417,7 +3465,9 @@ fn a_path_the_sandbox_refused_reaches_the_phone_as_a_failed_start() {
 }
 
 fn unit_launch_dirs(store: &std::path::Path, unit: &str) -> Vec<String> {
-    match std::fs::read_dir(tunel_cp::sandbox_policy::unit_dir(store, unit)) {
+    match std::fs::read_dir(
+        tunel_cp::sandbox_policy::unit_dir_in(&private_tmp_base(), store, unit).unwrap(),
+    ) {
         Ok(entries) => entries
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -3465,8 +3515,16 @@ fn a_confirmed_stop_removes_the_launch_directory() {
 fn startup_removes_the_launch_directories_of_units_that_are_gone() {
     let dir = scratch("startup-sweep");
     let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
     for unit in ["resident-gone.service", "resident-live.service"] {
-        std::fs::create_dir_all(tunel_cp::sandbox_policy::unit_dir(&store, unit).join("1-a/tmp"))
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(
+                tunel_cp::sandbox_policy::unit_dir_in(&private_tmp_base(), &store, unit)
+                    .unwrap()
+                    .join("1-a/tmp"),
+            )
             .unwrap();
     }
     let sandbox = fake_sandbox(dir.path(), "1", 0);
@@ -3484,7 +3542,13 @@ fn startup_removes_the_launch_directories_of_units_that_are_gone() {
 #[test]
 fn forget_removes_what_the_residents_launches_left() {
     let dir = scratch("forget-removes");
-    let cp = tunel_cp::testing::CpBuilder::new(dir.path()).bind();
+    let sandbox = fake_sandbox(dir.path(), "1", 0);
+    let launcher = scripted_manager(sandbox.clone(), 0, "", &[]);
+    let cp = ready_daemon(
+        tunel_cp::testing::CpBuilder::new(dir.path())
+            .launcher(launcher)
+            .sandbox_bin(sandbox),
+    );
     let id = cp
         .start_resident(dir.path(), &dir.path().join("mandate.md"), None)
         .unwrap();
@@ -3492,7 +3556,14 @@ fn forget_removes_what_the_residents_launches_left() {
         .unwrap();
     let store = dir.path().join("store");
     let unit = tunel_cp::launcher::unit_for(&id);
-    std::fs::create_dir_all(tunel_cp::sandbox_policy::unit_dir(&store, &unit).join("1-a/tmp"))
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(
+            tunel_cp::sandbox_policy::unit_dir_in(&private_tmp_base(), &store, &unit)
+                .unwrap()
+                .join("1-a/tmp"),
+        )
         .unwrap();
 
     assert_eq!(
@@ -3500,4 +3571,39 @@ fn forget_removes_what_the_residents_launches_left() {
         "forgotten"
     );
     assert!(unit_launch_dirs(&store, &unit).is_empty());
+}
+
+fn protected_private_tmp() -> anyhow::Result<String> {
+    Ok(format!("x /tmp/tunel-sandbox-{}-* - - - -\n", unsafe {
+        libc::geteuid()
+    }))
+}
+
+fn private_tmp_base() -> std::path::PathBuf {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/private-tmp-launcher");
+    std::fs::create_dir_all(&path).unwrap();
+    path.canonicalize().unwrap()
+}
+
+#[test]
+fn private_tmp_prerequisite_refuses_before_resident_state_or_start() {
+    for text in [
+        None,
+        Some(String::new()),
+        Some(protected_private_tmp().unwrap().replacen('x', "X", 1)),
+    ] {
+        let dir = scratch("tmp-prerequisite");
+        let sandbox = fake_sandbox(dir.path(), "1", 0);
+        let (launcher, seen) = scripted_launch(sandbox.clone(), Ran::exited(0, ""), "", RUNNING);
+        let launcher = launcher.with_private_tmp_reader(move || {
+            text.clone().ok_or_else(|| anyhow::anyhow!("query failed"))
+        });
+        let s = scratch_spec(dir.path(), sandbox);
+        let err = launcher.launch(&s).unwrap_err();
+        assert!(is_sandbox_unavailable(&err), "{err:#}");
+        assert!(!ran_systemd_run(&seen));
+        assert!(!s.home.exists());
+        assert!(launch_dirs(&s).is_empty());
+    }
 }

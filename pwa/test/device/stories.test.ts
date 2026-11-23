@@ -641,16 +641,18 @@ runIf('the trace tail can be scrolled and its rebuilds counted', async () => {
     await screen.tap('scrolly');
     await stack.waitForResidentSession(modelId);
     for (let i = 0; i < 60; i++) await stack.emitRecord(modelId, `line ${i}`);
-    await screen.waitForText('line 59', 30_000);
+    // The operator's own line can arrive before the harness's reply.
+    await screen.waitForText('echo: line 59', 30_000);
+    await screen.nextFrame();
 
-    // `refreshTail` keeps the tail pinned to the bottom while it already was
-    // there (`session-tail.ts`), and it already was: sixty live records just
-    // arrived with nobody scrolled away. `before` is therefore already the
-    // container's true maximum `scrollTop`, measured for real rather than
-    // assumed — scrolling further down has nowhere left to go, so this scrolls
-    // up and away from that pin, which is the direction with real room to
-    // move and is what a reader scrolling back through history does anyway.
-    const before = await screen.scrollTop('[data-tail]');
+    // Establish upward room after seeding, as in trace-scrolls-after-loading.
+    // This positions the fixture; the keyboard scroll below measures movement.
+    const before = await screen.page.$eval('[data-tail]', (el) => {
+      const tail = el as HTMLElement;
+      tail.scrollTop = tail.scrollHeight;
+      return tail.scrollTop;
+    });
+    expect(before).toBeGreaterThan(0);
     await screen.scrollBy('[data-tail]', -400);
     // WebKit can accept the ArrowUp presses yet leave scrollTop unchanged for
     // the first settled pair; the animation starts after that pair. Observe

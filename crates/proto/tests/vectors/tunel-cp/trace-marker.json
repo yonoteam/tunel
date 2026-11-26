@@ -709,6 +709,28 @@
       }
     },
     {
+      "id": "marker.write_file_malformed",
+      "shape": "marker",
+      "note": "the control plane's own lifecycle vocabulary: eight subtypes, of which one carries the two machine words of a refusal and one carries a sentence this server wrote. The refusal subtype carries one exemplar per word of each of the two closed sets it is minted from, because the phone reads both through tables of its own",
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "subtype": "refused",
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
       "id": "marker.picked_up.remove.state_since",
       "shape": "marker",
       "from": "marker.picked_up",
@@ -11893,6 +11915,419 @@
           "a_field_from_a_later_server": "x",
           "because": "unknown_action",
           "command": "launch_models",
+          "state_since": 1786713766236,
+          "subtype": "refused",
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.remove.because",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "remove",
+        "path": "/because"
+      },
+      "input": {
+        "json": {
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "subtype": "refused",
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.retype.because",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "retype",
+        "path": "/because"
+      },
+      "input": {
+        "json": {
+          "because": 7,
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "subtype": "refused",
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.null.because",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "null",
+        "path": "/because"
+      },
+      "input": {
+        "json": {
+          "because": null,
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "subtype": "refused",
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.empty.because",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "empty",
+        "path": "/because"
+      },
+      "input": {
+        "json": {
+          "because": "",
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "subtype": "refused",
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.remove.state_since",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "remove",
+        "path": "/state_since"
+      },
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file",
+          "subtype": "refused",
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.retype.state_since",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "retype",
+        "path": "/state_since"
+      },
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file",
+          "state_since": "7",
+          "subtype": "refused",
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.null.state_since",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "null",
+        "path": "/state_since"
+      },
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file",
+          "state_since": null,
+          "subtype": "refused",
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.remove.subtype",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "remove",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.retype.subtype",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "retype",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "subtype": 7,
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.null.subtype",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "null",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "subtype": null,
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.empty.subtype",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "empty",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "subtype": "",
+          "type": "tunel"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.remove.type",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "remove",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "subtype": "refused"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.retype.type",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "retype",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "subtype": "refused",
+          "type": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.null.type",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "null",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "subtype": "refused",
+          "type": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.empty.type",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "empty",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file",
+          "state_since": 1786713766236,
+          "subtype": "refused",
+          "type": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "marker.write_file_malformed.unknown_field",
+      "shape": "marker",
+      "from": "marker.write_file_malformed",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "because": "malformed",
+          "command": "write_file",
           "state_since": 1786713766236,
           "subtype": "refused",
           "type": "tunel"

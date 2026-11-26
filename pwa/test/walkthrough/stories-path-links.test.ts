@@ -23,6 +23,13 @@ async function open(stack: Stack): Promise<{ phone: Phone; modelId: string; work
 }
 
 async function backToChat(phone: Phone): Promise<void> {
+  // A file opened from a reply is in the editor, and Back returns to the chat.
+  if (phone.$('[data-file-back]')) {
+    expect(phone.$('[data-file-back]')!.textContent).toBe('Chat');
+    phone.tap('[data-file-back]');
+    await phone.until('the conversation returns', () => phone.$('[data-chat]'));
+    return;
+  }
   while (!phone.$('[data-files-back="chat"]')) {
     phone.tap('[data-files-back]');
     await phone.until('the parent folder is listed', () => phone.$('[data-entry]') || phone.$('[data-files-back="chat"]'));
@@ -42,8 +49,8 @@ runIf('path-links-operator-case', async () => {
     expect(phone.$('.is-model .md')?.textContent).toBeDefined();
     for (const [file, mark] of [[HELD_PATH, 'HELD-IMPORT-FILE'], [DAEMON_PATH, 'DAEMON-MODULE-FILE']]) {
       phone.tap(`[data-path-link="${file}"]`);
-      await phone.until('the tapped file is read', () => phone.screen().includes(mark!));
-      expect((phone.$('[data-files-path]') as HTMLInputElement).value).toBe(file);
+      await phone.until('the tapped file is in the editor', () => phone.screen().includes(mark!));
+      expect((phone.$('[data-file-path]') as HTMLInputElement).value).toBe(file);
       await backToChat(phone);
     }
   });
@@ -70,7 +77,7 @@ runIf('path-links-codex', async () => {
     expect(phone.$('[data-path-link]')?.textContent).toBe('implementation ledger');
     phone.tap('[data-path-link="ledger.md"]');
     await phone.until('the ledger opens', () => phone.screen().includes('IMPLEMENTATION-LEDGER'));
-    expect((phone.$('[data-files-path]') as HTMLInputElement).value).toBe('ledger.md');
+    expect((phone.$('[data-file-path]') as HTMLInputElement).value).toBe('ledger.md');
   });
 }, 120000);
 
@@ -80,8 +87,8 @@ runIf('path-links-unanswered', async () => {
     let unanswered = 0;
     let asks = 0;
     phone.asThisDevice((conn) => {
-      // This story alone suppresses outgoing resolve frames. Reads, chat,
-      // trace delivery and the actual Conn deadline remain production code.
+      // Suppress only outgoing resolve frames. Reads, chat, trace delivery and the
+      // connection deadline still run production code.
       const hook = conn as unknown as { txSend(msg: { op: string; frame?: { type: string } }): void; resolveAnswerTimeoutMs: number };
       const send = hook.txSend.bind(conn);
       hook.txSend = (msg) => { if (msg.frame?.type === 'resolve_paths') { asks++; return; } send(msg); };
@@ -90,8 +97,8 @@ runIf('path-links-unanswered', async () => {
     });
     await stack.emitRecord(modelId, OPERATOR_REPLY);
     await phone.until('the actual connection deadline signalled silence', () => unanswered > 0);
-    // Another trace/status draw may legitimately retry after this deadline.
-    // The app-level event test separately rules out a deadline-induced draw.
+    // A later trace/status render can retry after the deadline. The app event test
+    // separately excludes a render caused by the deadline itself.
     expect(asks).toBeGreaterThan(0);
     expect(phone.all('[data-path-link]')).toEqual([]);
     expect(phone.screen()).toContain('held_import.rs');
@@ -129,8 +136,8 @@ runIf('path-links-deleted-after', async () => {
     writeFileSync(path.join(work, 'a', 'b', 'sibling.md'), 'SIBLING\n');
     await stack.emitRecord(modelId, 'Read `a/b/gone.md`');
     await phone.until('the existing file has resolved', () => phone.$('[data-path-link="a/b/gone.md"]'));
-    // A recoverable move models deletion after the answer. No test cleanup
-    // deletes material; the retired file stays in the story's scratch root.
+    // Move the file to model deletion after resolution while retaining its contents in
+    // the story's scratch directory.
     renameSync(path.join(work, 'a', 'b', 'gone.md'), path.join(stack.dir, 'retired-gone.md'));
     phone.tap('[data-path-link="a/b/gone.md"]');
     await phone.until('the nearest folder and the read error are both visible', () =>

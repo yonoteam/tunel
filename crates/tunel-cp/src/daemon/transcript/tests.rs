@@ -1,16 +1,15 @@
 use super::*;
 
-/// A transcript a real harness wrote, recorded, with paths and account
+/// A transcript written by a real harness, recorded, with paths and account
 /// details replaced.
 ///
-/// The requirement is a real fixture and not a hand-made one, and the
-/// difference is not pedantry: this file carries `queue-operation`,
-/// `attachment`, `file-history-snapshot`, `last-prompt`, `mode` and
-/// `permission-mode` records nobody would have thought to invent, a
-/// synthetic placeholder closing a turn the model never answered, and a
-/// final prompt left dangling by a real SIGKILL. Every one of those is a
-/// case this module has to get right, and a fixture written from the code's
-/// own assumptions would have contained none of them.
+/// The fixture is recorded, not hand-written, because it contains cases a
+/// hand-written one would miss: `queue-operation`, `attachment`,
+/// `file-history-snapshot`, `last-prompt`, `mode` and `permission-mode`
+/// records, a synthetic placeholder closing a turn the model never answered,
+/// and a final prompt left unanswered by a real SIGKILL. This module must
+/// handle every one of them, and a fixture written from the code's own
+/// assumptions would contain none.
 const REAL: &str = include_str!("../../../tests/fixtures/terminal-transcript.jsonl");
 
 fn fixture(dir: &Path) -> PathBuf {
@@ -82,11 +81,10 @@ fn a_real_transcript_yields_only_what_was_said_in_the_order_it_was_said() {
     );
 }
 
-/// The placeholder is the trap in this fixture. A resuming harness writes
-/// `No response requested.` to close a turn whose answer was never
-/// persisted, and it carries `isApiErrorMessage: false` — so a filter
-/// written from the flag alone lets it through, and the turn nobody
-/// answered arrives on the phone looking answered.
+/// A resuming harness writes `No response requested.` to close a turn whose
+/// answer was never persisted, and that placeholder carries
+/// `isApiErrorMessage: false`. A filter on the flag alone lets it through,
+/// and the unanswered turn reaches the phone looking answered.
 #[test]
 fn the_synthetic_placeholder_that_closes_an_unanswered_turn_is_not_carried() {
     let dir = tempfile::tempdir().unwrap();
@@ -101,10 +99,10 @@ fn the_synthetic_placeholder_that_closes_an_unanswered_turn_is_not_carried() {
     );
 }
 
-/// The fixture's session was killed mid-reply, so its last prompt has no
-/// answer at all. What the operator sees is the last *complete* exchange
-/// and then that prompt, marked — not the prompt alone, and not the
-/// exchange with the prompt hidden.
+/// The fixture's session was killed during a reply, so its last prompt has
+/// no answer. The inline tail is the last *complete* exchange followed by
+/// that prompt, marked, not the prompt alone and not the exchange with the
+/// prompt hidden.
 #[test]
 fn a_period_ending_in_an_unanswered_prompt_shows_the_exchange_before_it_too() {
     let dir = tempfile::tempdir().unwrap();
@@ -132,9 +130,9 @@ fn a_period_ending_in_an_unanswered_prompt_shows_the_exchange_before_it_too() {
     );
 }
 
-/// The ordinary case, which the fixture cannot show because its own session
-/// was killed: a period whose last exchange has a reply shows that exchange
-/// and nothing before it.
+/// The ordinary case, which the fixture cannot show because its session was
+/// killed: a period whose last exchange has a reply shows that exchange and
+/// nothing before it.
 #[test]
 fn a_period_ending_in_an_answered_exchange_shows_only_that_exchange() {
     let dir = tempfile::tempdir().unwrap();
@@ -171,9 +169,9 @@ fn a_period_ending_in_an_answered_exchange_shows_only_that_exchange() {
     );
 }
 
-/// Out of order in the file, in order in the result. Records written by
-/// concurrent processes interleave, and a walk that trusted file order
-/// would put a reply before the prompt it answers.
+/// Records out of order in the file come out in time order. Records written
+/// by concurrent processes interleave, and keeping file order would put a
+/// reply before the prompt it answers.
 #[test]
 fn records_are_ordered_by_their_own_timestamps_and_not_by_file_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -203,9 +201,9 @@ fn records_are_ordered_by_their_own_timestamps_and_not_by_file_order() {
     assert_eq!(said, vec!["first", "second", "third"]);
 }
 
-/// The cursor is what makes a second pick-up import nothing. Both halves
-/// matter: the timestamp bound, and the uuid that closes the millisecond
-/// the cursor itself sits in.
+/// The cursor makes a second pick-up import nothing. Both parts are needed:
+/// the timestamp bound, and the uuid that excludes the already imported
+/// record at the cursor's own millisecond.
 #[test]
 fn a_cursor_excludes_the_record_it_names_and_everything_before_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -249,15 +247,15 @@ fn a_cursor_excludes_the_record_it_names_and_everything_before_it() {
     );
 }
 
-/// Two records written in the same millisecond, an import that stopped
-/// between them, and the second one must still arrive.
+/// Two records share a millisecond, an import stopped between them, and the
+/// second must still be imported.
 ///
-/// This is the shape a per-record cursor actually produces: the store
-/// refuses a write, or the process carrying the period across dies, and the
-/// cursor names the first of a pair sharing a millisecond. A bound that
-/// closed that millisecond put the sibling permanently below it — not
-/// duplicated, not reported, simply absent from the account. The millisecond
-/// is open and what came out of it is named instead.
+/// A per-record cursor produces this case: the store refuses a write, or the
+/// importing process dies, and the cursor names the first of two records
+/// sharing a millisecond. A bound that excluded that millisecond left the
+/// second record permanently below it, neither duplicated nor reported. The
+/// millisecond is therefore not excluded, and the records imported from it
+/// are listed by id.
 #[test]
 fn a_sibling_sharing_the_cursors_millisecond_is_not_lost() {
     let dir = tempfile::tempdir().unwrap();
@@ -300,8 +298,9 @@ fn a_sibling_sharing_the_cursors_millisecond_is_not_lost() {
          future import rather than carried across"
     );
 
-    // And once both siblings are named, neither comes back: the open
-    // millisecond must not become a duplicate on every later pick-up.
+    // Once both records are in the cursor, neither is imported again, so the
+    // non-excluded millisecond does not produce a duplicate on every later
+    // pick-up.
     let after_both = read_after(
         &path,
         &Since {
@@ -321,9 +320,9 @@ fn a_sibling_sharing_the_cursors_millisecond_is_not_lost() {
     );
 }
 
-/// A line another program half-wrote is ordinary, and losing the whole
-/// period over it would be the wrong trade — but the count is not swallowed
-/// either, because a partly-read transcript must say so.
+/// A line another program wrote only partly is normal, and must not fail the
+/// whole period. The count of such lines is kept, because a partly read
+/// transcript must be reported as such.
 #[test]
 fn an_unparseable_line_is_counted_rather_than_failing_the_import() {
     let dir = tempfile::tempdir().unwrap();
@@ -349,9 +348,9 @@ fn an_unparseable_line_is_counted_rather_than_failing_the_import() {
         "the torn line was skipped without being counted, so nothing on the \
          wire would say the transcript was only partly read"
     );
-    // And the count is on the wire, not only in this struct: a transcript
-    // read in part is a weaker claim than one read whole, and the record
-    // that opens the held period is where a reader would look for that.
+    // The count is also written on the wire, on the boundary record that
+    // opens the held period, because a partly read transcript is a weaker
+    // record than one read in full.
     assert_eq!(
         boundary_body(1, held.unreadable_lines).get("unreadable_lines"),
         Some(&serde_json::json!(1))
@@ -363,12 +362,12 @@ fn an_unparseable_line_is_counted_rather_than_failing_the_import() {
     );
 }
 
-/// A transcript's `user` records are two different things. What a person
-/// typed is written as a plain string; a tool result, or a skill body the
-/// harness fed into its own conversation mid-turn, is written as a block
-/// array. Only the first begins an exchange — read the second as the
-/// operator's words and the tail is cut at a point nobody chose, and the
-/// turn before it is reported as one nobody answered.
+/// A transcript's `user` records are of two kinds. Text a person typed is
+/// written as a plain string. A tool result, or a skill body the harness
+/// wrote into its own conversation during a turn, is written as a block
+/// array. Only the first kind starts an exchange. Treating the second as the
+/// operator's text would cut the tail at the wrong record and report the
+/// turn before it as unanswered.
 #[test]
 fn a_record_the_harness_fed_itself_does_not_begin_an_exchange() {
     let dir = tempfile::tempdir().unwrap();
@@ -420,9 +419,8 @@ fn a_record_the_harness_fed_itself_does_not_begin_an_exchange() {
         held.tail_from, 0,
         "the tail was cut at a point nobody chose"
     );
-    // And the marker that says whose words these are rides only the typed
-    // one, which is the same field the live chat path uses for the same
-    // question.
+    // Only the typed record carries the operator marker, the same field the
+    // live chat path sets.
     let origins: Vec<Option<String>> = held
         .records
         .iter()
@@ -453,10 +451,10 @@ fn a_missing_transcript_is_a_reason_and_not_a_guess() {
     );
 }
 
-/// The derived path is a fast path and the search is the answer. A
-/// transcript has been observed to relocate between project directories
-/// mid-session with nothing left behind, so a derivation that could not
-/// fall back would have found nothing at all.
+/// The derived path is a fast path, and the search finds the file when it
+/// misses. A transcript has been observed to move between project
+/// directories during a session, leaving nothing behind, so derivation
+/// without the search would find nothing.
 #[test]
 fn a_transcript_filed_under_another_project_is_still_found() {
     let dir = tempfile::tempdir().unwrap();
@@ -501,10 +499,9 @@ fn a_transcript_past_the_bound_is_refused_rather_than_read() {
 
 // -- The imported vocabulary -------------------------------------------
 //
-// Three bodies leave this module and the phone mirrors all three by hand.
-// Until this round the only statement that the two agreed was prose on
-// each side, so these pin the Rust half by value: the exact bytes, which
-// keys ride with which subtype, and which keys are left out entirely.
+// This module produces three bodies, and the phone mirrors all three by
+// hand. These tests pin the Rust side by value: the exact bytes, which keys
+// go with which subtype, and which keys are omitted.
 
 fn held(role: Role, typed: bool) -> HeldRecord {
     HeldRecord {
@@ -519,11 +516,11 @@ fn held(role: Role, typed: bool) -> HeldRecord {
     }
 }
 
-/// A record the model produced writes five keys and no more. The two
-/// optional markers are **omitted**, not written as `null` or `false`: the
-/// phone reads their presence as the claim, so a body that always carried
-/// them would mark every imported record as the operator's and every turn
-/// as unanswered.
+/// A record the model produced has five keys and no more. The two optional
+/// markers are **omitted**, not written as `null` or `false`, because the
+/// phone tests for their presence. A body that always carried them would
+/// mark every imported record as the operator's and every turn as
+/// unanswered.
 #[test]
 fn an_imported_record_writes_the_five_keys_its_site_wrote() {
     assert_eq!(
@@ -541,7 +538,6 @@ fn an_imported_record_writes_the_five_keys_its_site_wrote() {
     );
 }
 
-/// And the two markers, each on its own, exactly where a site puts one.
 #[test]
 fn the_two_markers_an_imported_record_can_carry_are_the_bytes_they_were() {
     let typed = record_body(&held(Role::User, true), false);
@@ -553,9 +549,6 @@ fn the_two_markers_an_imported_record_can_carry_are_the_bytes_they_were() {
     assert_eq!(dangling["tunel_origin"], serde_json::json!("operator"));
 }
 
-/// The boundary records, by value. `keyboard_resume` is the sentence that
-/// explains everything under it; `unreadable` is the hole the operator can
-/// see instead of a conversation that silently resumes.
 #[test]
 fn the_two_boundaries_are_the_bytes_their_sites_wrote() {
     assert_eq!(
@@ -589,11 +582,11 @@ fn the_two_boundaries_are_the_bytes_their_sites_wrote() {
     );
 }
 
-/// Neither boundary can borrow the other's field. A `keyboard_resume`
-/// carrying a `reason` would be a transcript that was read and was not;
-/// an `unreadable` carrying a line count would claim to have read part of
-/// a file it could not open. The `subtype`-tagged enum is what makes both
-/// inexpressible, and this is the assertion that says so.
+/// Neither boundary can carry the other's field. A `keyboard_resume` with a
+/// `reason` would state that the transcript was read and was not. An
+/// `unreadable` with a line count would claim a partial read of a file that
+/// could not be opened. The `subtype`-tagged enum makes both impossible to
+/// construct.
 #[test]
 fn neither_boundary_can_carry_the_other_ones_field() {
     for lines in [0usize, 3] {
@@ -608,8 +601,8 @@ fn neither_boundary_can_carry_the_other_ones_field() {
         None,
         "a transcript that could not be read reported how many of its lines would not parse"
     );
-    // And the enum refuses the same thing coming the other way: a body
-    // naming one subtype and carrying the other's field does not parse.
+    // Deserialization also refuses a body naming one subtype and carrying
+    // the other's field.
     assert!(
         serde_json::from_value::<ImportedBoundary>(serde_json::json!({
             "type": "imported", "source": "terminal",
@@ -619,8 +612,8 @@ fn neither_boundary_can_carry_the_other_ones_field() {
     );
 }
 
-/// A body read off the wire re-emits the bytes it came from, so a
-/// construction site ported onto these types cannot rewrite the protocol.
+/// A body read from the wire serializes back to the same bytes, so building
+/// records through these types cannot change the protocol.
 #[test]
 fn every_imported_body_round_trips_to_the_bytes_it_was_read_from() {
     for body in [
@@ -640,10 +633,10 @@ fn every_imported_body_round_trips_to_the_bytes_it_was_read_from() {
     }
 }
 
-/// Two producers of the same two words: the derive that writes the
-/// record's own `role` field, and `as_wire`, which writes the `role`
-/// inside the message this module normalises. They are in the same record
-/// and a reader would have no way to tell which one drifted.
+/// Two code paths produce the same two words: the derive that writes the
+/// record's `role` field, and `as_wire`, which writes the `role` inside the
+/// message this module normalises. Both appear in the same record, and a
+/// reader could not tell which one changed.
 #[test]
 fn a_records_two_role_words_are_the_same_word() {
     for role in [Role::User, Role::Assistant] {
@@ -657,10 +650,9 @@ fn a_records_two_role_words_are_the_same_word() {
     }
 }
 
-/// The kind is what tells an imported record from a witnessed one, and it
-/// is the one field a reader dispatches on. A type with a single variant
-/// is what makes a wrong answer here unbuildable rather than merely
-/// unwritten.
+/// The kind separates an imported record from a live one, and readers
+/// dispatch on that one field. The single-variant type makes a wrong kind
+/// impossible to construct, not merely absent from the code.
 #[test]
 fn nothing_this_module_produces_can_claim_to_have_been_witnessed() {
     for body in [
@@ -688,8 +680,8 @@ fn timestamps_read_as_the_instants_they_name() {
         parse_iso_ms("2026-08-14T13:22:46.236Z"),
         Some(1_786_713_766_236)
     );
-    // Coarser and finer precision than milliseconds, both real shapes for
-    // an ISO timestamp, neither of which may become a wrong instant.
+    // Second and microsecond precision are both valid ISO timestamps, and
+    // neither may parse to a wrong instant.
     assert_eq!(
         parse_iso_ms("2026-08-14T13:22:46Z"),
         Some(1_786_713_766_000)
@@ -698,15 +690,14 @@ fn timestamps_read_as_the_instants_they_name() {
         parse_iso_ms("2026-08-14T13:22:46.236789Z"),
         Some(1_786_713_766_236)
     );
-    // Not a time this can place, so not a time it guesses at.
+    // Formats the parser does not accept return `None` instead of a guess.
     assert_eq!(parse_iso_ms("2026-08-14 13:22:46.236Z"), None);
     assert_eq!(parse_iso_ms("2026-08-14T13:22:46.236+01:00"), None);
     assert_eq!(parse_iso_ms("yesterday"), None);
 }
 
-/// The comparison both importers make, driven directly rather than through
-/// a file — because one of the two callers has no file, and every test that
-/// existed when this was extracted drove it through one.
+/// Tests the comparison both importers make directly instead of through a
+/// file, because one of the two importers reads no file.
 #[test]
 fn one_comparison_answers_for_a_transcript_record_and_for_a_threads_item() {
     let since = Since {
@@ -714,25 +705,25 @@ fn one_comparison_answers_for_a_transcript_record_and_for_a_threads_item() {
         skip: vec!["u-1".into(), "turn-9/item-1".into()],
     };
 
-    // Strictly before the cursor: carried, whatever it is called.
+    // Strictly before the cursor: imported, whatever the id.
     assert!(since.carried(999, "u-2"));
     assert!(since.carried(999, "turn-9/item-2"));
-    // At the cursor's own millisecond: named or not decides it, and the
-    // millisecond itself stays open. A sibling at that instant that nothing
-    // carried is the record this openness exists to keep.
+    // At the cursor's own millisecond the id decides. A record at that
+    // millisecond that was not yet imported is the record that not excluding
+    // the millisecond keeps.
     assert!(since.carried(1_000, "u-1"));
     assert!(!since.carried(1_000, "u-2"));
     assert!(since.carried(1_000, "turn-9/item-1"));
     assert!(!since.carried(1_000, "turn-9/item-2"));
-    // After it, and named anyway: a record can appear later bearing a time
-    // the import has already passed, and the name is the only thing that
-    // catches it.
+    // After the cursor but listed by id: a record can appear later with a
+    // time the import has already passed, and only the id check catches
+    // it.
     assert!(since.carried(2_000, "u-1"));
     assert!(!since.carried(2_000, "u-3"));
 }
 
 /// The same item id under two different turns is two different records, and
-/// a comparison that ignored the turn would swallow the second.
+/// a comparison that ignored the turn would drop the second.
 #[test]
 fn an_item_id_is_read_together_with_the_turn_it_belongs_to() {
     let since = Since {
@@ -746,9 +737,9 @@ fn an_item_id_is_read_together_with_the_turn_it_belongs_to() {
     );
 }
 
-/// The cursor names every record at its millisecond, never only the last —
-/// the property that keeps a sibling from being excluded by a bound written
-/// for its neighbour.
+/// The cursor lists every record at its millisecond, not only the last, so a
+/// record is not excluded by a bound written for another record of the same
+/// millisecond.
 #[test]
 fn a_cursor_accumulates_every_id_at_one_millisecond() {
     let mut cursor = None;
@@ -761,8 +752,8 @@ fn a_cursor_accumulates_every_id_at_one_millisecond() {
             at: 1_000
         })
     );
-    // And a later millisecond starts again: what came before it is excluded
-    // by time, so naming it too would only grow without bound.
+    // A later millisecond starts a new list. Earlier records are excluded by
+    // time, and keeping their ids would grow the list without bound.
     advance_cursor(&mut cursor, 2_000, "c");
     assert_eq!(
         cursor,
@@ -785,9 +776,9 @@ fn item(turn_id: &str, id: Option<&str>, text: &str, at: u64) -> HeldItem {
     }
 }
 
-/// The bound is a turn, it excludes the turn it names, and it answers
-/// nothing at all when the period does not carry that turn — which is a
-/// different answer from "skip nothing", and the caller tells them apart.
+/// The bound is a turn, it excludes the turn it names, and it returns `None`
+/// when the period does not contain that turn, which differs from "skip
+/// nothing" and is handled separately by the caller.
 #[test]
 fn the_watched_bound_ends_after_the_turn_it_names() {
     let items = vec![
@@ -806,9 +797,9 @@ fn the_watched_bound_ends_after_the_turn_it_names() {
     assert_eq!(after_last_seen_turn(&items, None), None);
 }
 
-/// Every item of one turn wears that turn's time, and the order within a
-/// turn is the order the harness handed them back — never a sort, which
-/// with one time per turn could only shuffle them.
+/// Every item of one turn carries that turn's time, and items within a turn
+/// keep the order the harness returned them in. A sort on one time per turn
+/// could only reorder them.
 #[test]
 fn a_periods_items_keep_the_order_they_arrived_in() {
     let items = vec![
@@ -834,9 +825,9 @@ fn a_periods_items_keep_the_order_they_arrived_in() {
     assert_eq!(period.unreadable_lines, 0);
 }
 
-/// An item the harness gave no id of its own is still carried and still
-/// identified, by where it sits in its turn. Dropping it would be a silent
-/// loss; identifying it by nothing would import it again on every pick-up.
+/// An item without an id from the harness is still imported, identified by
+/// its position in its turn. Dropping it would lose it silently, and giving
+/// it no id would import it again on every pick-up.
 #[test]
 fn an_item_with_no_id_is_carried_under_its_place_in_its_turn() {
     let items = vec![
@@ -861,10 +852,9 @@ fn an_item_with_no_id_is_carried_under_its_place_in_its_turn() {
     );
 }
 
-/// A period whose items arrived twice — a shim that repeated itself, a
-/// buffer that outlived the period it was filling — carries them once. The
-/// cursor cannot answer this one: it is written after a period, not during
-/// it.
+/// A period whose items arrived twice (a shim that sent them again, a buffer
+/// kept past its period) imports them once. The cursor cannot filter this
+/// case, because it is not updated while a period is built.
 #[test]
 fn an_item_that_arrives_twice_in_one_period_is_carried_once() {
     let items = vec![
@@ -888,10 +878,9 @@ fn an_item_that_arrives_twice_in_one_period_is_carried_once() {
     );
 }
 
-/// What a person typed starts an exchange and everything else is the
-/// harness's side of one, which is what the tail split reads — so the
-/// operator comes back to a conversation rather than to an answer with no
-/// visible question.
+/// Text a person typed starts an exchange, and every other item is the
+/// harness's part of it. The tail split relies on this, so the inline view
+/// shows a question with its answer.
 #[test]
 fn a_typed_prompt_is_what_begins_an_exchange_in_a_resumed_thread() {
     let typed = HeldItem {
@@ -922,9 +911,8 @@ fn a_typed_prompt_is_what_begins_an_exchange_in_a_resumed_thread() {
     assert_eq!(period.unanswered, None, "the prompt was answered");
 }
 
-/// The two bodies an import can write, side by side: they share the three
-/// keys that say what a record is, and differ in exactly the one that says
-/// what it holds.
+/// The two bodies an import can write share the three keys that identify an
+/// imported record, and differ only in the key that holds the content.
 #[test]
 fn an_imported_item_declares_itself_the_way_an_imported_record_does() {
     let rec = HeldRecord {
@@ -944,8 +932,8 @@ fn an_imported_item_declares_itself_the_way_an_imported_record_does() {
             "tunel_origin": "operator",
         })
     );
-    // Marked only when it is true, and the marker travels the same way the
-    // operator's own words do.
+    // `unanswered` is written only when true, and the operator marker is set
+    // as on the operator's own text.
     assert_eq!(
         item_body(
             &HeldRecord {
@@ -966,11 +954,9 @@ fn an_imported_item_declares_itself_the_way_an_imported_record_does() {
 
 // -- A found session's transcript --------------------------------------
 //
-// The operator, 2026-10-25: "the resident isatools has launched several
-// Claude Code processes as part of the experiments and they are not
-// detected by tunel." These read such a session's conversation from the
-// harness's own file. Every fixture line is written at a fixed size, never
-// one derived from this module's constants.
+// Several Claude Code experiments launched by a resident were not detected by tunel.
+// These tests read such a session's conversation from the harness's own file. Every
+// fixture line has a fixed size independent of this module's constants.
 
 /// The size of every ordinary fixture line, newline included.
 const LINE: usize = 4096;
@@ -1034,8 +1020,8 @@ fn labels(page: &FoundPage) -> Vec<String> {
     page.records.iter().map(label_of).collect()
 }
 
-/// `projects/-home-op-project/U.jsonl` holding `text`, and the projects
-/// directory.
+/// Writes `text` to `projects/-home-op-project/U.jsonl` and returns the
+/// projects directory.
 fn transcript_with(text: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let projects = dir.path().join("projects");
@@ -1169,7 +1155,8 @@ fn found_page_reads_the_descriptor_it_was_given() {
 fn found_page_stops_at_the_size_it_saw() {
     let (_dir, projects) = transcript_with(&lines(&["r0"]));
     let file = open_u(&projects);
-    // Grown after the open: the size is the descriptor's own, at the call.
+    // The file grows after the open. The page uses the size `fstat` reported
+    // on the descriptor at the call.
     append(&projects, &line("r1"));
     let p = page(&file, PageCursor::Tail, TWO_RECORDS);
     assert_eq!(p.size, (2 * LINE) as u64);
@@ -1364,8 +1351,8 @@ fn found_page_with_no_conversational_line_is_not_yet() {
     }
 }
 
-/// The first conversational line is read with a bounded read from the
-/// start. Five MiB of sidecar lines and no conversation is past it.
+/// The search for the first conversational line reads a bounded prefix.
+/// Five MiB of sidecar lines with no conversation exceeds it.
 #[test]
 fn found_page_gives_up_looking_for_the_first_line_past_its_bound() {
     let filler =
@@ -1389,8 +1376,8 @@ fn found_page_over_the_bound_is_unreadable() {
     assert!(found_page(&file, PageCursor::Tail, TWO_RECORDS, Path::new(CWD)).is_err());
 }
 
-/// Operator, 2026-10-27: prompts typed into a found session are drawn as
-/// user prompts without the operator's own-message styling.
+/// The operator's requirement: prompts typed into a found session are shown
+/// as user prompts without the operator's own-message styling.
 #[test]
 fn found_record_does_not_mark_a_typed_prompt_as_the_operators() {
     let typed = serde_json::json!({
@@ -1430,12 +1417,11 @@ fn served_typed(line: &serde_json::Value) -> serde_json::Value {
     found_record(line).expect("a conversational line is served")["typed"].clone()
 }
 
-/// Operator, 2026-10-27: a found session is drawn "like a session" —
-/// prompts typed into it as prompts, everything the harness fed itself
-/// folded as the live session view folds it. Quantity: the `typed`
-/// boolean on each served record, for every shape measured in the
-/// machine's transcripts (key names and counts in the found-transcript
-/// shapes evidence).
+/// The operator's requirement: a found session is shown "like a session",
+/// with prompts typed into it as prompts and everything the harness wrote
+/// into its own conversation folded as the live session view folds it. The
+/// test checks `typed` on each served record for every line shape measured
+/// in the development machine's transcripts.
 #[test]
 fn found_record_says_typed_only_for_what_a_person_typed() {
     let typed = serde_json::json!(true);
@@ -1451,7 +1437,7 @@ fn found_record_says_typed_only_for_what_a_person_typed() {
     ] {
         assert_eq!(served_typed(&user_line(note.clone(), markers)), not);
     }
-    // What a driving program wrote on the harness's stdin.
+    // A message a driving program wrote on the harness's stdin.
     assert_eq!(
         served_typed(&user_line(
             "go on".into(),
@@ -1466,7 +1452,7 @@ fn found_record_says_typed_only_for_what_a_person_typed() {
         )),
         not
     );
-    // Lines that carry no marker at all.
+    // Lines that carry no marker.
     let none = serde_json::json!({});
     for content in [
         "<command-name>/model</command-name>",
@@ -1585,12 +1571,13 @@ fn image_line(size: usize) -> (String, usize) {
     (line, len)
 }
 
-/// Operator, 2026-11-14: a found conversation shows an image as the same one
-/// line a resident's does ("Yes, same placeholder"). Quantity: the records
-/// on every page, read back and forward, around an image line whose raw size
-/// is just under the budget and one past it. The budget is spent on the
-/// record as served, so the image is never stepped over as too long, and the
-/// cursors (line starts, the raw file's) still give every record once.
+/// The operator's requirement: a found conversation shows an image as the
+/// same one-line placeholder a resident's conversation does
+/// ("Yes, same placeholder"). The test pages
+/// backward and forward around an image line whose raw size is just under
+/// the budget, and one whose raw size exceeds it. The budget is measured on
+/// the record as served, so the image is never skipped as too large, and the
+/// cursors (line starts in the raw file) still return every record once.
 #[test]
 fn found_page_serves_an_image_as_its_placeholder_and_pages_each_record_once() {
     for size in [TWO_RECORDS - 500, 3 * TWO_RECORDS] {

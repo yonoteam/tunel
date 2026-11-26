@@ -1,28 +1,20 @@
-// The landing-polish round's measurements, in real WebKit at four phone
-// widths. The operator, about dimensions: "how can we ensure that that
-// doesn't happen?" So each complaint is turned into a number this file reads
-// off the engine's own layout, at 320, 375, 390 and 414px:
+// Measure landing layout in WebKit at 320, 375, 390 and 414px. Count the
+// name’s distinct text-line tops, independently of its 44px checkbox, and the
+// toolbar buttons’ distinct tops to detect wrapping. Count pills must share a
+// row from 375px. Dismiss and choice targets must be 44px, with choice
+// drawings at most 24px, and no horizontal overflow.
 //
-//   * "if the name of the agent is relatively large, e.g “reporter” the box to
-//     be ticked makes the name go to new lines and it looks ugly" — the number
-//     of lines the name occupies, measured on the name element alone (the
-//     distinct tops of its text's line boxes), so a row made tall by its 44px
-//     box does not count as a wrapped name;
-//   * "the “select all eligible” and “remove N selected” boxes are too big
-//     (and verbose), forcing a “new line” and stacking them" — the number of
-//     rows the toolbar's buttons occupy (their distinct tops);
-//   * the count pills on one row from 375px, every dismiss control and small
-//     choice a 44px target with a drawing of at most 24px, and nothing past
-//     the right edge at any of the four widths.
+// A selection checkbox forced a relatively long resident name onto multiple lines.
+// Oversized, verbose Select all eligible and Remove N selected controls stacked the
+// toolbar onto multiple rows. Measure dimensions to prevent both layout failures.
 //
-// The landing is the one the operator described, in durable state the real
-// control plane serves: a stopped coordinator called "reporter" with a
-// spawned child and two finished native tasks, beside residents in the same
-// folder, and a second folder with one running resident whose bell can be
-// lit. Everything is real — `tunneld`, `tunel-cp`, residents — and seeded only
-// through the registry and the native store while the control plane is down.
+// Seed the reported layout through the registry and native store while the
+// control plane is stopped: a stopped `reporter` coordinator with three
+// sub-agents beside other residents, and a second folder with one running
+// resident. The real control plane serves those fixtures.
 //
-// `afterEach(teardownLiveDeviceStory)` is not optional; see `screen.ts`.
+// Keep `afterEach(teardownLiveDeviceStory)` to clean up on timeout. See
+// `screen.ts`.
 import { test, expect, afterEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -37,15 +29,16 @@ afterEach(async () => { await teardownLiveDeviceStory(); });
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
-/** The widths the round is measured at: the smallest phone still sold, the
- *  two common ones, and the iPhone 11 the rest of this layer runs at. */
+/** The viewport widths include a narrow 320px viewport, intermediate widths
+ * and the suite’s default 414px iPhone 11 width. */
 const WIDTHS = [320, 375, 390, 414] as const;
 
 function jsonRecord(pathname: string): Record<string, any> {
   return JSON.parse(readFileSync(pathname, 'utf8')) as Record<string, any>;
 }
 
-/** The control plane's id for a native child, from its durable identity. */
+/** The function matches the control plane’s native id derivation from the
+ * durable identity components. */
 function nativeModelId(ownerId: string, harnessSessionId: string, nativeAgentId: string): string {
   const hash = createHash('sha256');
   for (const component of [ownerId, harnessSessionId, nativeAgentId]) {
@@ -60,11 +53,10 @@ function nativeModelId(ownerId: string, harnessSessionId: string, nativeAgentId:
 
 interface Landing { planner: string; tunel: string; reporter: string; writer: string; archivist: string; builder: string }
 
-/** The operator's landing. `my_projects` holds the running "planner" (a real
- *  resident, renamed), the stopped coordinator "reporter" with its three
- *  sub-agents, a stopped Codex "archivist" and a stopped "builder"; `tunel`
- *  holds one running resident on its own, so its row and bell sit on the
- *  landing itself. */
+/** Seed `my_projects` with running `planner`, stopped coordinator `reporter`
+ * and its three sub-agents, stopped Codex `archivist`, and stopped `builder`.
+ * The separate `tunel` folder has one running resident so its row and bell
+ * appear directly on the landing. */
 async function seedOperatorLanding(stack: Stack): Promise<Landing> {
   const planner = await stack.startResident('my_projects');
   const tunel = await stack.startResident('tunel');
@@ -106,8 +98,8 @@ async function seedOperatorLanding(stack: Stack): Promise<Landing> {
     addRecord(landing.builder, 'builder', {});
     writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`);
 
-    // Native rows are materialized from their durable identity store at
-    // start-up; a registry row alone would be an orphan the daemon refuses.
+    // Startup materializes native rows from their durable identity store. A
+    // registry-only row lacks a binding and is refused by reconciliation.
     const controlDir = path.join(traceDir, 'control');
     mkdirSync(controlDir, { recursive: true });
     const storePath = path.join(controlDir, 'native.json');
@@ -129,19 +121,17 @@ async function seedOperatorLanding(stack: Stack): Promise<Landing> {
   return landing;
 }
 
-/** The numbers this round is about, read off one screen. */
 interface Measured {
   viewport: number;
-  /** Lines the name occupies: distinct tops of its text's line boxes. */
+  /** The number of distinct tops of the name’s text-line boxes. */
   nameLines: number;
-  /** The same quantity a second way, as a cross-check: the text's height
-   *  over the computed line height. */
+  /** Cross-check line count as text height divided by computed line height. */
   nameHeightLines: number;
-  /** Rows the visible toolbar buttons occupy, or 0 where none is drawn. */
+  /** Return zero when the toolbar has no visible buttons. */
   toolbarRows: number;
-  /** Rows the count pills of the reporter's workspace occupy. */
   pillRows: number;
-  /** Visible buttons in the toolbar: a row of one is no toolbar. */
+  /** The button count must exceed one so a single remaining control cannot pass the
+   * toolbar row check. */
   toolbarButtons: number;
   meta: string;
 }
@@ -164,9 +154,8 @@ async function measure(page: Page, reporterId: string, toolbar: string): Promise
       nameHeightLines = Math.round(range.getBoundingClientRect().height / lineHeight);
       range.detach();
     }
-    // Found by its label rather than taken as "the first card": the sort must
-    // not decide which pills are read. The id the server gives a workspace is not its
-    // label, so the label is what is matched.
+    // Select by workspace label so sort order cannot change which pills are
+    // measured. The server-assigned workspace id differs from that label.
     const card = Array.from(document.querySelectorAll('[data-workspace]'))
       .find((c) => c.querySelector('.workspace-label')?.textContent === 'my_projects');
     const visible = Array.from(document.querySelectorAll(toolbarSel))
@@ -182,9 +171,9 @@ async function measure(page: Page, reporterId: string, toolbar: string): Promise
   }, { id: reporterId, toolbarSel: toolbar });
 }
 
-/** A small drawn choice over a transparent native input: the input is the
- *  whole target and the drawing at most 24px. Returned rather than asserted,
- *  so a story can name the width it was read at. */
+/** The helper measures the full transparent native input separately from its
+ * drawing, which must be at most 24px. Return dimensions so failures can name
+ * the viewport width. */
 async function smallChoice(page: Page, input: string, drawn: string): Promise<{ target: [number, number]; mark: [number, number] }> {
   return page.locator(input).first().evaluate((node, drawnSel) => {
     const t = node.getBoundingClientRect();
@@ -199,17 +188,14 @@ function expectSmallChoice(width: number, what: string, m: { target: [number, nu
   expect.soft(Math.max(...m.mark), `${width}px: ${what} draws a ${m.mark.join('x')} mark`).toBeLessThanOrEqual(24);
 }
 
-/** Every dismiss control on screen, as width x height. */
 async function dismissBoxes(page: Page): Promise<[number, number][]> {
   return page.locator('[data-dismiss]').evaluateAll((nodes) => nodes
     .filter((n) => n.getBoundingClientRect().width > 0)
     .map((n) => [Math.round(n.getBoundingClientRect().width), Math.round(n.getBoundingClientRect().height)] as [number, number]));
 }
 
-/** Focus a control the way a keyboard does, press Space, and report whether
- *  it flipped and whether the drawn mark then shows a focus ring. The press
- *  is what puts the engine into keyboard modality, so `:focus-visible` is
- *  read after it. */
+/** Pressing Space establishes keyboard modality. Read the drawn mark’s focus
+ * ring afterwards to exercise `:focus-visible`. */
 async function keyboardToggle(page: Page, input: string): Promise<{ before: boolean; after: boolean; ring: string }> {
   const locator = page.locator(input).first();
   const before = await locator.isChecked();
@@ -224,7 +210,6 @@ async function atWidth(screen: Screen, width: number): Promise<void> {
   await screen.resize(width, screen.page.viewportSize()!.height);
 }
 
-/** Each width's numbers, kept for the report printed at the end of a story. */
 const readings: Record<string, unknown> = {};
 function record(story: string, width: number, value: unknown): void {
   readings[`${story}@${width}`] = value;
@@ -239,7 +224,6 @@ runIf('edit mode keeps "reporter" on one line and the toolbar on one row, at fou
     await page.locator(`[data-resident-open="${landing.tunel}"]`).waitFor();
     await page.locator(`[data-resident-open="${landing.reporter}"]`).waitFor();
 
-    // The landing itself first, outside edit mode: the pills and the edge.
     for (const width of WIDTHS) {
       await atWidth(screen, width);
       const m = await measure(page, landing.reporter, '[data-home-bulk] .bulk-removal-toolbar button');
@@ -271,7 +255,6 @@ runIf('edit mode keeps "reporter" on one line and the toolbar on one row, at fou
       await screen.shot(`edit-${width}`, { fullPage: false });
     }
 
-    // The box toggles from the keyboard and draws its focus ring.
     const toggled = await keyboardToggle(page, `[data-bulk-select="${landing.builder}"]`);
     record('edit-keyboard', 414, toggled);
     expect(toggled.ring, 'a keyboard-focused box draws a ring').toBe('solid');
@@ -279,9 +262,8 @@ runIf('edit mode keeps "reporter" on one line and the toolbar on one row, at fou
     await page.locator('[data-bulk-done]').tap();
     await page.locator('[data-edit-residents]').waitFor();
 
-    // The dismiss control, on the one red line a story can raise here for
-    // real: a lit bell on a phone that cannot receive alerts (WebKit on Linux
-    // has no PushManager).
+    // WebKit on Linux has no `PushManager`. Enabling the bell therefore produces a
+    // real alerts-blocked error on which to measure the dismiss control.
     await page.locator(`[data-resident-row="${landing.tunel}"] [data-bell], [data-resident="${landing.tunel}"] [data-bell]`).first().tap();
     await page.locator('[data-alerts-blocked] [data-dismiss]').waitFor();
     for (const width of WIDTHS) {
@@ -310,7 +292,6 @@ runIf('the launch form, a session and its Spawned toolbar fit at four widths', a
     const page = screen.page;
     await page.locator(`[data-resident-open="${landing.tunel}"]`).waitFor();
 
-    // The launch form beside residents already in the folder.
     await page.locator('[data-new-resident]').tap();
     await page.locator('[data-dir="my_projects"] .rowhit').waitFor();
     await page.locator('[data-dir="my_projects"] .rowhit').tap();
@@ -335,7 +316,6 @@ runIf('the launch form, a session and its Spawned toolbar fit at four widths', a
     await page.locator('[data-close-browser]').first().tap();
     await page.locator('[data-workspaces-shell]').waitFor();
 
-    // A running session.
     await page.locator(`[data-resident-open="${landing.tunel}"]`).tap();
     await page.locator('[data-chat]').waitFor();
     for (const width of WIDTHS) {
@@ -348,8 +328,8 @@ runIf('the launch form, a session and its Spawned toolbar fit at four widths', a
     await page.locator('[data-back]').tap();
     await page.locator('[data-workspaces-shell]').waitFor();
 
-    // The stopped coordinator's Spawned pane in edit mode: Done, Select all
-    // and Remove in one toolbar, measured where it is tightest.
+    // Measure the stopped coordinator’s Edit toolbar at narrow widths to detect
+    // wrapping of Done, Select all and Remove.
     await page.locator(`[data-resident-open="${landing.reporter}"]`).tap();
     await page.locator('[data-session-pane="spawned"]').tap();
     await page.locator('[data-finished-children] button').tap();

@@ -1,11 +1,7 @@
-//! The relay that gives an app its own origin: TLS on the tunnel host's public
-//! port, bytes carried unchanged to the app's loopback port.
-//!
-//! Every port here comes from this file's own reserved range, never the
-//! compiled `APP_PORTS`: `TEST_PORTS` is handed to the daemon through
-//! `TUNEL_TEST_APP_PORTS`, and each test takes a port of its own so that tests
-//! running in parallel processes never meet. The loopback ports (`+ 10000`)
-//! stay below the kernel's ephemeral range.
+//! App traffic uses TLS on the tunnel host’s public port and reaches the app’s loopback
+//! port unchanged. Tests use distinct ports in a reserved range through
+//! `TUNEL_TEST_APP_PORTS`, avoiding parallel-process collisions. Loopback ports (`+ 10000`)
+//! remain below the kernel’s ephemeral range.
 
 use proto::app::{loopback_port, AppRefusal, TEST_ONLY_APP_PORTS_ENV};
 use proto::frame::{now_ms, Frame, PROTO_V};
@@ -23,8 +19,6 @@ use tunneld::app_relay::AppRelays;
 use tunneld::config::Config;
 use tunneld::registry::Registry;
 
-/// This file's ports. `TEST_LO..=TEST_HI` is the range in force; one past
-/// either end is outside it.
 const TEST_LO: u16 = 21600;
 const TEST_HI: u16 = 21629;
 
@@ -91,8 +85,8 @@ async fn connect(
     Ok(stream)
 }
 
-/// The app: one plain HTTP/1.1 listener on the loopback port, answering each
-/// connection with `RESPONSE` and handing back the exact bytes it was sent.
+/// The fake app answers each loopback HTTP/1.1 connection with `RESPONSE` and records the
+/// unmodified request bytes.
 const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
 
 async fn fake_app(public: u16) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
@@ -124,7 +118,6 @@ async fn fake_app(public: u16) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
     rx
 }
 
-/// Sends one request through `stream` and reads the whole answer.
 async fn exchange(mut stream: tokio_openssl::SslStream<TcpStream>, request: &[u8]) -> Vec<u8> {
     stream.write_all(request).await.unwrap();
     let mut out = Vec::new();
@@ -140,7 +133,6 @@ fn request(port: u16) -> Vec<u8> {
         .into_bytes()
 }
 
-/// Waits until nothing accepts a TCP connection on `port`.
 async fn wait_until_closed(port: u16) {
     wait_async(&format!("port {port} to stop accepting"), || async move {
         match TcpStream::connect(("127.0.0.1", port)).await {
@@ -187,11 +179,9 @@ async fn a_client_offering_h2_gets_http_1_1() {
         Some(&b"http/1.1"[..]),
         "a browser offering h2 first must be held to HTTP/1.1"
     );
-    // And it still works as HTTP/1.1, end to end.
     assert_eq!(exchange(stream, &request(port)).await, RESPONSE);
     assert!(app.recv().await.is_some());
 
-    // A client offering only h2 negotiates nothing rather than h2.
     let only_h2 = connect(&tls, port, b"\x02h2").await.unwrap();
     assert_eq!(only_h2.ssl().selected_alpn_protocol(), None);
 }
@@ -206,7 +196,6 @@ async fn a_relay_refuses_a_port_outside_the_range() {
             Err(AppRefusal::PortUnavailable),
             "port {port}"
         );
-        // Nothing was bound there.
         assert!(
             TcpListener::bind(("127.0.0.1", port)).await.is_ok(),
             "port {port} was bound anyway"
@@ -226,7 +215,7 @@ async fn ensure_twice_holds_one_listener() {
     assert_eq!(exchange(stream, &request(port)).await, RESPONSE);
     assert!(app.recv().await.is_some());
 
-    // One release frees the port entirely: there was no second listener.
+    // One release must suffice after two `ensure` calls, proving they share a listener.
     relays.release(port);
     wait_until_closed(port).await;
     assert!(TcpListener::bind(("127.0.0.1", port)).await.is_ok());
@@ -242,8 +231,7 @@ async fn release_closes_the_listener() {
     assert!(connect(&tls, port, b"").await.is_ok());
     relays.release(port);
     wait_until_closed(port).await;
-    // And the same port can be relayed again straight after, as a restarted
-    // app on the same port is.
+    // Immediate reuse must work when an app restarts on its existing port.
     relays.ensure(port).await.unwrap();
     assert!(connect(&tls, port, b"").await.is_ok());
 }
@@ -263,8 +251,7 @@ async fn a_peer_outside_the_subnet_is_dropped() {
     let refused = connect(&tls, port, b"").await;
     assert!(refused.is_err(), "a refused peer completed a handshake");
 
-    // The same listener admits a peer the check passes, so the refusal above
-    // was the check and not a dead listener.
+    // Admitting a peer on this listener rules out a dead listener as the cause of refusal.
     admit.store(true, Ordering::SeqCst);
     let stream = connect(&tls, port, b"").await.unwrap();
     assert_eq!(exchange(stream, &request(port)).await, RESPONSE);
@@ -274,8 +261,6 @@ async fn a_peer_outside_the_subnet_is_dropped() {
         "the refused peer reached the app as well"
     );
 }
-
-// ---- through the daemon: the control-plane link ----
 
 struct Harness {
     _dir: tempfile::TempDir,
@@ -345,8 +330,8 @@ async fn harness() -> Harness {
     }
 }
 
-/// A paired phone that has asked to open an app, and the control plane's end
-/// of the link with that open read off it.
+/// The fixture retains the requesting connection and the control-plane link after
+/// consuming `OpenApp`, so replies can be correlated with its connection id.
 struct Opened {
     client: client_core::Client,
     cp_lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
@@ -461,13 +446,12 @@ async fn app_ready_from_cp_reaches_the_asking_connection_with_the_origin() {
     assert_eq!(body["origin"], format!("https://127.0.0.1:{port}"));
     assert_eq!(body["nonce"], "relay-open");
 
-    // The origin it was handed already answers: the listener is bound before
-    // the phone is told where to go.
+    // Bind the listener before delivering the origin to the phone, so its first request can
+    // succeed.
     let stream = connect(&h.tls, port, b"\x02h2\x08http/1.1").await.unwrap();
     assert_eq!(exchange(stream, &request(port)).await, RESPONSE);
     assert_eq!(app.recv().await.unwrap(), request(port));
 
-    // And the app stopping closes it.
     send_cp(&mut o, &CpToTun::AppStopped { port }).await;
     wait_until_closed(port).await;
 }
@@ -500,8 +484,6 @@ async fn a_taken_port_is_port_unavailable_and_tells_cp() {
     );
 }
 
-// ---- what an admitted peer cannot hold ----
-
 /// Reads until the relay ends the connection: EOF or an error, never data.
 async fn ends(mut tcp: impl tokio::io::AsyncRead + Unpin, what: &str) {
     let mut buf = [0u8; 64];
@@ -512,8 +494,7 @@ async fn ends(mut tcp: impl tokio::io::AsyncRead + Unpin, what: &str) {
     }
 }
 
-/// A peer that connects and never sends a ClientHello is dropped once the
-/// handshake window passes, rather than holding a descriptor for ever.
+/// A missing ClientHello must not retain a relay descriptor indefinitely.
 #[tokio::test]
 async fn a_peer_that_never_says_hello_is_dropped_after_the_handshake_window() {
     let port = 21608;
@@ -525,14 +506,15 @@ async fn a_peer_that_never_says_hello_is_dropped_after_the_handshake_window() {
     let silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     ends(silent, "a silent peer").await;
 
-    // The listener is still serving everyone else.
+    // A successful request rules out a stopped listener as the cause of the silent
+    // peer's closure.
     let stream = connect(&tls, port, b"").await.unwrap();
     assert_eq!(exchange(stream, &request(port)).await, RESPONSE);
     assert_eq!(app.recv().await.unwrap(), request(port));
 }
 
-/// Past the per-port ceiling a new connection is dropped, and the ones already
-/// open keep working; once they close, a new one is admitted again.
+/// Rejecting connections above the per-port cap must preserve existing connections and
+/// allow admission after they close.
 #[tokio::test]
 async fn a_connection_above_the_cap_is_dropped_and_the_others_keep_working() {
     let port = 21609;
@@ -553,7 +535,6 @@ async fn a_connection_above_the_cap_is_dropped_and_the_others_keep_working() {
     assert_eq!(app.recv().await.unwrap(), request(port));
     assert_eq!(app.recv().await.unwrap(), request(port));
 
-    // The two have closed, so the ceiling has room again.
     let tls = &tls;
     let again = wait_async(
         "a connection to be admitted after the others closed",
@@ -563,8 +544,8 @@ async fn a_connection_above_the_cap_is_dropped_and_the_others_keep_working() {
     assert_eq!(exchange(again, &request(port)).await, RESPONSE);
 }
 
-/// An app that stops takes its open connections with it: one held open
-/// across the release reads its end.
+/// Releasing a port must end existing connections, or they could relay to a different app
+/// that binds the port next.
 #[tokio::test]
 async fn an_open_relayed_connection_ends_on_release() {
     let port = 21610;

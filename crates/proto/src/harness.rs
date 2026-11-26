@@ -1,7 +1,6 @@
-//! Which harness a resident is. Two values, matched exhaustively everywhere:
-//! there is no catch-all arm, so a third harness cannot be added without every
-//! match failing to compile — which is where the places that need to learn
-//! about it announce themselves.
+//! The harness a resident runs. Every match on `Harness` has no catch-all
+//! arm, so adding a third variant fails to compile at each match that must
+//! handle it.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,29 +13,28 @@ pub enum Harness {
 }
 
 impl Harness {
-    /// Whether this is the harness a payload naming none is talking about.
+    /// True for the harness a payload that names no harness refers to.
     ///
-    /// Used to keep it off the wire when it is. A field that serialized
-    /// `"claude-code"` on every row would rewrite the bytes of every existing
+    /// Serialization omits the field when this is true. Writing
+    /// `"claude-code"` on every row would change the bytes of every existing
     /// activity map and every checked-in exemplar, and the map is published
-    /// only when its bytes change — the same reasoning `reason` and
-    /// `pending_approvals` already carry on `ModelRow`.
+    /// only when its bytes change. `reason` and `pending_approvals` on
+    /// `ModelRow` are omitted for the same reason.
     pub fn is_default(&self) -> bool {
         matches!(self, Harness::ClaudeCode)
     }
 
-    /// The harnesses this one is not.
+    /// Every harness except this one.
     ///
-    /// A resident runs one harness and routinely drives another as a tool, so
-    /// several decisions are about the *other* harnesses rather than its own —
-    /// the launcher's write boundary is the one that bites, because a nested
-    /// harness with no writable state of its own fails in a way that looks
-    /// like a broken harness.
+    /// A resident runs one harness and often runs another as a tool, so
+    /// several decisions concern the other harnesses. The launcher's write
+    /// boundary is the one where an omission matters: a nested harness with
+    /// no writable state of its own fails in a way that looks like a broken
+    /// harness.
     ///
-    /// An exhaustive match with no catch-all arm, for the same reason as every
-    /// other match on this enum: a third harness cannot be added without this
-    /// answer being given for it. A hard-coded list of every variant would
-    /// compile perfectly while silently omitting the new one.
+    /// The match has no catch-all arm, so a third variant fails to compile
+    /// here until its answer is written. A hard-coded list of every variant
+    /// would compile and omit the new one.
     pub fn others(self) -> &'static [Harness] {
         match self {
             Harness::ClaudeCode => &[Harness::Codex],
@@ -53,8 +51,8 @@ impl Harness {
     }
 }
 
-/// Who serves the model a harness talks to, when it is not the harness's own
-/// vendor. Absent everywhere means the harness's default service.
+/// The service that serves a harness's model when it is not the harness's
+/// own vendor. An absent provider means the harness's default service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
@@ -69,9 +67,9 @@ impl Provider {
         }
     }
 
-    /// The provider a word names, or `None` for a word this build does not
-    /// know. A launch carries the word as a string so that an unknown one
-    /// reaches the launch path and is refused there with a reason.
+    /// Returns `None` for a word this build does not recognise. A launch
+    /// carries the provider as a string so that an unknown word reaches the
+    /// launch path and is refused there with a reason.
     pub fn from_word(word: &str) -> Option<Provider> {
         match word {
             "ollama" => Some(Provider::Ollama),
@@ -107,7 +105,7 @@ mod tests {
     #[test]
     fn an_unknown_harness_word_is_refused_rather_than_defaulted() {
         // A launch names a process that gets write authority over a directory.
-        // A word this build does not know must not quietly become Claude.
+        // A word this build does not recognise must not be read as Claude.
         assert!(serde_json::from_str::<Harness>("\"gpt-5-cli\"").is_err());
     }
 
@@ -119,9 +117,9 @@ mod tests {
     #[test]
     fn a_harness_is_never_among_the_others() {
         // The launcher unions a harness with its others to build one write
-        // boundary. If a harness named itself the union would still be
-        // correct, so nothing downstream would fail — this is the only place
-        // the mistake is visible.
+        // boundary. If a harness listed itself, the union would still be
+        // correct and nothing downstream would fail, so only this test detects
+        // the mistake.
         for harness in [Harness::ClaudeCode, Harness::Codex] {
             assert!(
                 !harness.others().contains(&harness),
@@ -132,9 +130,9 @@ mod tests {
 
     #[test]
     fn the_default_harness_stays_off_the_wire_so_existing_bytes_do_not_move() {
-        // A row that says nothing about its harness is a Claude row. Saying so
-        // explicitly on every row would rewrite every activity map's bytes,
-        // and the map is published only when its bytes change.
+        // A row with no harness field is a Claude row. Writing the field on
+        // every row would change every activity map's bytes, and the map is
+        // published only when its bytes change.
         assert!(Harness::ClaudeCode.is_default());
         assert!(!Harness::Codex.is_default());
     }

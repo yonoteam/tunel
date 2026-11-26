@@ -1,8 +1,6 @@
 // @vitest-environment jsdom
-//
-// A phone set to "off" never flashes formatted text on open: the stored
-// display preferences reach the very first session screen the app draws, not
-// a later one after the store answers.
+// Load stored display preferences before the first session render so a disabled
+// preference cannot briefly display enabled content.
 import { test, expect, vi } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
@@ -14,7 +12,6 @@ import type { Handlers } from '../src/views/types.js';
 import type { SettingsHandlers } from '../src/views/settings.js';
 import type { SessionState } from '../src/views/session.js';
 
-// Every app a test opens is stopped after it (see the helper).
 const opened = stopsAppsAfterEach();
 
 document.body.innerHTML = '<div id="app"></div>';
@@ -23,8 +20,6 @@ const mocks = vi.hoisted(() => ({
   onCb: undefined as ((e: ConnEvent) => void) | undefined,
   renderWorkspaces: vi.fn(),
   renderSession: vi.fn(),
-  // The store's one value, as the mock holds it: what a load answers is what
-  // the last save wrote.
   stored: { formatMessages: false, thinkingAnimation: false } as { formatMessages: boolean; thinkingAnimation: boolean },
   saveDisplayPrefs: vi.fn(),
 }));
@@ -79,10 +74,8 @@ test('the first session screen carries the stored display preferences', async ()
   }
 });
 
-// The switch is kept on the phone: a flip goes to the store, and a later open
-// of the app in the same page draws it, and keeps drawing it once the store's
-// background re-read answers. Without the save, that re-read answers the old
-// value and flips the screen back.
+// Persist switch changes so a later app open and its background store read retain the
+// selection. Without the save, that read would restore the old value.
 test('flipping a switch saves the new preferences, and a later open keeps them after the store answers', async () => {
   const { run, initialStartup } = await import('../src/app.js');
   await initialStartup;
@@ -107,7 +100,6 @@ test('flipping a switch saves the new preferences, and a later open keeps them a
     h.onSetDisplayPref!('formatMessages', true);
     expect(mocks.saveDisplayPrefs).toHaveBeenCalledWith({ formatMessages: true, thinkingAnimation: false });
 
-    // A second open in the same page, then the store's re-read answering.
     const again = await open();
     await Promise.resolve(); await Promise.resolve();
     vi.runAllTimers();

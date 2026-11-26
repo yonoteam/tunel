@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
-// Resume acknowledgements are events, while activity is an independent
-// snapshot stream. Pin their two possible orders at the reducer/render seam:
-// the ack must be visible even if activity already says Running, and a later
-// valid models snapshot is the only event that retires that success.
+// Resume acknowledgements and activity snapshots arrive independently. Show success
+// even if activity already reports running. Retire that success only on a subsequent
+// valid models snapshot.
 import { test, expect, vi } from 'vitest';
 import { apply, initialState } from '../src/model/app-model.js';
 import { renderSession, type SessionState } from '../src/views/session.js';
@@ -44,9 +43,9 @@ const acknowledgedResume = {
   state: 'acknowledged' as const, result: 'resumed',
 };
 
-/** The connection emits `pending` when it sends a resume, and the answer
- *  is refused only when the model's entry holds a different ask; an answer
- *  that finds no entry applies. */
+/** The connection emits pending before answering. The model rejects an answer only if an
+ * existing entry holds a different request, and accepts it when no entry exists.
+ */
 function answeredResume(s: typeof initialState): typeof initialState {
   s = apply(s, { ...acknowledgedResume, state: 'pending', result: undefined }).state;
   return apply(s, acknowledgedResume).state;

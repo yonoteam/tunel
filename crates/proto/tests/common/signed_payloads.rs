@@ -16,7 +16,7 @@
 /// as a `const` so the test targets that include this file can iterate it.
 /// `the_shared_signed_action_words_are_the_tables` (`proto/tests/command.rs`)
 /// fails when the two differ in either direction.
-pub const SIGNED_ACTION_WORDS: [&str; 18] = [
+pub const SIGNED_ACTION_WORDS: [&str; 19] = [
     "dictate_begin",
     "stop",
     "approval_response",
@@ -35,6 +35,7 @@ pub const SIGNED_ACTION_WORDS: [&str; 18] = [
     "launch_models",
     "open_app",
     "root_response",
+    "write_file",
 ];
 
 fn now_ms() -> u64 {
@@ -81,6 +82,10 @@ pub fn minimal(action: &str) -> serde_json::Value {
             "screen": "0123456789abcdef0123456789abcdef",
         }),
         "root_response" => serde_json::json!({ "request_id": "rr-a1b2c3", "decision": "decline" }),
+        "write_file" => serde_json::json!({
+            "model_id": "tunel-a1b2", "path": "notes.md", "upload_id": "0123456789abcdef",
+            "part": 0, "parts": 1, "base_sha256": "e".repeat(64), "text": "",
+        }),
         other => panic!("{other:?} is not a signed action word"),
     };
     let mut payload = fields;

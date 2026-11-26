@@ -130,6 +130,12 @@
       ],
       "note": "a window of one file's text, cut on a character boundary, with enough about the whole file for the rail to place it"
     },
+    "file_write": {
+      "kinds": [
+        "file_write"
+      ],
+      "note": "what became of one part of a save: held for the rest of the upload, the whole text written, nothing written because the file changed on disk, or refused with one of a closed set of words; a hash only on saved and changed, a reason only on refused"
+    },
     "finished_children_answer": {
       "kinds": [
         "finished_children_answer"
@@ -9254,6 +9260,7456 @@
     {
       "id": "launch_models_answer.structural.not_an_object",
       "shape": "launch_models_answer",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received",
+      "shape": "file_write",
+      "note": "what became of one part of a save: held for the rest of the upload, the whole text written, nothing written because the file changed on disk, or refused with one of a closed set of words; a hash only on saved and changed, a reason only on refused",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved",
+      "shape": "file_write",
+      "note": "what became of one part of a save: held for the rest of the upload, the whole text written, nothing written because the file changed on disk, or refused with one of a closed set of words; a hash only on saved and changed, a reason only on refused",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed",
+      "shape": "file_write",
+      "note": "what became of one part of a save: held for the rest of the upload, the whole text written, nothing written because the file changed on disk, or refused with one of a closed set of words; a hash only on saved and changed, a reason only on refused",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large",
+      "shape": "file_write",
+      "note": "what became of one part of a save: held for the rest of the upload, the whole text written, nothing written because the file changed on disk, or refused with one of a closed set of words; a hash only on saved and changed, a reason only on refused",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file",
+      "shape": "file_write",
+      "note": "what became of one part of a save: held for the rest of the upload, the whole text written, nothing written because the file changed on disk, or refused with one of a closed set of words; a hash only on saved and changed, a reason only on refused",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside",
+      "shape": "file_write",
+      "note": "what became of one part of a save: held for the rest of the upload, the whole text written, nothing written because the file changed on disk, or refused with one of a closed set of words; a hash only on saved and changed, a reason only on refused",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable",
+      "shape": "file_write",
+      "note": "what became of one part of a save: held for the rest of the upload, the whole text written, nothing written because the file changed on disk, or refused with one of a closed set of words; a hash only on saved and changed, a reason only on refused",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete",
+      "shape": "file_write",
+      "note": "what became of one part of a save: held for the rest of the upload, the whole text written, nothing written because the file changed on disk, or refused with one of a closed set of words; a hash only on saved and changed, a reason only on refused",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy",
+      "shape": "file_write",
+      "note": "what became of one part of a save: held for the rest of the upload, the whole text written, nothing written because the file changed on disk, or refused with one of a closed set of words; a hash only on saved and changed, a reason only on refused",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only",
+      "shape": "file_write",
+      "note": "what became of one part of a save: held for the rest of the upload, the whole text written, nothing written because the file changed on disk, or refused with one of a closed set of words; a hash only on saved and changed, a reason only on refused",
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.remove.model_id",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.retype.model_id",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.null.model_id",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.empty.model_id",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.remove.nonce",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "remove",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.retype.nonce",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "retype",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": 7,
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.null.nonce",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "null",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": null,
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.empty.nonce",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "empty",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "",
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.remove.outcome",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "remove",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.retype.outcome",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "retype",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": 7,
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.null.outcome",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "null",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": null,
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.empty.outcome",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "empty",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.remove.part",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "remove",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.retype.part",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "retype",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": "7",
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.null.part",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "null",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": null,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.remove.path",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "remove",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.retype.path",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "retype",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": 7,
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.null.path",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "null",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": null,
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.empty.path",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "empty",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": "",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.remove.upload_id",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "remove",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.retype.upload_id",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "retype",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.null.upload_id",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "null",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.empty.upload_id",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "empty",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.received.unknown_field",
+      "shape": "file_write",
+      "from": "file_write.received",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "received",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.remove.model_id",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.retype.model_id",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.null.model_id",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.empty.model_id",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.remove.nonce",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "remove",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.retype.nonce",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "retype",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": 7,
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.null.nonce",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "null",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": null,
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.empty.nonce",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "empty",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.remove.outcome",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "remove",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.retype.outcome",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "retype",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": 7,
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.null.outcome",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "null",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": null,
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.empty.outcome",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "empty",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.remove.part",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "remove",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.retype.part",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "retype",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": "7",
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.null.part",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "null",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": null,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.remove.path",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "remove",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.retype.path",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "retype",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": 7,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.null.path",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "null",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": null,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.empty.path",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "empty",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.remove.sha256",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "remove",
+        "path": "/sha256"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "invalid"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.retype.sha256",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "retype",
+        "path": "/sha256"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": 7,
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.null.sha256",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "null",
+        "path": "/sha256"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": null,
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.empty.sha256",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "empty",
+        "path": "/sha256"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "invalid"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.remove.upload_id",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "remove",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.retype.upload_id",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "retype",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.null.upload_id",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "null",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.empty.upload_id",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "empty",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.saved.unknown_field",
+      "shape": "file_write",
+      "from": "file_write.saved",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "saved",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.remove.model_id",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.retype.model_id",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.null.model_id",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.empty.model_id",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.remove.nonce",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "remove",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.retype.nonce",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "retype",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": 7,
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.null.nonce",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "null",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": null,
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.empty.nonce",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "empty",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.remove.outcome",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "remove",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.retype.outcome",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "retype",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": 7,
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.null.outcome",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "null",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": null,
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.empty.outcome",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "empty",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.remove.part",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "remove",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.retype.part",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "retype",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": "7",
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.null.part",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "null",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": null,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.remove.path",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "remove",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.retype.path",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "retype",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": 7,
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.null.path",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "null",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": null,
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.empty.path",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "empty",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.remove.sha256",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "remove",
+        "path": "/sha256"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "invalid"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.retype.sha256",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "retype",
+        "path": "/sha256"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": 7,
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.null.sha256",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "null",
+        "path": "/sha256"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": null,
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.empty.sha256",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "empty",
+        "path": "/sha256"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "invalid"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.remove.upload_id",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "remove",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.retype.upload_id",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "retype",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.null.upload_id",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "null",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.empty.upload_id",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "empty",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.changed.unknown_field",
+      "shape": "file_write",
+      "from": "file_write.changed",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "changed",
+          "part": 2,
+          "path": "src/main.rs",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.remove.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.retype.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.null.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.empty.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.remove.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.retype.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": 7,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.null.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": null,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.empty.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.remove.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.retype.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": 7,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.null.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": null,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.empty.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.remove.part",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.retype.part",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": "7",
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.null.part",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": null,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.remove.path",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.retype.path",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": 7,
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.null.path",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": null,
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.empty.path",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.remove.reason",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "invalid"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.retype.reason",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": 7,
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.null.reason",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": null,
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.empty.reason",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.remove.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.retype.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.null.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.empty.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_too_large.unknown_field",
+      "shape": "file_write",
+      "from": "file_write.refused_too_large",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "too_large",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.remove.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.retype.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.null.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.empty.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.remove.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "remove",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.retype.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "retype",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": 7,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.null.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "null",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": null,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.empty.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "empty",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.remove.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "remove",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.retype.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "retype",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": 7,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.null.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "null",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": null,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.empty.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "empty",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.remove.part",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "remove",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.retype.part",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "retype",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": "7",
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.null.part",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "null",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": null,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.remove.path",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "remove",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.retype.path",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "retype",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": 7,
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.null.path",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "null",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": null,
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.empty.path",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "empty",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.remove.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "remove",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.retype.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "retype",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.null.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "null",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.empty.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "empty",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_not_a_file.unknown_field",
+      "shape": "file_write",
+      "from": "file_write.refused_not_a_file",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "not_a_file",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.remove.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.retype.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.null.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.empty.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.remove.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "remove",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.retype.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "retype",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": 7,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.null.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "null",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": null,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.empty.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "empty",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.remove.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "remove",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.retype.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "retype",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": 7,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.null.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "null",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": null,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.empty.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "empty",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.remove.part",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "remove",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.retype.part",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "retype",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": "7",
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.null.part",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "null",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": null,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.remove.path",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "remove",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.retype.path",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "retype",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": 7,
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.null.path",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "null",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": null,
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.empty.path",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "empty",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.remove.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "remove",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.retype.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "retype",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.null.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "null",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.empty.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "empty",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_outside.unknown_field",
+      "shape": "file_write",
+      "from": "file_write.refused_outside",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "outside",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.remove.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.retype.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.null.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.empty.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.remove.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "remove",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.retype.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "retype",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": 7,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.null.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "null",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": null,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.empty.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "empty",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.remove.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "remove",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.retype.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "retype",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": 7,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.null.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "null",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": null,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.empty.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "empty",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.remove.part",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "remove",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.retype.part",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "retype",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": "7",
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.null.part",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "null",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": null,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.remove.path",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "remove",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.retype.path",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "retype",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": 7,
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.null.path",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "null",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": null,
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.empty.path",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "empty",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.remove.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "remove",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.retype.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "retype",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.null.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "null",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.empty.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "empty",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_unreadable.unknown_field",
+      "shape": "file_write",
+      "from": "file_write.refused_unreadable",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "unreadable",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.remove.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.retype.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.null.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.empty.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.remove.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "remove",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.retype.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "retype",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": 7,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.null.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "null",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": null,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.empty.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "empty",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.remove.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "remove",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.retype.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "retype",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": 7,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.null.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "null",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": null,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.empty.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "empty",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.remove.part",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "remove",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.retype.part",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "retype",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": "7",
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.null.part",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "null",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": null,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.remove.path",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "remove",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.retype.path",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "retype",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": 7,
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.null.path",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "null",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": null,
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.empty.path",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "empty",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.remove.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "remove",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.retype.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "retype",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.null.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "null",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.empty.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "empty",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_incomplete.unknown_field",
+      "shape": "file_write",
+      "from": "file_write.refused_incomplete",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "incomplete",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.remove.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.retype.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.null.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.empty.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.remove.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "remove",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.retype.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "retype",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": 7,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.null.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "null",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": null,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.empty.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "empty",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.remove.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "remove",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.retype.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "retype",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": 7,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.null.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "null",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": null,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.empty.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "empty",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.remove.part",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "remove",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.retype.part",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "retype",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": "7",
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.null.part",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "null",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": null,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.remove.path",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "remove",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.retype.path",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "retype",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": 7,
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.null.path",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "null",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": null,
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.empty.path",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "empty",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.remove.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "remove",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.retype.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "retype",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.null.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "null",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.empty.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "empty",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_busy.unknown_field",
+      "shape": "file_write",
+      "from": "file_write.refused_busy",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "busy",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.remove.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "remove",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.retype.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "retype",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": 7,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.null.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "null",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": null,
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.empty.model_id",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "empty",
+        "path": "/model_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.remove.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "remove",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.retype.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "retype",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": 7,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.null.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "null",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": null,
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.empty.nonce",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "empty",
+        "path": "/nonce"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "empty"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.remove.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "remove",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.retype.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "retype",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": 7,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.null.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "null",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": null,
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.empty.outcome",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "empty",
+        "path": "/outcome"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.remove.part",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "remove",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.retype.part",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "retype",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": "7",
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.null.part",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "null",
+        "path": "/part"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": null,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.remove.path",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "remove",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.retype.path",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "retype",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": 7,
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.null.path",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "null",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": null,
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.empty.path",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "empty",
+        "path": "/path"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.remove.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "remove",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.retype.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "retype",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.null.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "null",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.empty.upload_id",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "empty",
+        "path": "/upload_id"
+      },
+      "input": {
+        "json": {
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.refused_read_only.unknown_field",
+      "shape": "file_write",
+      "from": "file_write.refused_read_only",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "model_id": "tunel-a1b2",
+          "nonce": "n1",
+          "outcome": "refused",
+          "part": 2,
+          "path": "src/main.rs",
+          "reason": "read_only",
+          "upload_id": "0a1b2c"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "file_write.structural.not_an_object",
+      "shape": "file_write",
       "mutation": {
         "op": "structural",
         "what": "not_an_object"
@@ -39211,6 +46667,25 @@
       }
     },
     {
+      "id": "refused.write_file_malformed",
+      "shape": "refused",
+      "note": "a command turned away that had no session to be recorded against, so it rides control instead of a trace; one exemplar per word of each of the two closed sets it is minted from, because the phone reads both through tables of its own",
+      "input": {
+        "json": {
+          "because": "malformed",
+          "command": "write_file"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
       "id": "refused.launch_models_stale_with_nonce",
       "shape": "refused",
       "note": "a command turned away that had no session to be recorded against, so it rides control instead of a trace; one exemplar per word of each of the two closed sets it is minted from, because the phone reads both through tables of its own",
@@ -42331,6 +49806,124 @@
           "a_field_from_a_later_server": "x",
           "because": "unknown_action",
           "command": "launch_models"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "refused.write_file_malformed.remove.because",
+      "shape": "refused",
+      "from": "refused.write_file_malformed",
+      "mutation": {
+        "op": "remove",
+        "path": "/because"
+      },
+      "input": {
+        "json": {
+          "command": "write_file"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "refused.write_file_malformed.retype.because",
+      "shape": "refused",
+      "from": "refused.write_file_malformed",
+      "mutation": {
+        "op": "retype",
+        "path": "/because"
+      },
+      "input": {
+        "json": {
+          "because": 7,
+          "command": "write_file"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "refused.write_file_malformed.null.because",
+      "shape": "refused",
+      "from": "refused.write_file_malformed",
+      "mutation": {
+        "op": "null",
+        "path": "/because"
+      },
+      "input": {
+        "json": {
+          "because": null,
+          "command": "write_file"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject",
+          "fault": "malformed"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "refused.write_file_malformed.empty.because",
+      "shape": "refused",
+      "from": "refused.write_file_malformed",
+      "mutation": {
+        "op": "empty",
+        "path": "/because"
+      },
+      "input": {
+        "json": {
+          "because": "",
+          "command": "write_file"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "refused.write_file_malformed.unknown_field",
+      "shape": "refused",
+      "from": "refused.write_file_malformed",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "because": "malformed",
+          "command": "write_file"
         }
       },
       "verdict": {

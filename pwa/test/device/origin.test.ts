@@ -1,8 +1,7 @@
-// The stack has to serve the real bundle at an origin a real browser can
-// load, and the pairing bundle it hands out has to name that same origin.
-// A different origin is not a detail: the app ships under `connect-src
-// 'self'` (crates/tunneld/src/app.rs), so a browser refuses a WebSocket to
-// anywhere else. jsdom implements no CSP, which is why nothing has noticed.
+// The served app and pairing bundle must name the same origin. The app’s
+// `connect-src 'self'` CSP in `crates/tunneld/src/app.rs` refuses a WebSocket
+// elsewhere. jsdom does not enforce CSP, so the walkthrough alone cannot
+// detect that mismatch.
 import { test, expect, afterEach } from 'vitest';
 import { startStack, binariesBuilt, type Stack } from '../walkthrough/server.js';
 
@@ -22,7 +21,6 @@ runIf('serves the built app over https and pairs against that same origin', asyn
   const app = await fetch(`${stack.httpsUrl}/app.js`);
   expect(app.status).toBe(200);
 
-  // The bundle the phone is handed must dial the origin it loaded from.
   const pairUrl = stack.pairUrl();
   expect(pairUrl.startsWith(`${stack.httpsUrl}/#pair=`)).toBe(true);
   const frag = pairUrl.slice(pairUrl.indexOf('#pair=') + 6);
@@ -31,6 +29,6 @@ runIf('serves the built app over https and pairs against that same origin', asyn
   expect(bundle.ws_url).toBe(`${stack.httpsUrl.replace('https://', 'wss://')}/ws`);
   expect(bundle.server_pub_hex).toMatch(/^[0-9a-f]{64}$/);
 
-  // Single-use: two calls must not hand out the same token.
+  // Pairing tokens are single-use, so each bundle must get a fresh token.
   expect(stack.pairUrl()).not.toBe(pairUrl);
 }, 60_000);

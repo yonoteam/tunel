@@ -1,0 +1,23 @@
+{
+  "app_ports": {
+    "hi": 8799,
+    "lo": 8600
+  },
+  "edit_max_bytes": 4194304,
+  "generator": "crates/proto/tests/constants.rs",
+  "preview_max_bytes": 33554432,
+  "proto_v": 2,
+  "push_kinds": [
+    "resident_exited",
+    "approval_requested",
+    "trace_store_failed",
+    "deploy_requested",
+    "root_requested"
+  ],
+  "regenerate": "TUNEL_UPDATE_CONSTANTS=1 cargo test -p proto --test constants",
+  "tail_complete": {
+    "channel": "trace/m1",
+    "op": "tail_complete"
+  },
+  "write_part_frame_bytes": 49152
+}

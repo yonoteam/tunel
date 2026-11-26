@@ -1,9 +1,7 @@
 // @vitest-environment jsdom
-//
-// `stop()` means stop: a startup read `run()` did not await, settling after
-// the app stopped, draws nothing. Before this, such a read redrew into a
-// document the test runner had already torn down, and a loaded machine
-// reported it as an unhandled error against whichever file ran last.
+// A startup read can finish after app stop. Ignore that result to prevent redraws into
+// torn-down jsdom globals, which can surface as unhandled errors in whichever test ran
+// last.
 import { test, expect, vi } from 'vitest';
 import 'fake-indexeddb/auto';
 import type { ConnEvent } from '../src/conn.js';
@@ -37,10 +35,8 @@ vi.mock('../src/store.js', async (importOriginal) => ({
   loadDeployKey: () => mocks.deployKeyRead,
 }));
 
-// Property: the deploy-key read that settles after `stop()` does not redraw.
-// Mutation: drop the `stopped` check in the `loadDeployKey().then`
-// continuation — the emptied root is drawn into again and the last
-// expectation fails.
+// Mutation: drop the `stopped` check in the `loadDeployKey().then` continuation.
+// The emptied root is drawn into again, failing the final child-count assertion.
 test('a deploy-key read settling after stop draws nothing', async () => {
   document.body.innerHTML = '<div id="app"></div>';
   const { run, initialStartup } = await import('../src/app.js');

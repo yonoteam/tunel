@@ -22,18 +22,14 @@ function circleIcon(cx: string, cy: string, r: string, paths: string[], classNam
   }
   return svg;
 }
-// The statusbanner's per-outcome icons — state is never carried by colour
-// alone anywhere else in this app (a filled dot vs. a hollow ring on the
-// session list is the same rule), so the four stop outcomes get one too.
+// Use distinct outcome icons so status does not depend on colour alone, as
+// with the list's filled dots and hollow rings.
 const checkIcon = () => pathIcon(['M5 12.5l4.5 4.5L19 7']);
 const clockIcon = () => circleIcon('12', '12', '8', ['M12 7.5V12l3 2']);
 const warnBannerIcon = () => pathIcon(['M12 4.5l8.5 15h-17z', 'M12 10v4M12 16.6v.1']);
 
-/** What the user is told about a stop, per outcome. The failing outcomes are
- *  spelled out rather than left to a status word: `failed` means the stop
- *  could not be confirmed, and no answer at all means nothing is known — the
- *  two cases where the model may still be running after the button was
- *  pressed, and both say so. */
+/** A failed or unanswered Stop cannot confirm termination. Both messages must
+ * warn that the resident may still be running. */
 export function stopStatusText(s: StopStatus): string {
   if (s.state === 'pending') return s.mode === 'interrupt' ? 'Interrupting…' : 'Stopping…';
   if (s.state === 'unacknowledged') return 'No answer — it may still be running. Try again.';
@@ -42,17 +38,14 @@ export function stopStatusText(s: StopStatus): string {
     case 'interrupted': return 'Interrupted.';
     case 'failed': return 'May still be running. Try Stop again.';
     case 'not-found': return 'Nothing was running to stop.';
-    // A word this build does not know confirms nothing, so it carries the
-    // same warning as a failure.
+    // An unknown result also cannot confirm termination.
     default: return `Failed (${s.result ?? 'unknown'}). May still be running.`;
   }
 }
 
-/** Which banner tone a stop outcome reads as. An unacknowledged stop is the
- *  kill switch failing to report, which is exactly as concerning as a
- *  confirmed failure — both get the halt tone rather than a neutral one, and
- *  so does a word this build does not know, which confirms nothing either.
- *  `not-found` is the one informational answer. */
+/** An unanswered or unrecognised Stop is as concerning as a confirmed
+ * failure. Use the halt tone for all three. Treat `not-found` as
+ * informational. */
 export function stopBannerClass(s: StopStatus): string {
   if (s.state === 'pending') return 'is-pending';
   if (s.state === 'unacknowledged') return 'is-halt';
@@ -61,12 +54,9 @@ export function stopBannerClass(s: StopStatus): string {
   return 'is-halt';
 }
 
-/** What the user is told about a resume, per outcome, in the same short
- *  register as `stopStatusText`. Every outcome gets its own sentence:
- *  `in-use`, `handing-off` and `unreachable` in particular are different,
- *  actionable facts — something else has the session open, a stop is still in
- *  flight, or it cannot yet be confirmed down — and must not collapse into one
- *  message. */
+/** Resume status text distinguishes actionable refusals: `in-use` requires
+ * closing the terminal, `handing-off` requires waiting for handoff, and
+ * `unreachable` requires a confirmed stop. */
 export function resumeStatusText(s: ResumeStatus): string {
   if (s.state === 'pending') return 'Picking it up…';
   if (s.state === 'unacknowledged') return 'No answer — it may have resumed. Try again.';
@@ -88,16 +78,14 @@ export function resumeStatusText(s: ResumeStatus): string {
   }
 }
 
-/** A refusal that names something definite the operator still has to wait on
- *  or go act on — a terminal has the session, a stop cannot be confirmed, a
- *  handoff is in flight, or it failed outright — reads the same as a failure:
- *  a halt, not a pending state. Shared between the class and the icon below
- *  so the two can't drift onto different words. */
+/** The failure tone and icon identify definite resume refusals, including
+ * terminal ownership, unconfirmed stop, handoff and safety failures. Share
+ * the classification so colour and icon cannot disagree. */
 export function isDefiniteResumeRefusal(s: ResumeStatus): boolean {
   return s.result === 'in-use' || s.result === 'unreachable' || s.result === 'handing-off' || s.result === 'failed' || s.result === 'resource-safety-unavailable' || s.result === 'disk-emergency' || s.result === 'disk-safety-unavailable' || s.result === 'sandbox-unavailable';
 }
 
-/** Every answer to a pick-up that `resumeStatusText` has a sentence for. */
+/** Keep aligned with the result cases in `resumeStatusText`. */
 const KNOWN_RESUME_RESULTS: ReadonlySet<string> = new Set([
   'resumed', 'not-found', 'already-running', 'starting', 'handing-off', 'in-use', 'no-session',
   'unreachable', 'failed',
@@ -107,18 +95,14 @@ const KNOWN_RESUME_RESULTS: ReadonlySet<string> = new Set([
   'sandbox-unavailable',
 ]);
 
-/** An answered pick-up whose word this build does not know: drawn as
- *  `Failed (…)`, and read as a failure rather than as something to wait on. */
+/** An acknowledged result outside this build's vocabulary is displayed as
+ * `Failed (…)`, with failure styling rather than pending styling. */
 function isUnknownResumeAnswer(s: ResumeStatus): boolean {
   return s.state === 'acknowledged' && (s.result === undefined || !KNOWN_RESUME_RESULTS.has(s.result));
 }
 
-/** Which banner tone a resume outcome reads as. `in-use`, `unreachable`,
- *  `handing-off` and `failed` all read as halts: each is a definitive "no,
- *  and here is why" rather than something still to wait on, even though a
- *  server process is or was involved. `resumed` is the one success. Every
- *  other word — nothing was there to pick up, or it is already up — is
- *  informational. */
+/** Definite refusals and unknown answers use halt styling. Only `resumed`
+ * is a success. Other known results are informational. */
 export function resumeBannerClass(s: ResumeStatus): string {
   if (s.state === 'pending') return 'is-pending';
   if (s.state === 'unacknowledged') return 'is-halt';
@@ -127,8 +111,6 @@ export function resumeBannerClass(s: ResumeStatus): string {
   return 'is-pending';
 }
 
-/** Which icon a resume outcome gets, matched one-for-one with the branches
- *  above. */
 export function resumeBannerIcon(s: ResumeStatus): SVGElement {
   if (s.state === 'unacknowledged') return crossIcon();
   if (s.result === 'resumed') return checkIcon();
@@ -136,10 +118,9 @@ export function resumeBannerIcon(s: ResumeStatus): SVGElement {
   return clockIcon();
 }
 
-/** Which icon a stop outcome gets, matched one-for-one with the branches
- *  above — a confirmed stop is a check, a failed or unrecognised one a
- *  warning, a silent server a cross, and a stop still waiting or "nothing to
- *  stop" (informational rather than either good or bad news) a clock. */
+/** The Stop banner uses a clock for pending or informational results, a check
+ * for confirmed termination or interruption, a cross for no answer, and a
+ * warning otherwise. */
 export function stopBannerIcon(s: StopStatus): SVGElement {
   if (s.state === 'unacknowledged') return crossIcon();
   if (s.state === 'pending' || s.result === 'not-found') return clockIcon();
@@ -147,17 +128,14 @@ export function stopBannerIcon(s: StopStatus): SVGElement {
   return warnBannerIcon();
 }
 
-/** The "stopped here" divider's text, or `null` where there is none.
+/** The stopped divider uses the last frame timestamp, falling back to the
+ * row's last activity.
+ * Omit the divider if neither is known. The render clock is not evidence of
+ * when the resident stopped.
  *
- *  "Stopped here" is only true with a real timestamp behind it: the last
- *  frame's own ts when there is one, the row's last_activity when the trace
- *  hasn't loaded yet (or never had anything to load), and no divider at all
- *  when neither is known — never `now`, which is the render's own clock and
- *  says nothing true about the model.
- *
- *  Computed as a string rather than left to the build, so the tail's signature
- *  and the row it stands for cannot disagree: the relative time goes stale on
- *  its own, and comparing the rendered words is what notices. */
+ * Compute the rendered text before building the tail so its signature
+ * detects relative-time changes and cannot disagree with the displayed
+ * divider. */
 export function stoppedDivider(state: SessionState, now: number): string | null {
   if (state.mode !== 'stopped') return null;
   const lastFrame = state.frames[state.frames.length - 1];

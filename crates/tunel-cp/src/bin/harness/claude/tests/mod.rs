@@ -3,11 +3,10 @@ use std::collections::BTreeMap;
 
 #[test]
 fn a_claude_that_cannot_be_run_names_its_binary_the_way_every_harness_does() {
-    // Both harnesses write `harness_bin`, and nothing renders the field —
-    // so the only thing standing between the record and a silent drift
-    // back to two words for one thing is this assertion. The record is
-    // the evidence an operator reads when a resident never spoke; a trace
-    // that describes the same field two ways describes it wrong once.
+    // Both harnesses write `harness_bin`, and no view renders the field, so
+    // this assertion is the only check that the two keep one name for it.
+    // The operator reads this record when a resident never produced output,
+    // and a field named two ways is wrong in one of them.
     let args = StartArgs {
         model_id: "tunel-abcd".into(),
         dir: std::path::PathBuf::from("/nonexistent"),
@@ -36,9 +35,8 @@ fn a_claude_that_cannot_be_run_names_its_binary_the_way_every_harness_does() {
     );
 }
 
-/// A child whose stdin can be read back afterwards. `cat` and nothing
-/// else, so what is asserted is exactly the bytes the harness would have
-/// been handed.
+/// A child whose stdin can be read back afterwards. It is `cat` alone, so
+/// the assertions see exactly the bytes the harness would have received.
 fn a_recording_child() -> Child {
     std::process::Command::new("cat")
         .stdin(std::process::Stdio::piped())
@@ -47,10 +45,10 @@ fn a_recording_child() -> Child {
         .expect("cat")
 }
 
-/// Everything written to `sink`, once its stdin has been closed and the
-/// recorder has finished. Closing first is what makes this deterministic:
-/// a read that waited on a line would hang instead of failing if nothing
-/// were ever written.
+/// Everything written to `sink`, read after its stdin has been closed and
+/// the recorder has finished. Closing first makes this deterministic: a read
+/// that waited for a line would hang instead of failing if nothing were
+/// written.
 fn what_the_harness_saw(sink: Sink, mut child: Child) -> String {
     drop(sink);
     let mut seen = String::new();
@@ -76,10 +74,9 @@ fn a_child_that_says(lines: &str) -> Child {
         .expect("printf")
 }
 
-/// The failure this guards: the link writing Claude's stream-json line to
-/// whatever process it happens to be holding. Another harness would
-/// receive a record it has no idea what to do with, and say nothing about
-/// it.
+/// Guards against the link writing Claude's stream-json line to whichever
+/// harness process it holds. Another harness would receive a record it
+/// cannot parse, and report nothing about it.
 #[test]
 fn a_harness_owns_its_own_stdin_encoding() {
     let mut child = a_recording_child();
@@ -305,10 +302,9 @@ fn explicit_echo_compatibility_gate_accepts_only_the_exact_coordinator_user_echo
     assert_eq!(written["message"]["content"][0]["text"], envelope);
 }
 
-/// The other half of the same property. An approval decision is not a user
-/// message and does not travel as one: the harness is blocked on a control
-/// response naming the request it is answering, and anything else leaves it
-/// blocked forever.
+/// An approval decision is not sent as a user message. The harness is
+/// blocked on a control response naming the request it answers, and any
+/// other line leaves it blocked indefinitely.
 #[test]
 fn an_approval_decision_is_encoded_as_this_harness_control_channel_reads_it() {
     let mut child = a_recording_child();
@@ -330,18 +326,17 @@ fn an_approval_decision_is_encoded_as_this_harness_control_channel_reads_it() {
     assert_eq!(record["response"]["request_id"], "r1");
 }
 
-/// One line of harness output, several messages. The registry needs the
-/// session id up front to resume the session later, the phone needs the
-/// model this session is running, and the transcript wants the record
-/// verbatim — so a source that mapped a line to a message would have to
-/// drop two of the three.
+/// One line of harness output yields several messages. The registry needs
+/// the session id to resume the session later, the phone needs the model the
+/// session is running, and the transcript keeps the record verbatim. A
+/// source that mapped one line to one message would drop two of the three.
 #[test]
 fn one_line_of_output_is_allowed_to_be_more_than_one_message() {
     let line = r#"{"type":"system","subtype":"init","session_id":"fake-session-1"}"#;
-    // This mapping test is not an input-failure test: consume the startup
-    // poll and the poll triggered by init before closing the input pipe.
-    // A printf-only fixture races those writes and can legitimately add
-    // harness_input_unavailable to the three mapped init messages.
+    // This test checks the mapping, not input failure, so the startup poll
+    // and the poll that `init` triggers are consumed before the input pipe
+    // closes. A `printf`-only fixture would race those writes and could add
+    // `harness_input_unavailable` to the three mapped init messages.
     let child = std::process::Command::new("node")
         .arg("-e")
         .arg(
@@ -377,8 +372,8 @@ fn one_line_of_output_is_allowed_to_be_more_than_one_message() {
         other => panic!("expected the session id first, got {other:?}"),
     }
     match source.next_message() {
-        // This init names no model, which is the harness having said
-        // nothing rather than a model called nothing.
+        // This init names no model, which means the harness did not report
+        // one, not that a model has an empty name.
         Some(ShimToCp::HarnessModelState { harness_model, .. }) => {
             assert_eq!(harness_model, None)
         }
@@ -470,10 +465,10 @@ fn private_spawn_permission_bypasses_cards_but_ordinary_permissions_do_not() {
         .any(|m| matches!(m, ShimToCp::ApprovalRequested { .. })));
 }
 
-/// A source that answered a control request it cannot project by queueing
-/// the refusal would leave the harness blocked on the control plane being
-/// reachable. It is not: the refusal goes straight to the harness, and only
-/// the note travels.
+/// If the source queued the refusal of a control request it cannot project,
+/// the harness would stay blocked until the control plane was reachable.
+/// Instead the refusal is written directly to the harness, and only the note
+/// is queued.
 #[test]
 fn a_refusal_the_harness_is_blocked_on_does_not_wait_on_the_control_plane() {
     let mut recorder = a_recording_child();
@@ -515,19 +510,19 @@ fn a_refusal_the_harness_is_blocked_on_does_not_wait_on_the_control_plane() {
     assert_eq!(response["response"]["request_id"], "r9");
 }
 
-/// A harness that answers the probe by running rather than by exiting must
-/// not hold the launch. Nothing downstream can recover from that: the unit
-/// is up, the shim has not spawned the harness, and the resident produces
-/// no records and no exit for as long as it lasts.
+/// A harness that responds to the probe by running instead of exiting must
+/// not hold the launch. Nothing downstream could recover: the unit is up, the
+/// shim has not spawned the harness, and the resident produces no records
+/// and no exit for as long as it runs.
 #[test]
 fn a_harness_that_never_answers_the_probe_does_not_hold_the_launch() {
     let bin = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/never-answers.sh"
     );
-    // Run off this thread and waited on with a bound, so a probe that never
-    // returns fails the test rather than hanging the whole run — which is
-    // exactly what the defect being guarded against does.
+    // Run on another thread and awaited with a bound, so a probe that never
+    // returns fails the test rather than hanging the whole run, which is the
+    // defect this test guards against.
     let deadline = Duration::from_millis(300);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -536,15 +531,15 @@ fn a_harness_that_never_answers_the_probe_does_not_hold_the_launch() {
         let _ = tx.send((knows, began.elapsed()));
     });
     match rx.recv_timeout(Duration::from_secs(5)) {
-        // Assumed present, exactly as an unrunnable harness is: silence
-        // says nothing about the flag, and refusing the channel over it
-        // would cost every approval on a harness that has one.
+        // The flag is assumed accepted, as for an unrunnable harness. No
+        // answer says nothing about the flag, and dropping the channel on
+        // that basis would lose every approval on a harness that has it.
         Ok((knows, elapsed)) => {
             assert!(knows, "silence was read as an answer about the flag");
-            // The deadline is what is under test, and `true` alone does not
-            // reach it: a spawn that fails answers `true` instantly, and so
-            // would a harness that exited at once. Only a probe that waited
-            // out its whole budget went down the branch this guards.
+            // The deadline is under test, and `true` alone does not show it
+            // was reached: a failed spawn returns `true` at once, and so would
+            // a harness that exited at once. Only a probe that waited its
+            // whole deadline took the branch this test covers.
             assert!(
                 elapsed >= deadline,
                 "the probe returned in {elapsed:?}, before its {deadline:?} deadline, \
@@ -558,9 +553,9 @@ fn a_harness_that_never_answers_the_probe_does_not_hold_the_launch() {
 #[test]
 fn an_unknown_option_is_told_apart_from_every_other_startup_error() {
     // The probe runs the harness with a deliberately incomplete argument
-    // list so it fails instantly and offline. Only one failure means the
-    // flag is gone; every other one means the harness is simply unhappy,
-    // and must not cost us the approval channel.
+    // list so it fails at once and offline. Only one error message means the
+    // flag is gone. Any other startup error must not disable the approval
+    // channel.
     assert!(flag_is_unknown(
         "error: unknown option '--permission-prompt-tool'"
     ));
@@ -595,11 +590,10 @@ fn every_other_record_is_still_traced_verbatim() {
     }
 }
 
-/// The failure this is for is a harness upgrade: a renamed `can_use_tool`,
-/// or a control request subtype that did not exist when this was written.
-/// Traced and forwarded like any other record, it parks the resident for
-/// good — the harness is blocked on stdin, no pending entry exists, and the
-/// fifteen-minute expiry has nothing to expire.
+/// Guards against a harness upgrade that renames `can_use_tool` or adds a
+/// control request subtype. Traced like any other record, such a request
+/// would block the resident indefinitely: the harness waits on stdin, no
+/// pending entry exists, and the approval expiry never applies.
 #[test]
 fn a_control_request_this_shim_cannot_answer_is_refused_rather_than_traced() {
     let record = serde_json::json!({
@@ -610,8 +604,8 @@ fn a_control_request_this_shim_cannot_answer_is_refused_rather_than_traced() {
     match classify_line(&record, "tunel-abcd") {
         Classified::Unanswerable { response, note } => {
             // The shape the harness reads as "this client cannot do that",
-            // carrying the id of the request it is answering: anything else
-            // is an unmatched response and the harness stays blocked.
+            // carrying the id of the request it answers. Any other response
+            // is unmatched and the harness stays blocked.
             assert_eq!(response["type"], "control_response");
             assert_eq!(response["response"]["subtype"], "error");
             assert_eq!(response["response"]["request_id"], "r9");
@@ -634,9 +628,8 @@ fn a_control_request_this_shim_cannot_answer_is_refused_rather_than_traced() {
     }
 }
 
-/// A response or a cancellation is the harness talking about something
-/// already settled. Answering one would be inventing a conversation, and
-/// nothing is blocked on it.
+/// A response or a cancellation refers to something already resolved.
+/// Nothing is blocked on it, so it is traced and not answered.
 #[test]
 fn a_control_message_that_is_not_a_request_is_traced_like_anything_else() {
     for record in [
@@ -645,9 +638,9 @@ fn a_control_message_that_is_not_a_request_is_traced_like_anything_else() {
             "response": { "subtype": "success", "request_id": "r1" }
         }),
         serde_json::json!({ "type": "control_cancel_request", "request_id": "r1" }),
-        // A request with no id cannot be answered — a response naming
-        // nothing is dropped by the harness — so it goes to the transcript
-        // where it can at least be read.
+        // A request with no id cannot be answered, because the harness drops
+        // a response that names no request. It goes to the transcript, where
+        // it can be read.
         serde_json::json!({ "type": "control_request", "request": { "subtype": "whatever" } }),
     ] {
         match classify_line(&record, "tunel-abcd") {
@@ -657,11 +650,9 @@ fn a_control_message_that_is_not_a_request_is_traced_like_anything_else() {
     }
 }
 
-/// `classify_line`'s narrowing, proven directly against
-/// `classify_line_with` and a poller that minted the id in question. The
-/// answer is tens of kilobytes of `/context` breakdown; tracing it would
-/// put that in the store and broadcast it to every device on every
-/// reading.
+/// Checks `classify_line_with` with a poller that created the id in
+/// question. The answer is tens of kilobytes of `/context` breakdown, and
+/// tracing it would store it and send it to every device on every reading.
 #[test]
 fn a_control_response_answering_our_own_poll_is_not_traced_verbatim() {
     let mut poller = ContextPoller::new();
@@ -693,10 +684,9 @@ fn a_control_response_answering_our_own_poll_is_not_traced_verbatim() {
     }
 }
 
-/// The existing pin, narrowed rather than deleted: only a response whose
-/// id this shim minted is intercepted. Everything else — including a
-/// `control_response` naming an id nobody here asked about — still traces
-/// exactly as it did before this shim learned to poll.
+/// Only a response whose id this shim created is intercepted. Every other
+/// record, including a `control_response` naming an id this shim did not
+/// create, is traced unchanged.
 #[test]
 fn a_control_response_we_did_not_ask_for_is_still_traced_like_anything_else() {
     let mut poller = ContextPoller::new();
@@ -712,8 +702,8 @@ fn a_control_response_we_did_not_ask_for_is_still_traced_like_anything_else() {
 
 #[test]
 fn a_threshold_is_absent_when_the_harness_has_auto_compaction_off() {
-    // `isAutoCompactEnabled: false` means the threshold means nothing, and
-    // a sheet saying "compacts itself at 97%" would be false.
+    // With `isAutoCompactEnabled: false` the threshold does not apply, and a
+    // sheet saying "compacts itself at 97%" would be false.
     let usage = project_context_usage(
         "m",
         &serde_json::json!({
@@ -731,10 +721,10 @@ fn a_threshold_is_absent_when_the_harness_has_auto_compaction_off() {
     ));
 }
 
-/// A `Sink` over a real pipe whose far end is read on a background
-/// thread into an in-memory buffer, rather than waited on to close: the
-/// busy case this exists for writes nothing at all, and a reader that
-/// waited for EOF would hang forever on a `cat` nobody ever closes.
+/// A `Sink` over a real pipe whose far end a background thread copies into
+/// an in-memory buffer, instead of waiting for it to close. The busy case
+/// writes nothing, and a reader waiting for EOF would hang on a `cat` that
+/// is never closed.
 struct RecordedWrites(Arc<Mutex<String>>);
 
 impl RecordedWrites {
@@ -749,10 +739,9 @@ fn sink_over_a_pipe(model_id: &str) -> (Sink, RecordedWrites) {
     let mut stdout = child.stdout.take().expect("piped stdout");
     let buf = Arc::new(Mutex::new(String::new()));
     let reader_buf = Arc::clone(&buf);
-    // The child outlives this function; it is reaped here, once the pipe
-    // it is writing back through closes — which happens when `Sink`
-    // (holding the write end) is dropped at the end of whichever test
-    // called this.
+    // The child outlives this function. The reader thread reaps it once the
+    // pipe it writes back through closes, which happens when the `Sink`
+    // holding the write end is dropped at the end of the calling test.
     std::thread::spawn(move || {
         use std::io::Read as _;
         let mut chunk = [0u8; 4096];
@@ -773,12 +762,11 @@ fn sink_over_a_pipe(model_id: &str) -> (Sink, RecordedWrites) {
     )
 }
 
-/// The hard part `Sink::deliver` cannot get around on its own: it runs on
-/// the control-plane reader thread, and the only route to the wire is the
-/// main loop pulling `Source::next_message`, which is normally blocked
-/// reading the harness's stdout. Both halves of the claim are checked: an
-/// answer comes back through the outbound queue, and the harness's stdin
-/// is untouched.
+/// `Sink::deliver` runs on the control-plane reader thread, and its only
+/// route to the link is the main loop calling `Source::next_message`, which
+/// is usually blocked reading the harness's stdout. The test checks both
+/// that the answer comes back through the outbound queue and that nothing is
+/// written to the harness's stdin.
 #[test]
 fn a_compact_while_a_turn_is_running_answers_busy_without_touching_the_harness() {
     let (sink, stdin) = sink_over_a_pipe("tunel-abcd");
@@ -800,16 +788,17 @@ fn a_compact_while_a_turn_is_running_answers_busy_without_touching_the_harness()
     );
 }
 
-/// A compact when no turn is running does the opposite: it writes
-/// `/compact` as an ordinary user message and answers nothing itself —
-/// the outcome comes later, from the harness's own account.
+/// A compact when no turn is running writes `/compact` as an ordinary user
+/// message and queues no answer. The outcome comes later, from the
+/// harness's own record.
 #[test]
 fn a_compact_while_idle_writes_compact_to_the_harness_and_answers_nothing_yet() {
     let (sink, stdin) = sink_over_a_pipe("tunel-abcd");
     sink.deliver(&CpToShim::Compact { nonce: "n".into() })
         .unwrap();
     assert!(sink.take_outbound().is_empty());
-    // Give the reader thread a moment to move the bytes across the pipe.
+    // The sleep below waits for the reader thread to copy the bytes across
+    // the pipe.
     std::thread::sleep(Duration::from_millis(50));
     let record: serde_json::Value =
         serde_json::from_str(stdin.written().trim()).expect("a JSON line");
@@ -820,9 +809,8 @@ fn a_compact_while_idle_writes_compact_to_the_harness_and_answers_nothing_yet() 
 
 #[test]
 fn a_turn_ends_on_the_result_record_and_not_on_the_assistant_message() {
-    // An assistant message is not the end of a turn — a tool call follows
-    // one routinely. Ending the turn there would let a compact land
-    // mid-turn.
+    // An assistant message does not end a turn, because a tool call often
+    // follows it. Ending the turn there would let a compact start mid-turn.
     let turn = TurnState::default();
     turn.began();
     turn.saw(&serde_json::json!({"type": "assistant", "message": {}}));
@@ -831,9 +819,8 @@ fn a_turn_ends_on_the_result_record_and_not_on_the_assistant_message() {
     assert!(!turn.is_running());
 }
 
-/// The other half of the outcome path: the stdout loop recognising the
-/// harness's own account of a compaction it actually asked for, and
-/// leaving a compaction the harness ran on its own alone.
+/// The stdout loop recognises the outcome record of a compaction this shim
+/// requested, and ignores one the harness ran on its own.
 #[test]
 fn a_successful_compaction_status_becomes_the_outcome_of_the_pending_compact() {
     let (_sink, mut source) = session_over(
@@ -884,9 +871,9 @@ fn a_failed_compaction_status_carries_the_harness_s_own_sentence() {
     );
 }
 
-/// The status shape a compaction ends with, seen with no compact pending:
-/// the harness's own automatic compaction, which nobody on the phone
-/// asked for and nothing should report back.
+/// The status record a compaction ends with, read with no compact pending,
+/// comes from the harness's automatic compaction. No phone requested it, so
+/// no outcome is reported.
 #[test]
 fn a_compaction_status_with_no_pending_compact_reports_nothing() {
     let (_sink, mut source) = session_over(
@@ -907,11 +894,10 @@ fn a_compaction_status_with_no_pending_compact_reports_nothing() {
     );
 }
 
-/// The two poll points named in the design, checked at the harness's own
-/// stdin rather than through `ContextPoller` directly — the property that
-/// matters is that the stdout loop actually writes the request when it
-/// sees these two record shapes, not merely that `ContextPoller` knows
-/// how to build one.
+/// The two poll points, `init` and `result`, checked at the harness's stdin
+/// rather than through `ContextPoller` directly. The property under test is
+/// that the stdout loop writes the request when it reads these two records,
+/// not only that `ContextPoller` can build one.
 fn polled_after(line: &str) -> String {
     let (sink, recorder) = sink_over_a_pipe("tunel-abcd");
     let sink = Arc::new(sink);
@@ -929,8 +915,8 @@ fn polled_after(line: &str) -> String {
         mcp: false,
     };
     while source.next_message().is_some() {}
-    // The recorder is a background thread reading a real pipe; a poll
-    // written just before this returns needs a moment to cross it.
+    // The recorder is a background thread reading a real pipe, so a poll
+    // written just before this point needs time to cross it.
     std::thread::sleep(Duration::from_millis(50));
     recorder.written()
 }
@@ -953,17 +939,17 @@ fn a_context_poll_follows_every_result_record() {
     );
 }
 
-/// The operator's complaint, measured: a Claude resident showed a dash
-/// and no model name until a message was sent, because this harness
-/// prints nothing — not even `init` — before its first turn, and both
-/// readings were keyed off `init`. A freshly spawned harness answers a
-/// context poll with no turn started (2.1.263: 1.3 s after spawn, naming
-/// the model), so the first poll goes out before the harness has spoken.
+/// Reproduces a reported failure: a Claude resident showed a dash and no
+/// model name until a message was sent, because this harness writes
+/// nothing, not even `init`, before its first turn. A freshly spawned
+/// harness answers a context poll with no turn started (2.1.263: 1.3 s after
+/// spawn, naming the model), so the first poll is sent before the harness
+/// writes anything.
 ///
-/// The harness stand-in takes exactly one line from stdin and exits, so
-/// what it recorded is what the shim wrote *first* — and it gives up after
-/// a few seconds, so a shim that writes nothing fails this test rather
-/// than hanging it.
+/// The harness stand-in reads exactly one line from stdin and exits, so what
+/// it records is what the shim wrote *first*. It gives up after a few
+/// seconds, so a shim that writes nothing fails this test rather than
+/// hanging it.
 #[test]
 fn a_context_poll_is_written_before_the_harness_has_said_anything() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -985,11 +971,11 @@ fn a_context_poll_is_written_before_the_harness_has_said_anything() {
     assert_eq!(record["request"]["subtype"], "get_context_usage");
 }
 
-/// The other half of the same complaint: the model name. `init` is the
-/// record it used to come from, and `init` is a turn away — but the poll's
-/// answer names the model too (`model`, measured on 2.1.251 and 2.1.263),
-/// so the answer to the spawn-time poll is what puts the name on the row.
-/// The request id is the one the spawn-time poll mints.
+/// The model name in the same failure. `init` names the model but arrives
+/// only with the first turn. The poll's answer also names it (`model`,
+/// measured on 2.1.251 and 2.1.263), so the answer to the spawn-time poll
+/// puts the name on the row. The request id is the one the spawn-time poll
+/// creates.
 #[test]
 fn the_model_named_on_a_poll_answer_is_reported_as_the_harness_model() {
     let answer = serde_json::json!({
@@ -1020,11 +1006,10 @@ fn the_model_named_on_a_poll_answer_is_reported_as_the_harness_model() {
     );
 }
 
-/// A poll answer that names no model reports no model — never `None`,
-/// which the control plane would write over a name it already holds. An
-/// `init` record reporting `None` is a different case: it is the harness
-/// restating its state, and a missing field there is a fact about the
-/// session.
+/// A poll answer that names no model produces no `HarnessModelState`, never
+/// one with `None`, which the control plane would write over a name it
+/// already holds. An `init` record reporting `None` differs: there the
+/// harness restates its state, and the missing field describes the session.
 #[test]
 fn a_poll_answer_naming_no_model_does_not_unname_the_resident() {
     let answer = serde_json::json!({
@@ -1051,10 +1036,10 @@ fn a_poll_answer_naming_no_model_does_not_unname_the_resident() {
     );
 }
 
-/// The switch itself, at the harness's own stdin. There is no API for this
-/// on Claude: it is a line on the same stdin a message takes, and the
-/// measured route is the ordinary user-message encoding, so what is
-/// asserted is the exact bytes the harness would have read.
+/// The switch as written to the harness's stdin. Claude has no API for it:
+/// it is a line on the same stdin a message uses, in the ordinary
+/// user-message encoding that was measured, so the test asserts the exact
+/// bytes the harness would read.
 #[test]
 fn a_model_switch_reaches_the_harness_as_a_model_message() {
     let (sink, stdin) = sink_over_a_pipe("tunel-abcd");
@@ -1067,14 +1052,15 @@ fn a_model_switch_reaches_the_harness_as_a_model_message() {
         sink.take_outbound().is_empty(),
         "the shim answered a switch it had only just sent"
     );
-    // Give the reader thread a moment to move the bytes across the pipe.
+    // The sleep below waits for the reader thread to copy the bytes across
+    // the pipe.
     std::thread::sleep(Duration::from_millis(50));
     let record: serde_json::Value =
         serde_json::from_str(stdin.written().trim()).expect("a JSON line");
     assert_eq!(record["type"], "user");
     assert_eq!(record["message"]["content"][0]["text"], "/model sonnet");
-    // The line starts a turn like any other message, and the nonce is
-    // remembered so the harness's answer can be attributed to it.
+    // The line starts a turn like any other message, and the nonce is stored
+    // so the harness's answer can be matched to it.
     assert!(sink.turn().is_running());
     assert_eq!(
         sink.pending_harness_model.lock().unwrap().as_deref(),
@@ -1082,11 +1068,11 @@ fn a_model_switch_reaches_the_harness_as_a_model_message() {
     );
 }
 
-/// The half of the compact analogy that transfers. A `/model` line landing
-/// mid-turn has semantics nothing has measured, and one landing inside the
-/// compaction-turn race is steered into a summary. Both halves of the
-/// claim are checked: an answer comes back through the outbound queue, and
-/// the harness's stdin is untouched.
+/// A switch while a turn runs is answered `busy`, as a compact is. A
+/// `/model` line arriving mid-turn has unmeasured effects, and one arriving
+/// just after a compaction turn starts is folded into the summary. The test
+/// checks that the answer comes back through the outbound queue and that
+/// nothing is written to the harness's stdin.
 #[test]
 fn a_model_switch_while_a_turn_is_running_answers_busy_without_touching_the_harness() {
     let (sink, stdin) = sink_over_a_pipe("tunel-abcd");
@@ -1117,8 +1103,8 @@ fn a_model_switch_while_a_turn_is_running_answers_busy_without_touching_the_harn
 }
 
 /// The measured success, replayed from the captured transcript
-/// (`out-2-switch.txt`). The sentence travels verbatim: it is the harness
-/// naming the model it moved to, and it is what the operator is shown.
+/// (`out-2-switch.txt`). The sentence is passed on verbatim, because it names
+/// the model the harness switched to and the operator is shown it.
 #[test]
 fn the_measured_answer_to_a_switch_becomes_an_ok_outcome_carrying_its_sentence() {
     let (_sink, mut source) = session_over(
@@ -1142,15 +1128,13 @@ fn the_measured_answer_to_a_switch_becomes_an_ok_outcome_carrying_its_sentence()
     );
 }
 
-/// What the harness says for a name it does not know was never captured,
-/// so there is no refusal sentence to write a test against and none is
-/// guessed here. What *is* pinned is the direction the parser fails in:
-/// an answer it cannot positively read is a failure carrying whatever was
-/// said, never a success.
+/// The harness's answer for an unknown name was never captured, so there is
+/// no refusal sentence to test and none is guessed. The test pins the
+/// direction in which the parser fails: an answer it does not recognise is a
+/// failure carrying whatever was said, never a success.
 ///
-/// The three shapes are the three ways that can happen — a sentence this
-/// side has never seen, a result the harness itself marked an error, and a
-/// result with no text at all.
+/// The three shapes are an unknown sentence, a result the harness marked as
+/// an error, and a result with no text.
 #[test]
 fn an_answer_that_cannot_be_read_as_an_outcome_is_a_failure_and_never_a_success() {
     for (line, expected_detail) in [
@@ -1190,9 +1174,9 @@ fn an_answer_that_cannot_be_read_as_an_outcome_is_a_failure_and_never_a_success(
     }
 }
 
-/// Nothing is outstanding on an ordinary turn, and every ordinary turn
-/// ends in a `result`. A parser that read one of those as an answer would
-/// report a switch nobody asked for against a nonce it invented.
+/// No switch is outstanding on an ordinary turn, and every turn ends in a
+/// `result`. Reading one of those as an answer would report a switch nobody
+/// requested.
 #[test]
 fn an_ordinary_result_with_no_switch_outstanding_reports_nothing() {
     let (_sink, mut source) = session_over(
@@ -1211,8 +1195,8 @@ fn an_ordinary_result_with_no_switch_outstanding_reports_nothing() {
     );
 }
 
-/// The state the phone draws the sheet from, read off the record this
-/// shim already parses for the session id.
+/// The state the phone draws the model sheet from, read from the `init`
+/// record this shim already parses for the session id.
 #[test]
 fn the_init_record_reports_the_model_it_names_and_the_models_on_offer() {
     let (_sink, mut source) = session_over(
@@ -1236,9 +1220,9 @@ fn the_init_record_reports_the_model_it_names_and_the_models_on_offer() {
             _ => None,
         })
         .unwrap_or_else(|| panic!("no model state among {seen:?}"));
-    // Reported exactly as the harness said it, unmapped: the switching
-    // vocabulary is aliases and this is a full id, and nothing here may
-    // pretend the two are the same word.
+    // Reported exactly as the harness wrote it, unmapped. Switching uses
+    // aliases and this is a full id, and the two must not be treated as the
+    // same name.
     assert_eq!(state.0.as_deref(), Some("claude-opus-5"));
     assert_eq!(state.1, ["opus", "sonnet", "haiku", "fable"]);
     assert!(
@@ -1247,10 +1231,10 @@ fn the_init_record_reports_the_model_it_names_and_the_models_on_offer() {
     );
 }
 
-/// A stored choice comes back through argv, because a relaunch has no
-/// session to send a `/model` line into. Asserted against a real process's
-/// real argv — `echo` writes back exactly what it was handed — rather than
-/// against a list this test built itself.
+/// A stored choice is reapplied through argv, because a relaunch has no
+/// running session to send a `/model` line to. The test asserts a real
+/// process's argv, which `echo` writes back unchanged, rather than a list the
+/// test built itself.
 #[test]
 fn a_chosen_model_reaches_the_harness_on_its_argv() {
     fn argv_of(harness_model: Option<&str>, echo_acceptance: bool) -> String {
@@ -1284,10 +1268,9 @@ fn a_chosen_model_reaches_the_harness_on_its_argv() {
         argv_of(Some("sonnet"), false).contains("--model sonnet"),
         "the chosen model never reached the harness"
     );
-    // The other half, and the one that carries the meaning of `None`:
-    // nobody has chosen, so the harness's own configuration decides. A
-    // flag written unconditionally would override a decision made
-    // somewhere this process cannot see.
+    // With `None` nobody has chosen a model, so the harness's own
+    // configuration decides. A flag written unconditionally would override
+    // that configuration.
     assert!(
         !argv_of(None, false).contains("--model"),
         "a model was named for a resident nobody chose one for"
@@ -1302,8 +1285,8 @@ fn a_chosen_model_reaches_the_harness_on_its_argv() {
     );
 }
 
-/// A sub-agent's lines, and the harness's bookkeeping about it, reach
-/// the control plane as native events and never as the owner's trace.
+/// A sub-agent's lines, and the harness's task records about it, reach the
+/// control plane as native events and never as the owner's trace.
 #[test]
 fn a_childs_records_never_reach_the_owners_trace() {
     let (sink, _recorder) = sink_over_a_pipe("owner");

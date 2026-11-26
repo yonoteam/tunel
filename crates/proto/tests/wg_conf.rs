@@ -1,15 +1,17 @@
-//! `wg0.conf` surgery: removing exactly one `[Peer]` and nothing else.
+//! Removing exactly one `[Peer]` block from `wg0.conf` and nothing else.
 //!
-//! This file is edited by root, in place, on a live server whose WireGuard
-//! interface is the only way the operator reaches the machine. Every property
-//! here is about *not* damaging it: one block goes, every other byte stays
-//! where it was, and a key that is not there changes nothing at all.
+//! Root edits this file in place on a live server whose WireGuard interface
+//! is the operator's only route to the machine. Each test checks that an edit
+//! removes one block, leaves every other byte in place, and changes nothing
+//! for a key the file does not contain.
 
 use proto::wg_conf::{peer_enrolled_at, remove_peer_block};
 
-/// The shape `tunneld wg-enroll` actually writes: a labelled comment line
-/// above each `[Peer]`, a blank line separating blocks, and an `[Interface]`
-/// section first.
+/// The layout `tunneld wg-enroll` writes: comment lines above each `[Peer]`,
+/// a blank line between blocks, and the `[Interface]` section first.
+/// `wg-enroll` puts the date on its own `# enrolled <ms>` line above the
+/// label. Here `phone-b` carries label and date on one line, which
+/// `peer_enrolled_at` reads the same way.
 fn conf() -> String {
     "[Interface]\n\
      Address = 10.7.0.1/24\n\
@@ -37,13 +39,14 @@ const A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 const B: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
 const C: &str = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=";
 
-/// Property: removing the middle peer takes its comment line with it and
-/// leaves the two survivors byte-identical.
+/// Removing the middle peer also removes its comment line and leaves the
+/// other two blocks byte-identical.
 ///
-/// The comment matters as much as the block. `render_peer_block` writes a
-/// label above every `[Peer]`, and the enrolment date goes in it —
-/// a stray orphan comment would then sit above the *next* block and date it
-/// wrongly, which is the one input the helper's reuse guard reads.
+/// The comment must go with the block. `render_peer_block` writes comment
+/// lines above every `[Peer]`, one of them carrying the enrolment date. A
+/// comment left behind would sit above the next block and give it the wrong
+/// date, and that date is the only input the helper's address-reuse guard
+/// reads.
 #[test]
 fn removing_a_peer_takes_its_own_comment_and_nothing_else() {
     let out = remove_peer_block(&conf(), B).expect("B is in the file");
@@ -52,14 +55,12 @@ fn removing_a_peer_takes_its_own_comment_and_nothing_else() {
     assert!(out.contains(A) && out.contains("# phone-a"));
     assert!(out.contains(C) && out.contains("# phone-c"));
     assert!(out.starts_with("[Interface]\nAddress = 10.7.0.1/24\n"));
-    // Exactly one block gone: two `[Peer]` headers left, and the interface
-    // section untouched.
     assert_eq!(out.matches("[Peer]").count(), 2);
     assert_eq!(out.matches("[Interface]").count(), 1);
 }
 
-/// Property: removing the last peer leaves the file ending cleanly, and
-/// removing the first leaves the interface section intact.
+/// Removing the last peer leaves the file ending in a newline, and removing
+/// the first leaves the interface section intact.
 #[test]
 fn the_first_and_last_peers_come_out_too() {
     let first = remove_peer_block(&conf(), A).expect("A is in the file");
@@ -73,44 +74,44 @@ fn the_first_and_last_peers_come_out_too() {
     assert!(last.ends_with('\n'), "the file must still end in a newline");
 }
 
-/// Property: a key that is not in the file returns `None` rather than a copy.
+/// A key that is not in the file returns `None` rather than an unchanged copy.
 ///
-/// The distinction is the whole safety of the caller: a helper that wrote
-/// back an unchanged file and reported success would tell the phone a peer
-/// was removed while it was still there.
+/// The caller depends on the difference: a helper that wrote back an
+/// unchanged file and reported success would tell the phone a peer was
+/// removed while that peer could still connect.
 #[test]
 fn an_unknown_key_changes_nothing_and_says_so() {
     assert!(remove_peer_block(&conf(), "ZZZZ=").is_none());
 }
 
-/// Property: matching is on the whole key, not a prefix. Two base64 keys can
-/// share a long prefix, and removing the wrong peer disconnects a device
-/// nobody asked about.
+/// Matching compares the whole key, not a prefix. Two base64 keys can share a
+/// long prefix, and removing the wrong peer disconnects a device the operator
+/// did not select.
 #[test]
 fn a_prefix_of_a_real_key_matches_nothing() {
     let short = &A[..10];
     assert!(remove_peer_block(&conf(), short).is_none());
 }
 
-/// Property: the enrolment date is read from the comment above the matching
-/// block, and only from that one.
+/// The enrolment date is read only from the comments above the matching
+/// block.
 ///
-/// The helper refuses a peer enrolled *after* the record's `last_seen_at`,
-/// because an address freed by one revoke and reissued by `wg-enroll` would
-/// otherwise let a stale record remove a stranger's peer. Reading the wrong
-/// block's date is the same bug with extra steps.
+/// The helper refuses to remove a peer enrolled after the record's
+/// `last_seen_at`. `wg-enroll` can reissue an address that an earlier revoke
+/// freed, and without that check a stale record would remove the new
+/// device's peer. Reading another block's date leads to the same wrong
+/// removal.
 #[test]
 fn the_enrolment_date_comes_from_the_matching_block() {
     assert_eq!(peer_enrolled_at(&conf(), B), Some(1_725_000_000_000));
-    // Undated blocks are every peer that exists on a server today.
+    // A block written before blocks carried an enrolment date has none.
     assert_eq!(peer_enrolled_at(&conf(), A), None);
     assert_eq!(peer_enrolled_at(&conf(), C), None);
     assert_eq!(peer_enrolled_at(&conf(), "ZZZZ="), None);
 }
 
-/// Property: a file with CRLF line endings, or no trailing newline, is not
-/// corrupted. Neither is what this project writes, and both are what a hand
-/// edit on someone else's machine produces.
+/// A file with CRLF line endings, or with no trailing newline, is not
+/// corrupted. This project writes neither, but a hand edit can produce both.
 #[test]
 fn unusual_line_endings_survive() {
     let crlf = conf().replace('\n', "\r\n");

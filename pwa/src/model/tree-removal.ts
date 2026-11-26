@@ -62,9 +62,8 @@ export function beginTreeRemoval(
   };
 }
 
-/** Rechecks the authority that existed before a list answer. Newly fetched
- * descendants are deliberately not compared with `selected` here: the
- * answer transition is what admits them. */
+/** Validate root eligibility before admitting a list answer. Do not compare
+ * newly fetched descendants to `selected` until the answer transition adds them. */
 export function treeRemovalRootsStillEligible(
   state: BulkRemovalState, rows: readonly ActivityRow[], rootEligible: TreeRootEligible,
 ): boolean {
@@ -76,18 +75,17 @@ export function treeRemovalRootsStillEligible(
   });
 }
 
-/** Revalidates the complete known tree. A root or member disappearing, a
- * root changing state, or a newly visible member outside the frozen
- * selection withdraws the unsigned walk/confirmation. */
+/** Withdraw unsigned collection or confirmation if a selected member
+ * disappears, a root becomes ineligible, or an unexpected member appears
+ * outside selection and active descendant collection. */
 export function revalidateTreeRemoval(
   state: BulkRemovalState, rows: readonly ActivityRow[], rootEligible: TreeRootEligible,
 ): TreeRemovalChange {
   const tree = state.tree;
   if (!tree) return { state, effects: [] };
-  // Projection changes can be the operation's own descendants disappearing
-  // before its answer. Once signed, the captured request and tree root are
-  // the correlation authority; only unsigned walks and confirmations may be
-  // withdrawn by a newer map.
+  // Signed removals can remove their own descendants before the answer
+  // arrives. Preserve the captured request and root for correlation. Only
+  // unsigned collection and confirmation can be cancelled by a newer map.
   if (state.request?.state === 'pending') return { state, effects: [] };
   if (!treeRemovalRootsStillEligible(state, rows, rootEligible)) return cancelTreeRemoval(state);
   const expected = new Set<string>();
@@ -105,8 +103,8 @@ export function revalidateTreeRemoval(
   return complete ? { state, effects: [] } : cancelTreeRemoval(state);
 }
 
-/** The final authority check immediately before signing. Returning no ids is
- * a withdrawal, never a descendant-only request. */
+/** Revalidate immediately before signing. Empty ids cancel the request,
+ * never authorize removing descendants without their root. */
 export function prepareTreeRemovalSend(
   state: BulkRemovalState, rows: readonly ActivityRow[], rootEligible: TreeRootEligible,
 ): { readonly state: BulkRemovalState; readonly modelIds: readonly string[] } {
@@ -185,10 +183,10 @@ export function cancelTreeRemoval(state: BulkRemovalState): TreeRemovalChange {
 export function generationStillValid(
   state: BulkRemovalState, topId: string, generation: string,
 ): BulkRemovalState {
-  // A signed operation is fenced by its captured ids and nonce. Its own
-  // retirements can publish a new (or now absent) finished generation before
-  // the acknowledgement that reports the root outcome; preserve correlation
-  // until that answer. Unsigned walks and confirmations still withdraw below.
+  // The request's captured ids and nonce remain authoritative after signing.
+  // Its own retirements can change or remove the finished generation before
+  // acknowledgement. Preserve correlation until the answer, while generation
+  // changes still cancel unsigned collection and confirmation.
   if (state.request?.state === 'pending') return state;
   const expected = state.tree?.generations.get(topId);
   if (expected === undefined || expected === generation) return state;

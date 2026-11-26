@@ -1,5 +1,5 @@
-//! The control plane's operator surface. Residents are launched here, never
-//! from the phone: the phone watches, messages, interrupts, and stops.
+//! The control plane's command line: the daemon (`serve`) and the one-shot
+//! commands an operator runs at the server.
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
@@ -81,25 +81,24 @@ enum Cmd {
     },
 }
 
-/// Reads a harness word an operator typed.
+/// Parses a harness word an operator typed.
 ///
-/// Goes through the same deserializer the wire uses rather than matching the
-/// words a second time here, so the CLI, the registry and the app cannot drift
-/// into two vocabularies for one thing, and a harness added later is a word
-/// this command knows without being edited. An unknown word is refused, with
-/// the word and the known ones named: a launch gives a process write authority
-/// over a directory, so defaulting one would hand that directory to a harness
-/// nobody asked for.
+/// It uses the deserializer the wire uses rather than a second word match, so
+/// the CLI, the registry and the app share one vocabulary, and a harness added
+/// later is accepted here without editing this function. An unknown word is
+/// refused with the word and the known ones named. A launch gives a process
+/// write authority over a directory, so a default would give that directory to
+/// a harness the operator did not name.
 fn parse_harness(word: &str) -> Result<Harness, String> {
     serde_json::from_value(serde_json::Value::String(word.to_string()))
         .map_err(|err| err.to_string())
 }
 
-/// Reads the config for whichever subcommand is about to run.
+/// Reads the config for the subcommand about to run.
 ///
-/// Every subcommand comes through here — the daemon's `serve` and each
-/// one-shot operator command alike — so the decode and its validation are one
-/// thing that happens once, and there is no path into a `Cp` that skipped it.
+/// Every subcommand that reads the config calls this function, the daemon's
+/// `serve` and each one-shot operator command alike, so decoding and
+/// validation happen in one place and no path constructs a `Cp` without them.
 fn load(path: &PathBuf) -> anyhow::Result<CpConfig> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading the config at {}", path.display()))?;
@@ -115,17 +114,17 @@ fn load(path: &PathBuf) -> anyhow::Result<CpConfig> {
 }
 
 fn main() -> anyhow::Result<()> {
-    // Diagnostics to stderr, never to stdout. `start` prints a model id and
-    // `tail` prints a resident's records, both of which are read by scripts
-    // and by the smoke tests — a log line on the same stream is data
-    // corruption, and a resident this process spawns inherits the stream too,
-    // so its own logging would land in the middle of them.
+    // Diagnostics go to stderr, never stdout. The command `start` prints a model id and
+    // `tail` prints a resident's records, and scripts and the smoke tests read
+    // both. A log line on stdout would corrupt that data, and a resident this
+    // process spawns inherits the stream, so its logging would be interleaved
+    // with the data too.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    // Inside an app's unit, which needs no config and may not be able to
-    // read one.
+    // The command `serve-static` runs inside an app's unit, which needs no config and may
+    // not be able to read one.
     if let Cmd::ServeStatic {
         root,
         entry,
@@ -145,17 +144,18 @@ fn main() -> anyhow::Result<()> {
     }
     let cfg = load(&cli.config)?;
     let launcher: Arc<dyn ResidentLauncher> = if cli.no_systemd {
-        // Built against the adapter socket, not bare: without systemd there
-        // is no unit to ask who a connecting shim is, and `serve` and `start`
-        // are separate processes here. The socket is what they share, so a
-        // launch records the pid it started beside it for whichever process
-        // is serving to check the connection against.
+        // Built against the adapter socket: without systemd there is no unit
+        // to identify a connecting shim, and `serve` and `start` are separate
+        // processes. Both know the socket path, so a launch records the pid it
+        // started beside the socket, and the serving process checks each
+        // connection against that pid.
         Arc::new(ChildLauncher::for_socket(&cfg.adapter_socket))
     } else {
         Arc::new(SystemdLauncher::default())
     };
-    // Apps run the same way residents do: units in the operator's manager, or
-    // children recorded beside the store so a later process can find them.
+    // Apps run the same way residents do: as units in the operator's manager,
+    // or as children recorded beside the store so a later process can find
+    // them.
     let app_launcher: Arc<dyn AppLauncher> = if cli.no_systemd {
         Arc::new(ChildAppLauncher::new(
             cfg.store_dir.join("app-children.json"),
@@ -168,17 +168,15 @@ fn main() -> anyhow::Result<()> {
         tracing::warn!("unmanaged --no-systemd development mode: no shared resident safety boundary is established");
     }
 
-    // `Cp::new` claims the singleton guard on the adapter socket and binds
-    // it — the daemon's own construction, for `serve`, which is the one
-    // process meant to own that socket for its whole life. Every other
-    // subcommand here is a one-shot operator command that only reads and
-    // writes the registry, drives the launcher, or (for `tail`) reads the
-    // trace store, and has no need of that socket at all. Building a full
-    // `Cp` for those would collide with a running daemon's guard the moment
-    // one is up — refusing every one-shot command outright, right when the
-    // daemon it is meant to operate on is actually there — so they take
-    // `Cp::open` instead, which never claims or binds it. See `Cp::open`'s
-    // doc comment for the full reasoning.
+    // The constructor `Cp::new` claims the singleton guard on the adapter socket and binds
+    // it. Only `serve` uses it, because the daemon owns that socket for its
+    // whole life. Every other subcommand is a one-shot operator command that
+    // reads and writes the registry, drives the launcher, or (for `tail`)
+    // reads the trace store, and never uses the socket. Constructing them with
+    // `Cp::new` would fail on a running daemon's guard, refusing every one-shot
+    // command exactly when the daemon it operates on is running. They use
+    // `Cp::open`, which never claims or binds the socket. The doc comment on `Cp::open`
+    // gives the full reasoning.
     match cli.cmd {
         Cmd::Serve => {
             let cp = Cp::new_with_apps(cfg, launcher, apps)?;

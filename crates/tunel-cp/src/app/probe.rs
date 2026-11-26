@@ -1,11 +1,11 @@
-//! What an app is asked before the phone is told it is open: that it answers
-//! on its loopback port, that it answers nowhere else, and that its first page
-//! loads and may be framed by tunel.
+//! Checks run before the phone is answered that an app is open: the app
+//! accepts on its loopback port, accepts on no other address, and its first
+//! page loads and permits framing by tunel.
 //!
-//! Every request here is bounded by [`APP_PROBE_TIMEOUT`] for its connect, its
-//! write and its read together, so an app that accepts and then says nothing
-//! costs the open one timeout, not forever. The phone's own deadline for an
-//! open is sized from this constant (`appOpenTimeoutMs`).
+//! Every request here is bounded by [`APP_PROBE_TIMEOUT`] for its connect,
+//! write and read together, so an app that accepts and then sends nothing
+//! delays the open by one timeout, not indefinitely. The phone's deadline for
+//! an open (`appOpenTimeoutMs`) is sized from this constant.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream};
@@ -16,10 +16,11 @@ use proto::app::AppRefusal;
 /// The most one probe request may take, connect to last byte read.
 pub const APP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How often a starting app is asked whether it answers yet.
+/// The interval between connection attempts to a starting app.
 pub const READY_POLL: Duration = Duration::from_millis(50);
 
-/// The most redirects the entry check follows. The guide promises this number.
+/// The most redirects the entry check follows. `app_guide.md` states this
+/// number to residents.
 pub const MAX_REDIRECTS: usize = 3;
 
 /// The most of a response's head the entry check reads.
@@ -66,13 +67,13 @@ pub(crate) fn wait_ready_by(
     }
 }
 
-/// Whether anything accepts on `port` at an address of this host other than
-/// loopback, IPv4 or IPv6. An app listening there is reachable from the home
-/// network without tunel in front of it.
+/// Whether anything accepts on `port` at an IPv4 or IPv6 address of this host
+/// other than loopback. An app listening there is reachable from the home
+/// network without passing through tunel.
 ///
-/// Every address is tried at once, so the whole check takes at most one
-/// [`APP_PROBE_TIMEOUT`] however many addresses the host has; the phone's
-/// open deadline counts it as one.
+/// All addresses are tried concurrently, so the check takes at most one
+/// [`APP_PROBE_TIMEOUT`] however many addresses the host has. The phone's
+/// open deadline counts it as one timeout.
 pub fn listens_beyond_loopback(port: u16) -> bool {
     let addrs: Vec<SocketAddr> = host_addresses()
         .into_iter()
@@ -87,9 +88,9 @@ pub fn listens_beyond_loopback(port: u16) -> bool {
     })
 }
 
-/// Whether `holds` is true of any of `items`, asking of all of them at once,
-/// each on a thread of its own, so the answer takes as long as the slowest
-/// one rather than the sum of them.
+/// Whether `holds` is true of any of `items`, evaluated concurrently on one
+/// thread per item, so the call takes as long as the slowest item rather than
+/// the sum.
 fn any_at_once<T: Sync>(items: &[T], holds: impl Fn(&T) -> bool + Sync) -> bool {
     let holds = &holds;
     std::thread::scope(|scope| {
@@ -97,8 +98,8 @@ fn any_at_once<T: Sync>(items: &[T], holds: impl Fn(&T) -> bool + Sync) -> bool 
             .iter()
             .map(|item| scope.spawn(move || holds(item)))
             .collect();
-        // Every ask is joined before any answer is read, so a panic in one
-        // is the caller's, not lost.
+        // Every thread is joined before any result is read, so a panic in one
+        // is propagated to the caller rather than lost.
         let answers: Vec<bool> = asks
             .into_iter()
             .map(|ask| ask.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
@@ -110,7 +111,7 @@ fn any_at_once<T: Sync>(items: &[T], holds: impl Fn(&T) -> bool + Sync) -> bool 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Address {
     V4(Ipv4Addr),
-    /// With its scope, which a link-local address cannot be reached without.
+    /// The scope id is required to connect to a link-local address.
     V6(Ipv6Addr, u32),
 }
 
@@ -176,8 +177,8 @@ fn host_addresses() -> Vec<Address> {
     out
 }
 
-/// Whether the host has any address beyond loopback, so a test can say why
-/// it checked nothing.
+/// Whether the host has any address beyond loopback. Tests skip, and say so,
+/// when it has none.
 #[cfg(test)]
 fn has_address_beyond_loopback() -> bool {
     host_addresses()
@@ -185,8 +186,8 @@ fn has_address_beyond_loopback() -> bool {
         .any(|a| !a.is_loopback() && !a.is_unspecified())
 }
 
-/// Loads the app's first page as the relay will deliver it, and asks whether
-/// tunel may frame it.
+/// Loads the app's first page as the relay will deliver it, and checks
+/// whether its headers permit tunel to frame it.
 ///
 /// `GET /` with the app's public `Host`, no `Origin`, `Connection: close`, and
 /// `X-Tunel-Probe: 1` so a static app does not spend its one clearing page
@@ -258,7 +259,8 @@ fn framing_allowed(
     let host = host_of(app_origin).unwrap_or_default();
     let tunel = tunel_origin.trim_end_matches('/').to_ascii_lowercase();
     let any_port = format!("https://{}:*", host.to_ascii_lowercase());
-    // Every policy is enforced on its own, so any one refusing refuses.
+    // Browsers enforce each policy header separately, so one refusing policy
+    // refuses framing.
     for policy in response.headers_named("content-security-policy") {
         for directive in policy.split(';') {
             let mut words = directive.split_ascii_whitespace();
@@ -483,7 +485,7 @@ mod tests {
     fn a_peer_that_never_answers_is_bounded_by_the_probe_timeout() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        // Accepted and held open, saying nothing.
+        // The connection is accepted and held open without a response.
         let held = std::thread::spawn(move || listener.accept().map(|(s, _)| s));
         let began = Instant::now();
         assert_eq!(check_entry(port, APP, TUNEL), Err(AppRefusal::EntryFailed));
@@ -519,8 +521,8 @@ mod tests {
 
     #[test]
     fn the_addresses_beyond_loopback_are_tried_at_once() {
-        // Each ask waits until every ask is in flight, which only happens if
-        // they run side by side; one after another, the first waits alone.
+        // Each call waits until all calls are in flight. That happens only when
+        // they run concurrently. Run sequentially, the first call never returns.
         let items = [0, 1, 2];
         let in_flight = std::sync::atomic::AtomicUsize::new(0);
         let any = any_at_once(&items, |item| {

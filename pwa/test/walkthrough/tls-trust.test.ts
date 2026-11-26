@@ -12,7 +12,7 @@ afterEach(() => { while (stacks.length) stacks.pop()!.stop(); });
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, process.env.TUNEL_REQUIRE_WALKTHROUGH === '1'));
 
 runIf('two stack CAs verify HTTPS and WSS while an unrelated CA is refused', async () => {
-  // Each stack trusts its issuer while certificate verification stays enabled.
+  // Keep certificate verification enabled while each stack trusts its own issuer.
   const first = await startStack('tls-first'); stacks.push(first);
   const second = await startStack('tls-second'); stacks.push(second);
   expect(process.env.NODE_TLS_REJECT_UNAUTHORIZED).not.toBe('0');

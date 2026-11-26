@@ -1,23 +1,15 @@
 #!/usr/bin/env bash
-# Shared config-key steps for the desk deploy and installer.
+# Shared by the desk deploy and installer.
 
 config_keys_die() {
     echo "REFUSING: $*" >&2
     exit 1
 }
 
-# True when `key` is set at the file's ROOT table -- before the first
-# `[table]` header, which is the only place a top-level field is read from.
-#
-# A bare `grep key` cannot answer this. A key below a table header is still in
-# the file's bytes and still matches a grep, and it is a different key
-# (`wg.<key>`) that no daemon ever reads. Scanning from the top and stopping
-# at the first line that begins a table is what tells those two apart.
-#
-# Deliberately not a TOML parse: this script may run on a host with no
-# toml-capable tool installed, and the two files it edits are flat configs
-# whose table headers all start in column one. The authoritative check on the
-# property is the Rust test, which parses.
+# A grep would also match a key inside a table, such as `wg.<key>`, which
+# cannot configure a top-level daemon field. Stop at the first table header.
+# These flat configs need no TOML tool on the host. Rust tests parse the
+# result to verify placement. Insertion assumes table headers start in column one.
 top_level_key_present() {
     local file="$1" key="$2"
     awk -v key="$key" '
@@ -33,24 +25,13 @@ backup_config() {
         config_keys_die "could not back up $file; refusing to edit a file that cannot be restored"
 }
 
-# Inserts a top-level TOML key above the [wg] table header, then CHECKS that
-# it landed there.
-#
-# NOT an append. In TOML a [table] header captures every key that follows it
-# until the next header, so a top-level key written at the end of
-# tunneld.toml is parsed as wg.<key> and the daemon refuses the whole file
-# (deny_unknown_fields) -- an update that takes the tunnel down. Anchors on
-# the WireGuard banner comment when it is there, so the key does not land
-# under a heading that says the opposite of what it is; falls back to the
-# [wg] line itself.
-#
-# Every step is checked, and the result is verified rather than announced.
-# There is no `set -e` here, so an awk that matched no anchor, an unwritable
-# prefix, or a failed `mv` would each leave the file untouched while the
-# caller went on to print "added" -- a key that reaches no daemon, reported as
-# a success, which is the exact failure this whole change exists to prevent.
-# Nothing downstream would catch it either: the restart at the bottom of this
-# script succeeds perfectly well over a config missing an optional key.
+# Appending after [wg] creates `wg.<key>`, which deny_unknown_fields rejects,
+# taking down the tunnel. Insert before the WireGuard banner when present
+# so the top-level key also stays outside that heading, otherwise before [wg].
+# Without `set -e`, failed writes or moves could be reported as successful.
+# Check each operation and verify placement: a missing anchor can leave awk
+# successful without inserting anything, and a restart accepts a config
+# missing an optional key.
 insert_top_level() {
     local file="$1" key="$2" line="$3"
     local tmp="$file.tmp.$$"
@@ -70,14 +51,11 @@ insert_top_level() {
         config_keys_die "$key is not at the top level of $file after inserting it. The file has been left as the insert produced it; the previous contents are in $file.bak-*."
 }
 
-# The phone-approved updater's state directory (its --store, the unit's
-# StateDirectory). While watchdog.json is there, a phone deploy is still
-# waiting for a device to confirm it, and the updater holds the only copy of
-# the build it will restore if none does. Installing over it now would be
-# undone by that rollback, and would leave the copy describing a build that
-# is no longer the one before this. Checked first, before anything is touched,
-# in every mode. The window between this check and the install below is a race
-# the design accepts at one operator.
+# The argument is the updater's --store (the unit's StateDirectory).
+# While watchdog.json exists, rollback may restore the saved build over a
+# desk update. That saved build would no longer represent the immediately
+# preceding installation. Check before writes in every mode. The interval
+# between this check and installation remains a race accepted for one operator.
 refuse_if_deploy_pending() {
     local UPDATER_STORE="$1"
     if [ -e "$UPDATER_STORE/watchdog.json" ]; then
@@ -85,12 +63,9 @@ refuse_if_deploy_pending() {
     fi
 }
 
-# Preflight the one edit that can have no valid answer, BEFORE anything is
-# written. `insert_top_level` refuses a tunneld.toml it cannot anchor in, but
-# by the time it runs cp.toml has already been edited -- a run that leaves the
-# control plane naming a socket the tunnel was never told to bind is a
-# half-applied update, and the operator has to reason about which half.
-# Checking here makes the refusal total: nothing has been touched yet.
+# Check the insertion anchor before cp.toml is edited. Otherwise a refusal
+# from insert_top_level could leave cp.toml naming a preview socket that
+# tunneld.toml does not name, producing a partially applied update.
 config_keys_preflight() {
     local PREFIX="$1"
     if ! top_level_key_present "$PREFIX/tunneld.toml" preview_socket; then
@@ -103,10 +78,10 @@ ensure_config_keys() {
     local PREFIX="$1" PREVIEW_SOCKET="$2"
     echo
     echo "== control-plane config =="
-    # The browsable root gates both the browse and launch frame kinds: with the key
-    # absent, `load()` reads None and both refuse. This install predates the key, so
-    # add it. Idempotent — an existing setting is left exactly as the operator set
-    # it rather than silently rewritten.
+    # Without browse_root, `load()` reads None and browse and launch refuse.
+    # Add only a commented example when neither a value nor an example exists.
+    # Accept disabled browse and launch until the accessible directory tree is
+    # explicitly configured. Installation must not choose which tree the phone may access.
     if grep -qE '^[[:space:]]*browse_root[[:space:]]*=' "$PREFIX/cp.toml"; then
         echo "   browse_root already set, left alone:"
         grep -E '^[[:space:]]*browse_root[[:space:]]*=' "$PREFIX/cp.toml" | sed 's/^/     /'
@@ -136,16 +111,13 @@ TOML
         echo "   browse_root added commented out; set it to enable launching from the phone (previous file kept as cp.toml.bak-*)"
     fi
 
-    # The preview socket, written explicitly rather than left to be derived. Both
-    # daemons fall back to the sibling of the control-plane socket they already
-    # name, which is exactly the value written below -- so this is no longer what
-    # stands between a server and a working preview. It is written anyway, because
-    # a key in the file is a path an operator can read, grep and move, and a
-    # derivation is a path they have to know the rule for. Idempotent, and an
-    # operator who moved the socket keeps their value.
+    # Both daemons can derive a preview socket beside the control-plane socket.
+    # Default installer paths match that derivation.
+    # Write the path explicitly so operators can inspect and change it without
+    # knowing that derivation. Preserve any path the operator already configured.
     #
-    # cp.toml carries no [table] header, so appending is a top-level key here --
-    # unlike tunneld.toml below, where it would not be.
+    # Appending is safe in cp.toml because it has no table headers. The same
+    # operation in tunneld.toml would put the key inside [wg].
     if grep -qE '^[[:space:]]*preview_socket[[:space:]]*=' "$PREFIX/cp.toml"; then
         echo "   preview_socket already set, left alone:"
         grep -E '^[[:space:]]*preview_socket[[:space:]]*=' "$PREFIX/cp.toml" | sed 's/^/     /'
@@ -168,10 +140,9 @@ TOML
 
     echo
     echo "== tunnel config =="
-    # The other half of the pair. tunneld binds this socket at startup, so the key
-    # has to be in its config before the restart at the bottom of this script --
-    # and it has to be a TOP-LEVEL key, which is why this inserts above [wg]
-    # rather than appending. Idempotent, and an existing value is left alone.
+    # Keep the explicit listener path consistent with the control-plane path
+    # before restarting tunneld. Insert above [wg] to make it a top-level key.
+    # Preserve an existing value.
     if grep -qE '^[[:space:]]*preview_socket[[:space:]]*=' "$PREFIX/tunneld.toml"; then
         echo "   preview_socket already set, left alone:"
         grep -E '^[[:space:]]*preview_socket[[:space:]]*=' "$PREFIX/tunneld.toml" | sed 's/^/     /'

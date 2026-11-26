@@ -1,13 +1,7 @@
 // @vitest-environment jsdom
-//
-// The deploy card: the highest-consequence tap in the app, and the one place
-// this codebase has deliberately built a slide followed by a PIN instead of
-// a tap. What has to be shown here is not that the card exists but that its
-// non-negotiable fields are legible, that the gesture really is slide-then-
-// PIN (a tap alone does nothing), and that the PIN slot survives a redraw the
-// way `keyboard.test.ts` already proves the composer does — the same defect
-// class, on a control where losing it is worse than losing a half-typed
-// chat message.
+// Deploy approval requires a slide followed by a PIN because it installs
+// software with root authority. Check the fields and gesture behavior,
+// and preserve the PIN and focus through redraws as for the composer.
 import { test, expect, vi, beforeEach } from 'vitest';
 import { renderModelList } from '../../src/views/list.js';
 import {
@@ -58,11 +52,9 @@ function renderWith(root: HTMLElement, over: Partial<Parameters<typeof renderMod
     { card: CARD, ...over });
 }
 
-// Property: the card is drawn as a block above the session rows, and its
-// three non-negotiable fields (the full hash, the serial, and the
-// claimed-vs-unverified marker) are present and legible. Mutation: render the
-// overlay after the rows instead of before — `data-deploy-request` would then
-// follow `.row` in document order and the ordering assertion below fails.
+// Keep the deploy card before session rows and retain its full hash, serial
+// and summary. Mutation: append the card after the rows.
+// The `[data-deploy-request]` node then follows `.row`, failing the ordering assertion.
 test('the deploy card sits above the session rows and shows the non-negotiable fields', () => {
   const root = document.createElement('div');
   renderWith(root);
@@ -71,16 +63,13 @@ test('the deploy card sits above the session rows and shows the non-negotiable f
   expect(card).toBeTruthy();
   const firstRow = root.querySelector('.row') as HTMLElement;
   expect(firstRow).toBeTruthy();
-  // DOCUMENT_POSITION_FOLLOWING: the row comes after the card in the tree.
   expect(card.compareDocumentPosition(firstRow) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-  // The full hash, not just the short one — this is the fact quarantine
-  // itself measured, and the one the desk can later match a log against.
+  // The full hash identifies the quarantined bundle for comparison with desk logs.
   expect(card.querySelector('[data-deploy-hash-full]')!.textContent).toBe(CARD.bundle_sha256);
   expect(card.querySelector('[data-deploy-hash-short]')!.textContent).toBe(CARD.short_hash);
   expect(card.querySelector('[data-deploy-serial-value]')!.textContent).toBe('7');
 
-  // The summary shows plainly, with no label saying it is claimed or unverified.
   expect(card.querySelector('[data-deploy-unverified]')).toBeNull();
   expect(card.textContent).not.toContain('Claimed by the stager');
   expect(card.querySelector('[data-deploy-claimed-summary]')!.textContent).toBe(CARD.claimed_summary);
@@ -99,9 +88,8 @@ const WORDS = {
 const draw = (card: DeployCardView, ctx: Partial<DeployContext> = {}): HTMLElement =>
   renderDeployCard(card, h, { now: NOW, previous: null, ...ctx });
 
-// The card's first reading, in order: claimed summary; target count and total
-// size (never "files"); serial; the consequence line.
-// Mutation: swap the serial row and the summary in `renderDeployCard`.
+// The inventory reports deploy targets and their total size, never a file count.
+// Mutation: exchange the serial and summary rows.
 test('the card reads in order: summary, count and size, serial, consequence', () => {
   const card = draw({ ...CARD, watchdog: true });
   const order = ['[data-deploy-claimed-summary]', '[data-deploy-inventory]', '[data-deploy-serial-value]',
@@ -115,14 +103,14 @@ test('the card reads in order: summary, count and size, serial, consequence', ()
   expect(nodes[1]!.textContent).not.toMatch(/files/);
 });
 
-// Mutation: ignore `watchdog` and always print one of the two sentences.
+// Mutation: ignore `watchdog` and always print one consequence sentence.
 test('the consequence line follows the watchdog flag, with the spec sentences', () => {
   expect(draw({ ...CARD, watchdog: true }).querySelector('[data-deploy-consequence]')!.textContent).toBe(WORDS.rollback);
   expect(draw(CARD).querySelector('[data-deploy-consequence]')!.textContent).toBe(WORDS.none);
   expect(draw({ ...CARD, watchdog: false }).querySelector('[data-deploy-consequence]')!.textContent).toBe(WORDS.none);
 });
 
-// Mutation: draw the hash outside the disclosure, or open it by default.
+// Mutation: draw the hash outside the disclosure or open it by default.
 test('hash, targets, staged time and provenance sit under a closed Technical details', () => {
   const card = draw(CARD);
   const details = card.querySelector('details[data-deploy-details]') as HTMLDetailsElement;
@@ -133,14 +121,12 @@ test('hash, targets, staged time and provenance sit under a closed Technical det
     expect(details.querySelector(sel), sel).toBeTruthy();
   }
   expect(details.querySelector('[data-deploy-hash-full]')!.textContent).toBe(CARD.bundle_sha256);
-  // And nothing of the audit facts leaks outside it.
   for (const sel of ['[data-deploy-hash-full]', '[data-deploy-target]', '[data-deploy-provenance]']) {
     for (const n of Array.from(card.querySelectorAll(sel))) expect(details.contains(n), sel).toBe(true);
   }
 });
 
-// Mutation: rebuild the card when only the clock moved, or put the open state
-// of the disclosure in the key.
+// Mutation: rebuild on a clock update or include disclosure state in the key.
 test('a redraw keeps an opened disclosure and the typed PIN', () => {
   const first = draw(CARD);
   (first.querySelector('details') as HTMLDetailsElement).open = true;
@@ -154,7 +140,7 @@ test('a redraw keeps an opened disclosure and the typed PIN', () => {
   expect((second.querySelector('[data-deploy-pin]') as HTMLInputElement).value).toBe('12');
 });
 
-// Mutation: ignore `previous_rollback_failed` in the card.
+// Mutation: ignore `previous_rollback_failed`.
 test('after a failed rollback the card leads with one plain line and keeps the ordinary slide', () => {
   const card = draw({ ...CARD, watchdog: true, previous_rollback_failed: true });
   const lead = card.querySelector('[data-deploy-rollback-warning]') as HTMLElement;
@@ -162,7 +148,6 @@ test('after a failed rollback the card leads with one plain line and keeps the o
   expect(lead.querySelector('[data-dismiss]')).toBeNull();
   expect(card.firstElementChild!.contains(lead) || card.firstElementChild === lead).toBe(true);
   expect(card.querySelector('[data-deploy-slide]')!.textContent).toContain('Slide to approve');
-  // Nothing else is added: no extra line about what is running now.
   expect(card.textContent).not.toContain('whatever is running');
   expect(card.textContent).not.toContain('Install over');
 });
@@ -170,7 +155,7 @@ test('after a failed rollback the card leads with one plain line and keeps the o
 const result = (outcome: string, extra: Record<string, unknown> = {}) =>
   ({ request_id: 'req-1', serial: 7, outcome, message: '', ...extra });
 
-// Mutation: send awaiting_commit down the unknown-word branch.
+// Mutation: treat `awaiting_commit` as an unknown outcome.
 test('awaiting_commit is "Checking the new build…", pending, never red, no ×', () => {
   const banner = draw(CARD, { result: result('awaiting_commit') }).querySelector('[data-deploy-result]') as HTMLElement;
   expect(banner.textContent).toBe(WORDS.checking);
@@ -179,13 +164,13 @@ test('awaiting_commit is "Checking the new build…", pending, never red, no ×'
   expect(banner.querySelector('[data-dismiss]')).toBeNull();
 });
 
-// Property: between this device's approval and the updater's first word, a
-// watchdog card shows "Checking the new build…" in the pending tone, with the
-// slide and PIN gone, and a later redraw that is no longer checking brings
-// the control back (a fresh node, not the checking one). Mutation: drop the
-// `ctx.checking` branch in `renderDeployCard` — the approve section is drawn
-// and the first expectation fails. Mutation: leave `checking` out of
-// `deployCardKey` — the checking node is reused and the last one fails.
+// Between local approval and the updater's reply, hide approval controls
+// and display pending status. Include `checking` in `deployCardKey` so
+// clearing it rebuilds the controls rather than reusing the pending node.
+// Mutations: omit the `ctx.checking` branch or omit `checking` from the key.
+// The first mutation leaves approval controls present, failing the null assertions.
+// The second reuses the pending node after checking clears, failing the final
+// slide-presence assertion.
 test('an approved watchdog card says "Checking the new build…" until a result, with no control armed', () => {
   const root = document.createElement('div');
   renderWith(root, { card: { ...CARD, watchdog: true }, checking: true });
@@ -196,11 +181,10 @@ test('an approved watchdog card says "Checking the new build…" until a result,
   expect(line.textContent).toBe(WORDS.checking);
   expect(line.classList.contains('is-pending')).toBe(true);
   expect(line.querySelector('[data-dismiss]')).toBeNull();
-  // A result wins over the local hold.
+  // An updater result takes precedence over the local checking flag.
   const settled = draw({ ...CARD, watchdog: true }, { checking: true, result: result('awaiting_commit') });
   expect(settled.querySelector('[data-deploy-checking]')).toBeNull();
   expect(settled.querySelector('[data-deploy-result="awaiting_commit"]')!.textContent).toBe(WORDS.checking);
-  // Not checking: the control is back.
   const checkingNode = draw({ ...CARD, watchdog: true }, { checking: true });
   const back = draw({ ...CARD, watchdog: true }, { checking: false, previous: checkingNode });
   expect(back.querySelector('[data-deploy-slide]')).toBeTruthy();
@@ -213,7 +197,7 @@ test('installed draws "Update installed", green, no ×', () => {
   expect(banner.querySelector('[data-dismiss]')).toBeNull();
 });
 
-// Mutation: bring back a per-reason sentence for the no-device reason.
+// Mutation: vary the rollback sentence by the no-device reason.
 test('rolled_back draws one sentence whatever the reason', () => {
   const said = (reason?: string) => draw(CARD, { result: result('rolled_back', reason === undefined ? {} : { reason }) })
     .querySelector('[data-deploy-result]')!.textContent;
@@ -232,8 +216,9 @@ test('rollback_failed draws the failure sentence and cannot be put away', () => 
   expect(banner.querySelector('[data-dismiss]')).toBeNull();
 });
 
-// The warning rides a different deploy's result: a clean rollback must not
-// hide it. Mutation: key the warning on the outcome instead of the flag.
+// An outstanding rollback failure may belong to another deploy.
+// A clean rollback must not hide it. Mutation: derive the warning
+// from the current outcome instead of the outstanding-failure flag.
 test('an outstanding failure warns on any result, and the warning has no ×', () => {
   for (const outcome of ['installed', 'rolled_back', 'awaiting_commit', 'refused']) {
     const node = draw({ ...CARD, request_id: `r-${outcome}` },
@@ -247,7 +232,7 @@ test('an outstanding failure warns on any result, and the warning has no ×', ()
   expect(none.querySelector('[data-deploy-rollback-warning]')).toBeNull();
 });
 
-// Mutation: have the status line return null when there is no card.
+// Mutation: suppress status when no card is in memory.
 test('a result with no card in memory is drawn as a status line', () => {
   const line = renderDeployStatus(result('rolled_back', { reason: REASON_NO_DEVICE_REACHED }))!;
   expect(line.querySelector('[data-deploy-result="rolled_back"]')!.textContent).toBe(WORDS.plain);
@@ -266,10 +251,9 @@ test('the status line at a different request, put away, stays away only for its 
   expect(renderDeployStatus({ ...a, request_id: 'status-b' })).not.toBeNull();
 });
 
-// Property: a card whose claims are absent still shows its block with the
-// placeholder, and carries no unverified label. Mutation: drop the no-summary
-// placeholder in `claimedBlock` — the block would then have no text at all,
-// and the first assertion fails.
+// Keep a placeholder when the card has neither a claimed commit nor summary.
+// Mutation: omit the no-summary placeholder in `claimedBlock`.
+// The block would then have no text at all, and the first assertion fails.
 test('a card with no claimed commit or summary still says so, empty', () => {
   const root = document.createElement('div');
   const bare: DeployCardView = { ...CARD, claimed_commit: undefined, claimed_summary: undefined };
@@ -280,11 +264,10 @@ test('a card with no claimed commit or summary still says so, empty', () => {
   expect(root.querySelector('[data-deploy-unverified]')).toBeNull();
 });
 
-// Property: a tap — press and release with no travel — does nothing. Only a
-// real slide arms the PIN step. Mutation: delete `SLIDE_THRESHOLD`'s check in
-// `slider.ts` (already pinned in `slider.test.ts`); here the observable
-// consequence is that the PIN field would come enabled from a bare tap and
-// `onDeployApprove` would be reachable without ever sliding.
+// A stationary tap must not permit deploy approval.
+// Mutation: omit `SLIDE_THRESHOLD` in `slider.ts`, enabling the PIN
+// from a bare tap and making `onDeployApprove` reachable without a slide.
+// The PIN-disabled assertion fails. The slider unit test checks the threshold directly.
 test('a tap on the slider does not arm the PIN field', () => {
   const root = document.createElement('div');
   renderWith(root);
@@ -298,13 +281,9 @@ test('a tap on the slider does not arm the PIN field', () => {
   expect(h.onDeployApprove).not.toHaveBeenCalled();
 });
 
-// Property: the full flow — a real slide (jsdom has no pointer capture, so
-// `slide()` from `gesture.ts` necessarily drives the document-fallback path;
-// see `pointer.ts`'s own note on why that is the only path this harness can
-// exercise), then digits typed into the PIN field, then the confirm button —
-// calls `onDeployApprove` with exactly the request id and the typed PIN.
-// Mutation: swap `card.request_id` for `card.serial` in the submit handler —
-// the assertion on the first argument fails.
+// The jsdom gesture uses the document fallback because pointer capture
+// is unavailable. Mutation: send `card.serial` instead of `card.request_id`.
+// The callback-arguments assertion fails on its first argument.
 test('slide then PIN calls onDeployApprove with the typed PIN', () => {
   const root = document.createElement('div');
   renderWith(root);
@@ -324,10 +303,9 @@ test('slide then PIN calls onDeployApprove with the typed PIN', () => {
   expect(h.onDeployApprove).toHaveBeenCalledWith('req-1', '4242');
 });
 
-// Property: digits only. A non-digit typed into the PIN field is stripped as
-// it lands, not merely refused at submit time. Mutation: delete the
-// `.replace(/[^0-9]/g, '')` in the field's `input` listener — the field would
-// then hold the letters and the assertion fails.
+// Strip non-digits on input, before submission.
+// Mutation: omit the non-digit replacement in the input listener.
+// The field retains letters, failing the PIN-value assertion.
 test('the PIN field strips anything that is not a digit as it is typed', () => {
   const root = document.createElement('div');
   renderWith(root);
@@ -339,13 +317,9 @@ test('the PIN field strips anything that is not a digit as it is typed', () => {
   expect(pin.value).toBe('1234');
 });
 
-// Property: the PIN slot is not rebuilt on a redraw that names the same
-// card — the value typed so far, and the focus, both survive, exactly the
-// property `keyboard.test.ts` already holds the composer to. Mutation: as
-// the brief names it — always take the "build fresh" branch in
-// `renderDeployCard` instead of reusing `ctx.previous` when the key matches.
-// Demonstrated below by actually reverting the reuse check and watching the
-// second and third assertions fail.
+// Forcing `renderDeployCard` to build instead of reusing `ctx.previous`
+// was observed to fail the PIN identity and focus assertions.
+// The composer tests in `keyboard.test.ts` check the same focus constraint.
 test('a redraw with the same card leaves a half-typed PIN and its focus alone', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -358,51 +332,33 @@ test('a redraw with the same card leaves a half-typed PIN and its focus alone', 
   pin.focus();
   expect(document.activeElement).toBe(pin);
 
-  // An unrelated redraw — the activity map ticking over with nothing about
-  // this card changed, which happens every few seconds in the real app.
+  // Simulate an unrelated activity update with the same card.
   renderWith(root, {}, NOW + 5_000);
 
   const after = root.querySelector('[data-deploy-pin]') as HTMLInputElement;
-  expect(after).toBe(pin);                        // the same node, not a replacement
+  expect(after).toBe(pin);
   expect(after.value).toBe('99');
-  expect(document.activeElement).toBe(after);      // on iOS, losing this dismisses the keyboard
-  // The volatile bit — the countdown — still moved, so this is reuse of the
-  // slot, not staleness of the whole card.
+  expect(document.activeElement).toBe(after);      // Losing focus dismisses the iOS keyboard.
+  // The countdown must still update while the PIN node is reused.
   const expires = root.querySelector('[data-deploy-expires]')!.textContent;
   expect(expires).toContain('14m');
 
   root.remove();
 });
 
-// The mutation named in the brief and in the test above, actually run and
-// watched to fail, then reverted — not just asserted about in a comment.
-// `list.ts` decides `reuseDeploy` by checking whether `renderDeployCard`
-// handed back `previousDeploy` by identity — forcing that flag to `false`
-// (`const reuseDeploy = false && ...`) makes the screen always take the
-// "wipe every child, including the deploy card" branch: the naive
-// `root.replaceChildren()` this whole slot exists to avoid. Run against the
-// test above, `document.activeElement).toBe(after)` failed: the node
-// survives the detach with its value untouched (nothing rebuilt it), but its
-// focus is gone the instant it briefly left the document — exactly the iOS
-// keyboard-dismiss defect this slot exists to prevent. Reverted before
-// committing.
+// Forcing `reuseDeploy` false in `list.ts` made the focus assertion fail:
+// `root.replaceChildren()` briefly detached the reused PIN node, preserving
+// its value but losing focus. That detachment dismisses the iOS keyboard.
+// Recomputing a separate reuse key did not reproduce the failure: the list
+// kept the old node while `renderDeployCard` built an unmounted replacement.
+// Compare the returned node with `previousDeploy` by identity once to avoid
+// those inconsistent decisions.
 //
-// An earlier attempt at this same mutation went through a *second*,
-// independently recomputed key check in `list.ts` (rather than reading the
-// answer off `renderDeployCard`'s own return value) and did not reproduce
-// the defect at all: `list.ts` believed reuse was happening and left the old
-// node untouched while `renderDeployCard` quietly built an orphaned
-// replacement nobody appended — so the stale node sat there, never touched,
-// and the test passed for the wrong reason. That is why `reuseDeploy` is
-// computed exactly once, by identity, rather than by two copies of the same
-// key logic that have to be kept in sync by hand.
-
-// Property: a PIN this device already tried and got wrong is reported back —
-// not as a server refusal (nothing has left this device when this happens),
-// but as a re-render carrying `pinError`. The field stays armed and keeps
-// what was typed, so trying again does not mean sliding a second time.
-// Mutation: read `ctx.result` instead of `ctx.pinError` in `applyContext` —
-// the error line would then never show and the first assertion fails.
+// A wrong PIN is a local unwrap error reported through `pinError`, with
+// nothing sent to the server. Keep the field armed and preserve its value
+// so retry needs no second slide. Mutation: read `ctx.result` instead of
+// `ctx.pinError` in `applyContext`.
+// The error stays hidden, failing the visible-error assertion.
 test('a wrong PIN shows an error and keeps the field open for another try', () => {
   const root = document.createElement('div');
   renderWith(root);
@@ -424,12 +380,10 @@ test('a wrong PIN shows an error and keeps the field open for another try', () =
   expect(submitAfter.disabled).toBe(false);
 });
 
-// Property: while a submitted PIN is being unwrapped, the submit control
-// disables and a "checking" line shows — the Argon2id unwrap this gates is
-// real, measurable latency, not something that should read as a frozen
-// button. Mutation: drop `Boolean(ctx.verifying)` from `submit.disabled`'s
-// formula in `applyContext` — the button would stay tappable mid-check and
-// the second assertion fails.
+// Argon2id unwrapping takes measurable time. Show progress and disable
+// resubmission so the button does not appear unresponsive.
+// Mutation: omit `Boolean(ctx.verifying)` from the disable condition.
+// Submit stays tappable during verification, failing the submit-disabled assertion.
 test('a PIN being verified disables the submit control and says so', () => {
   const root = document.createElement('div');
   renderWith(root);
@@ -446,14 +400,12 @@ test('a PIN being verified disables the submit control and says so', () => {
   expect(submit.disabled).toBe(true);
   const pinAfter = root.querySelector('[data-deploy-pin]') as HTMLInputElement;
   expect(pinAfter.disabled).toBe(true);
-  expect(pinAfter.value).toBe('1357');   // still not lost
+  expect(pinAfter.value).toBe('1357');
 });
 
-// Property: once a result has settled, the slide-and-PIN control is gone —
-// there is nothing left to decide — and the outcome is shown as plain text.
-// Mutation: keep rendering `approveSection` even when `ctx.result` is set —
-// `data-deploy-approve-section` would then still be present and the second
-// assertion fails.
+// A settled deploy has no remaining decision.
+// Mutation: keep `approveSection` when `ctx.result` is set.
+// The section remains present, failing the approve-section null assertion.
 test('a settled result replaces the approve control with the outcome', () => {
   const root = document.createElement('div');
   renderWith(root, { result: { request_id: 'req-1', serial: 7, outcome: 'installed', message: '' } });
@@ -465,11 +417,9 @@ test('a settled result replaces the approve control with the outcome', () => {
   expect(root.querySelector('[data-deploy-slide]')).toBeNull();
 });
 
-// Property: an outcome word this build does not recognise is still shown,
-// not silently dropped — the same forward-compatibility stance
-// `parseDeployResult` itself documents. Mutation: fall through to `undefined`
-// instead of the `Failed (word).` sentence in `resultSentence` — the banner's
-// text would then read "undefined" or throw.
+// Display unknown outcomes for forward compatibility with newer updaters.
+// Mutation: return `undefined` instead of the fallback in `resultSentence`.
+// The banner reads undefined or throws, failing the unknown-outcome text assertion.
 test('an outcome word this build does not know still renders something legible', () => {
   const root = document.createElement('div');
   renderWith(root, { result: { request_id: 'req-1', serial: 7, outcome: 'quarantined', message: 'held for review' } });
@@ -478,13 +428,10 @@ test('an outcome word this build does not know still renders something legible',
   expect(banner.textContent).toMatch(/held for review/);
 });
 
-// Property: an empty session list takes a distinct early-return branch in
-// `renderModelList` (the "No sessions yet" screen). The deploy card is
-// appended before that branch is reached, so it must still show even when
-// there is nothing else on the screen at all — a deploy does not require a
-// resident to be running. Mutation: move the deploy-card block below the
-// `if (models.length === 0) { ...; return; }` check — the card would then
-// never appear on an empty server and this test's first assertion fails.
+// Deploys require no running resident. Append the card before
+// `renderModelList` returns early for an empty session list.
+// Mutation: move card rendering below that early return.
+// An empty server never displays the card, failing the first presence assertion.
 test('the deploy card still shows on an otherwise empty session list', () => {
   const root = document.createElement('div');
   renderModelList(root, [], 'live', h, undefined, undefined, NOW, listView(), { card: CARD });
@@ -492,9 +439,6 @@ test('the deploy card still shows on an otherwise empty session list', () => {
   expect(root.querySelector('.empty')).toBeTruthy();
 });
 
-// Property: `renderDeployCard` itself (not only through `renderModelList`) is
-// the exported building block the brief names, and it takes `ctx.previous`
-// exactly the way described above.
 test('renderDeployCard returns the previous node unchanged when the key matches', () => {
   const ctx1: DeployContext = { now: NOW, previous: null };
   const first = renderDeployCard(CARD, h, ctx1);
@@ -503,9 +447,9 @@ test('renderDeployCard returns the previous node unchanged when the key matches'
   expect(second).toBe(first);
 });
 
-// The operator's (a): a red outcome carries the 44px ×. A green install and a
-// grey refusal carry none. The card is reused while its key holds, so a line
-// put away stays away on the next frame; another request is another line.
+// Red deploy outcomes need the common 44px dismiss control. Successful
+// installs and refusals have none. Dismissal must persist through card reuse
+// and stay scoped to its request.
 test('a red deploy outcome can be put away; green and grey ones have no ×', () => {
   const card = (result: { outcome: string; message: string }, previous: HTMLElement | null = null, c = CARD) =>
     renderDeployCard(c, h, { result: { request_id: c.request_id, serial: c.serial, ...result }, now: NOW, previous });
@@ -513,8 +457,8 @@ test('a red deploy outcome can be put away; green and grey ones have no ×', () 
   const refused = card({ outcome: 'refused', message: '' });
   expect(refused.querySelector('[data-dismiss]')).toBeNull();
   expect(refused.querySelector('[data-deploy-result]')?.textContent).toBe('Refused.');
-  // U1: "Refused." then the updater's own message, and nothing between.
-  // Mutation: put "Nothing was changed." back in `SENTENCE.refused`.
+  // Append the updater's refusal reason directly to the refusal sentence.
+  // Mutation: insert the extra no-change sentence into `SENTENCE.refused`.
   const untrusted = card({ outcome: 'refused', message: "This device's deploy key is not trusted." }, null,
     { ...CARD, request_id: 'r-untrusted' });
   expect(untrusted.querySelector('[data-deploy-result]')?.textContent)
@@ -523,20 +467,21 @@ test('a red deploy outcome can be put away; green and grey ones have no ×', () 
   const rolled = card({ outcome: 'rolled_back', message: '' });
   (rolled.querySelector('[data-deploy-result] [data-dismiss]') as HTMLElement).click();
   expect(rolled.querySelector('[data-deploy-result]')).toBeNull();
-  // The next frame reuses the card, and a fresh build of it draws nothing.
+  // Dismissal must apply to a rebuilt card as well as a reused one.
   expect(card({ outcome: 'rolled_back', message: '' }, rolled).querySelector('[data-deploy-result]')).toBeNull();
   expect(card({ outcome: 'rolled_back', message: '' }).querySelector('[data-deploy-result]')).toBeNull();
   const next = { ...CARD, request_id: 'req-2' };
   expect(card({ outcome: 'rolled_back', message: '' }, null, next).querySelector('[data-deploy-result]')).not.toBeNull();
-  // An outcome word this build does not know is a failure named, not a server quoted.
+  // Unknown outcomes must identify the failure word without attributing it
+  // to the server in on-screen text.
   expect(card({ outcome: 'quarantined', message: '' }, null, { ...CARD, request_id: 'req-3' })
     .querySelector('[data-deploy-result]')?.textContent).toBe('Failed (quarantined).');
 });
 
 const WARN = '[data-deploy-rollback-warning]';
 
-// Exactly one failure warning in every combination. Mutation: drop the
-// `cardLeadsWithWarning` guard in `resultLines` and the awaiting case draws two.
+// Mutation: omit `cardLeadsWithWarning` in `resultLines`, duplicating
+// the warning for `awaiting_commit` with an outstanding failure.
 test('the failure warning is drawn exactly once, whatever combination of flags arrives', () => {
   const flagged = { ...CARD, watchdog: true, previous_rollback_failed: true };
   const cases: [string, DeployCardView, Record<string, unknown> | undefined][] = [
@@ -557,7 +502,7 @@ test('the failure warning is drawn exactly once, whatever combination of flags a
   }
 });
 
-// Mutation: put the message inside the sentence, or drop it for these outcomes.
+// Mutation: combine the updater message with the sentence or omit it.
 test('the updater\'s message sits beneath the exact sentence for rolled_back and rollback_failed', () => {
   for (const [outcome, sentence] of [['rolled_back', WORDS.plain], ['rollback_failed', WORDS.failed]] as const) {
     const node = draw({ ...CARD, request_id: `cause-${outcome}` },
@@ -569,11 +514,10 @@ test('the updater\'s message sits beneath the exact sentence for rolled_back and
     expect(main.firstChild!.textContent, outcome).toBe(sentence);
     expect(Array.from(main.childNodes).indexOf(cause), outcome).toBeGreaterThan(0);
   }
-  // Absent for the outcomes whose sentence is the whole account.
   expect(draw(CARD, { result: result('installed', { message: 'x' }) }).querySelector('[data-deploy-cause]')).toBeNull();
 });
 
-// Mutation: leave the commit in the claimed block.
+// Mutation: place the commit outside Technical details.
 test('the claimed commit sits under Technical details, not in the first reading', () => {
   const card = draw(CARD);
   const commit = card.querySelector('[data-deploy-claimed-commit]') as HTMLElement;

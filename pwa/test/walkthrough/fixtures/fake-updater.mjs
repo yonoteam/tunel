@@ -224,9 +224,13 @@ const cardServer = createServer((sock) => {
   log('connected to the updater'); // tunneld's own cardlink.rs logs the identical phrase from its side; this is this process's mirror of the same event, for a log-line reader that cannot see across the socket.
   const initial = currentStateFrame();
   if (initial) sendCardLine(sock, initial);
-  // The real updater re-sends its root state on every card connection too.
-  if (lastRootResult) sendCardLine(sock, { op: 'root_result', ...lastRootResult });
+  // The real updater re-sends its root state on every card connection too,
+  // but only a waiting card or a result that is still `running`: a finished
+  // result is never sent again (`card.rs`, the root block of the connection
+  // greeting). Sending it here would hide the very replays a story is after.
+  // A waiting card, or else a running result, never both.
   if (pendingRoot) sendCardLine(sock, { op: 'root_card', ...pendingRoot });
+  else if (lastRootResult && lastRootResult.outcome === 'running') sendCardLine(sock, { op: 'root_result', ...lastRootResult });
 
   let buf = '';
   sock.on('data', (chunk) => {

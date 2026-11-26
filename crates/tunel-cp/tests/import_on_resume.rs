@@ -1,18 +1,8 @@
-//! Pick-up, in the two process shapes it really happens in.
-//!
-//! Everything else about carrying a keyboard's words across is driven directly
-//! in `tests/import.rs`, against a home the test hands the importer. What is
-//! left over needs the daemon's *own* home — the one it reads from the
-//! environment when it is built — because the claims here are about which
-//! process does the writing, and a caller-supplied home is exactly the argument
-//! those paths do not take.
-//!
-//! **`HOME` is process state**, and cargo runs the tests in one file on threads
-//! of one process. Every control plane below is therefore constructed inside
-//! [`with_home`], which holds a file-local mutex across setting `HOME`, building
-//! the handle, and putting `HOME` back — so no test here can see a home another
-//! one set. Nothing outside this file may change `HOME`: each integration test
-//! file is its own process, and this is the only one that does it at all.
+//! These tests exercise phone and one-shot pick-up with the home captured by the control plane at
+//! construction. Direct importer tests use a caller-supplied home instead. Serialize every
+//! construction through `with_home` because HOME is process-wide and tests in this binary can
+//! share threads. Keep these HOME mutations isolated from integration files that spawn
+//! environment-inheriting children.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -42,21 +32,16 @@ impl ResidentLauncher for InertLauncher {
     }
 }
 
-/// When the session went down; the keyboard's words are all after it.
+/// Place all keyboard fixture records after this stop timestamp.
 const STOPPED_AT: u64 = 1_786_713_000_000;
 
-/// Serializes the window in which `HOME` is not this process's own. Poison is
-/// recovered rather than propagated: a test that panicked while holding this has
-/// already failed, and turning that into a cascade of unrelated failures hides
-/// which one it was.
+/// Serialize HOME changes and recover mutex poison so one failed test does not hide its cause
+/// behind unrelated poisoned-lock failures.
 static HOME_LOCK: Mutex<()> = Mutex::new(());
 
-/// Builds something with `HOME` pointing at `home`, and puts `HOME` back.
-///
-/// The control plane reads its home once, when it is built, and keeps it. So the
-/// window that has to be guarded is the construction and nothing else — every
-/// handle built here goes on using the home it was given long after `HOME` is
-/// its old self again.
+/// The helper holds the HOME lock only during construction because each control plane captures its home
+/// once. Restore the previous value after a successful build. The helper does not restore it
+/// if the build closure panics.
 fn with_home<T>(home: &Path, build: impl FnOnce() -> T) -> T {
     let _serialised = HOME_LOCK
         .lock()
@@ -81,8 +66,8 @@ fn slug(dir: &Path) -> String {
         .collect()
 }
 
-/// One exchange, said at a keyboard while the session was down. Written where
-/// the harness would have written it for a session anchored at `dir`.
+/// Write a keyboard exchange at the harness transcript path for the supplied directory and
+/// session.
 fn write_transcript(home: &Path, dir: &Path, session_id: &str) {
     let project = home.join(".claude/projects").join(slug(dir));
     std::fs::create_dir_all(&project).unwrap();
@@ -125,8 +110,8 @@ fn config(scratch: &Path) -> CpConfig {
         heartbeat_ms: 10_000,
         browse_root: None,
         preview_socket: None,
-        // The shipped ceilings. A test that means to drive one names it for
-        // itself; nothing here is about what a resident may take.
+        // Use default ceilings because these cases exercise import rather than resource
+        // limits.
         memory_max: "8G".into(),
         tasks_max: 4096,
         cpu_weight: 50,
@@ -145,9 +130,7 @@ fn register(cfg: &CpConfig, model_id: &str, session_id: &str, dir: &Path, state:
     );
 }
 
-/// The same insert, naming the harness. The importer reads a Claude transcript
-/// path, so which harness the record is decides whether there is anything to
-/// carry across at all.
+/// Set the harness explicitly because the file importer must accept Claude transcripts only.
 fn register_as(
     cfg: &CpConfig,
     model_id: &str,
@@ -190,8 +173,8 @@ fn register_as(
         .unwrap();
 }
 
-/// Every record in a session's channel, as `(seq, label)` — the imported text
-/// where there is one, otherwise the record's own subtype.
+/// Represent each persisted record as `(seq, text-or-subtype)` for content and ordering
+/// assertions.
 fn channel(cfg: &CpConfig, model_id: &str) -> Vec<(u64, String)> {
     let store = TraceStore::open(&cfg.store_dir, u64::MAX).unwrap();
     store
@@ -211,9 +194,8 @@ fn channel(cfg: &CpConfig, model_id: &str) -> Vec<(u64, String)> {
         .collect()
 }
 
-/// TraceStore channel files are top-level JSONL files. One-shot lifecycle
-/// handles now also create stable lock metadata under `store/control`, which
-/// is not a trace append and must not invalidate the assertions below.
+/// Inspect only top-level JSONL trace files. One-shot handles can create lifecycle lock
+/// metadata under `store/control` without appending trace records.
 fn trace_channel_files(cfg: &CpConfig) -> std::io::Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(&cfg.store_dir) {
         Ok(entries) => entries,
@@ -237,15 +219,9 @@ fn record(cfg: &CpConfig, model_id: &str) -> ResidentRecord {
         .clone()
 }
 
-/// A session picked up from the phone comes back to what was said at the
-/// keyboard while it was down. This is the whole feature in one sentence, and it
-/// is the only test that drives it through the path a phone actually uses.
-///
-/// The control plane is built with `Cp::new` — bound, with an adapter listener,
-/// the daemon's own shape — because that is the process a pick-up from the phone
-/// happens in, and it is the only shape allowed to write the trace. Built
-/// through `Cp::open` this test would pass while demonstrating the forbidden
-/// shape doing exactly what it must never do.
+/// The test uses `Cp::new` to model phone pick-up in the serving daemon, the only process allowed to
+/// append imported records. A one-shot handle writing the same records would demonstrate the
+/// forbidden path.
 #[test]
 fn a_pick_up_from_the_phone_carries_the_keyboards_words_into_the_trace() {
     let scratch = tempfile::tempdir().unwrap();
@@ -274,15 +250,13 @@ fn a_pick_up_from_the_phone_carries_the_keyboards_words_into_the_trace() {
             "keyboard_resume",
             "what I typed at the keyboard",
             "what it said back",
-            // And the mark that says the session was brought back comes *after*
-            // the conversation it closes, not before it.
+            // Place the resume mark after the imported conversation it closes.
             "resumed",
         ],
         "picking the session up did not bring back what was said at the keyboard"
     );
 
-    // And the record says how far it got, so the next pick-up does not do it
-    // again — and owes nothing more.
+    // Persist the import cursor and clear `import_owed` after successful copying.
     let rec = record(&cfg, "proj-aaaa");
     assert_eq!(
         rec.imported_through.as_ref().map(|c| c.uuids.clone()),
@@ -294,26 +268,11 @@ fn a_pick_up_from_the_phone_carries_the_keyboards_words_into_the_trace() {
     );
 }
 
-/// **The pick-up an operator actually types.** `tunel-cp handoff` prints
-/// `claude --resume <id>`, they work at the keyboard, and then they run
-/// `tunel-cp resume <id>` — a one-shot process, the same `Cp::open` handle every
-/// other subcommand builds.
-///
-/// That process must write **nothing** to the trace. Its `TraceStore` opens a
-/// fresh, process-local sequence cache seeded from disk, while a running daemon
-/// holds one of its own for the same channel that it never revalidates; so
-/// records written from here take sequences the daemon will hand out again, and
-/// the channel file ends up holding two different records at one sequence. The
-/// phone dedups by sequence, so one of the two silently disappears — either the
-/// keyboard's words or the live ones — and a history page offers two records for
-/// one `(seq, part)` slot. That is permanent corruption of the account, not a
-/// lost footnote.
-///
-/// So the period is recorded as *owed*, durably, under the registry lock, and
-/// the daemon carries it across. The CLI handle is dropped before the daemon is
-/// built, standing in for the process exiting the moment it has written the
-/// obligation: nothing of it survives but the registry file, which is the only
-/// state the two processes share.
+/// Terminal resume runs through a one-shot `Cp::open`. Its independent sequence cache can
+/// allocate values the daemon will reuse, creating conflicting records that phone
+/// deduplication silently hides. Queue `import_owed` under the registry lock instead of
+/// appending trace data. Drop the CLI before constructing the daemon so recovery uses only the
+/// durable registry state.
 #[test]
 fn a_pick_up_in_a_one_shot_process_writes_nothing_and_the_daemon_carries_the_words_across() {
     let scratch = tempfile::tempdir().unwrap();
@@ -325,7 +284,7 @@ fn a_pick_up_in_a_one_shot_process_writes_nothing_and_the_daemon_carries_the_wor
     let cfg = config(scratch.path());
     register(&cfg, "proj-aaaa", "sess-1", &dir, ResidentState::HandedOff);
 
-    // The operator's own `tunel-cp resume`, in the process shape it runs in.
+    // Use the one-shot constructor used by terminal resume.
     {
         let cli = with_home(&home, || {
             Cp::open(cfg.clone(), Arc::new(InertLauncher)).unwrap()
@@ -340,8 +299,8 @@ fn a_pick_up_in_a_one_shot_process_writes_nothing_and_the_daemon_carries_the_wor
         );
     }
 
-    // What it left behind: the debt, bounded by the stamp the session went down
-    // at rather than by the one `Launched` has since written over it.
+    // Keep the pre-launch stop timestamp in `import_owed.held_since`, or the relaunch
+    // timestamp would exclude the keyboard conversation.
     let owed = record(&cfg, "proj-aaaa")
         .import_owed
         .expect("the pick-up recorded that it owes the trace the held period");
@@ -356,9 +315,8 @@ fn a_pick_up_in_a_one_shot_process_writes_nothing_and_the_daemon_carries_the_wor
         "the relaunch was not recorded"
     );
 
-    // A daemon comes along — this one starting fresh, which is also what a
-    // daemon that was down while the operator worked at the keyboard looks
-    // like. Its first reconciliation pass drains whatever anything left owing.
+    // Start a fresh daemon and drain the persisted import request, modelling a control plane
+    // that was down during keyboard work.
     let daemon = with_home(&home, || {
         Cp::new(cfg.clone(), Arc::new(InertLauncher)).unwrap()
     });
@@ -378,8 +336,8 @@ fn a_pick_up_in_a_one_shot_process_writes_nothing_and_the_daemon_carries_the_wor
         ],
         "the daemon did not carry across the period the one-shot pick-up recorded as owed"
     );
-    // The corruption this whole shape exists to prevent, named directly: one
-    // record per sequence in the channel file.
+    // Check sequence uniqueness to detect conflicting appends by independent process-local
+    // caches.
     let mut seqs: Vec<u64> = carried.iter().map(|(seq, _)| *seq).collect();
     let written = seqs.len();
     seqs.dedup();
@@ -400,7 +358,7 @@ fn a_pick_up_in_a_one_shot_process_writes_nothing_and_the_daemon_carries_the_wor
         Some(vec!["a-1".to_string()])
     );
 
-    // And a second pass adds nothing: a discharged debt is discharged.
+    // A repeated drain must not copy an already-completed import.
     tunel_cp::testing::drain_marks_once(&daemon);
     assert_eq!(
         channel(&cfg, "proj-aaaa"),
@@ -409,22 +367,10 @@ fn a_pick_up_in_a_one_shot_process_writes_nothing_and_the_daemon_carries_the_wor
     );
 }
 
-/// The structural half of this round's fix, alongside `Cp::record_marker`'s and
-/// `Cp::import_held_period`'s `debug_assert`s: not merely that `handoff` and
-/// `resume_resident` happen not to write the trace today, but that the whole
-/// one-shot CLI surface a `Cp::open` handle exposes — every subcommand
-/// `bin/tunel-cp.rs` builds one for (`start`, `handoff`, `resume`, `stop`) —
-/// never appends anything to the trace store, in one place a future change to
-/// any of them has to break past.
-///
-/// **A transcript is on disk for the session it resumes**, and that is what
-/// makes this a test of behaviour rather than of absence. Without one the
-/// pick-up's import finds nothing to carry and writes nothing whether or not
-/// anything guards it, so the assertion held for a reason that had nothing to do
-/// with the property it names. It lives in this file rather than beside the rest
-/// of the CLI tests for the same reason everything here does: the transcript has
-/// to sit under the home the handle resolved, and `HOME` is process state that
-/// only this file is allowed to move.
+/// Check the complete one-shot start, handoff, resume and stop surface never appends trace
+/// records. Supply a real transcript under the captured HOME: without it an empty store could
+/// mean only that import found nothing. Keep this test with the serialized HOME fixtures
+/// rather than child-launching CLI tests.
 #[test]
 fn a_one_shot_handle_never_appends_to_any_trace_channel() {
     let dir = tempfile::tempdir().unwrap();
@@ -440,12 +386,10 @@ fn a_one_shot_handle_never_appends_to_any_trace_channel() {
 
     let id = cp.start_resident(&proj, &mandate, Some("x")).unwrap();
     tunel_cp::testing::set_session(&cp, &id, "sess-cli-surface").unwrap();
-    // Said at a keyboard while the session was down: the period a pick-up in
-    // this process would otherwise carry into the store.
+    // Provide the keyboard period that an incorrectly writing one-shot resume would import.
     write_transcript(&home, &proj.canonicalize().unwrap(), "sess-cli-surface");
 
-    // The full sequence an operator's terminal can drive against a live
-    // resident, in the one process shape it always runs in.
+    // Exercise the sequence of commands an operator can run against one resident.
     let _ = cp.handoff(&id);
     let _ = cp.resume(&id);
     let _ = cp.stop_resident(&id, tunel_cp::daemon::StopMode::Stop);
@@ -459,9 +403,8 @@ fn a_one_shot_handle_never_appends_to_any_trace_channel() {
          reintroduce the cross-process sequence collision this round's fix \
          removed"
     );
-    // And the arrangement was real: the pick-up did reach the point of owing the
-    // trace a period, so the empty store above is a guard holding rather than a
-    // transcript nobody could find.
+    // Require `import_owed` to prove resume selected an import, so an empty trace is evidence
+    // of write suppression rather than a missing transcript.
     assert!(
         record(&cfg, &id).import_owed.is_some(),
         "the resume never recorded a held period as owed, so this test proved \
@@ -469,34 +412,19 @@ fn a_one_shot_handle_never_appends_to_any_trace_channel() {
     );
 }
 
-/// A Codex resident owes the trace the period its thread holds — and no drain
-/// discharges that debt out of a Claude transcript.
-///
-/// Both halves matter, and they used to be one claim: that a Codex pick-up owed
-/// nothing at all, because nothing could read a thread's history. That is no
-/// longer true. The period is answered over the harness's own protocol and
-/// forwarded by the shim, so the debt is recorded like every other and
-/// discharged when the period arrives.
-///
-/// What has *not* changed is where the words may come from. The importer that
-/// reads a file derives `~/.claude/projects/<slug>/<session_id>.jsonl` and,
-/// failing that, scans every project directory the operator has ever run Claude
-/// in for that file name. A Codex thread id is not a Claude session id, and a
-/// file found under one by coincidence belongs to a different program entirely
-/// — so this arranges exactly that coincidence and asserts the drain leaves it
-/// alone.
-///
-/// Driven through the one-shot `Cp::open` shape first on purpose: that is where
-/// the debt is durable and readable, because a daemon's pick-up drains on its
-/// way out.
+/// Codex pick-up persists `import_owed`, but only its shim's `Held/HeldDone` protocol can
+/// complete that import. The Claude importer tries `~/.claude/projects/<slug>/<session_id>.jsonl`,
+/// then searches every project directory for that filename. A coincidentally named Claude
+/// transcript must not satisfy a Codex import. Start with `Cp::open` so the queued import can
+/// be inspected before a daemon drain.
 #[test]
 fn a_codex_pick_up_owes_a_period_no_claude_transcript_may_discharge() {
     let scratch = tempfile::tempdir().unwrap();
     let home = scratch.path().join("home");
     let dir = scratch.path().join("project");
     std::fs::create_dir_all(&dir).unwrap();
-    // A Claude transcript really is on disk under this session id, so the
-    // silence below is the harness being read rather than a file being missing.
+    // Create a matching Claude transcript so the negative assertion proves harness selection
+    // rather than file absence.
     write_transcript(&home, &dir, "0199-thread-uuid");
 
     let cfg = config(scratch.path());
@@ -525,7 +453,7 @@ fn a_codex_pick_up_owes_a_period_no_claude_transcript_may_discharge() {
         "the relaunch was not recorded, so this test says nothing about the import"
     );
 
-    // And now the daemon, whose drain is the one thing that reads a transcript.
+    // Run the daemon's file-import drain after the one-shot command queues the request.
     let daemon = with_home(&home, || {
         Cp::new(cfg.clone(), Arc::new(InertLauncher)).unwrap()
     });
@@ -546,8 +474,7 @@ fn a_codex_pick_up_owes_a_period_no_claude_transcript_may_discharge() {
     );
 }
 
-/// The complement, and the one that keeps the branch above from being written
-/// as "owe nothing, ever": a Claude pick-up still owes the period it held.
+/// The daemon keeps Claude import requests enabled while excluding Claude transcripts from Codex imports.
 #[test]
 fn resuming_a_claude_resident_still_owes_the_period_a_keyboard_held() {
     let scratch = tempfile::tempdir().unwrap();

@@ -1,13 +1,8 @@
-//! An image a harness read reaches the trace store as one line of text, on
-//! every way a record enters it: a resident's own live record, a sub-agent's
-//! live record, a sub-agent carried across from its transcript at a pick-up,
-//! and the held period a pick-up imports, on both sides of the inline tail.
-//!
-//! The record shapes are the ones Claude Code was measured writing for an
-//! image `Read` (14 November 2026): the resident's
-//! own live line carries the image twice, as a `tool_result` content block and
-//! as a top-level `tool_use_result.file.base64`; a sub-agent's forwarded line
-//! and its transcript line carry only the content block.
+//! Replace image data with text placeholders at every trace intake: owner and child live
+//! records, child transcript backfill and both stored-only and delivered parts of held-period
+//! import. Claude Code image Read measurements on 14 November 2026 found two payload copies in
+//! owner records (tool_result content and tool_use_result.file.base64), while forwarded and
+//! transcript child records contained only the content block.
 
 use std::io::Write;
 use std::path::Path;
@@ -20,7 +15,7 @@ use tunel_cp::registry::{NativeKey, Registry, ResidentRecord, ResidentState};
 use tunel_cp::store::TraceStore;
 use tunel_cp::testing::{self, CpBuilder};
 
-/// The 8×8 PNG of the measurement, 75 bytes, as the harness encoded it.
+/// The 75-byte 8×8 PNG encoded by the harness in the 14 November 2026 measurement.
 const DOT_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
 const PLACEHOLDER: &str = "Image (png, 1 KB) not shown.";
 const BESIDE: &str = "the text beside the image";
@@ -42,8 +37,7 @@ impl ResidentLauncher for InertLauncher {
     }
 }
 
-/// The `tool_result` block of an image read, with a text block beside the
-/// image so a test can show the rest of the record is kept.
+/// The fixture includes adjacent text to prove image replacement preserves other tool-result content.
 fn image_result(tool_use_id: &str) -> serde_json::Value {
     serde_json::json!({
         "tool_use_id": tool_use_id,
@@ -55,8 +49,7 @@ fn image_result(tool_use_id: &str) -> serde_json::Value {
     })
 }
 
-/// The resident's own live line, as measured: the image in the content block
-/// and again in `tool_use_result.file.base64`.
+/// The fixture models the measured duplicate payload locations in the owner's live record.
 fn owner_line() -> serde_json::Value {
     serde_json::json!({
         "type": "user",
@@ -70,7 +63,7 @@ fn owner_line() -> serde_json::Value {
     })
 }
 
-/// A sub-agent's forwarded live line, as measured: the content block only.
+/// The fixture models the measured forwarded child record with only the content-block payload.
 fn child_line(agent: &str) -> serde_json::Value {
     serde_json::json!({
         "type": "user",
@@ -83,9 +76,8 @@ fn child_line(agent: &str) -> serde_json::Value {
     })
 }
 
-/// What every stored image record must be: the placeholder where the image
-/// was, the text beside it untouched, no `data` anywhere under the message,
-/// and no `base64` anywhere in the record.
+/// The helper requires a placeholder and unchanged adjacent text while excluding the encoded image payload
+/// from stored records.
 #[track_caller]
 fn assert_placeholdered(body: &serde_json::Value) {
     let result = &body["message"]["content"][0];
@@ -118,7 +110,6 @@ fn assert_placeholdered(body: &serde_json::Value) {
     );
 }
 
-/// Every stored body on a channel that holds a `tool_result`.
 fn image_records(store_dir: &Path, channel: &str) -> Vec<serde_json::Value> {
     let store = TraceStore::open(store_dir, u64::MAX).unwrap();
     store
@@ -129,8 +120,6 @@ fn image_records(store_dir: &Path, channel: &str) -> Vec<serde_json::Value> {
         .filter(|b| b.to_string().contains("tool_result"))
         .collect()
 }
-
-// --- Live: the adapter socket -------------------------------------------------
 
 struct Live {
     _dir: tempfile::TempDir,
@@ -301,9 +290,7 @@ fn a_childs_image_read_is_stored_as_its_placeholder() {
     testing::shutdown(&live.cp);
 }
 
-// --- Pick-up: the held-period import and the sub-agent backfill ---------------
-
-/// When the session went down; every transcript time below is after it.
+/// Place all transcript fixture timestamps after this stop time.
 const STOPPED_AT: u64 = 1_786_713_000_000;
 
 struct Picked {
@@ -312,8 +299,8 @@ struct Picked {
     cfg: CpConfig,
 }
 
-/// A bound control plane (the daemon's own construction, which the import
-/// asserts) with one stopped Claude resident whose execution owner is itself.
+/// Bind a daemon handle because import requires daemon ownership. Seed a stopped Claude
+/// resident that owns its execution.
 fn picked(model_id: &str, session: &str) -> (Picked, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let builder = CpBuilder::new(dir.path()).launcher(Arc::new(InertLauncher));
@@ -381,8 +368,7 @@ fn a_backfilled_childs_image_read_is_stored_as_its_placeholder() {
         r#"{"agentType":"Explore","description":"reader","spawnDepth":1}"#,
     )
     .unwrap();
-    // A sub-agent's image read as its transcript file holds it: the image is
-    // only the content block, and the line carries no `toolUseResult`.
+    // Model the child transcript with image content only, without a top-level toolUseResult.
     let mut read = transcript_line(
         "c-2",
         "2026-08-14T14:00:03.000Z",
@@ -436,7 +422,7 @@ fn an_imported_image_read_is_stored_as_its_placeholder_on_both_sides_of_the_tail
     write_lines(
         &transcripts.join(format!("{SESSION}.jsonl")),
         &[
-            // Behind the gap marker: stored, not sent.
+            // Exercise the stored-only part of the imported period.
             transcript_line(
                 "u-1",
                 "2026-08-14T14:00:01.000Z",
@@ -461,7 +447,7 @@ fn an_imported_image_read_is_stored_as_its_placeholder_on_both_sides_of_the_tail
                 "assistant",
                 answer("first answer"),
             ),
-            // The inline tail: stored and sent.
+            // Exercise the delivered tail as well as stored history.
             transcript_line(
                 "u-2",
                 "2026-08-14T14:00:05.000Z",

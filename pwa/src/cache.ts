@@ -3,10 +3,9 @@ import type { Frame } from './wire.js';
 export class TraceCache {
   private rings = new Map<string, Frame[]>();
   private highest = new Map<string, number>();
-  // Capacity is per channel, and raised per channel by `reserve`. It stays a
-  // bound rather than becoming unlimited because a live session nobody is
-  // reading publishes forever: without a ceiling on each channel, a phone left
-  // on a running resident grows until the tab is killed.
+  // Bound each channel independently, even after `reserve` raises its
+  // capacity. An unread live session can publish indefinitely and otherwise
+  // grow the phone's memory until the tab is killed.
   private capacities = new Map<string, number>();
   constructor(private capacityPerChannel: number) {}
 
@@ -14,42 +13,32 @@ export class TraceCache {
     return this.capacities.get(channel) ?? this.capacityPerChannel;
   }
 
-  /** Makes room on this channel for `extra` records beyond what it holds.
-   *
-   *  Eviction is from the front, and a backfill walk fetches oldest-first, so
-   *  a full ring throws away each fetched record as the next one is inserted:
-   *  the whole span crosses the link and the cache ends holding what it
-   *  already had. The room has to exist before the records land — appending
-   *  first and growing after is too late, they are gone by then.
-   *
-   *  The new capacity is what the channel needs (held plus incoming), not the
-   *  old one plus `extra`, so asking twice for the same span asks for the same
-   *  ceiling: a caller that reserves once per tap cannot grow a channel
-   *  without limit by tapping while a walk is still running. It never
-   *  descends, so a channel's ceiling is the most it was ever asked to hold.
-   *  Only the named channel grows; every other keeps the constructor's
-   *  bound. */
+  /** Reserve space before history arrives. Backfill is oldest-first and
+   * front eviction would discard each fetched record as the next arrives,
+   * leaving the cache with only its original records. Growing after append
+   * cannot recover records already evicted.
+   * Use held records plus `extra`, rather than old capacity plus `extra`, so
+   * repeated taps for the same span do not increase capacity without limit.
+   * Capacity never decreases. Only the named channel grows, and channels
+   * without a reservation retain the constructor's bound. */
   reserve(channel: string, extra: number): void {
     if (extra <= 0) return;
     const held = this.rings.get(channel)?.length ?? 0;
     this.capacities.set(channel, Math.max(this.capacity(channel), held + extra));
   }
 
-  /** Holds `f`, and hands back whatever that pushed off the front of the
-   *  channel. The caller owns saying so: a record dropped here without the
-   *  gap marker learning of it leaves a silent hole between the marker and
-   *  the oldest record on screen, which no tap can ever bring back. */
+  /** Return evicted frames so the caller can announce their gap. Omitting
+   * the announcement would leave an unfetchable, unmarked span between the
+   * visible marker and the oldest displayed record. */
   append(f: Frame): Frame[] {
     let ring = this.rings.get(f.channel);
     if (!ring) { ring = []; this.rings.set(f.channel, ring); }
-    // Keep the ring sorted by seq ascending: gap-fill (history/backfill)
-    // frames arrive with a LOWER seq than already-cached live frames, so a
-    // plain push would land them after newer frames and render out of order.
+    // History frames can precede cached live frames in sequence. Insert
+    // in sequence order so backfill does not render after newer content.
     let idx = ring.length;
     while (idx > 0 && ring[idx - 1]!.seq > f.seq) idx--;
-    if (idx > 0 && ring[idx - 1]!.seq === f.seq) return []; // dedup: already cached, ignore
+    if (idx > 0 && ring[idx - 1]!.seq === f.seq) return [];
     ring.splice(idx, 0, f);
-    // Evict from the FRONT once over capacity: lowest seq = oldest.
     const cap = this.capacity(f.channel);
     const evicted = ring.length > cap ? ring.splice(0, ring.length - cap) : [];
     const hi = this.highest.get(f.channel) ?? 0;
@@ -57,10 +46,9 @@ export class TraceCache {
     return evicted;
   }
 
-  /** Forgets everything held for one channel, its high-water mark included.
-   *  For a channel whose numbering the server has started again — `update`,
-   *  after a restarted `tunneld` — so that the new sequence 1 is not taken
-   *  for a repeat of the old one. */
+  /** The reset clears cached frames and the high-water mark when server numbering
+   * restarts, such as `update` after a `tunneld` restart. Otherwise new
+   * sequence 1 could be treated as a duplicate of the old sequence 1. */
   reset(channel: string): void {
     this.rings.delete(channel);
     this.highest.delete(channel);

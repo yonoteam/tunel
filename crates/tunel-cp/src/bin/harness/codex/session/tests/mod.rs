@@ -28,19 +28,14 @@ fn unknown_codex_sandbox_never_becomes_unrestricted() {
     );
 }
 
-/// The whole argument vector, spelled out.
+/// Compares the leading arguments exactly rather than with `contains`
+/// checks. The server accepts an unrecognised `-c` dotted path with no error
+/// at spawn or later, so a typo in these strings turns the question tool off
+/// and reports nothing. Order matters too: `-c` applies to the following
+/// argument, so a value separated from its flag is a different command.
 ///
-/// Written as one exact comparison rather than as four `contains` checks,
-/// because every way this can go wrong is a way a looser assertion would
-/// miss. An unrecognised `-c` dotted path is accepted by the server in
-/// silence — no error at spawn, none later — so a typo anywhere in these
-/// strings switches the question tool off and reports nothing at all. The
-/// order matters too: `-c` takes the following argument, so a value that
-/// drifts away from its flag is a different command.
-///
-/// What this does **not** show is that the flags have any effect. That is a
-/// claim about a live server on a paid turn, and nothing in this file
-/// measures it.
+/// This test does not show that the flags take effect. That needs a live
+/// server and a paid turn, and nothing in this file measures it.
 #[test]
 fn the_app_server_is_started_with_the_question_tool_switched_on() {
     let args = app_server_args(
@@ -98,8 +93,8 @@ fn the_app_server_layers_the_tunel_server_with_process_local_config() {
     );
 }
 
-/// A writer that keeps what was written, so a test can read the half of
-/// the conversation this side sent.
+/// A writer that stores every byte written, so a test can read what the shim
+/// sent to the server.
 #[derive(Clone, Default)]
 struct Recorder(Arc<Mutex<Vec<u8>>>);
 
@@ -113,7 +108,7 @@ impl Write for Recorder {
     }
 }
 
-/// A session with nothing on the other end but a notebook.
+/// A session whose writes go to a `Recorder` instead of a server.
 pub struct TestSession {
     session: Session,
     written: Recorder,
@@ -127,9 +122,9 @@ impl std::ops::Deref for TestSession {
 }
 
 impl TestSession {
-    /// Everything this side sent, as `(method, body)`. A request or
-    /// notification is named by its method; an answer to the server is
-    /// named `reply`, since that is what it is.
+    /// Returns everything the shim sent, as `(method, body)`. A request or
+    /// notification is named by its method, and a reply to a server request
+    /// is named `reply`.
     pub fn requests_sent(&self) -> Vec<(String, Value)> {
         let bytes = self.written.0.lock().expect("recorder").clone();
         String::from_utf8(bytes)
@@ -153,8 +148,8 @@ impl TestSession {
         self.requests_sent().pop().expect("something was sent")
     }
 
-    /// The trace records queued so far, taken out of the queue and leaving
-    /// everything else in it.
+    /// Removes and returns the queued trace records, leaving every other
+    /// queued message in place.
     pub fn drain_traces(&self) -> Vec<Value> {
         self.with(|inner| {
             let mut traces = Vec::new();
@@ -173,7 +168,6 @@ impl TestSession {
         std::iter::from_fn(|| self.take_outbound()).collect()
     }
 
-    /// Answer the most recent request with an error, as the server would.
     pub fn on_reply_error(&self, code: i64, message: &str) {
         let id = self.with(|inner| inner.last_id.expect("something was sent"));
         self.on_incoming(Incoming::Failure {
@@ -183,9 +177,9 @@ impl TestSession {
         });
     }
 
-    /// Answer the most recent request with a result, as the server would.
-    /// The reply's own shape is the caller's business; what this settles is
-    /// which request it resolves.
+    /// Answers the most recent request with `result`. The caller chooses the
+    /// result's shape, and this method chooses only which request it
+    /// resolves.
     pub fn on_reply_to_last(&self, result: Value) {
         let id = self.with(|inner| inner.last_id.expect("something was sent"));
         self.on_incoming(Incoming::Reply {
@@ -194,8 +188,8 @@ impl TestSession {
         });
     }
 
-    /// Ask what this harness offers and answer with `result`, the way the
-    /// handshake asks and the way `on_reply` reads the answer.
+    /// Sends `model/list` as the handshake does and answers it with
+    /// `result`, which the session then reads through `on_reply`.
     pub fn on_reply_to_model_list(&self, result: Value) {
         let id = self
             .request_within("model/list", json!({}), HANDSHAKE_DEADLINE)
@@ -206,8 +200,8 @@ impl TestSession {
         });
     }
 
-    /// Ask for a thread and answer with `result`, which is the only thing
-    /// that promotes a resident.
+    /// Sends `thread/start` and answers it with `result`. Only this reply
+    /// promotes a resident.
     pub fn on_reply_to_thread_start(&self, result: Value) {
         let id = self
             .request_within("thread/start", json!({}), HANDSHAKE_DEADLINE)
@@ -218,8 +212,8 @@ impl TestSession {
         });
     }
 
-    /// Pick a thread back up and answer with `result`, which is the only
-    /// reply that carries the history a keyboard left behind.
+    /// Sends `thread/resume` and answers it with `result`. Only this reply
+    /// carries the history recorded while the session ran at a keyboard.
     pub fn on_reply_to_thread_resume(&self, result: Value) {
         let id = self
             .request_within("thread/resume", json!({}), HANDSHAKE_DEADLINE)
@@ -230,16 +224,15 @@ impl TestSession {
         });
     }
 
-    /// Force the active turn's owner directly, for a test that needs to
-    /// start from a turn already running without replaying the
-    /// notifications that would normally produce one.
+    /// Sets `active_turn` directly, so a test can start from a running turn
+    /// without replaying the notifications that would set it.
     fn force_active_turn(&self, turn_id: &str, owner: TurnOwner) {
         self.with(|inner| inner.active_turn = Some((turn_id.to_string(), owner)));
     }
 
-    /// Force a `compact` request to look already sent, so a test can jump
-    /// straight to the notification that would confirm which turn it
-    /// caused.
+    /// Sets `compact_nonce` as if `thread/compact/start` had been sent, so a
+    /// test can begin at the notification that identifies the compaction
+    /// turn.
     fn force_pending_compact(&self, nonce: &str) {
         self.with(|inner| inner.compact_nonce = Some(nonce.to_string()));
     }
@@ -260,7 +253,8 @@ fn a_session_with_no_running_turn(thread: &str) -> TestSession {
     s
 }
 
-/// The records an `initialize` reply naming `user_agent` leaves behind.
+/// Returns the `harness_version_unmeasured` records traced after an
+/// `initialize` reply naming `user_agent`.
 fn unmeasured_notes_after_initialize(user_agent: &str) -> Vec<Value> {
     let s = a_session();
     let id = s
@@ -304,29 +298,28 @@ fn a_session_with_a_running_turn(thread: &str, turn: &str) -> TestSession {
     s
 }
 
-/// A session with one turn already active, its owner set directly rather
-/// than through the notifications that would normally set it.
+/// Returns a session with `active_turn` set directly to `turn_id` and
+/// `owner`, without the notifications that would normally set it.
 fn test_session_with_active_turn(turn_id: &str, owner: TurnOwner) -> TestSession {
     let s = a_session_with_no_running_turn("t-1");
     s.force_active_turn(turn_id, owner);
     s
 }
 
-/// A session that has already sent `thread/compact/start` and is waiting
-/// to learn which turn it caused.
+/// Returns a session with a `compact` outstanding (nonce `nonce-1`) whose
+/// compaction turn is not yet identified.
 fn test_session_after_compact_requested() -> TestSession {
     let s = a_session_with_no_running_turn("t-1");
     s.force_pending_compact("nonce-1");
     s
 }
 
-/// One `contextCompaction` item notification, in the shape items carry:
-/// `turnId` beside `item`, per `item_json` above.
+/// Builds a `contextCompaction` item notification's params, with `turnId`
+/// beside `item` as in `item_json`.
 fn compaction_item_json(turn_id: &str) -> Value {
     json!({ "threadId":"t-1", "turnId": turn_id, "item": { "type": "contextCompaction", "id": "comp-1" } })
 }
 
-/// One item notification's params, as the server sends them.
 fn item_json(id: &str, kind: &str, status: &str) -> Value {
     json!({
         "threadId": "t-1",
@@ -371,9 +364,9 @@ fn fake_codex_identity_is_scoped_to_the_explicit_fake_wrapper() {
     );
 }
 
-/// A harness that runs and never says anything, which is the case the
-/// handshake's deadline exists for: the protocol answers a bad line with
-/// silence, so nothing in it would ever end the wait.
+/// Starts a harness that runs and never writes. The handshake deadline
+/// exists for this case: the protocol answers a malformed line with no
+/// reply, so without the deadline the wait would never end.
 fn start_against_a_binary_that_never_answers() -> Vec<Value> {
     let bin = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -395,9 +388,8 @@ fn start_against_a_binary_that_never_answers() -> Vec<Value> {
 
 #[test]
 fn the_handshake_opts_out_of_every_delta_the_installed_build_emits() {
-    // The operator chose finished items only. The trace store keeps records
-    // verbatim and the spool was sized for harness-sized records, not one
-    // per token.
+    // Opt out of per-token deltas because the store keeps records verbatim and the spool
+    // is sized for whole harness records, not one record per token.
     let params = initialize_params(false);
     let opts = params["capabilities"]["optOutNotificationMethods"]
         .as_array()
@@ -419,17 +411,18 @@ fn the_handshake_opts_out_of_every_delta_the_installed_build_emits() {
             "{method} would still stream: {named:?}"
         );
     }
-    // `turn/started` and `turn/completed` must NOT be opted out: the active
-    // turn id comes from them, and a steer fails without it.
+    // The notifications `turn/started` and `turn/completed` must stay subscribed: the active
+    // turn id comes from them, and `turn/steer` fails without it.
     assert!(!named.contains(&"turn/started"));
     assert!(!named.contains(&"turn/completed"));
 }
 
 #[test]
 fn the_handshake_declares_only_capabilities_this_client_can_honour() {
-    // Both fields are required by the installed build's own types, and a
-    // capability declared here is a request kind the server may then send —
-    // one this side could only refuse, blocking whatever asked for it.
+    // The installed build's types require both fields. Each declared
+    // capability is a request kind the server may then send, and a request
+    // the shim cannot serve would be refused and block the operation that
+    // sent it.
     let params = initialize_params(false);
     assert_eq!(params["capabilities"]["experimentalApi"], false);
     assert_eq!(
@@ -443,16 +436,16 @@ fn the_handshake_declares_only_capabilities_this_client_can_honour() {
 
 #[test]
 fn a_command_is_traced_when_it_starts_and_again_when_it_finishes() {
-    // Two records, deliberately. This is the same shape a Claude tool call
-    // already has — a row for the call and a row for its result — so a
-    // Codex command reads the way the operator is used to.
+    // Two records, deliberately: a Claude tool call also produces a row for
+    // the call and a row for its result, so a Codex command is displayed the
+    // same way.
     let s = a_session_with_no_running_turn("t-1");
     s.on_notification(
         "item/started",
         item_json("i1", "commandExecution", "inProgress"),
     );
-    // The other half of the same rule: suppressing `started` outright would
-    // leave a long build showing nothing at all until it ended.
+    // Suppressing `started` would show nothing for a long build until it
+    // finished.
     let traced = s.drain_traces();
     assert_eq!(traced.len(), 1, "{traced:?}");
     assert_eq!(traced[0]["item"]["status"], "inProgress");
@@ -474,9 +467,10 @@ fn a_file_change_is_visible_before_it_finishes_too() {
 
 #[test]
 fn a_reasoning_item_is_traced_when_it_starts() {
-    // The phone's thinking signal: an empty reasoning item is all Codex
-    // says while the model thinks, and only its start says so in time.
-    // The line is the app-server's own, as measured on 0.163.0.
+    // The phone shows a thinking indicator from this record. While the
+    // model reasons, Codex emits only an empty reasoning item, and only its
+    // `item/started` arrives while the reasoning is still running. The params
+    // are copied from the app-server's output, measured on 0.163.0.
     let s = a_session_with_no_running_turn("t-1");
     s.on_notification(
         "item/started",
@@ -517,9 +511,9 @@ fn a_message_is_not_traced_until_it_is_finished() {
 
 #[test]
 fn an_item_record_reaches_the_trace_in_the_shape_the_app_reads() {
-    // The app reads `item` off the record and nothing else; a record
-    // wrapped in an envelope of this side's invention draws as a raw line
-    // for every item a Codex resident ever produces.
+    // The app reads only `item` from the record. A record wrapped in an
+    // envelope defined by the shim would be drawn as a raw line for every
+    // item a Codex resident produces.
     let s = a_session_with_no_running_turn("t-1");
     s.on_notification(
         "item/completed",
@@ -533,9 +527,9 @@ fn an_item_record_reaches_the_trace_in_the_shape_the_app_reads() {
 
 #[test]
 fn native_raw_collaboration_is_quarantined_from_parent_trace() {
-    // “the sub-agent messages still flood the main conversation. They shouldn’t.”
-    // The envelope is the parent's thread, but the typed raw response item
-    // is an inter-agent message, not an ordinary agentMessage.
+    // Sub-agent messages flooded the main conversation and must be routed to a native
+    // channel. The notification's `threadId` names the parent, but the raw response item
+    // is an inter-agent message rather than an ordinary `agentMessage`.
     let s = a_session_with_no_running_turn("owner");
     s.force_active_turn("owner-turn", TurnOwner::Operator);
     s.force_pending_compact("owner-compact");
@@ -782,9 +776,9 @@ fn native_server_request_is_immediately_owner_unverified_not_parent_authored() {
 #[test]
 fn the_resident_is_not_running_until_a_thread_exists() {
     // Measured: `configWarning` and `remoteControl/status/changed` arrive
-    // before `thread/start`. Traced, they would promote a resident that has
-    // no thread yet — and the session id the registry stores is what a
-    // keyboard resumes.
+    // before the `thread/start` reply. Tracing them would promote a resident
+    // that has no thread yet, and the session id the registry stores is what
+    // a keyboard session later resumes.
     let s = a_session();
     s.on_notification("configWarning", json!({"summary": "x"}));
     assert!(
@@ -803,8 +797,8 @@ fn the_resident_is_not_running_until_a_thread_exists() {
 
 #[test]
 fn the_session_the_control_plane_is_told_about_is_the_thread_id() {
-    // It is what `codex resume` is handed, so a session announced under any
-    // other name sends the operator to a harness that never heard of it.
+    // The command `codex resume` takes the thread id, so a session announced under any
+    // other id sends the operator to a resume that Codex cannot find.
     let s = a_session();
     s.on_reply_to_thread_start(json!({"thread": {"id": "t-1", "sessionId": "s-9"}}));
     let announced = s.drain_messages();
@@ -826,9 +820,9 @@ fn a_thread_reply_with_no_id_is_said_out_loud_rather_than_half_believed() {
 
 #[test]
 fn a_message_typed_mid_turn_steers_the_running_turn_and_names_which_turn() {
-    // `expectedTurnId` is a required precondition on `TurnSteerParams` and
-    // the request fails when it does not match the active turn. A steer
-    // without it fails every time.
+    // The field `expectedTurnId` is required on `TurnSteerParams`, and the request
+    // fails when it does not match the active turn. A steer without it
+    // always fails.
     let s = a_session_with_a_running_turn("t-1", "turn-1");
     s.deliver(&CpToShim::UserMessage {
         text: "actually, stop".into(),
@@ -925,8 +919,8 @@ fn the_active_turn_id_comes_from_the_notifications_that_announce_it() {
 
 #[test]
 fn a_turn_completing_says_nothing_about_a_different_turn() {
-    // Clearing on somebody else's completion would send the next message
-    // as a new turn while a turn is still running.
+    // Clearing the active turn on another turn's completion would send the
+    // next message as a new turn while turn-9 is still running.
     let s = a_session_with_no_running_turn("t-1");
     s.on_notification(
         "turn/started",
@@ -941,9 +935,9 @@ fn a_turn_completing_says_nothing_about_a_different_turn() {
 
 #[test]
 fn a_steer_that_arrives_too_late_becomes_a_new_turn_rather_than_vanishing() {
-    // The turn ended between the operator typing and the steer landing. The
-    // words must still reach the model, and the trace must say which path
-    // carried them.
+    // The turn ended after the operator typed and before the steer reached
+    // the server. The text must still reach the model, and the trace must
+    // record that it was sent by `turn/start` instead.
     let s = a_session_with_a_running_turn("t-1", "turn-1");
     s.deliver(&CpToShim::UserMessage {
         text: "hello".into(),
@@ -960,9 +954,8 @@ fn a_steer_that_arrives_too_late_becomes_a_new_turn_rather_than_vanishing() {
 
 #[test]
 fn a_refused_steer_takes_this_sides_belief_about_the_turn_with_it() {
-    // Otherwise the next message steers the same dead turn, and the one
-    // after that, each of them going nowhere until a new turn happens to
-    // start.
+    // If the refused steer left `active_turn` set, every later message would
+    // steer the ended turn and fail, until another turn started.
     let s = a_session_with_a_running_turn("t-1", "turn-1");
     s.deliver(&CpToShim::UserMessage {
         text: "hello".into(),
@@ -974,9 +967,9 @@ fn a_refused_steer_takes_this_sides_belief_about_the_turn_with_it() {
 
 #[test]
 fn a_steer_that_landed_is_not_resent_when_something_else_fails() {
-    // The fallback keys on the words a steer is still carrying. A steer
-    // that was answered is carrying none, so a later failure must not
-    // deliver the operator's message a second time.
+    // The fallback resends only text held for a steer still awaiting its
+    // reply. An answered steer holds none, so a later failure with the same
+    // id must not deliver the operator's message a second time.
     let s = a_session_with_a_running_turn("t-1", "turn-1");
     s.deliver(&CpToShim::UserMessage {
         text: "hello".into(),
@@ -1001,9 +994,9 @@ fn a_steer_that_landed_is_not_resent_when_something_else_fails() {
 
 /// Reported from a phone against a live resident: every message the
 /// operator sent appeared twice in the app. The control plane writes its
-/// own account of what they typed, and the server then echoes the same
-/// words back as a `userMessage` item, which `item/completed` traced like
-/// any other item.
+/// own record of the typed text, and the server then echoes the same text
+/// as a `userMessage` item, which `item/completed` traced like any other
+/// item.
 #[test]
 fn the_operators_own_words_are_not_traced_twice() {
     let s = a_session_with_no_running_turn("t-1");
@@ -1029,10 +1022,9 @@ fn the_operators_own_words_are_not_traced_twice() {
     );
 }
 
-/// The other half, and the one that makes the suppression safe: a user
-/// message this shim did not send is the harness injecting something into
-/// its own conversation, and a hole there reads exactly like nothing
-/// having happened.
+/// A user message whose `clientId` the shim did not send was injected by
+/// the harness into its own conversation, so it must still be traced.
+/// Suppressing it would leave a gap indistinguishable from no message.
 #[test]
 fn a_user_message_this_shim_did_not_send_is_still_traced() {
     let s = a_session_with_no_running_turn("t-1");
@@ -1051,8 +1043,9 @@ fn a_user_message_this_shim_did_not_send_is_still_traced() {
     assert_eq!(s.drain_traces().len(), 1);
 }
 
-/// A steer carries the operator's words too, so it needs the same id or
-/// the duplicate comes back the moment they type into a running turn.
+/// A steer also carries the operator's text, so it needs a
+/// `clientUserMessageId` too, or typing into a running turn duplicates the
+/// message again.
 #[test]
 fn a_steer_names_the_message_it_carries_as_well() {
     let s = a_session_with_a_running_turn("t-1", "turn-1");
@@ -1086,14 +1079,15 @@ fn a_message_typed_between_turns_starts_one() {
     assert_eq!(sent.1["threadId"], "t-1");
     assert_eq!(sent.1["input"][0]["type"], "text");
     assert_eq!(sent.1["input"][0]["text"], "hello");
-    // Required on the text variant of `UserInput` rather than optional.
+    // The field `text_elements` is required, not optional, on the text variant of
+    // `UserInput`.
     assert!(sent.1["input"][0]["text_elements"].is_array(), "{}", sent.1);
 }
 
 #[test]
 fn a_message_with_nowhere_to_go_is_reported_rather_than_dropped() {
-    // Not reachable after a finished handshake, and traced anyway: the
-    // failure it guards is words that went nowhere with nothing saying so.
+    // Unreachable after a completed handshake, but traced anyway, so a
+    // message that reaches no thread is never lost without a record.
     let s = a_session();
     assert!(s
         .deliver(&CpToShim::UserMessage {
@@ -1106,11 +1100,10 @@ fn a_message_with_nowhere_to_go_is_reported_rather_than_dropped() {
 
 #[test]
 fn a_turn_is_given_a_deadline_no_ordinary_turn_could_exceed() {
-    // It is not established whether `turn/start` replies when the turn is
-    // accepted or when it finishes. Under the second reading the
-    // transport's default deadline would write a timeout record into the
-    // trace for every turn longer than a minute — a lie about work that is
-    // proceeding normally.
+    // It has not been established whether `turn/start` replies when the turn
+    // is accepted or when it finishes. In the second case the transport's
+    // default deadline would trace a false timeout for every turn longer
+    // than a minute.
     let s = a_session_with_no_running_turn("t-1");
     s.deliver(&CpToShim::UserMessage {
         text: "a long one".into(),
@@ -1125,8 +1118,8 @@ fn a_turn_is_given_a_deadline_no_ordinary_turn_could_exceed() {
 
 #[test]
 fn a_request_nobody_answers_is_accounted_for_in_the_trace() {
-    // The other half of the same rule: a deadline that passes silently is
-    // a resident parked with nothing anywhere saying why.
+    // A deadline that expired without a record would leave a resident
+    // stalled with no explanation anywhere.
     let s = a_session();
     s.request_within("thread/start", json!({}), Duration::from_millis(1))
         .expect("sent");
@@ -1139,9 +1132,9 @@ fn a_request_nobody_answers_is_accounted_for_in_the_trace() {
 
 #[test]
 fn an_answered_request_is_never_reported_as_a_timeout() {
-    // `resolve` is what takes it off the outstanding map. Without that call
-    // every answered request resurfaces as a timeout a minute later, and
-    // the trace fills with failures for work that completed.
+    // The method `resolve` removes an answered request from the outstanding map.
+    // Without that call every answered request would be traced as a timeout
+    // a minute later.
     let s = a_session();
     s.on_reply_to_thread_start(json!({"thread": {"id": "t-1"}}));
     s.sweep(Instant::now() + Duration::from_secs(3600));
@@ -1151,9 +1144,8 @@ fn an_answered_request_is_never_reported_as_a_timeout() {
 
 #[test]
 fn a_failed_request_says_what_failed_and_why() {
-    // A `turn/start` that is refused is the operator's message never
-    // reaching the model. Silence there is the failure this whole file is
-    // arranged against.
+    // A refused `turn/start` means the operator's message never reached the
+    // model, so the failure must be traced with its method and error.
     let s = a_session();
     let id = s
         .request_within("turn/start", json!({}), TURN_DEADLINE)
@@ -1171,9 +1163,8 @@ fn a_failed_request_says_what_failed_and_why() {
 
 #[test]
 fn bookkeeping_is_read_and_not_kept() {
-    // Every one of these arrives repeatedly during an ordinary turn.
-    // Traced, they would bury the transcript they are supposed to be
-    // describing.
+    // Each of these arrives repeatedly during an ordinary turn. Tracing them
+    // would flood the transcript with records that carry no conversation.
     let s = a_session();
     for method in [
         "turn/started",
@@ -1190,8 +1181,8 @@ fn bookkeeping_is_read_and_not_kept() {
 
 #[test]
 fn a_method_this_build_has_never_heard_of_is_still_visible() {
-    // Codex is moving, and the failure being avoided is a line that
-    // quietly vanishes from a view whose whole job is to be complete.
+    // Codex adds notification methods between versions. An unrecognised one
+    // is traced raw, so the trace stays complete.
     let s = a_session_with_no_running_turn("t-1");
     s.on_notification(
         "somethingNewEntirely",
@@ -1228,9 +1219,9 @@ fn a_line_the_client_cannot_read_is_surfaced_rather_than_dropped() {
 
 #[test]
 fn a_server_request_nothing_can_answer_is_refused_with_its_own_id() {
-    // The server is blocked on it. With no handler installed there is no
-    // card, so the fifteen-minute expiry has nothing to expire and the turn
-    // would wait forever.
+    // The server blocks until the request is answered. With no handler
+    // installed no card exists, so `APPROVAL_EXPIRY` never applies and the
+    // turn would wait forever.
     let s = a_session_with_no_running_turn("t-1");
     s.on_server_request(
         json!(9),
@@ -1248,7 +1239,8 @@ fn a_server_request_nothing_can_answer_is_refused_with_its_own_id() {
     assert!(traced.contains("unknown_server_request"), "{traced}");
 }
 
-/// A handler that takes everything and remembers what it took.
+/// An `Approvals` handler that claims every call and records its method or
+/// request id.
 struct Taker(Mutex<Vec<String>>);
 
 impl Approvals for Taker {
@@ -1268,8 +1260,8 @@ impl Approvals for Taker {
 
 #[test]
 fn the_part_a_person_answers_is_handed_over_rather_than_decided_here() {
-    // The seam this file draws: an approval is a card on a phone, and the
-    // conversation must not answer it on the operator's behalf.
+    // Approvals go to the `Approvals` handler, which shows a card on the
+    // phone. The session must not answer one on the operator's behalf.
     let s = a_session();
     let taker = Arc::new(Taker(Mutex::new(Vec::new())));
     s.set_approvals(taker.clone());
@@ -1302,8 +1294,8 @@ fn the_part_a_person_answers_is_handed_over_rather_than_decided_here() {
 
 #[test]
 fn an_answer_with_no_channel_to_carry_it_is_reported() {
-    // The tap happened, and the card will sit on the phone until it
-    // expires. The operator is owed the news that it did not land.
+    // The operator tapped, and the card stays on the phone until it expires.
+    // The trace must record that the answer was not delivered.
     let s = a_session();
     assert!(s
         .deliver(&CpToShim::ApprovalDecided {
@@ -1318,8 +1310,8 @@ fn an_answer_with_no_channel_to_carry_it_is_reported() {
 
 #[test]
 fn a_harness_that_never_completes_the_handshake_says_so_in_its_own_trace() {
-    // The failure being avoided: a resident sitting on the activity map as
-    // `starting` with nothing anywhere saying why.
+    // Without this record the resident stays `starting` on the activity map
+    // with no explanation.
     let records = start_against_a_binary_that_never_answers();
     assert!(
         records
@@ -1331,8 +1323,8 @@ fn a_harness_that_never_completes_the_handshake_says_so_in_its_own_trace() {
 
 #[test]
 fn a_harness_that_never_completes_the_handshake_still_reports_an_exit() {
-    // Without it the resident sits as `starting` forever: the trace record
-    // says why, but nothing says it is over.
+    // Without the `exited` record the resident stays `starting` forever: the
+    // trace explains the failure, but nothing ends the resident.
     let records = start_against_a_binary_that_never_answers();
     assert!(
         records.iter().any(|r| r["op"] == "exited"),
@@ -1342,9 +1334,9 @@ fn a_harness_that_never_completes_the_handshake_still_reports_an_exit() {
 
 #[test]
 fn a_binary_that_cannot_be_run_at_all_is_a_different_account() {
-    // Not a handshake failure: the operator has a binary name to go and
-    // fix, and reporting a protocol timeout would send them looking at the
-    // wrong thing.
+    // A missing binary is reported as `harness_failed`, not as a handshake
+    // timeout. The operator must fix a binary path, and a protocol timeout
+    // would point at the wrong cause.
     let failure = start_within(
         &start_args("/nonexistent/codex"),
         Duration::from_millis(50),
@@ -1364,23 +1356,22 @@ fn a_thread_is_opened_where_the_resident_works() {
     assert_eq!(method, "thread/start");
     assert_eq!(params["cwd"], "/srv/p");
     assert!(params.get("threadId").is_none(), "{params}");
-    // Nobody chose a model, so none is named and the harness reads its own
-    // configuration — which is where the operator's own choice lives.
+    // With no model chosen, none is sent and Codex uses the model in the
+    // operator's own configuration.
     assert!(params.get("model").is_none(), "{params}");
     assert!(params.get("excludeTurns").is_none(), "{params}");
 }
 
 #[test]
 fn a_launch_names_neither_sandbox_nor_approval_policy_on_either_method() {
-    // Both are read from the operator's own configuration, and a param
-    // here would silently beat it — which is how a resident launched from
-    // the phone came to be confined more tightly than the same repository
-    // is at the keyboard. Asserted on `thread/resume` as well, because a
-    // pick-up that re-imposed an override would move a live session's
-    // policy underneath it.
-    // Asserted with a chosen model as well as without one: the model is
-    // the one param this file was later given a reason to send, and the
-    // reason does not extend to the other two.
+    // Codex reads both from the operator's configuration, and a param here
+    // would override it without notice. That override once confined a
+    // resident launched from the phone more tightly than the same
+    // repository at the keyboard. The request `thread/resume` is asserted as well,
+    // because a pick-up that sent an override would change a live session's
+    // policy.
+    // The model is the one thread param the shim does send, so the
+    // assertion runs with and without a chosen model.
     for resume in [None, Some("t-7")] {
         for model in [None, Some("gpt-5.6-terra")] {
             let (method, params) = thread_params(std::path::Path::new("/srv/p"), resume, model);

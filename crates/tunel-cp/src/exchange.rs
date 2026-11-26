@@ -1,7 +1,7 @@
 //! Durable coordinator exchange bindings.
 //!
-//! These bindings are authorization state, so they live below `control/`
-//! rather than in the evictable trace store.
+//! These bindings are authorization state, so they are stored under
+//! `control/` and not in the trace store, which evicts old files.
 
 use crate::lockfile;
 use anyhow::{bail, Context};
@@ -85,8 +85,8 @@ impl CoordinatorPrincipal {
     }
 }
 
-/// Principal that may reply to an exchange. Native reply authority is bound to
-/// the specific native run and a versioned, verified per-agent tool origin.
+/// The principal that may reply to an exchange. Native reply authority is bound
+/// to one native run and a versioned, verified per-agent tool origin.
 ///
 /// An external caller cannot grant itself independent reply authority from an
 /// arbitrary model id:
@@ -133,7 +133,7 @@ impl ReplyPrincipal {
     }
 
     /// The adapter may call this only after validating the native tool origin
-    /// and its correlated per-agent reply path.
+    /// and the per-agent reply path correlated with it.
     pub(crate) fn from_verified_native_origin(origin: VerifiedToolOrigin) -> anyhow::Result<Self> {
         if !origin.is_well_formed() {
             bail!("native reply requires a verified, versioned tool origin");
@@ -183,8 +183,8 @@ impl NativeReplyPrincipal {
 /// Evidence that the request arrived through the native agent's own tool
 /// origin rather than an owner-wide relay.
 ///
-/// The token is intentionally not deserializable at an API boundary. The
-/// exchange registry has a separate private persistence representation.
+/// The token deliberately does not implement `Deserialize`. The exchange
+/// registry stores it through a separate private type.
 ///
 /// ```compile_fail
 /// let _: tunel_cp::exchange::VerifiedToolOrigin =
@@ -201,9 +201,9 @@ pub struct VerifiedToolOrigin {
 }
 
 impl VerifiedToolOrigin {
-    /// This constructor is reserved for the in-process adapter after it has
-    /// positively measured the native tool's per-agent origin and response
-    /// path. A native id supplied by a caller is not such a measurement.
+    /// Only the in-process adapter calls this constructor, after it has
+    /// verified the native tool's per-agent origin and response path. A native
+    /// id supplied by a caller is not such a verification.
     pub(crate) fn from_native_tool_adapter_origin(
         version: u16,
         model_id: impl Into<String>,
@@ -299,9 +299,9 @@ pub struct ExchangeMetadata {
     pub recipient_id: String,
 }
 
-/// An exchange identity that is not reply-authorizing until its associated
-/// pending message has been durably written and the binding is committed.
-/// It is neither serializable nor exposed at a caller-controlled boundary.
+/// An exchange identity that authorizes no reply until its pending message
+/// has been durably written and the binding is committed. It is not
+/// serializable and is not exposed to code that a caller controls.
 pub(crate) struct ExchangeReservation {
     metadata: ExchangeMetadata,
     reply_principal: ReplyPrincipal,
@@ -692,8 +692,9 @@ impl ExchangeRegistry {
         Ok(binding.to_metadata())
     }
 
-    /// Invalidates every exchange touching a forgotten resident. Repeating
-    /// the operation is harmless and does not rewrite an unchanged file.
+    /// Removes every exchange that involves a forgotten resident, and records
+    /// the resident as forgotten. Repeating the call changes nothing and does
+    /// not rewrite an unchanged file.
     pub fn forget_participant(&mut self, model_id: &str) -> anyhow::Result<usize> {
         if model_id.is_empty() {
             bail!("participant id must not be empty");
@@ -749,9 +750,10 @@ impl ExchangeRegistry {
         Ok(())
     }
 
-    /// Verifies that removing bindings and adding the durable participant
-    /// tombstone will fit before the message/retirement stores cross their
-    /// irreversible boundary. The actual mutation validates again on write.
+    /// Checks that removing the resident's bindings and adding its durable
+    /// tombstone will fit within the limits, before the message and retirement
+    /// stores make their irreversible writes. The actual change is validated
+    /// again when it is written.
     pub fn ensure_forget_capacity(&self, model_id: &str) -> anyhow::Result<()> {
         if model_id.is_empty() {
             bail!("participant id must not be empty");

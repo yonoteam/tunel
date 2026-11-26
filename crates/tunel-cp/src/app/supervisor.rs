@@ -1,33 +1,33 @@
 //! One app at a time: opening it, checking it, and stopping it.
 //!
-//! Two locks, and neither is held across the other's work in the wrong
-//! direction. The **open lock** serialises everything that starts or stops a
-//! unit (an open, and every stop handed to a worker), and it owns the port
-//! map. The **state lock** guards the bookkeeping the link reader touches
-//! (reservations, the running app, the disconnect deadline) and is never held
-//! across a start, a stop or a probe, so the reader is never delayed by one.
+//! It uses two locks, and when both are held the open lock is taken first. The
+//! **open lock** serialises everything that starts or stops a unit (an open,
+//! and every stop passed to a worker), and it holds the port map. The **state
+//! lock** guards the bookkeeping the link reader touches (reservations, the
+//! running app, the disconnect deadline) and is never held across a start, a
+//! stop or a probe, so the reader never waits on one.
 //!
 //! **An open is identified by its generation.** [`AppSupervisor::reserve`]
 //! runs on the link reader, in arrival order, before the open's worker is
-//! spawned; a later reserve or a close for the same screen cancels it. The
-//! worker checks its generation on entry and between every step, and an open
-//! that finds itself cancelled stops whatever it started and answers
-//! `Superseded`, which the phone has already moved past.
+//! spawned. A later reserve, or a close for the same screen, cancels it. The
+//! worker checks its generation on entry and between every step. A cancelled
+//! open stops whatever it started and answers `Superseded`, which the phone
+//! ignores because it has already left that screen.
 //!
 //! **A stop never runs on the caller's thread** unless the caller is an open
 //! (which holds the open lock already). `close`, `tick` and `relay_failed`
-//! mark the running app as stopping and hand the stop to a thread of its own,
-//! which takes the open lock and stops the app only if it is still the same
-//! instance: an app restarted by an open in between is not touched.
+//! mark the running app as stopping and start a thread for the stop. That
+//! thread takes the open lock and stops the app only if it is still the same
+//! instance, so an app restarted by an open in between is not touched.
 //!
-//! **What tells this side the opener has gone.** `ConnectionGone` from
-//! `tunneld` for the opening connection, or the whole link closing. Both start
-//! [`APP_DISCONNECT_GRACE`]; any open of the same app within it, from any
-//! connection, moves the opener there and clears the deadline, unless that
-//! connection has gone too by the time the open ends, when the grace starts
-//! again from then. A
-//! `ConnectionGone` that `tunneld` drops while the link stays up is not seen
-//! here at all, and nothing on this side can tell that connection has gone.
+//! **How a closed opener is detected.** Two events start
+//! [`APP_DISCONNECT_GRACE`]: `ConnectionGone` from `tunneld` for the opening
+//! connection, and the whole link closing. Any open of the same app within the
+//! grace, from any connection, makes that connection the opener and clears the
+//! deadline. If that connection has also closed by the time the open ends, the
+//! grace restarts from then. A `ConnectionGone` that `tunneld` drops while the
+//! link stays up never arrives here, and this side has no other signal that
+//! the connection closed.
 
 use std::net::{Ipv4Addr, TcpListener};
 use std::ops::RangeInclusive;
@@ -50,27 +50,26 @@ pub const APP_READY_DEADLINE: Duration = Duration::from_secs(20);
 pub const APP_DISCONNECT_GRACE: Duration = Duration::from_secs(60);
 
 /// The updater's staging socket. A resident may reach it on purpose, to
-/// deliver a deploy it built; an app has no such purpose, so its unit hides it.
+/// deliver a deploy it built. An app has no such purpose, so its unit hides it.
 pub const UPDATER_STAGE_SOCKET: &str = "/run/tunel-updated/stage.sock";
 
-/// Where the supervisor reads the time, so a test can move it.
+/// The supervisor's time source, replaceable so a test can advance it.
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
-/// The real clock.
 pub fn system_clock() -> Clock {
     Arc::new(Instant::now)
 }
 
-/// What the daemon's owner chooses about apps: how they run, which public
-/// ports they may have, and the clock.
+/// The daemon's app settings: the launcher, the public port range, and the
+/// clock.
 #[derive(Clone)]
 pub struct AppConfig {
     pub launcher: Arc<dyn AppLauncher>,
     pub ports: RangeInclusive<u16>,
     pub clock: Clock,
     /// The `tunel-sandbox` an app unit is started through:
-    /// [`crate::sandbox_policy::DEFAULT_SANDBOX_BIN`] unless a test says
-    /// otherwise.
+    /// [`crate::sandbox_policy::DEFAULT_SANDBOX_BIN`] unless a test sets
+    /// another.
     pub sandbox_bin: PathBuf,
 }
 
@@ -85,8 +84,8 @@ impl AppConfig {
     }
 
     /// Opens no app: every open is refused `start-failed`, and nothing is
-    /// ever listed as running. For a control plane built without saying how
-    /// apps run.
+    /// ever listed as running. Used by a control plane constructed without an
+    /// app launcher.
     pub fn none() -> Self {
         Self::new(Arc::new(NoApps), proto::app::APP_PORTS)
     }
@@ -116,7 +115,7 @@ impl AppLauncher for NoApps {
     }
 }
 
-/// What every app unit shares, taken from the control plane's own config.
+/// Settings shared by every app unit, taken from the control plane's config.
 #[derive(Debug, Clone)]
 pub struct AppUnits {
     pub tunel_cp_bin: PathBuf,
@@ -143,7 +142,7 @@ pub fn app_control_paths(
     paths
 }
 
-/// One open, as the command layer hands it over.
+/// An open request as the command layer passes it.
 #[derive(Debug, Clone)]
 pub struct OpenRequest {
     pub device_id: String,
@@ -159,7 +158,8 @@ pub struct OpenRequest {
 pub struct Opened {
     pub name: String,
     pub port: u16,
-    /// Whether this open started the process, so the frame must load afresh.
+    /// Whether this open started the process, so the phone must reload the
+    /// frame.
     pub started: bool,
 }
 
@@ -168,15 +168,16 @@ struct Running {
     instance: u64,
     unit: String,
     folder: PathBuf,
-    /// With `folder`, what an open must name to reuse it: another page in the
-    /// same folder is another app.
+    /// An open reuses the app only when it names the same `folder` and
+    /// `kind`. Another page in the same folder is another app.
     kind: AppKind,
     public_port: u16,
     opener_conn: u64,
     opener_device: String,
     /// The screen of the latest open that started or reused it.
     screen: String,
-    /// A stop has been handed to a worker; no open may reuse it.
+    /// Set when a stop has been passed to a worker thread. No open may reuse
+    /// the app after that.
     stopping: bool,
 }
 
@@ -186,8 +187,8 @@ struct Reservation {
     cancelled: bool,
 }
 
-/// The open in progress, so a disconnect that lands before it finishes is
-/// not lost.
+/// The open in progress, so a disconnect that arrives before it finishes is
+/// recorded.
 struct Opening {
     generation: u64,
     conn: u64,
@@ -201,7 +202,7 @@ struct State {
     running: Option<Running>,
     opening: Option<Opening>,
     deadline: Option<Instant>,
-    /// `stop_all_on_start` has not finished.
+    /// Set while `stop_all_on_start` runs.
     sweeping: bool,
 }
 
@@ -212,8 +213,8 @@ impl State {
             .is_some_and(|r| r.generation == generation && !r.cancelled)
     }
 
-    /// The earlier of the deadline already set and `at`: a second reason to
-    /// stop does not extend the first one's grace.
+    /// Keeps the earlier of the deadline already set and `at`, so a second
+    /// reason to stop does not extend the first one's grace.
     fn stop_by(&mut self, at: Instant) {
         self.deadline = Some(self.deadline.map_or(at, |d| d.min(at)));
     }
@@ -227,9 +228,10 @@ struct Inner {
     range: RangeInclusive<u16>,
     sandbox_bin: PathBuf,
     units: AppUnits,
-    /// Tells `tunneld` the public port is free.
+    /// Notifies `tunneld` that the public port is free.
     stopped: Arc<dyn Fn(u16) + Send + Sync>,
-    /// Opened at the first open, so a one-shot command never reads it.
+    /// The port map, read from disk at the first open so a one-shot command
+    /// never reads `apps.json`.
     open_lock: Mutex<Option<PortMap>>,
     state: Mutex<State>,
     sweep_done: Condvar,
@@ -247,7 +249,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl AppSupervisor {
-    /// Snapshot only: disk sampling never holds the App lock across I/O.
+    /// Returns a copy of the running app's folder, so disk sampling never
+    /// holds the state lock across I/O.
     pub fn disk_roots(&self) -> Vec<PathBuf> {
         lock(&self.inner.state)
             .running
@@ -297,8 +300,9 @@ impl AppSupervisor {
         *lock(&self.inner.resident_safety) = Some(safety);
     }
 
-    /// Existing per-App graceful stop, followed by the caller's shared-slice
-    /// containment. Emergency publication has already fenced new opens.
+    /// Stops every app with the graceful per-app stop. The caller then
+    /// contains the shared slice. New opens are already refused, because the
+    /// caller published the emergency first.
     pub(crate) fn stop_for_disk_emergency(&self) {
         let inner = &self.inner;
         let _open = lock(&inner.open_lock);
@@ -382,7 +386,7 @@ impl AppSupervisor {
         }
     }
 
-    /// `tunneld` could not relay `port`; stop the app holding it.
+    /// Called when `tunneld` could not relay `port`. Stops the app holding it.
     pub fn relay_failed(&self, port: u16) {
         let instance = take_for_stop(&mut lock(&self.inner.state), |r| r.public_port == port);
         if let Some(instance) = instance {
@@ -409,9 +413,9 @@ impl AppSupervisor {
         }
     }
 
-    /// Stops every app unit the launcher lists, on a thread of its own: a
-    /// unit left by a previous control plane holds a port and is supervised
-    /// by nobody. An open waits for this before it starts a unit.
+    /// Stops every app unit the launcher lists, on a thread of its own. A unit
+    /// left by a previous control plane holds a port and no supervisor tracks
+    /// it. An open waits for this sweep before it starts a unit.
     pub fn stop_all_on_start(&self) {
         lock(&self.inner.state).sweeping = true;
         let inner = self.inner.clone();
@@ -458,8 +462,8 @@ impl AppSupervisor {
     }
 }
 
-/// Marks the running app stopping when `which` matches it, answering its
-/// instance for the stop to hand off.
+/// Marks the running app stopping when `which` matches it, and returns its
+/// instance for the stop thread.
 fn take_for_stop(st: &mut State, which: impl Fn(&Running) -> bool) -> Option<u64> {
     let r = st.running.as_mut().filter(|r| !r.stopping && which(r))?;
     r.stopping = true;
@@ -484,9 +488,10 @@ fn port_of_unit(unit: &str) -> Option<u16> {
     is_app_unit(unit).then_some(port)
 }
 
-/// Ends the startup sweep however it ends, a panic included: an open waits
-/// for it holding the open lock, so a sweep left marked running would block
-/// every open, and every stop behind them, for the daemon's lifetime.
+/// Clears `sweeping` on every exit from the startup sweep, a panic included.
+/// An open waits for the sweep while holding the open lock, so a sweep left
+/// marked running would block every open, and every stop queued behind them,
+/// for the daemon's lifetime.
 struct SweepDone<'a>(&'a Inner);
 
 impl Drop for SweepDone<'_> {
@@ -496,7 +501,7 @@ impl Drop for SweepDone<'_> {
     }
 }
 
-/// Clears the open in progress however the open ends.
+/// Clears `opening` on every exit from an open.
 struct OpeningGuard<'a>(&'a Inner);
 
 impl Drop for OpeningGuard<'_> {
@@ -567,7 +572,8 @@ impl Inner {
         let unit = unit_for_port(port);
         self.still_live(generation)?;
 
-        // The same app, still running: move it to this opener.
+        // The same app is still running, so it is reused and assigned to this
+        // opener.
         let reusable = lock(&self.state)
             .running
             .as_ref()
@@ -587,10 +593,10 @@ impl Inner {
                     r.opener_conn = req.conn;
                     r.opener_device = req.device_id.clone();
                     r.screen = req.screen.clone();
-                    // The new opener's connection may already have closed
-                    // while this open ran; that disconnect was noted only on
-                    // the open, because the app's opener was another
-                    // connection then.
+                    // The new opener's connection may have closed while this
+                    // open ran. That disconnect was recorded only in
+                    // `opening`, because the app's opener was another
+                    // connection at the time.
                     let gone = st
                         .opening
                         .as_ref()
@@ -660,9 +666,9 @@ impl Inner {
         if let Err(e) = self.launcher.start(&launch) {
             self.stop_unit(&unit, port);
             if sandbox_unavailable(&e) {
-                // The operator's to fix at the desk, by running the installer
-                // again; the app was never started some other way. The phone
-                // is told so in the same sentence a resident launch gets.
+                // Fixed by running the installer again at the desk. The app is
+                // never started without the sandbox, and the phone receives the
+                // same sentence as a refused resident launch.
                 tracing::error!(unit, error = %format!("{e:#}"), "an app could not be started: the sandbox cannot be used");
                 return Err((
                     AppRefusal::StartFailed,
@@ -791,9 +797,9 @@ impl Inner {
     /// stop succeeded: a listener kept would relay to whatever holds the port.
     ///
     /// A confirmed stop also removes every launch directory of the unit (its
-    /// policy and its tmp): nothing can be running in them any more, and the
-    /// unit's name is reused by the next app opened on its port, which must
-    /// meet a tmp of its own. A stop that failed keeps them.
+    /// policy and its tmp). No process can be running in them any more, and
+    /// the unit's name is reused by the next app opened on its port, which
+    /// must start with an empty tmp. A stop that failed keeps them.
     fn stop_unit(&self, unit: &str, public_port: u16) -> bool {
         let stopped = self.launcher.stop(unit);
         match &stopped {
@@ -946,7 +952,8 @@ mod tests {
         )
     }
 
-    /// A launch directory with something in its tmp, as a running app leaves.
+    /// Creates a launch directory with a file in its tmp, as a running app
+    /// leaves it.
     fn leave_launch_dir(store: &Path, unit: &str) -> PathBuf {
         let dir = crate::sandbox_policy::unit_dir_in(store, store, unit)
             .unwrap()
@@ -960,8 +967,8 @@ mod tests {
         crate::sandbox_policy::unit_dir_in(store, store, unit).unwrap()
     }
 
-    /// The unit's name is reused by the next app opened on its port, so a
-    /// confirmed stop is what lets that one meet a tmp of its own. A stop
+    /// The unit's name is reused by the next app opened on its port, so only a
+    /// confirmed stop removes the tmp and gives that app an empty one. A stop
     /// that failed may leave the app running in it, so the tmp stays.
     #[test]
     fn a_confirmed_stop_removes_the_units_launch_directories_and_a_failed_one_keeps_them() {
@@ -986,8 +993,9 @@ mod tests {
     }
 
     /// At startup every listed app unit is stopped, and then every app
-    /// unit's launch directories go but those of a unit whose stop failed. A
-    /// resident's are the resident sweep's, never this one's.
+    /// unit's launch directories are removed except those of a unit whose stop
+    /// failed. A resident's launch directories are removed only by the
+    /// resident sweep.
     #[test]
     fn startup_removes_the_launch_directories_of_app_units_that_are_gone() {
         let store = scratch();

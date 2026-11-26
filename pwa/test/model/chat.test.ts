@@ -4,7 +4,7 @@ import {
 } from '../../src/model/chat.js';
 import type { ChatState } from '../../src/model/types.js';
 
-/** A send recorded, without the deadline it asks for. */
+/** The helper retains state without executing the receipt-deadline effect. */
 const recorded = (...a: Parameters<typeof recordSent>): ChatState => recordSent(...a).state;
 
 const chatAck = (nonce: string, delivered: boolean, reason?: string) => ({
@@ -26,10 +26,7 @@ test('an overdue receipt marks only the latest send unknown and keeps its nonce'
 
 test('a receipt after the deadline replaces delivery unknown', () => {
   const overdue = receiptOverdue(recorded(initialChat, 'm1', 'are you there?', 'n1'), 'n1');
-  // Delivered: the line goes, as it would for an on-time receipt.
   expect(ack(overdue, chatAck('n1', true)).chats.get('m1')).toBeUndefined();
-  // Not delivered: the existing line, with the reason and the operator's own
-  // words, exactly as an on-time refusal draws it.
   expect(ack(overdue, chatAck('n1', false, 'no shim')).chats.get('m1'))
     .toEqual({ text: 'are you there?', reason: 'no shim', nonce: 'n1' });
 });
@@ -61,8 +58,8 @@ test('an older acknowledgement retires its own entry but does not change deliver
   s = recorded(s, 'm1', 'second', 'n2');
   const after = ack(s, { channel: 'control', type: 'chat_ack',
     body: { nonce: 'n1', model_id: 'm1', delivered: false, reason: 'no shim' } } as never);
-  expect(after.outstanding.has('n1')).toBe(false);   // retired
-  expect(after.chats.get('m1')).toBeUndefined();     // but not marked failed
+  expect(after.outstanding.has('n1')).toBe(false);
+  expect(after.chats.get('m1')).toBeUndefined();
 });
 
 test('the newest acknowledgement marks the message with the text the device sent', () => {
@@ -86,10 +83,8 @@ test('a draft is recorded against the model it was typed on', () => {
 
 test('typing on one session does not disturb what another is holding', () => {
   let s = draftChanged(initialChat, 'm1', 'half a thou');
-  // Opening a second session and typing into its own composer. The scrape this
-  // replaced read whatever textarea happened to be on screen and filed it under
-  // whichever session had just been opened, so the second session started life
-  // holding the first one's words.
+  // Reading the on-screen textarea during navigation can assign the first
+  // session's words to the newly opened session. Keep drafts keyed by session.
   s = draftChanged(s, 'm2', 'and something else');
   expect(s.drafts.get('m1')).toBe('half a thou');
   expect(s.drafts.get('m2')).toBe('and something else');
@@ -103,8 +98,8 @@ test('emptying the composer clears the draft rather than recording an empty one'
 
 test('a draft that becomes a chat is not still a draft', () => {
   const typed = draftChanged(initialChat, 'm1', 'check the resolver');
-  // The composer empties itself the moment Send is slid, so a draft that has
-  // left it must not be re-offered the next time the session is opened.
+  // Send clears the composer immediately. Reopening the session must not
+  // restore the sent message as a draft.
   const sent = send(typed, 'm1', 'check the resolver').state;
   expect(sent.drafts.has('m1')).toBe(false);
   const delivered = ack(recorded(sent, 'm1', 'check the resolver', 'n1'), {
@@ -116,8 +111,8 @@ test('a draft that becomes a chat is not still a draft', () => {
 test('a draft typed after a send is not taken away by that send being acknowledged', () => {
   let s = send(draftChanged(initialChat, 'm1', 'first'), 'm1', 'first').state;
   s = recorded(s, 'm1', 'first', 'n1');
-  // The field is free again the instant Send is slid, so the next message is
-  // usually already half typed by the time the acknowledgement lands.
+  // Send frees the composer immediately, allowing a new draft before the
+  // previous message's receipt arrives.
   s = draftChanged(s, 'm1', 'and now the second');
   const after = ack(s, { channel: 'control', type: 'chat_ack',
     body: { nonce: 'n1', model_id: 'm1', delivered: true } } as never);

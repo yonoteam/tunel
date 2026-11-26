@@ -1,134 +1,126 @@
 //! The wire types for a phone-approved software deploy.
 //!
 //! A root-owned updater daemon stages a build into quarantine, computes its
-//! SHA-256, and offers it to the phone as a card. The phone's tap signs
-//! exactly the bytes that identify *which* staged build it is approving — the
-//! hash, a request id, and a serial — and nothing else travels under that
-//! signature. Everything else on [`DeployCard`] (a claimed commit, a claimed
-//! summary, a display hash) is what whoever staged the build *says* about it,
-//! never a fact the tap attests to. That is the shape [`DeployCard`]'s
-//! `claimed_*` fields are named to admit, and it is why
-//! [`deploy_inner_string`] exists at all: the signed bytes are four fields
-//! wide, built the same way on both ends of the link, and nothing a caller
-//! adds to the card can widen what a signature over them means.
+//! SHA-256, and offers it to the phone as a card. The phone's approval signs
+//! only the values that identify *which* staged build it approves: the hash,
+//! a request id and a serial. Everything else on [`DeployCard`] (a claimed
+//! commit, a claimed summary, a display hash) is what the staging process
+//! states about the build, and the signature does not cover it. The
+//! `claimed_*` field names say so. [`deploy_inner_string`] exists for the same
+//! reason: the signed bytes have four fields, are built the same way on both
+//! ends of the link, and nothing a caller adds to the card changes what a
+//! signature over them covers.
 //!
-//! ## Two links, not one
+//! ## Two links
 //!
-//! This module types two different things that happen to share a module
-//! because they share a feature:
+//! This module types two links that share a module because they serve one
+//! feature:
 //!
-//! * **The `update` channel** — [`UPDATE`] and the six frame-kind constants —
-//!   is what `tunneld` carries to and from the phone, on the same footing as
-//!   `control` and `trace/<model_id>`. `deploy_card`, `deploy_result` and
-//!   `deploy_fingerprint` travel server→phone; `deploy_response`,
-//!   `deploy_enroll` and `deploy_commit` travel phone→server.
-//! * **The card.sock protocol** — [`UpdaterToTun`] and [`TunToUpdater`] — is
-//!   the internal link between `tunneld` and the updater daemon, the same
-//!   shape [`crate::link::CpToTun`] and [`crate::link::TunToCp`] are for the
-//!   control plane. It is unauthenticated and lenient for the same reason
-//!   those are: neither side is the only enforcer, and an additive field must
-//!   not need a version bump on this hop either.
+//! * **The `update` channel** ([`UPDATE`] and the frame-kind constants) is
+//!   carried by `tunneld` to and from the phone, like `control` and
+//!   `trace/<model_id>`. `deploy_card`, `deploy_result` and
+//!   `deploy_fingerprint` go from server to phone. `deploy_response`,
+//!   `deploy_enroll` and `deploy_commit` go from phone to server.
+//! * **The card.sock protocol** ([`UpdaterToTun`] and [`TunToUpdater`]) is
+//!   the internal link between `tunneld` and the updater daemon, as
+//!   [`crate::link::CpToTun`] and [`crate::link::TunToCp`] are for the control
+//!   plane. It is unauthenticated and ignores unknown fields for the same
+//!   reason those are: neither side is the only enforcer, and an added field
+//!   must not need a version bump on this hop.
 //!
-//! [`DeployCard`], [`DeployResult`] and [`DeployFingerprint`] are read the way
-//! [`crate::payload::FileListing`] and [`crate::payload::FileWindow`] are —
-//! above rejoin, absent tolerated except where absence leaves the frame
-//! unusable, present-but-wrong-type refused. See `crates/proto/src/payload.rs`
-//! for the fuller statement of that rule; it is not repeated here.
+//! [`DeployCard`], [`DeployResult`] and [`DeployFingerprint`] are parsed by
+//! the rule [`crate::payload::FileListing`] and [`crate::payload::FileWindow`]
+//! follow: after rejoin, an absent field is accepted unless its absence leaves
+//! the frame unusable, and a present field of the wrong type is refused.
+//! `crates/proto/src/payload.rs` states the rule in full.
 
 use crate::payload::{absent_or_typed, non_empty, PayloadError, ServerPayload};
 use serde::{Deserialize, Serialize};
 
-/// The channel `deploy_card`, `deploy_result`, `deploy_fingerprint`,
-/// `deploy_response`, `deploy_enroll` and `deploy_commit` ride, on the same
-/// footing as `control` and `trace/<model_id>`.
+/// The channel that carries the deploy and root frame kinds, alongside
+/// `control` and `trace/<model_id>`.
 pub const UPDATE: &str = "update";
 
-// ---------------------------------------------------------- frame kinds
-
-/// server→phone: a build is staged and waiting on a tap.
+/// Server to phone: a build is staged and waiting for approval.
 pub const DEPLOY_CARD: &str = "deploy_card";
-/// server→phone: what happened to an install the phone approved.
+/// Server to phone: the outcome of an install the phone approved.
 pub const DEPLOY_RESULT: &str = "deploy_result";
-/// server→phone: the updater's own identity, for the phone to enroll against.
+/// Server to phone: the updater's identity, for the phone to enrol a
+/// deploy-signing key with.
 pub const DEPLOY_FINGERPRINT: &str = "deploy_fingerprint";
-/// phone→server: the tap's answer to a card.
+/// Phone to server: the approval or refusal of a card.
 pub const DEPLOY_RESPONSE: &str = "deploy_response";
-/// phone→server: register a device's deploy-signing key.
+/// Phone to server: registers a device's deploy-signing key.
 pub const DEPLOY_ENROLL: &str = "deploy_enroll";
-/// phone→server: confirm that the new build works. Sent automatically by any
-/// enrolled device running the candidate app, once it is connected to the
-/// restarted daemons; `tunneld` forwards it to the updater as
-/// [`TunToUpdater::Commit`], stamped with the session's device id, and the
-/// updater's watchdog handles it.
+/// Phone to server: confirms that the new build works. Sent automatically by
+/// any enrolled device running the candidate app once it connects to the
+/// restarted daemons. `tunneld` forwards it to the updater as
+/// [`TunToUpdater::Commit`] with the session's device id, and the updater's
+/// watchdog processes it.
 pub const DEPLOY_COMMIT: &str = "deploy_commit";
 
-/// server→phone: a resident asked to run one command as root.
+/// Server to phone: a resident asked to run one command as root.
 pub const ROOT_CARD: &str = "root_card";
-/// server→phone: what became of a root request.
+/// Server to phone: the outcome of a root request.
 pub const ROOT_RESULT: &str = "root_result";
-
-// -------------------------------------------------------------- DeployCard
 
 /// One thing a staged build will replace, and how large the replacement is.
 ///
-/// Both fields required: a target list is shown to the operator as the whole
-/// account of what a tap authorizes touching, and a row missing its own size
-/// is not a smaller claim, it is a gap in that account.
+/// Both fields are required: the operator is shown the target list as the
+/// complete list of what an approval authorizes replacing, and a row without
+/// its size leaves that list incomplete.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployTarget {
     pub name: String,
     pub bytes: u64,
 }
 
-/// A build staged in quarantine, offered to the phone as something to
-/// approve.
+/// A build staged in quarantine, offered to the phone for approval.
 ///
-/// `request_id`, `bundle_sha256` and `serial` are the load-bearing fields:
-/// they are the only three that [`deploy_inner_string`] binds a signature to,
-/// and required here for the reason [`crate::payload::FileWindow::offset`]
-/// is — nothing predates a field of a type invented this round, so there is
-/// no leniency to extend. `targets` is required with
-/// [`crate::payload::Activity::models`]'s reasoning: a card is the operator's
-/// whole account of what a tap authorizes touching, and a card missing one
-/// row silently is a narrower account than the one that gets signed for.
+/// `request_id`, `bundle_sha256` and `serial` are the only fields
+/// [`deploy_inner_string`] binds a signature to. They are required for the
+/// reason [`crate::payload::FileWindow::offset`] is: no sender older than
+/// this type exists, so no sender omits them. `targets` is required for the
+/// reason [`crate::payload::Activity::models`] is: the card is the operator's
+/// complete list of what an approval authorizes replacing, and a card
+/// silently missing a row shows less than what is signed for.
 ///
-/// `claimed_commit` and `claimed_summary` are named for what they are: text
-/// supplied by whichever process staged the build, carried for display and
-/// never covered by the signature. A device that reads either as verified
-/// fact is trusting a claim the tap did not bind.
+/// `claimed_commit` and `claimed_summary` are text supplied by the process
+/// that staged the build, carried for display and never covered by the
+/// signature. A device that presents either as verified presents an unsigned
+/// claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployCard {
-    /// Correlates a tap's answer and a later commit with this card. Single
-    /// use: the same value must not be honoured against a second tap.
+    /// Correlates an approval and a later commit with this card. Single use:
+    /// the value must not be accepted for a second approval.
     pub request_id: String,
-    /// The staged bundle's SHA-256, hex-encoded. The fact a signature over
-    /// [`deploy_inner_string`] actually attests to.
+    /// The staged bundle's SHA-256, hex-encoded. This is the value a
+    /// signature over [`deploy_inner_string`] attests to.
     pub bundle_sha256: String,
-    /// A short, human-legible form of the hash, for display only. Not what
-    /// the signature covers.
+    /// A short form of the hash, for display only. The signature does not
+    /// cover it.
     pub short_hash: String,
-    /// Which staging attempt this is, so a stale card cannot be committed
-    /// once a newer one has superseded it.
+    /// The staging attempt, so a card superseded by a newer one cannot be
+    /// committed.
     pub serial: u64,
     pub targets: Vec<DeployTarget>,
     /// When quarantine finished staging this build, ms since the epoch.
     pub staged_at: u64,
     /// When this card stops being answerable, ms since the epoch.
     pub expires_at: u64,
-    /// Where the build came from — a build pipeline's own account of itself,
-    /// for display. Not a claim the signature covers.
+    /// The build's origin as the build pipeline reports it, for display. The
+    /// signature does not cover it.
     pub provenance: String,
-    /// The commit the staging process says this build was built from, when it
-    /// said one. A claim, not a verified fact — see this module's doc
-    /// comment.
+    /// The commit the staging process says this build was built from, if it
+    /// gave one. Unverified, as the module documentation describes.
     #[serde(
         default,
         deserialize_with = "absent_or_typed",
         skip_serializing_if = "Option::is_none"
     )]
     pub claimed_commit: Option<String>,
-    /// A one-line description the staging process offered, when it offered
-    /// one. The same caveat as `claimed_commit`.
+    /// A one-line description from the staging process, if it gave one.
+    /// Unverified, like `claimed_commit`.
     #[serde(
         default,
         deserialize_with = "absent_or_typed",
@@ -137,17 +129,16 @@ pub struct DeployCard {
     pub claimed_summary: Option<String>,
     /// True when the updater will run this install under its watchdog, so the
     /// build must be committed from a phone or it is rolled back. Absent
-    /// reads as false, and false is omitted, so a card from an updater that
-    /// predates the field is byte-identical.
+    /// parses as false, and false is omitted, so a card from an updater that
+    /// predates the field serializes to the same bytes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub watchdog: bool,
-    /// True when the previous install ended in a rollback that itself
-    /// failed, and nothing has cleared that since. Absent reads as false.
+    /// True when the previous install ended in a failed rollback and no
+    /// later install has been confirmed since. Absent parses as false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub previous_rollback_failed: bool,
 }
 
-/// `skip_serializing_if` for the booleans that default to false.
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -168,25 +159,21 @@ impl ServerPayload for DeployCard {
     }
 }
 
-/// Whether `s` is exactly the shape a SHA-256 digest's hex encoding is: 64
-/// characters, each `0`-`9` or `a`-`f`. Checked here rather than left to
-/// whatever reads `bundle_sha256` later, because a card is the thing an
-/// operator's tap is shown as the whole account of what it authorizes — a
-/// hash of the wrong length is not a smaller version of that account, it is
-/// one this crate should have refused to hand to a device at all. Uppercase
-/// is refused rather than folded: two spellings of the same digest is two
-/// strings that must be compared case-insensitively everywhere the hash is
-/// matched against quarantine's own record of it, and this ends that before
-/// it starts.
+/// Whether `s` has the shape of a hex-encoded SHA-256 digest: 64 characters,
+/// each `0`-`9` or `a`-`f`. Checked here rather than by later readers of
+/// `bundle_sha256`, because the card is what the operator is shown as the
+/// complete statement of what an approval authorizes, and a card whose hash
+/// has the wrong length must never reach a device. Uppercase is refused
+/// rather than folded: two spellings of one digest would have to be compared
+/// case-insensitively everywhere the hash is matched against quarantine's
+/// record, and refusing uppercase removes that requirement.
 fn is_lowercase_sha256_hex(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-// ------------------------------------------------------------ DeployResult
-
-/// What became of an install the phone approved.
+/// The outcome of an install the phone approved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeployOutcome {
@@ -197,9 +184,9 @@ pub enum DeployOutcome {
     AwaitingCommit,
     /// A rollback was attempted and did not restore the previous build.
     RollbackFailed,
-    /// The staged build this request named is gone without being installed
-    /// (cancelled, or past its expiry). A phone takes it as ending that
-    /// card and draws nothing for it.
+    /// The staged build this request named was removed without being
+    /// installed (cancelled, or past its expiry). A phone treats it as ending
+    /// that card and draws nothing for it.
     Withdrawn,
 }
 
@@ -207,18 +194,17 @@ pub enum DeployOutcome {
 /// what happened, and a line describing it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployResult {
-    /// The card this answers. Required and checked non-empty, with
-    /// [`crate::payload::ApprovalAck::request_id`]'s reasoning: a device that
-    /// sent none gets none back, and one that cannot correlate correlates
-    /// with nothing.
+    /// The card this answers. Required and checked non-empty, for the reason
+    /// [`crate::payload::ApprovalAck::request_id`] gives: a result without a
+    /// request id cannot be matched to any card.
     pub request_id: String,
     pub serial: u64,
     pub outcome: DeployOutcome,
-    /// Open text describing the outcome. Leniency here costs nothing: unlike
-    /// `outcome`, nothing downstream branches on its bytes.
+    /// Free text describing the outcome. Accepting any value is safe because,
+    /// unlike `outcome`, no code branches on it.
     #[serde(default)]
     pub message: String,
-    /// The build id the install was carrying, when the updater said one.
+    /// The build id of the install, if the updater reported one.
     #[serde(
         default,
         deserialize_with = "absent_or_typed",
@@ -226,8 +212,8 @@ pub struct DeployResult {
     )]
     pub candidate_build: Option<String>,
     /// Why a `rolled_back` outcome happened: `no_device_reached` or
-    /// `install_failed`. Open text on the wire, like `message`, so a newer
-    /// word does not make the whole result unreadable.
+    /// `install_failed`. Free text on the wire, like `message`, so a word
+    /// added later does not make the whole result unparseable.
     #[serde(
         default,
         deserialize_with = "absent_or_typed",
@@ -248,22 +234,18 @@ impl ServerPayload for DeployResult {
     }
 }
 
-// ------------------------------------------------------- DeployFingerprint
-
-/// The `deploy_fingerprint` frame body `tunneld` actually sends — see
-/// `crates/tunneld/src/cardlink.rs`'s `fingerprint_frame`, which builds one of
-/// these and serializes it rather than assembling the object by hand.
+/// The `deploy_fingerprint` frame body `tunneld` sends. `fingerprint_frame`
+/// in `crates/tunneld/src/cardlink.rs` builds one of these and serializes it.
 ///
 /// Narrower than the card.sock [`UpdaterToTun::Fingerprint`] variant it is
-/// built from: no `device_id`, because this rides a `Direct` frame already
-/// addressed to one device's own socket, and repeating the address inside the
-/// body would be a second source of truth for who it was sent to.
+/// built from: it has no `device_id`, because it is sent as a `Direct` frame
+/// to one device's own connection, and an address repeated in the body could
+/// disagree with the recipient.
 ///
-/// This is the exact string the operator compares by eye at the desk during
-/// the key ceremony, which is why it gets a typed struct and a conformance
-/// vector at all — a plain `serde_json::json!` at the construction site was
-/// the only statement of this shape until now, the same gap every other type
-/// in this module was built to close.
+/// The operator compares this fingerprint by eye at the desk when enrolling
+/// the deploy key, so its shape is a typed struct pinned by a conformance
+/// vector rather than an untyped `serde_json::json!` at the construction
+/// site.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployFingerprint {
     pub fingerprint: String,
@@ -279,23 +261,20 @@ impl ServerPayload for DeployFingerprint {
     }
 }
 
-// --------------------------------------------------------- card.sock link
-
-/// The updater daemon speaking to `tunneld`, on card.sock. The internal-link
-/// sibling of [`crate::link::CpToTun`]: unauthenticated, and lenient for the
-/// same reason.
+/// Messages from the updater daemon to `tunneld` on card.sock. Like
+/// [`crate::link::CpToTun`], unauthenticated and tolerant of unknown fields,
+/// for the same reason.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum UpdaterToTun {
     Card(DeployCard),
     Result(DeployResult),
-    /// The updater's own identity, for a phone that has not yet enrolled a
-    /// deploy-signing key against it.
+    /// The updater's identity, for a phone that has not yet enrolled a
+    /// deploy-signing key with it.
     ///
-    /// `nonce` is the enroll's own token, echoed back. The phone's
-    /// direct-answer correlation path matches strictly by nonce and silently
-    /// drops what it cannot correlate — a fingerprint without one would be
-    /// undeliverable by construction, not merely unmatched.
+    /// The nonce is the enrol request's nonce, echoed. The phone matches
+    /// direct answers strictly by nonce and silently drops any it cannot
+    /// match, so a fingerprint without the nonce could never be delivered.
     Fingerprint {
         device_id: String,
         fingerprint: String,
@@ -308,30 +287,31 @@ pub enum UpdaterToTun {
     RootResult(RootResult),
 }
 
-/// `tunneld` speaking to the updater daemon, on card.sock. The internal-link
-/// sibling of [`crate::link::TunToCp`].
+/// Messages from `tunneld` to the updater daemon on card.sock. The
+/// counterpart of [`crate::link::TunToCp`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum TunToUpdater {
-    /// A `root_response` frame, forwarded whole for the updater to verify the
-    /// inner signature itself, for the reason [`TunToUpdater::Response`]
-    /// gives. `device_id` comes from the session, never the frame body.
+    /// A `root_response` frame, forwarded whole so the updater verifies the
+    /// inner signature itself, for the reason given on
+    /// [`TunToUpdater::Response`]. The device id comes from the session,
+    /// never the frame body.
     RootResponse {
         device_id: String,
         payload: serde_json::Value,
     },
     /// A `deploy_response` frame, forwarded whole.
     ///
-    /// `payload` is the entire verified outer payload `tunneld` received —
-    /// not narrowed to any one field — because the updater re-parses it and
-    /// verifies the *inner* signature over [`deploy_inner_string`] itself;
-    /// narrowing here would make `tunneld` the thing deciding what that inner
-    /// verification is allowed to see.
+    /// The payload is the entire verified outer payload `tunneld` received,
+    /// not narrowed to any field, because the updater re-parses it and
+    /// verifies the *inner* signature over [`deploy_inner_string`] itself.
+    /// Narrowing it here would let `tunneld` decide what the inner
+    /// verification can read.
     Response {
         /// Taken from the session that sent the frame, never from the frame
-        /// body — the rule [`crate::link::TunToCp::TailRequest`] states, for
-        /// the same reason: a body that could name the device would let one
-        /// enrolled phone answer on another's behalf.
+        /// body, as for [`crate::link::TunToCp::TailRequest`]: a body that
+        /// could name the device would let one enrolled phone answer for
+        /// another.
         device_id: String,
         payload: serde_json::Value,
     },
@@ -342,25 +322,23 @@ pub enum TunToUpdater {
         deploy_pub: String,
         nonce: String,
     },
-    /// A `deploy_commit` frame: a device confirms a build that is running
-    /// under the watchdog. Any enrolled device running the candidate app
-    /// sends it automatically, with no tap; `tunneld` forwards it here
-    /// stamped with the session's device id, never one from the frame body;
-    /// the updater's watchdog handles it, accepting it only while that
-    /// install awaits a commit. Unsigned.
+    /// A `deploy_commit` frame: a device confirms a build running under the
+    /// watchdog. Any enrolled device running the candidate app sends it
+    /// automatically, without operator action. `tunneld` forwards it here
+    /// with the session's device id, never one from the frame body. The
+    /// updater's watchdog accepts it only while that install awaits a commit.
+    /// Unsigned.
     Commit {
         device_id: String,
         request_id: String,
     },
 }
 
-/// The shape of [`TunToUpdater::Response::payload`], once the outer
-/// signature has been verified and its bytes handed to the updater daemon
-/// for its own, independent re-parse. Nothing upstream fixed this shape
-/// before `crates/tunel-updated/src/verify.rs` needed one, so it is
-/// pinned here — matching the design proposal's approval payload plus one
-/// field for the inner signature itself, which has to travel somewhere and
-/// is not part of what it signs:
+/// The shape of [`TunToUpdater::Response::payload`] after the outer
+/// signature has been verified and the bytes passed to the updater daemon for
+/// its own independent parse. It is the design's approval payload plus one
+/// field for the inner signature, which must be sent somewhere and is not
+/// part of what it signs:
 ///
 /// ```json
 /// {
@@ -372,37 +350,32 @@ pub enum TunToUpdater {
 /// }
 /// ```
 ///
-/// **Not itself the bytes an inner signature covers.** That is
-/// [`deploy_inner_string`]'s job, reconstructed by a verifier from its own
-/// records, never from this struct's fields — see that function's doc
-/// comment for why reading the three claimed values back out of a *parsed*
-/// `DeployResponseInner` to feed into it would defeat the whole design.
-/// `action`, `request_id` and `bundle_sha256` exist here only so the phone
-/// can show the operator what it is about to sign, and so a verifier can
-/// check a claim against its own state before trusting a signature that was
-/// never asked to cover the claim in the first place.
+/// **These fields are not the bytes the inner signature covers.**
+/// [`deploy_inner_string`] builds those, and a verifier passes it values from
+/// its own records, never from this struct's fields. That function's
+/// documentation explains why passing it the three values parsed from a
+/// `DeployResponseInner` would defeat the design. `action`, `request_id` and
+/// `bundle_sha256` are here so the phone can show the operator what it is
+/// about to sign, and so a verifier can compare the claim against its own
+/// state. The signature does not cover the claim.
 ///
-/// `deploy_sig` is base64, standard alphabet, **with padding** — the same
-/// encoding [`crate::identity::signed_body`] uses for its own `sig` field —
-/// decoding to exactly 64 bytes, an ed25519 signature.
+/// `deploy_sig` is base64, standard alphabet, **with padding** (the encoding
+/// [`crate::identity::signed_body`] uses for its `sig` field), decoding to
+/// exactly 64 bytes, an ed25519 signature.
 ///
-/// This type states the *shape* only: field names and JSON types. It does
-/// not itself enforce the hex-length, action-word or signature checks
-/// `crates/tunel-updated/src/verify.rs::verify_deploy` applies — that
-/// function does not construct or consume this type; the type was added
-/// after it (see this module's own doc comment on why `proto` does not
-/// depend on `tunel-updated`, and the reverse dependency is what would be
-/// needed to share this type there directly); it exists so the shape is
-/// written down once, checked against a conformance vector
+/// This type states the *shape* only: field names and JSON types. It does not
+/// enforce the hex-length, action-word or signature checks that
+/// `verify_deploy` in `crates/tunel-updated/src/verify.rs` applies, and
+/// `verify_deploy` neither constructs nor consumes it. The type records the
+/// shape once, checked against a conformance vector
 /// (`crates/proto/tests/vectors/proto-update/deploy_response_envelope.json`)
-/// the same way every other shape in this crate is, for whichever task next
-/// builds the phone side or refactors the updater to parse through it.
+/// as every other shape in this crate is.
 ///
-/// Unknown fields are **tolerated**, not rejected — unlike
-/// [`deploy_inner_string`]'s signed bytes, this envelope is not itself what a
-/// signature covers, so a field a later version adds costs nothing to accept
-/// and ignore, the same reasoning [`crate::payload`] bodies and
-/// [`crate::link`]'s internal-link enums are held to.
+/// Unknown fields are **accepted and ignored**, unlike in
+/// [`deploy_inner_string`]'s signed bytes: this envelope is not what a
+/// signature covers, so a field added by a later version costs nothing to
+/// ignore. [`crate::payload`] bodies and [`crate::link`]'s internal-link enums
+/// follow the same rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployResponseInner {
     pub action: String,
@@ -412,74 +385,64 @@ pub struct DeployResponseInner {
     pub deploy_sig: String,
 }
 
-// ---------------------------------------------------------- inner signing
-
 /// The `action` word inside [`deploy_inner_string`]'s canonical form.
 ///
-/// **Deliberately not `DEPLOY_COMMIT` and not the literal `"deploy_commit"`
-/// reused inline.** The outer signed actions in [`crate::action`] sign
-/// `payload.to_string()` over a JSON object tagged `#[serde(tag = "action")]`
-/// — the identical construction: same key name, same canonicalization, same
-/// signing curve. Nothing collides today because no `SignedAction` variant
-/// exists for a deploy. But `DEPLOY_COMMIT` is a phone→server frame kind, and
-/// this repo signature-verifies authority-bearing phone→server frames, so a
-/// later `SignedAction::DeployCommit { bundle_sha256, request_id, serial }`
-/// would produce byte-identical signing input to this function's if this
-/// function used the same word. That would leave nothing but key management
-/// telling the outer signed-action scheme and the inner deploy-key scheme
-/// apart — and unlike a naming collision caught by a compiler, a signature
-/// namespace collision is invisible until it is exploited, and unfixable
-/// after a phone has enrolled a deploy key against the old bytes. The literal
-/// carries its own version so that widening what it authorizes later — a
-/// second inner action, say — is a new constant rather than a reused one.
+/// **Deliberately not `DEPLOY_COMMIT` or the literal `"deploy_commit"`.** The
+/// outer signed actions in [`crate::action`] sign `payload.to_string()` over
+/// a JSON object tagged `#[serde(tag = "action")]`: the same construction,
+/// with the same key name, canonicalization and signing curve. No outer
+/// signed action uses this word (`SignedAction::Deploy` signs `deploy`). But
+/// `deploy_commit` is a phone-to-server frame kind, and this project signs
+/// phone-to-server frames that carry authority, so a later signed
+/// `deploy_commit` action over `bundle_sha256`, `request_id` and `serial`
+/// would produce signing input byte-identical to this function's if both
+/// used the same word. Only key management would then separate the outer
+/// signed-action scheme from the inner deploy-key scheme. A compiler does not
+/// catch a collision between signature namespaces, it stays invisible until
+/// exploited, and it cannot be fixed once a phone has enrolled a deploy key
+/// against the old bytes. The literal carries a version so that a later
+/// change in what it authorizes, such as a second inner action, gets a new
+/// constant rather than reusing this one.
 pub const DEPLOY_INNER_ACTION: &str = "tunel.deploy.inner/1";
 
-/// The canonical byte string a deploy's inner signature covers: exactly
-/// `request_id`, `bundle_sha256` and `serial`, nothing else.
+/// The canonical bytes a deploy's inner signature covers: `request_id`,
+/// `bundle_sha256` and `serial`, and nothing else.
 ///
-/// Built by constructing a [`serde_json::Value`] and serializing it rather
-/// than by hand-formatting a string, so that each field's own escaping is
-/// `serde_json`'s problem and not this function's. `serde_json::Map` in this
-/// workspace is a `BTreeMap` — no crate here enables the `preserve_order`
-/// feature — so the serialized key order is always exactly alphabetical:
-/// `action`, `bundle_sha256`, `request_id`, `serial`. That is a property of
-/// this function's *output*, not a choice this function's *source* makes, and
-/// it is why the phone side cannot rely on the same guarantee: a JavaScript
-/// object preserves insertion order, so **the phone must build the object
-/// with keys written in this exact order** — `action`, `bundle_sha256`,
-/// `request_id`, `serial` — for `JSON.stringify` to produce the same bytes
-/// this function does. A phone that assembled the object in a different field
-/// order would sign bytes this function never emits, and the updater's
-/// independent reconstruction would never match them.
+/// Built by serializing a [`serde_json::Value`] rather than formatting a
+/// string by hand, so `serde_json` escapes each field. `serde_json::Map` in
+/// this workspace is a `BTreeMap` (no crate here enables the `preserve_order`
+/// feature), so the keys are serialized in alphabetical order: `action`,
+/// `bundle_sha256`, `request_id`, `serial`. The order comes from the map
+/// type, not from the order of the keys in this source. A JavaScript object
+/// preserves insertion order, so **the phone must insert the keys in exactly
+/// this order** (`action`, `bundle_sha256`, `request_id`, `serial`) for
+/// `JSON.stringify` to produce the same bytes. A phone that inserted them in
+/// another order would sign bytes this function never produces, and the
+/// updater's reconstruction would never match them.
 ///
-/// `action` is the fixed [`DEPLOY_INNER_ACTION`] literal: the inner signature
-/// is over a commitment to this one action, in its own namespace separate
-/// from the outer signed actions — see that constant's doc comment for why
-/// the separation is load-bearing rather than decorative.
+/// The `action` value is the fixed [`DEPLOY_INNER_ACTION`] literal, which
+/// places the inner signature in a namespace separate from the outer signed
+/// actions. That constant's documentation explains why the separation is
+/// required.
 ///
-/// **The invariant the whole feature rests on: the verifying side must
-/// reconstruct this string from its own staging record, never from the three
-/// values as the device sent them.** The updater already knows which
-/// `request_id`, `bundle_sha256` and `serial` it staged into quarantine
-/// before it ever showed the phone a card; that is the only copy of those
-/// values a signature check may read from. An implementer who instead pulls
-/// `request_id`/`bundle_sha256`/`serial` out of the forwarded
-/// [`TunToUpdater::Response`] payload and feeds *those* back into this
-/// function gets a signature that verifies over whatever the device claimed —
-/// every test in this crate still green, and the binding to what is actually
-/// sitting in quarantine silently gone. The device's copy of the three values
-/// exists only so the phone can show the operator what it is about to sign;
-/// it is not a source of truth for anything the updater checks against.
+/// **The invariant the feature depends on: the verifier must build this
+/// string from its own staging record, never from the three values the
+/// device sent.** The updater recorded the `request_id`, `bundle_sha256` and
+/// `serial` it staged before it showed the phone a card, and a signature
+/// check may read only that copy. A verifier that took the three values from
+/// the forwarded [`TunToUpdater::Response`] payload would accept a signature
+/// over whatever the device claimed. Every test in this crate would still
+/// pass, and the signature would no longer be bound to the build in
+/// quarantine. The device's copy exists only so the phone can show the
+/// operator what it is about to sign.
 ///
-/// This inner layer is only as strong as the key it is checked against, which
-/// is why **`deploy_enroll` must itself be signed by the device's own
-/// identity key** — the same session-signing key [`crate::action`]'s
-/// `SignedAction`s use, verified the same way at the same boundary. A
-/// `deploy_pub` registered from an unsigned or wrongly-verified
-/// `deploy_enroll` is a key nothing ties to an enrolled device, and the inner
-/// signature this function's bytes go under would then attest to nothing
-/// more than "someone possessing some key agreed" — the second key layer
-/// buying no more than the first already did.
+/// The inner signature is only as strong as the key it is checked against,
+/// so **`deploy_enroll` must itself be signed by the device's identity key**,
+/// the key [`crate::action`]'s `SignedAction`s use, verified the same way at
+/// the same boundary. A `deploy_pub` registered from an unsigned or wrongly
+/// verified `deploy_enroll` is not tied to any enrolled device. A signature
+/// under it would show only that someone holding some key agreed, which adds
+/// nothing to the first key layer.
 pub fn deploy_inner_string(request_id: &str, bundle_sha256: &str, serial: u64) -> String {
     serde_json::json!({
         "action": DEPLOY_INNER_ACTION,
@@ -490,17 +453,15 @@ pub fn deploy_inner_string(request_id: &str, bundle_sha256: &str, serial: u64) -
     .to_string()
 }
 
-// ---------------------------------------------------------------- root
-
 /// The `action` word inside [`root_inner_string`]'s canonical form. Distinct
 /// from [`DEPLOY_INNER_ACTION`], so a signature made for a deploy can never
-/// read as one for a root command, nor the reverse.
+/// be accepted for a root command, nor the reverse.
 pub const ROOT_INNER_ACTION: &str = "tunel.root.inner/1";
 
-/// The ceiling on a serialized [`RootCard`]: what the phone is shown is the
-/// whole command, so a command too long to show whole is refused rather than
-/// shortened. Well inside [`crate::frame::MAX_FRAME_BYTES`] with room for the
-/// envelope.
+/// The maximum size of a serialized [`RootCard`]. The phone shows the whole
+/// command, so a command too long to show in full is refused rather than
+/// shortened. Well below [`crate::frame::MAX_FRAME_BYTES`], leaving room for
+/// the envelope.
 pub const ROOT_CARD_MAX_BYTES: usize = 16 * 1024;
 
 /// The canonical bytes a root approval's inner signature covers: the request
@@ -524,8 +485,8 @@ pub fn root_inner_string(request_id: &str, argv: &[String], cwd: &str) -> String
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootCard {
     pub request_id: String,
-    /// The session that asked, when the updater could tell. The phone names
-    /// the session from this and falls back to a generic title without it.
+    /// The session that asked, if the updater could determine it. The phone
+    /// names the session from this, and shows a generic title without it.
     #[serde(
         default,
         deserialize_with = "absent_or_typed",
@@ -539,21 +500,20 @@ pub struct RootCard {
 }
 
 impl RootCard {
-    /// Whether the serialized card is within [`ROOT_CARD_MAX_BYTES`].
     pub fn fits(&self) -> bool {
         serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= ROOT_CARD_MAX_BYTES)
     }
 }
 
-/// What became of a root request.
+/// The outcome of a root request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RootOutcome {
-    /// Not an ending: the approval was taken and the command has started.
-    /// Published the moment the updater commits to the run, and replayed to
-    /// a new card connection for as long as the command runs, so a phone
-    /// that reloads reads "running" rather than a card it can approve again.
-    /// One of the other outcomes always follows for the same request.
+    /// Not a final outcome: the approval was accepted and the command has
+    /// started. Published as soon as the updater commits to the run, and
+    /// replayed to each new card connection while the command runs, so a
+    /// phone that reloads shows "running" rather than a card it could approve
+    /// again. Another outcome always follows for the same request.
     Running,
     Ran,
     Declined,
@@ -573,7 +533,7 @@ pub struct RootResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub exit_code: Option<i32>,
-    /// Open text, as [`DeployResult::message`] is.
+    /// Free text, as [`DeployResult::message`] is.
     #[serde(default)]
     pub message: String,
 }

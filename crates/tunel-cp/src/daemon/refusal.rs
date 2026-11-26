@@ -1,80 +1,82 @@
-//! A command that was refused becomes a record in the trace.
+//! Writes a refused command as a record in the trace.
 //!
-//! The trace is the account of a session's life. A command aimed at a session
-//! and turned away is something that happened to that session, so it is written
-//! there — not shown as a banner that fades, which is invisible to an operator
-//! who was not holding the phone and to an agent reading the trace afterwards,
-//! and not left in a server log nobody sees.
+//! The trace is the record of a session's history. A command aimed at a
+//! session and refused is an event in that session, so the refusal is written
+//! there. A banner that fades is invisible to an operator who was not holding
+//! the phone and to an agent reading the trace later, and a server log is
+//! read by nobody.
 //!
-//! **This is the lifecycle-mark mechanism, not a second one beside it.** The
-//! obligation is recorded under the registry file lock by whichever process
-//! performed the refusal, and the daemon alone pays it into the trace. Two
-//! kinds of process need that separation and neither is hypothetical:
+//! **This uses the lifecycle-mark mechanism, not a second one beside it.** The
+//! process that refused the command records a pending refusal mark under the
+//! registry file lock, and only the daemon appends pending marks to the trace.
+//! Two kinds of process need that separation, and both exist:
 //!
-//! - a one-shot control plane opens its own per-process sequence cache and
-//!   holds no dial loop, so a record written from one collides on sequence with
-//!   the daemon's and is never delivered live;
-//! - `tunneld` performs the refusals that matter most — the malformed ones,
-//!   stopped at the trust boundary before they travel — and is a system unit in
-//!   another trust domain that cannot take this lock at all. It reports what it
-//!   refused over the internal link, and the control plane records the
-//!   obligation on its behalf. That is why [`Cp::note_refusal`] takes a
-//!   refusal that happened rather than performing one.
+//! - A one-shot control plane opens its own per-process sequence cache and
+//!   runs no dial loop, so a record it wrote would reuse a sequence number the
+//!   daemon assigns and would never be delivered live.
+//! - `tunneld` performs the refusals that matter most, of malformed frames
+//!   stopped at the trust boundary, and is a system unit in another trust
+//!   domain that cannot take this lock at all. It reports what it refused
+//!   over the internal link, and the control plane records the pending mark
+//!   for it. That is why [`Cp::note_refusal`] takes a refusal that already
+//!   happened rather than performing one.
 //!
-//! **A refusal with no session to write into goes to the operator anyway.** It
-//! is published on `control`, which is the channel every enrolled device is
-//! subscribed to and — this is the part that matters — a channel this server
-//! named. The refusal to write `trace/<whatever arrived>` stands exactly as it
-//! did: a malformed frame may not mint a durable channel file on the operator's
-//! disk named by whoever sent it. Publishing somewhere the sender had no say
-//! over is what makes telling them safe.
+//! **A refusal with no session to write into still reaches the operator.** It
+//! is published on `control`, the channel every enrolled device subscribes
+//! to, and, more importantly, a channel whose name this server chose. The
+//! daemon still never writes `trace/<id from the frame>`, because a malformed
+//! frame must not create a durable channel file on the operator's disk with a
+//! name the sender chose. Publishing on a channel the sender cannot name is
+//! what makes reporting the refusal safe.
 
 use super::{frame, Cp};
 use proto::link::{RefusalReason, RefusedCommand};
 use proto::payload::{Refused, ServerPayload as _, REFUSED};
 
-/// What became of a refusal handed to [`Cp::note_refusal`].
+/// Where a refusal passed to [`Cp::note_refusal`] was recorded.
 ///
-/// Returned rather than swallowed, and `must_use`, because the answers are not
-/// interchangeable: they say **where** the refusal went, and one of them says
-/// it went nowhere. A caller that treats the call as fire-and-forget would be
-/// unable to tell a refusal the operator can read from one that vanished, which
-/// is the state decision 1 exists to end.
+/// The type is returned and `must_use` because the variants are not
+/// interchangeable: they state **where** the refusal went, and one states it
+/// went nowhere. A caller that ignored the result could not distinguish a
+/// refusal the operator can read from one that was lost.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalOutcome {
-    /// The session owes the trace a refusal record. On the daemon it has
-    /// already been written; anywhere else it waits on disk for one.
+    /// A pending refusal mark is recorded on the session. In the daemon the
+    /// record has already been appended to the trace. In any other process
+    /// the mark stays in the registry file until the daemon appends it.
     Recorded,
     /// The refused command named no session, and the refusal was published on
     /// `control` instead.
     ///
-    /// A malformed `launch` is the ordinary case, and these are the refusals
-    /// most worth seeing — the ones a device sends when it is sending nonsense.
-    /// They have no conversation to be part of, so they travel on the one
-    /// channel that is not about a single session, and the session list is
-    /// where the operator meets them.
+    /// A malformed `launch` is the usual case, and these are the refusals
+    /// most worth showing, because a device sends them when it sends invalid
+    /// frames. They belong to no conversation, so they are published on the
+    /// one channel that is not about a single session, and the operator sees
+    /// them in the session list.
     NoSession,
     /// The refused command named a session the registry does not hold, and the
     /// refusal was published on `control` instead.
     ///
-    /// The id came from a device, so it is resolved and never trusted: writing
-    /// to `trace/<whatever arrived>` would let a malformed frame mint a durable
-    /// channel file on the operator's disk, named by whoever sent it. That is
-    /// why this is homeless rather than filed under the name it arrived with,
-    /// and why what is published names no session at all. A session forgotten
-    /// between the refusal and this call lands here too, and that is the right
-    /// answer for it — a `forget` outranks a note about the trace it removed.
+    /// The id came from a device, so it is looked up in the registry and never
+    /// trusted. Writing to `trace/<id from the frame>` would let a malformed
+    /// frame create a durable channel file on the operator's disk with a name
+    /// the sender chose. So the refusal is not written under the id it
+    /// arrived with, and the published refusal names no session at all. A
+    /// session forgotten between the refusal and this call also ends here,
+    /// which is correct: a `forget` takes precedence over a note about the
+    /// trace it removed.
     NoSuchSession,
-    /// Nothing recorded it and nothing will come back for it.
+    /// The refusal was not recorded or published, and no later pass will
+    /// record it.
     ///
-    /// Two ways to arrive here, and both are about this machine rather than
-    /// about the refused command: the registry could not be written, so the
-    /// obligation does not exist; or the refusal was homeless on a control
-    /// plane that must not write the `control` channel, which is every one-shot
-    /// CLI process. Its own answer rather than one of the two above, because a
-    /// caller reading them as one would report a session that does not exist
-    /// while the disk is full.
+    /// Two conditions lead here, and both concern this machine rather than the
+    /// refused command. Either the registry could not be written, so no
+    /// pending mark exists, or the refusal had no session and the process
+    /// must not write the `control` channel, which is true of every one-shot
+    /// CLI process. It is a separate variant because a caller that merged it
+    /// with `NoSuchSession` would report a missing session while the real
+    /// cause is, for example, a full disk.
     NotRecorded,
 }
 
@@ -82,32 +84,32 @@ impl Cp {
     /// Records that a command was refused, so that the refusal reaches the
     /// trace.
     ///
-    /// **Takes a refusal that has already happened**, and performs none of it.
-    /// The refusing process may be this one — a strict parse in a command
-    /// handler — or `tunneld`, which stops a malformed frame at the boundary
-    /// and reports it over the link. Both arrive here, so both reach the
-    /// operator's account by the same path.
+    /// **It takes a refusal that has already happened**, and performs none of
+    /// it. The refusing process may be this one (a strict parse in a command
+    /// handler) or `tunneld`, which stops a malformed frame at the boundary and
+    /// reports it over the link. Both call this function, so both reach the
+    /// operator's record by the same path.
     ///
-    /// The two words are closed sets minted in `proto::link`, which is what
-    /// keeps a sender's own bytes out of the trace: a parser's error string
-    /// names the offending field, and on an unknown field that name *is* the
-    /// sender's text. Nothing else about the refused frame travels this far.
+    /// The command and reason are closed sets defined in `proto::link`, which
+    /// keeps a sender's own bytes out of the trace. A parser's error string
+    /// names the offending field, and for an unknown field that name *is* the
+    /// sender's text. Nothing else about the refused frame reaches this point.
     ///
-    /// The record is drained immediately on the daemon, rather than at the next
-    /// reconciliation pass. A refusal is news about the screen the operator is
-    /// looking at while they wonder why nothing happened; an interval later is
-    /// too late to answer that question. On a one-shot control plane the drain
-    /// declines to run and the obligation waits, which is the whole reason it
-    /// is recorded before it is written.
+    /// In the daemon the pending mark is appended to the trace immediately,
+    /// rather than at the next reconciliation pass. The operator is looking at
+    /// the screen and wondering why nothing happened, and one interval later
+    /// is too late to explain it. In a one-shot control plane the append does
+    /// not run and the mark stays in the registry, which is why the mark is
+    /// recorded before the trace record is written.
     ///
-    /// **A refusal with no session goes to `control` instead**, by the same
-    /// argument and not a weaker one: the malformed commands are the refusals
-    /// most worth seeing, and they are exactly the ones with no conversation to
-    /// be part of. Two answers say that happened — one for a command that named
-    /// no session at all, one for a command that named a session the registry
-    /// does not hold — and they are kept apart because they are different facts
-    /// about the refused command, not different destinations. See
-    /// `publish_homeless_refusal` below for why the channel is that one.
+    /// **A refusal with no session is published on `control` instead**, for
+    /// the same reason: the malformed commands are the refusals most worth
+    /// showing, and they are exactly the ones with no conversation. Two
+    /// variants report that outcome, one for a command that named no session
+    /// and one for a command that named a session the registry does not hold.
+    /// They are separate because they are different facts about the refused
+    /// command, not different destinations. `publish_homeless_refusal`
+    /// explains the choice of channel.
     pub fn note_refusal(
         &self,
         model_id: Option<&str>,
@@ -117,14 +119,14 @@ impl Cp {
         self.note_refusal_carrying(model_id, command, because, None)
     }
 
-    /// [`Cp::note_refusal`], for a refusal of a command whose payload was read,
-    /// carrying that command's nonce.
+    /// Same as [`Cp::note_refusal`], for a refused command whose payload was
+    /// read, carrying that command's nonce.
     ///
-    /// The nonce reaches only a refusal published on `control`: that one names
-    /// no session, so the nonce is the only way the device that asked can tell
-    /// its own refusal from another device's. It is kept only in the shape
-    /// [`proto::link::carried_nonce`] allows. A refusal filed into a session's
-    /// trace is unchanged.
+    /// The nonce is included only in a refusal published on `control`. That
+    /// refusal names no session, so the nonce is the only way the requesting
+    /// device can tell its own refusal from another device's. The nonce is
+    /// kept only in the form [`proto::link::carried_nonce`] allows. A refusal
+    /// written into a session's trace carries no nonce.
     pub fn note_refusal_carrying(
         &self,
         model_id: Option<&str>,
@@ -166,11 +168,12 @@ impl Cp {
                 );
             }
             Err(err) => {
-                // The registry is the only place an obligation can be recorded,
-                // so there is nowhere else to put this. Loud, and not fatal: a
-                // control plane that cannot write its registry has larger
-                // trouble than a missing footnote, and the paths that carry it
-                // say so on their own.
+                // The registry is the only place a pending mark can be
+                // recorded, so the refusal is logged as a warning and dropped.
+                // It is not fatal: a control plane that cannot write its
+                // registry has larger problems than one missing record, and
+                // the operations that need the registry report those
+                // failures themselves.
                 tracing::warn!(
                     model_id,
                     command = command.as_wire(),
@@ -185,40 +188,40 @@ impl Cp {
         RefusalOutcome::Recorded
     }
 
-    /// Tells the operator about a refusal that has no trace channel to ride,
-    /// and answers `homeless` once it has — or [`RefusalOutcome::NotRecorded`]
-    /// when this process could not.
+    /// Publishes a refusal that has no trace channel, and returns `homeless`
+    /// once published, or [`RefusalOutcome::NotRecorded`] when this process
+    /// could not publish it.
     ///
-    /// **`control`, and nothing else.** It is the channel every enrolled device
-    /// is subscribed to, and it is named by this server rather than by the
-    /// frame that was refused, which is the whole reason a refusal may be told
-    /// here and not in `trace/<whatever arrived>`. The session id such a frame
-    /// supplied does not travel: it is not the channel, it is not the frame's
-    /// `model_id`, and the body has no field it could sit in. What is published
-    /// is the same two closed words the trace record carries — a name a sender
-    /// invented would otherwise reach the phone on the strength of having been
-    /// refused. [`proto::payload::Refused`] is what says so: the body has two
-    /// words, both minted from the closed sets by `Refused::new`, and at most
-    /// the refused command's nonce, kept only as short lowercase hex.
+    /// **It publishes on `control` only.** Every enrolled device subscribes to
+    /// that channel, and its name comes from this server rather than from the
+    /// refused frame, which is why a refusal may be published there and not on
+    /// `trace/<id from the frame>`. The session id the frame supplied is not
+    /// published: it is not the channel, not the frame's `model_id`, and the
+    /// body has no field for it. The published body carries the same two
+    /// closed-set words the trace record carries, so a name a sender invented
+    /// cannot reach the phone by being refused. [`proto::payload::Refused`]
+    /// enforces that: the body has two words, both built from the closed sets
+    /// by `Refused::new`, and at most the refused command's nonce, kept only as
+    /// short lowercase hex.
     ///
-    /// **Only the daemon publishes.** The same one-writer-per-channel rule that
-    /// keeps a one-shot CLI out of a session's trace applies with more force to
-    /// `control`: the daemon writes it on every heartbeat, and a one-shot's own
-    /// per-process sequence cache would hand out a sequence the daemon has
-    /// already used. That is a record delivered to nobody, so it is not written
-    /// at all, and the answer says so rather than implying an operator was
-    /// told. No production path reaches this from a one-shot — a device's
-    /// frames are read by the daemon — and the guard is what keeps that true
-    /// rather than a thing to be remembered.
+    /// **Only the daemon publishes.** The rule of one writer per channel, which
+    /// keeps a one-shot CLI out of a session's trace, applies with more force
+    /// to `control`: the daemon writes it on every heartbeat, and a one-shot's
+    /// own per-process sequence cache would assign a sequence number the
+    /// daemon has already used. Such a record would reach no device, so it is
+    /// not written at all, and the return value says so rather than implying
+    /// the operator was told. No production path reaches this function from a
+    /// one-shot, because the daemon reads every device frame, and the
+    /// `is_bound` check keeps that true without relying on callers.
     ///
-    /// **What one malformed frame costs here, stated rather than throttled.**
-    /// A refusal filed against a session rides a queue that is capped
-    /// (`registry::MARKS_OWED_CAP`); this one does not. Each homeless refusal is
-    /// one line appended to the `control` channel's file, which nothing trims,
-    /// and one frame broadcast to every enrolled device — at whatever rate a
-    /// device can send frames that fail to parse. Rate limiting the link is an
-    /// open item and is deliberately not invented here, where it would apply to
-    /// one path and read as solved.
+    /// **The cost of one malformed frame is stated here, not limited.** A
+    /// refusal recorded against a session is held in a capped queue
+    /// (`registry::MARKS_OWED_CAP`), and this path has no cap. Each refusal
+    /// without a session appends one line to the `control` channel's file,
+    /// which nothing trims, and broadcasts one frame to every enrolled device,
+    /// at whatever rate a device can send frames that fail to parse. The link
+    /// has no rate limit, and none is added here, because a limit on this one
+    /// path would appear to solve the whole problem.
     fn publish_homeless_refusal(
         &self,
         command: RefusedCommand,

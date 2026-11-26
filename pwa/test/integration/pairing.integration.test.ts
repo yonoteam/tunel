@@ -26,14 +26,13 @@ let daemon: ChildProcess, cp: ChildProcess, dir: string, url: string, serverPubH
 beforeAll(async () => {
   if (!run) return;
   try {
-    // Project-owned scratch under the checkout's ignored `tmp/`, never a system
-    // temp path. Named fresh per run, so two runs cannot share a socket.
+    // Keep scratch in the checkout. Unique per-run directories prevent
+    // concurrent runs from sharing a socket.
     mkdirSync(path.join(REPO, 'tmp'), { recursive: true });
     dir = mkdtempSync(path.join(REPO, 'tmp', 'pairing-'));
     // Keep diagnostics beside the disposable fixture, including on setup failure.
     diagnosticPath = `${dir}.log`;
     diagnosticFd = openSync(diagnosticPath, 'a');
-    // Provision CA/TLS/wg/VAPID into `dir`.
     execFileSync(BIN, ['provision', '--host', '127.0.0.1', '--out-dir', dir]);
     const cfg = `
   listen = "127.0.0.1:0"
@@ -59,12 +58,11 @@ beforeAll(async () => {
   endpoint = "127.0.0.1:51820"
   `;
     writeFileSync(path.join(dir, 'tunneld.toml'), cfg);
-    // tunneld binds the tunnel socket; the control plane only dials it, so it
-    // has to be listening first.
+    // Start `tunneld` first because it binds the socket the control plane
+    // connects to.
     daemon = spawn(BIN, ['run', '--config', path.join(dir, 'tunneld.toml')], { stdio: ['ignore', 'ignore', 'pipe'] });
-    // The listener binds port 0 and the address it got is read back from the
-    // line announcing it: a port picked here and bound by tunneld later could
-    // be taken in between, and a fixed one by anything already holding it.
+    // Read the address assigned to port 0 from the listener log. Choosing a
+    // port before `tunneld` binds would race another process binding it.
     let said = '';
     daemon.stderr!.on('data', (chunk: Buffer) => { said += chunk.toString('utf8'); });
     const listening = await vi.waitFor(() => {
@@ -93,9 +91,9 @@ beforeAll(async () => {
       `claude_bin = ${JSON.stringify(FAKE_CLAUDE)}`,
       'heartbeat_ms = 200',
     ].join('\n'));
-    // `--no-systemd`: residents run as plain child processes, so this test
-    // needs no systemd unit manager. The real control plane has no synthetic
-    // trace source, so a resident is started below to produce one.
+    // Use `--no-systemd` to run residents as child processes without a unit
+    // manager. A resident must produce the trace because the real control
+    // plane provides no synthetic trace source.
     cp = spawn(CPBIN, ['--config', cpToml, '--no-systemd', 'serve'], { stdio: ['ignore', diagnosticFd, diagnosticFd], env: cpEnv });
     await vi.waitFor(() => {
       expect(existsSync(path.join(dir, 'adapter.sock')), 'the control plane is listening for residents').toBe(true);
@@ -116,8 +114,7 @@ beforeAll(async () => {
   } catch (error) { reportDiagnostics(); throw error; }
 });
 
-// Resolves when `child` has exited. The listener is attached before the kill,
-// so an exit between the two cannot be missed.
+// Attach the exit listener before killing the child to avoid missing exit.
 function exited(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return new Promise((resolve) => { child.once('exit', () => resolve()); });
@@ -131,7 +128,7 @@ afterAll(async () => {
   for (const child of children) child.kill();
   await Promise.all(gone);
   if (diagnosticFd !== undefined) closeSync(diagnosticFd);
-  // One directory per run under the checkout's tmp/; nothing else removes it.
+  // Each run owns its scratch directory and must remove it on teardown.
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -161,14 +158,13 @@ test.runIf(run)('pairs (PoP) and resumes against a live tunneld, then STOPs', as
   const channel = `trace/${modelId}`;
   conn2.on((e) => { if (e.kind === 'frame' && e.frame.channel === channel) frames.push(e.frame.body); });
   await conn2.resume(state);
-  // Whatever the resident has already reported is replayed and anything later
-  // arrives live on the same subscription, so this waits for the first record.
+  // The subscription replays existing records and receives new ones live,
+  // so await the first record regardless of when the resident emitted it.
   conn2.subscribe(channel, 'from-zero');
   await vi.waitFor(() => expect(frames.length, JSON.stringify(frames)).toBeGreaterThan(0),
     { timeout: 5000, interval: 25 });
   expect(frames[0], JSON.stringify(frames)).toMatchObject({ type: 'system', subtype: 'init' });
 
-  // Signed STOP acked by the real control plane on control.
   conn2.subscribe('control', 'live');
   let acked = false;
   conn2.on((e) => { if (e.kind === 'frame' && e.frame.type === 'stop_ack') acked = true; });

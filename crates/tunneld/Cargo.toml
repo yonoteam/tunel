@@ -7,12 +7,10 @@ repository.workspace = true
 
 [dependencies]
 proto = { path = "../proto" }
-# The root helper's own vocabulary — the action word it requires and the
-# refusal words it answers with — read out of its crate rather than copied
-# here. One of those words (`unknown-address`) is not a refusal on this side
-# and every other one is, so a copy that drifted would either refuse a revoke
-# the operator can complete or continue past one they cannot. The library
-# graph stays acyclic: the helper depends on `proto` and on nothing here.
+# Import the helper's action and refusal constants rather than copying them.
+# The `unknown-address` result permits revocation to continue, while other
+# refusals stop it. Diverging copies could reverse that decision. The helper
+# depends on `proto`, so this dependency keeps the library graph acyclic.
 tunel-wg-helper = { path = "../tunel-wg-helper" }
 snow = { workspace = true }
 base64 = { workspace = true }
@@ -37,50 +35,38 @@ axum-server = { workspace = true }
 p256 = { workspace = true }
 tower-http = { workspace = true }
 libc = { workspace = true }
-# web-push (via `ece` and the isahc client's curl backend) pulls in
-# openssl-sys transitively. Force it vendored/statically-built: this repo's
-# build box has no matching system OpenSSL dev headers, and a dynamically
-# linked build here picks up an ABI-incompatible libssl.so at runtime. The
-# "vendored" feature is unified across the whole dependency graph, so this
-# single line makes every openssl-sys instance build from source instead of
-# searching pkg-config.
+# The web-push dependency uses openssl-sys through ece and isahc's curl backend.
+# Build it from vendored source: this host lacks matching OpenSSL development
+# headers, and dynamic linking selects
+# an ABI-incompatible libssl.so at runtime. Cargo unifies the vendored feature
+# across the dependency graph, avoiding system discovery through pkg-config.
 openssl = { version = "0.10", features = ["vendored"] }
-# An app's relay terminates TLS itself rather than through `axum-server`, whose
-# acceptor offers `h2` first: a byte relay to an HTTP/1 app cannot carry it.
-# Already in the tree through `axum-server`'s `tls-openssl`; no new crate.
+# Terminate relay TLS without axum-server's acceptor, which offers `h2`
+# first. The byte relay requires HTTP/1. The crate is already a dependency
+# through axum-server's tls-openssl feature.
 tokio-openssl = "0.6"
 
 [features]
-# Nothing here is compiled into the daemon. The store's writers — `TokenStore::
-# put`, `put_for_session` and `HeldPreview::new` — are the only way to put a
-# preview on the desk from outside `preview.rs`, and gating them is what makes
-# "the handoff listener is the only writer" a property of the types rather than
-# a claim in a comment. `Clock::new` is here for the matching reason: the
-# daemon runs on `Clock::system` and a clock that can be stopped is a token
-# that never expires. The self-referential dev-dependency below turns the
-# feature on for every `cargo test` without it ever being a default feature of
-# the library, exactly as `tunel-cp` does it.
+# Production builds expose preview insertion only through the descriptor
+# handoff listener. The testing feature exposes `TokenStore::put`,
+# `put_for_session` and `HeldPreview::new` to tests. It also exposes `Clock::new`:
+# a stopped clock in production would prevent token expiry. The self dependency
+# enables these APIs for tests without making the feature a library default.
 testing = []
 
 [dev-dependencies]
 httpdate = "=1.0.3"
 tempfile = { workspace = true }
-# Paused time, so the send ceiling is proven without waiting it out.
+# Paused time tests the send deadline without waiting for it to elapse.
 tokio = { workspace = true, features = ["test-util"] }
-# The shared test waits (`proto::testing`).
 proto = { path = "../proto", features = ["testing"] }
 tunneld = { path = ".", features = ["testing"] }
 client-core = { path = "../client-core" }
-# The descriptor handoff is measured end to end: the test drives the real
-# sender in `tunel-cp` against the real listener here, because a test that
-# re-implements the sending half proves only that the test agrees with
-# itself. Both directions are dev-dependencies, so the library graph has no
-# cycle.
-# `features = ["testing"]` is what makes the raw `SCM_RIGHTS` senders visible
-# at all: they are gated behind it precisely so that a production build has no
-# route to the handoff socket except `hand_over`, which takes a verified
-# preview. The tests here need the raw ones — they send headers a correct
-# sender would never write.
+# Exercise the real descriptor sender against the real listener. A copied
+# sender would only test agreement between test implementations. Reciprocal
+# dev-dependencies do not create a library dependency cycle.
+# The testing feature exposes raw `SCM_RIGHTS` senders for invalid-header cases.
+# Production can send only through `hand_over`, which requires a verified preview.
 tunel-cp = { path = "../tunel-cp", features = ["testing"] }
 tokio-tungstenite = { workspace = true }
 p256 = { workspace = true, features = ["ecdh"] }

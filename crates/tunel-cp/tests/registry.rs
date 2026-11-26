@@ -7,14 +7,8 @@ use tunel_cp::registry::{
     ResidentState, MARKS_OWED_CAP,
 };
 
-/// A record in a given state, with every other field a value no assertion in
-/// this file depends on.
-///
-/// `state_since` is a fixed, obviously-stale `1` rather than `now_ms()`: a
-/// test that compares it against a fresh timestamp taken moments later needs
-/// the two to be unambiguously different, and two `now_ms()` calls close
-/// together can land in the same millisecond and make a missing stamp pass by
-/// accident.
+/// The helper uses a fixed old `state_since` so a fresh timestamp must differ.
+/// Two `now_ms()` calls in one millisecond could conceal a missing state stamp.
 fn record(model_id: &str, state: ResidentState) -> ResidentRecord {
     ResidentRecord {
         model_id: model_id.to_string(),
@@ -277,8 +271,8 @@ fn non_hideable_grandchild(state: Option<proto::payload::NativeState>) {
     let owner = finished_row(&map, "owner");
     assert!(owner.get("finished_children").is_none());
     assert!(owner.get("finished_generation").is_none());
-    // Establish a positive contrast so these assertions cannot pass on a
-    // projection that never computes finished metadata.
+    // Remove the blocking descendant to prove the projection computes
+    // finished metadata when the subtree qualifies.
     reg.remove("grandchild").unwrap();
     assert_eq!(
         finished_row(&finished_map(&reg), "owner")["finished_children"],
@@ -550,10 +544,8 @@ fn named_reservations_are_exact_case_and_globally_unique() {
 
 #[test]
 fn a_found_origin_is_never_registered() {
-    // A Claude Code process a resident started with a shell command is shown
-    // on the phone and stored nowhere: no record, so nothing in the registry
-    // can ever give it a control. Measured: the reservation's error, and the
-    // registry file's bytes and record count before and after.
+    // Found processes must have no registry record from which controls could
+    // be granted. Check the reservation error, file bytes and record count.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("registry.json");
     let mut reg = Registry::load_or_create(&path).unwrap();
@@ -586,8 +578,7 @@ fn a_found_origin_is_never_registered() {
         before,
         "a refused found reservation wrote to the registry"
     );
-    // The registry holds its file lock while it lives; reopening beside it
-    // would wait on that lock for ever.
+    // Release the registry's lifetime file lock before reopening it.
     drop(reg);
     let reloaded = Registry::load_or_create(&path).unwrap();
     assert_eq!(reloaded.list().len(), 1);
@@ -1017,10 +1008,8 @@ fn workspace_resolution_applies_parent_after_resolving_a_symlink() {
     assert_eq!(aliased.dir, direct_row.dir);
 }
 
-/// The id carries the directory it came from, and its suffix is the only thing
-/// that varies with it. That two residents in one directory get *different*
-/// suffixes is a property of the reservation, not of this shaping function, and
-/// is pinned in `tests/model_id.rs`.
+/// Reservation assigns distinct suffixes to residents sharing a directory,
+/// as tested in `tests/model_id.rs`. This function only constructs the id.
 #[test]
 fn model_id_is_derived_from_the_directory() {
     let a = model_id_with_suffix(
@@ -1037,10 +1026,8 @@ fn model_id_is_derived_from_the_directory() {
 
 #[test]
 fn an_ordinary_directory_name_still_yields_a_usable_unit_name() {
-    // The id becomes the unit name, which is held to a narrow character set.
-    // An ordinary project directory with a space in it, and one whose name
-    // would otherwise be a glob aimed at every other resident, must both come
-    // out usable rather than failing at launch.
+    // Resident ids become unit names. Spaces must remain launchable, and
+    // glob characters must not match other resident units.
     for dir in ["/home/x/My Project", "/home/x/web*", "/home/x/++"] {
         let id = model_id_with_suffix(std::path::Path::new(dir), &[0x01, 0x02, 0x03, 0x04, 0x05]);
         let unit = format!("resident-{id}.service");
@@ -1067,16 +1054,10 @@ fn records_survive_a_reload() {
     assert_eq!(got.session_id.as_deref(), Some("sess-1"));
 }
 
-/// A resident killed at its ceiling reaches `Stopped` before anything can ask
-/// the manager why — the cgroup is emptied, the shim's connection closes, and
-/// the record is written in that instant. The sweep's verdict arrives after,
-/// against a record that has already stopped, and it is the only account of
-/// the ending anyone will ever get.
-///
-/// What it must do is write the sentence and nothing else. `state_since` is
-/// the generation check every probe outside the registry lock compares
-/// against, and a mark is a line in the operator's conversation, so a record
-/// that ended once must not be restamped or announced again.
+/// A ceiling kill closes the shim connection and can set `Stopped` before
+/// the sweep obtains the cause from the manager. Add the later reason without
+/// changing `state_since`, which concurrent probes use as a generation check,
+/// or queuing another stop mark for the conversation.
 #[test]
 fn a_stop_that_was_a_ceiling_kill_gains_the_reason_without_ending_twice() {
     let dir = tempfile::tempdir().unwrap();
@@ -1085,7 +1066,6 @@ fn a_stop_that_was_a_ceiling_kill_gains_the_reason_without_ending_twice() {
     reg.insert(record("proj-aaaa", ResidentState::Running))
         .unwrap();
 
-    // The ordinary path: the connection closed and the unit was already gone.
     reg.apply(
         "proj-aaaa",
         &Event::ShimLost {
@@ -1119,8 +1099,7 @@ fn a_stop_that_was_a_ceiling_kill_gains_the_reason_without_ending_twice() {
         "explaining an ending queued a second one for the conversation"
     );
 
-    // And it settles: a second pass has nothing left to say, so the sweep does
-    // not rewrite the registry for this record on every tick for ever.
+    // Repeating the explanation must not rewrite the registry on every sweep.
     let before = reg.get("proj-aaaa").unwrap().clone();
     assert!(
         reg.apply("proj-aaaa", &Event::KilledAtLimit)
@@ -1154,10 +1133,8 @@ fn updating_an_unknown_model_is_an_error_not_a_silent_no_op() {
 
 #[test]
 fn two_concurrent_writers_both_survive_and_the_file_still_parses() {
-    // `flock` is held on an open file description, so two `Registry` values
-    // built from independent opens exclude each other exactly as two
-    // processes do — which is the case that matters: the daemon and the
-    // operator CLI write this file at the same time.
+    // Independent opens acquire separate file descriptions, so `flock`
+    // excludes these threads as it excludes daemon and CLI processes.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("registry.json");
     {
@@ -1175,10 +1152,8 @@ fn two_concurrent_writers_both_survive_and_the_file_still_parses() {
                 for i in 1..=ROUNDS {
                     let mut reg = Registry::load_or_create(&path).expect("registry still parses");
                     reg.touch_trace(id, i).unwrap();
-                    // Alternated so every round writes: `HarnessSpoke` raises
-                    // the record and `HandoffDeclared` puts it back, and a
-                    // round that wrote nothing would not be a concurrent
-                    // writer at all.
+                    // Alternate event inputs. The preceding trace update ensures
+                    // every iteration saves even when the event returns `Stay`.
                     reg.apply(
                         id,
                         if i % 2 == 0 {
@@ -1196,9 +1171,8 @@ fn two_concurrent_writers_both_survive_and_the_file_still_parses() {
         w.join().unwrap();
     }
 
-    // Neither writer's record was overwritten by the other's whole-file save,
-    // and nothing left the file unparseable. A lost record takes the
-    // resident's unit name with it, which is what the stop path needs.
+    // Whole-file saves must preserve both records and their unit names,
+    // which are required to stop residents.
     let reg = Registry::load_or_create(&path).expect("the registry still parses");
     for id in ["a-1111", "b-2222"] {
         let got = reg.get(id).unwrap_or_else(|| panic!("{id} was lost"));
@@ -1206,8 +1180,6 @@ fn two_concurrent_writers_both_survive_and_the_file_still_parses() {
         assert_eq!(got.unit, format!("resident-{id}.service"));
     }
 
-    // No writer's scratch file is left behind, and none of them collided on
-    // one shared name.
     let leftovers: Vec<_> = dir
         .path()
         .read_dir()
@@ -1221,8 +1193,8 @@ fn two_concurrent_writers_both_survive_and_the_file_still_parses() {
 
 #[test]
 fn the_registry_is_readable_only_by_its_owner() {
-    // It holds every project path, mandate path and session id; the store
-    // beside it is 0700 and the adapter socket 0600.
+    // The registry contains project paths, mandate paths and session ids.
+    // Its owner-only mode complements the 0700 store and 0600 adapter socket.
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("registry.json");
@@ -1232,20 +1204,9 @@ fn the_registry_is_readable_only_by_its_owner() {
     assert_eq!(mode, 0o600, "registry.json is {mode:o}");
 }
 
-/// The map is *built* from the type the phone parses, not merely readable as
-/// one afterwards.
-///
-/// The difference is where a mistake is caught. While this returned loose
-/// JSON, a row that dropped `last_activity` or misspelled `state` compiled
-/// here and was only noticed by a test one crate away that read the published
-/// frame back — and only for the fields that test happened to name. The type
-/// is what makes a row that does not say what a row says fail to compile.
-///
-/// The bytes are asserted whole, including the fields a row must *not* carry:
-/// `reason` is omitted where there is nothing to explain rather than sent as
-/// a null, and `pending_approvals` is not this function's to add. A type that
-/// wrote either one differently would change the activity map on the wire,
-/// which is the one thing this port may not do.
+/// Constructing `Activity` makes missing or misspelled required fields a
+/// compile error. Check the full wire body too: omit an absent `reason`,
+/// and leave `pending_approvals` for the caller to add.
 #[test]
 fn the_activity_map_is_built_from_the_type_the_phone_parses() {
     use proto::payload::ServerPayload as _;
@@ -1294,16 +1255,13 @@ fn models_body_matches_the_shape_the_pwa_renders() {
 
     let models = reg.models_body().models;
     assert_eq!(models.len(), 1);
-    // `proto::payload::ModelRow`, which is the declared shape both languages
-    // are written against: { id, state, last_activity, … }.
     assert_eq!(models[0].id, "proj-aaaa");
     assert_eq!(models[0].state, "running");
     assert_eq!(models[0].last_activity, 99);
 }
 
-/// A row that names only `tunel-2f3a` tells the operator nothing about where
-/// the resident is working. The directory is already on the record; it was
-/// simply never sent.
+/// The activity map includes the directory so the operator can locate a
+/// resident's work without inferring it from the resident id.
 #[test]
 fn the_activity_map_names_the_directory_and_when_it_started() {
     let dir = tempfile::tempdir().unwrap();
@@ -1318,13 +1276,11 @@ fn the_activity_map_names_the_directory_and_when_it_started() {
     assert_eq!(models[0].created_at, 1_700_000_000_000);
 }
 
-/// The registry file is durable state written by more than one process, and a
-/// deployed server has records in it that predate every field added since.
+/// Deployed registry files may omit fields added by newer builds.
 #[test]
 fn a_registry_written_before_this_field_existed_still_loads() {
-    // A registry that fails to parse takes every resident's unit name with it,
-    // and that is what the stop path needs. An old record is a Claude record:
-    // when it was written, that was the only harness there was.
+    // A parse failure would prevent access to unit names needed for Stop.
+    // Default records predating harness selection to Claude Code.
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("registry.json");
     std::fs::write(
@@ -1342,7 +1298,7 @@ fn a_registry_written_before_this_field_existed_still_loads() {
     assert_eq!(rec.harness, Harness::ClaudeCode);
 }
 
-/// The row cannot draw a badge the map does not carry.
+/// The activity map supplies the harness badge displayed by the app.
 #[test]
 fn the_activity_map_says_which_harness_each_row_is() {
     use proto::payload::ServerPayload as _;
@@ -1355,9 +1311,8 @@ fn the_activity_map_says_which_harness_each_row_is() {
 
     let map = reg.models_body();
     assert_eq!(map.models[0].harness, Harness::Codex);
-    // And it reaches the phone: the field is skipped when it holds the default,
-    // so a row that is not the default has to say so on the wire or the badge
-    // never arrives.
+    // The default harness is omitted on the wire. A non-default harness
+    // must serialize explicitly for the app to display its badge.
     let body = map.to_body();
     assert_eq!(body["models"][0]["harness"], "codex");
 }
@@ -1371,7 +1326,6 @@ fn removing_a_record_takes_it_out_of_the_map_and_the_file() {
         r.insert(rec("m1")).unwrap();
         r.insert(rec("m2")).unwrap();
         assert!(r.remove("m1").unwrap());
-        // A second removal is not an error; it is the same answer.
         assert!(!r.remove("m1").unwrap());
     }
     let reloaded = Registry::load_or_create(&path).unwrap();
@@ -1382,18 +1336,16 @@ fn removing_a_record_takes_it_out_of_the_map_and_the_file() {
     );
 }
 
-/// A resident stopped by something the user did not choose records why. That
-/// explanation reached the daemon's log and nothing else, so on the phone the
-/// row still read as a bare `stopped` — which is exactly the outcome the field
-/// exists to prevent.
+/// Send stop reasons in the activity map so the app can explain an
+/// unrequested stop rather than showing only `stopped`.
 #[test]
 fn a_reason_rides_the_activity_map_beside_the_state() {
     let dir = tempfile::tempdir().unwrap();
     let mut reg = Registry::load_or_create(&dir.path().join("r.json")).unwrap();
     reg.insert(rec("proj-aaaa")).unwrap();
     reg.insert(rec("proj-bbbb")).unwrap();
-    // A launch that never connected, over a record the machine can answer
-    // for: the reason it writes is the table's, not this test's.
+    // Derive the failed-start reason from the lifecycle table, rather
+    // than supplying it in the fixture.
     reg.apply(
         "proj-aaaa",
         &Event::StartupDeadlinePassed {
@@ -1409,9 +1361,8 @@ fn a_reason_rides_the_activity_map_beside_the_state() {
     let with = map.models.iter().find(|m| m.id == "proj-aaaa").unwrap();
     assert_eq!(with.reason.as_deref(), Some("Never started"));
 
-    // A row with nothing to explain carries no field at all, rather than a
-    // null the view would have to know to ignore — so this half is asserted on
-    // the bytes, which is where the difference between the two lives.
+    // Assert the serialized absence of `reason`, since a typed `None` alone
+    // would not distinguish an omitted field from JSON null.
     let body = map.to_body();
     let rows = body["models"].as_array().unwrap();
     let without = rows.iter().find(|m| m["id"] == "proj-bbbb").unwrap();
@@ -1421,10 +1372,8 @@ fn a_reason_rides_the_activity_map_beside_the_state() {
     );
 }
 
-/// The two records the deployed server has been stuck with. A handoff that
-/// completed left no declaration behind, so it must load as the settled state —
-/// the one the phone can pick up and remove — rather than as a kill still in
-/// flight.
+/// Legacy completed handoffs have no `declared_at`. Load them as
+/// `HandedOff`, enabling pick-up and removal, rather than `HandingOff`.
 #[test]
 fn a_completed_handoff_on_disk_loads_as_handed_off() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1449,9 +1398,8 @@ fn a_completed_handoff_on_disk_loads_as_handed_off() {
     }
 }
 
-/// A handoff whose kill was still in flight carried `declared_at`. That is the
-/// state the sweeps must be able to reach, and it is a different state from the
-/// completed one.
+/// Legacy `declared_at` identifies an unconfirmed handoff kill. Preserve
+/// that timestamp in `HandingOff` so sweeps can reconcile it.
 #[test]
 fn a_declared_handoff_on_disk_loads_as_handing_off() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1471,8 +1419,7 @@ fn a_declared_handoff_on_disk_loads_as_handing_off() {
     assert_eq!(rec.state_since, 1786124500000);
 }
 
-/// The old field is never written again, so a registry cleans itself up the
-/// first time anything saves it.
+/// Omit `declared_at` on save after migration to `state_since`.
 #[test]
 fn a_migrated_registry_stops_carrying_the_old_field() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1502,8 +1449,8 @@ fn a_migrated_registry_stops_carrying_the_old_field() {
     );
 }
 
-/// The single mutator runs the machine rather than taking a state from its
-/// caller, and stamps when the state was written.
+/// Derive the target state from the lifecycle event and stamp the transition,
+/// rather than accepting a caller-selected state.
 #[test]
 fn apply_moves_a_record_through_the_machine_and_stamps_it() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1524,8 +1471,7 @@ fn apply_moves_a_record_through_the_machine_and_stamps_it() {
     assert!(rec.state_since >= before);
 }
 
-/// An event the machine has nothing to say about writes nothing at all —
-/// including the timestamp, which the sweeps use as a generation check.
+/// A `Stay` must preserve the timestamp used by sweeps as a generation check.
 #[test]
 fn apply_writes_nothing_when_the_machine_stays_put() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1535,9 +1481,8 @@ fn apply_writes_nothing_when_the_machine_stays_put() {
         .insert(record("proj-aaaa", ResidentState::Stopped))
         .unwrap();
     let stamped = registry.get("proj-aaaa").unwrap().state_since;
-    // `save` publishes through a rename, which gives the file a fresh mtime
-    // even when the bytes it carries are unchanged — so this catches a
-    // spurious write that a bytes-only comparison would miss.
+    // A save replaces the inode even if bytes are unchanged. Compare mtime
+    // to detect writes that a content comparison would miss.
     let written_before = std::fs::metadata(&path).unwrap().modified().unwrap();
 
     let moved = registry
@@ -1558,10 +1503,8 @@ fn apply_writes_nothing_when_the_machine_stays_put() {
     );
 }
 
-/// A clean exit is the most ordinary way a session ends, and it used to be
-/// written by a setter that named `Stopped` directly, under a guard the caller
-/// held. Through the mutator the guard is the machine's, and the same call is
-/// safe against every state.
+/// The lifecycle table determines whether `HarnessExited` ends a running record
+/// or leaves a completed handoff unchanged.
 #[test]
 fn a_clean_exit_settles_a_running_record_and_leaves_a_transfer_alone() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1589,9 +1532,8 @@ fn a_clean_exit_settles_a_running_record_and_leaves_a_transfer_alone() {
     );
 }
 
-/// The refusal's account survives the transaction that wrote it, and reaches
-/// the record from the lifecycle table rather than from the call site — which
-/// is what closed the window between reading `Starting` and writing over it.
+/// The registry applies `ConnectionRefused` under the registry lock so it
+/// cannot overwrite a concurrent promotion from `Starting` to `Running`.
 #[test]
 fn a_refused_connection_is_recorded_only_over_a_launch_still_in_flight() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1629,9 +1571,9 @@ fn a_refused_connection_is_recorded_only_over_a_launch_still_in_flight() {
     );
 }
 
-/// A resident that keeps working refreshes when it last spoke, and must not
-/// thereby refresh when its state was written — that is what let an abandoned
-/// declaration on a busy resident look freshly made forever.
+/// Trace activity updates `last_trace_ts`, not `state_since`. Refreshing
+/// the latter would indefinitely postpone reconciliation of a busy resident's
+/// unconfirmed handoff.
 #[test]
 fn trace_activity_does_not_move_the_state_stamp() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1652,19 +1594,13 @@ fn trace_activity_does_not_move_the_state_stamp() {
     assert_eq!(registry.get("proj-aaaa").unwrap().state_since, stamped);
 }
 
-// -- The obligation queue --------------------------------------------------
-
-/// The environment variable that turns the child half of
-/// `an_obligation_written_by_one_process_outlives_it_and_is_read_by_another`
-/// from an inert test into the writer it is spawned to be.
+/// Enable the child writer only when the parent process test supplies
+/// a registry path. Ordinary suite runs leave the child test inactive.
 const CHILD_REGISTRY: &str = "TUNEL_TEST_OBLIGATION_REGISTRY";
 
-/// A transition that moves a record records what it owes the trace, in the
-/// same save as the state, stamped with the state's own time.
-///
-/// `state_since` and not the drain's clock: whatever writes the marker stamps
-/// its frame when it writes it, so if the obligation did not carry the
-/// boundary's own time a late drain would still say the wrong `when`.
+/// Save the pending trace mark atomically with the state transition and
+/// its `state_since`. A later drain stamps its frame at append time, so the
+/// mark must preserve the original event time separately.
 #[test]
 fn a_transition_records_the_mark_it_owes_beside_the_state_it_wrote() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1690,10 +1626,8 @@ fn a_transition_records_the_mark_it_owes_beside_the_state_it_wrote() {
     );
 }
 
-/// Two obligations on one record are told apart, so whatever discharges them
-/// can remove exactly the one it wrote. They can be appended in the same
-/// millisecond and by different processes, so neither the clock nor the mark
-/// is an identity.
+/// Assign distinct ids so draining can remove only marks actually appended.
+/// Neither timestamp nor mark kind is unique across processes or milliseconds.
 #[test]
 fn two_obligations_on_one_record_carry_different_ids() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1714,23 +1648,12 @@ fn two_obligations_on_one_record_carry_different_ids() {
     assert_ne!(owed[0].id, owed[1].id);
 }
 
-/// An event the machine had nothing to say about owes nothing either.
-///
-/// Every `(state, event)` pair, because one example cannot check this. The
-/// obvious example — a relaunch of a record already `Starting`, which happens
-/// on every retry — **cannot fail**: `mark`'s `Launched` arm reads the
-/// from-state, and from `Starting` it answers `None` whether or not the caller
-/// guards on the `Stay`. It is the same hole as the property test this
-/// replaced, one level down.
-///
-/// The pairs that can fail are the ones where `mark` would answer `Some` for a
-/// transition that never happened, and they are the dangerous ones: `mark`
-/// reads `to` for the sweeps and the exits, and on a `Stay` the destination
-/// *is* the state the record already holds. `Swept { Gone }` over an already
-/// `Stopped` record is the worst of them — the reconciliation pass raises it
-/// every interval for the life of the record, so an append that ignored the
-/// `Stay` would file one `stopped` obligation per sweep, forever, in a file
-/// reparsed on every heartbeat tick.
+/// Test all state/event pairs because `Launched` from `Starting` would queue
+/// no mark even if the caller failed to guard `Stay`. In contrast, `mark`
+/// uses the destination for sweeps and exits, so calling it after `Stay` can
+/// produce a mark for a transition that never happened. Repeated
+/// `Swept { liveness: Gone }` on `Stopped` would then queue a new stopped mark
+/// on every reconciliation pass.
 #[test]
 fn no_event_that_moves_nothing_owes_anything_in_any_state() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1792,17 +1715,10 @@ fn no_event_that_moves_nothing_owes_anything_in_any_state() {
     );
 }
 
-/// The whole reason the obligation exists rather than a direct trace write:
-/// `handoff` and `stop --interrupt` run in a **different process** from the
-/// daemon that will discharge them, no mutex spans the two, and the registry
-/// file is the only state they share. So the account has to be on disk before
-/// the process that caused the transition can die.
-///
-/// Driven literally, with a real process death rather than a dropped value in
-/// this one. The child is this same test binary re-run under a filter naming
-/// `child_writes_an_obligation_then_dies`, with the registry path in its
-/// environment; that test is inert without the variable, so an ordinary run of
-/// the suite passes straight through it.
+/// The CLI's `handoff` and `stop --interrupt` run separately from the daemon
+/// that appends their trace marks. Persist the marks in their shared registry
+/// before the CLI exits. Run the child writer in a separate process to prove
+/// the mark remains readable after that process ends.
 #[test]
 fn an_obligation_written_by_one_process_outlives_it_and_is_read_by_another() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1840,9 +1756,9 @@ fn an_obligation_written_by_one_process_outlives_it_and_is_read_by_another() {
     assert_eq!(rec.marks_owed[0].state_since, rec.state_since);
 }
 
-/// The writer half of the test above, and inert on its own. Raises the event
-/// `stop --interrupt` raises, then returns — ending the process, which is the
-/// point.
+/// The parent process test invokes this child to apply `RestartDeclared`,
+/// the event used by `stop --interrupt`, then exit. Without the environment
+/// variable this test does nothing.
 #[test]
 fn child_writes_an_obligation_then_dies() {
     let Ok(path) = std::env::var(CHILD_REGISTRY) else {
@@ -1857,11 +1773,8 @@ fn child_writes_an_obligation_then_dies() {
     );
 }
 
-/// The account rides the mark. Most transitions say enough in their subtype
-/// alone, but the ones a sweep writes do not: `stopped` says a session ended
-/// and nothing about a handover that was declared and never confirmed. The
-/// registry's own `reason` field carries that for the activity map, and the
-/// trace is supposed to be the account, so the obligation takes it too.
+/// A stopped subtype alone cannot explain an unconfirmed handoff. Copy
+/// the transition reason into the pending mark as well as the activity row.
 #[test]
 fn an_obligation_carries_the_reason_the_transition_wrote() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1897,15 +1810,9 @@ fn an_obligation_carries_the_reason_the_transition_wrote() {
     );
 }
 
-/// A queue nothing drains stops growing rather than growing without bound. The
-/// registry file is reparsed on every heartbeat tick, and two situations
-/// genuinely accrue: a store that keeps refusing the marker, and CLI-only use
-/// with the daemon down for days.
-///
-/// Drop-oldest, so what survives is the newest account of the session. The
-/// oldest mark is the one whose absence costs least, and the alternative —
-/// refusing the newest — would make a queue that filled up once stop recording
-/// anything ever again.
+/// The registry bounds the queue when trace appends keep failing or CLI
+/// commands run while the daemon is down. It drops the oldest mark to preserve
+/// recent events and continue accepting new marks when the queue is full.
 #[test]
 fn an_obligation_queue_nothing_drains_stops_at_the_cap() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1914,9 +1821,8 @@ fn an_obligation_queue_nothing_drains_stops_at_the_cap() {
         .insert(record("proj-aaaa", ResidentState::Stopped))
         .unwrap();
 
-    // Twice the cap's worth of marks, alternating so the two kinds are
-    // distinguishable: a relaunch of a stopped session owes `resumed`, and the
-    // confirmed kill that stops it again owes `stopped`.
+    // Append twice the cap, alternating `Resumed` and `Stopped` so the
+    // newest retained mark is distinguishable.
     for _ in 0..MARKS_OWED_CAP {
         registry.apply("proj-aaaa", &Event::Launched).unwrap();
         registry.apply("proj-aaaa", &Event::KillConfirmed).unwrap();
@@ -1931,9 +1837,8 @@ fn an_obligation_queue_nothing_drains_stops_at_the_cap() {
     );
 }
 
-/// The drain writes a mark to the trace and strikes it off in a *second*
-/// registry transaction, so another process can append in between. Removal is
-/// therefore by identity: everything it did not write stays owed.
+/// Trace append and mark removal are separate registry transactions.
+/// Remove by id so marks another process appended between them remain pending.
 #[test]
 fn discharging_marks_removes_only_the_ones_named() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1944,8 +1849,8 @@ fn discharging_marks_removes_only_the_ones_named() {
         .unwrap();
     registry.apply("proj-aaaa", &Event::KillConfirmed).unwrap();
     let written = registry.get("proj-aaaa").unwrap().marks_owed[0].id.clone();
-    // Appended after the drain would have read the queue and before it strikes
-    // anything off: another process's transition, which nothing has written.
+    // Simulate a transition appended after the drain read its queue but
+    // before it removes completed marks.
     registry.apply("proj-aaaa", &Event::Launched).unwrap();
 
     assert_eq!(
@@ -1962,20 +1867,15 @@ fn discharging_marks_removes_only_the_ones_named() {
         "a mark that was never written was struck off with the ones that were"
     );
     assert_ne!(owed[0].id, written);
-    // And it is gone from the file, not merely from this handle: the drain's
-    // two transactions are two separate reads of the same file. Dropped first,
-    // and this is not tidiness — a `Registry` holds the registry's lock for its
-    // whole lifetime, and a second one opened while the first is alive waits
-    // for it, in this process as readily as in any other.
+    // Reopen to check durable removal across the drain's two transactions.
+    // Drop the first handle to release its lifetime file lock before reopening.
     drop(registry);
     let reloaded = Registry::load_or_create(&path).unwrap();
     assert_eq!(reloaded.get("proj-aaaa").unwrap().marks_owed.len(), 1);
 }
 
-/// Striking off a mark for a record that is no longer there is not a failure.
-/// A `forget` in another process outranks a footnote about the session it
-/// removed, and treating this as an error would put a warning in the log every
-/// time somebody removed a session with marks outstanding.
+/// A concurrent forget may remove the record before its marks are cleared.
+/// Treat absence as success to avoid a warning for an already removed session.
 #[test]
 fn discharging_marks_for_a_forgotten_record_is_not_an_error() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1988,13 +1888,11 @@ fn discharging_marks_for_a_forgotten_record_is_not_an_error() {
     );
 }
 
-/// The registry file is durable state written by more than one process, and a
-/// deployed server has records in it that predate every field added since.
+/// Deployed registry files may omit fields added by newer builds.
 #[test]
 fn a_registry_written_before_the_last_seen_turn_existed_still_loads() {
-    // A registry that fails to parse takes every resident's unit name with it,
-    // and that is what the stop path needs. A record that names no turn has
-    // simply never had one witnessed, which is what the import reads it as.
+    // Keep old records parseable so Stop can still obtain their unit names.
+    // An absent turn id means no turn has been observed for import deduplication.
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("registry.json");
     std::fs::write(
@@ -2013,13 +1911,10 @@ fn a_registry_written_before_the_last_seen_turn_existed_still_loads() {
     assert_eq!(rec.last_seen_turn_id, None);
 }
 
-/// The registry file predates the model picker on every deployed server, and a
-/// record that names no chosen model is every record written before it.
+/// Records predating the model picker omit `harness_model`.
 #[test]
 fn a_registry_written_before_a_model_could_be_chosen_still_loads() {
-    // Absent is not a value to fill in: nobody has chosen, so the harness's own
-    // configuration decides — which is the operator's decision too, made
-    // somewhere this file cannot see.
+    // An absent choice leaves model selection to the harness's configuration.
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("registry.json");
     std::fs::write(
@@ -2042,8 +1937,8 @@ fn a_registry_written_before_a_model_could_be_chosen_still_loads() {
     );
 }
 
-/// The choice has to outlive the process that took it: the two relaunch doors
-/// that matter are a one-shot CLI, which reads this file and nothing else.
+/// Persist the choice because one-shot CLI relaunches recover it only
+/// from the registry.
 #[test]
 fn a_chosen_model_survives_a_reload() {
     let dir = tempfile::tempdir().unwrap();
@@ -2063,10 +1958,8 @@ fn a_chosen_model_survives_a_reload() {
     );
 }
 
-/// The bound on a pick-up's import is the last turn the tunnel watched, and the
-/// daemon that watched it restarts. Kept in memory it would restart with it,
-/// and the first pick-up afterwards would carry the whole watched conversation
-/// across again.
+/// Persist the last observed turn to bound pick-up imports across daemon
+/// restarts. Keeping it only in memory would reimport previously observed turns.
 #[test]
 fn the_last_witnessed_turn_survives_a_reload() {
     let dir = tempfile::tempdir().unwrap();
@@ -2174,8 +2067,6 @@ fn a_requested_spawn_capability_is_stored_and_projected_as_false() {
     );
 }
 
-/// Reserves an operator resident under `name` in `reg`, the way a launch
-/// that did name one would.
 fn hold_name(reg: &mut Registry, name: &str) -> String {
     let at = std::path::Path::new("/projects/elsewhere");
     reg.reserve_named(
@@ -2196,8 +2087,6 @@ fn hold_name(reg: &mut Registry, name: &str) -> String {
     .unwrap()
 }
 
-/// An operator launch that names no one is called after its folder, and then
-/// `<folder> 2`, `<folder> 3` — the lowest number nobody holds.
 #[test]
 fn a_default_name_is_the_folder_then_the_lowest_free_number() {
     let dir = tempfile::tempdir().unwrap();
@@ -2217,7 +2106,6 @@ fn a_default_name_is_the_folder_then_the_lowest_free_number() {
     );
     hold_name(&mut reg, "tunel 3");
 
-    // A freed number is handed out again before a higher one.
     reg.remove(&second).unwrap();
     assert_eq!(
         reg.default_resident_name(folder).as_deref(),
@@ -2225,8 +2113,8 @@ fn a_default_name_is_the_folder_then_the_lowest_free_number() {
     );
 }
 
-/// The folder's name gives way to the number, never the other way round, so
-/// the name fits and still says which one it is.
+/// Clip the folder name before the numeric suffix, preserving the
+/// distinguishing number within the name limit.
 #[test]
 fn a_default_name_is_clipped_to_fit_and_keeps_its_number_whole() {
     let dir = tempfile::tempdir().unwrap();

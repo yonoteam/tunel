@@ -16,7 +16,6 @@ AllowedIPs = 10.7.0.2/32
 [Peer]
 AllowedIPs = 10.7.0.4/32
 ";
-    // .1 (server), .2 and .4 taken -> lowest free is .3
     assert_eq!(next_free_host(conf, "10.7.0").unwrap(), 3);
 }
 
@@ -38,11 +37,8 @@ fn render_peer_block_carries_pubkey_allowed_ip_and_label() {
     assert!(block.contains("# iphone"));
 }
 
-/// The dated line is the entire input to the helper's address-reuse guard, so
-/// the assertion is not that the block *contains* a date — it is that
-/// `proto::wg_conf::peer_enrolled_at`, the function that guard calls, reads
-/// the number back. Two sides agreeing about a format by inspection is how
-/// that guard ends up reasoning from a value nobody wrote.
+/// Read the emitted timestamp through `proto::wg_conf::peer_enrolled_at`, the parser used
+/// by the address-reuse guard. Checking only date text would miss a writer/parser mismatch.
 #[test]
 fn the_enrolment_date_written_here_is_the_one_the_reuse_guard_reads() {
     let conf = format!(
@@ -56,10 +52,9 @@ fn the_enrolment_date_written_here_is_the_one_the_reuse_guard_reads() {
     );
 }
 
-/// A label is operator-supplied text on a comment line, and the guard reads
-/// the *first* line above the block that parses. Writing the dated line above
-/// the label is what stops a label reading `enrolled 1` from dating somebody
-/// else's block.
+/// The guard reads the first parseable line above the peer block. Put the actual enrolment
+/// timestamp before the operator label so `enrolled 1` in a label cannot supply a false
+/// date.
 #[test]
 fn a_label_that_looks_like_a_date_does_not_become_one() {
     let conf = format!(
@@ -79,9 +74,8 @@ fn a_label_that_looks_like_a_date_does_not_become_one() {
     );
 }
 
-/// Every line the block adds is a comment or a `[Peer]` section, so removing
-/// it later takes the date with it rather than orphaning it above the next
-/// peer.
+/// Remove the enrolment date with its peer block so it cannot be interpreted as the next
+/// peer’s date.
 #[test]
 fn the_block_this_writes_comes_out_whole() {
     let conf = format!(
@@ -103,8 +97,8 @@ fn the_block_this_writes_comes_out_whole() {
     );
 }
 
-/// `--dry-run` has one job: say exactly what the real run would do, in terms
-/// the operator can check against `wg show` and against the file.
+/// A dry run must describe interface and config changes precisely enough to compare against
+/// `wg show` and the file.
 #[test]
 fn a_dry_run_names_the_interface_the_key_and_the_file() {
     let said = render_peer_removal("wg0", "PUBKEY==", "/etc/wireguard/wg0.conf", true);
@@ -112,9 +106,8 @@ fn a_dry_run_names_the_interface_the_key_and_the_file() {
     assert!(said.contains("/etc/wireguard/wg0.conf"), "{said}");
     assert!(said.contains("no changes applied"), "{said}");
 
-    // A key the interface holds but the file never named: the operator has to
-    // be told the file will not change, or they will look for an edit that
-    // never comes and conclude the command failed.
+    // Explain that an interface-only peer has no config block to edit, or an unchanged file
+    // could be mistaken for command failure.
     let orphan = render_peer_removal("wg0", "PUBKEY==", "/etc/wireguard/wg0.conf", false);
     assert!(
         orphan.contains("wg set wg0 peer PUBKEY== remove"),

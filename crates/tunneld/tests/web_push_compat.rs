@@ -1,4 +1,4 @@
-//! Compatibility at the patched dependency boundary; all keys are generated locally.
+//! Check the patched dependency boundary with locally generated keys.
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, SystemTime};
 use web_push::{

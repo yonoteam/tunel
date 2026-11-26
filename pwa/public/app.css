@@ -1,5 +1,5 @@
-/* tunel — app stylesheet. Tokens follow the OS color scheme; the app does not
-   offer its own theme toggle, so there is no data-theme override here. */
+/* Tokens follow the OS colour scheme. The app has no theme toggle or
+ * data-theme override. */
 :root{
   --ground:#E7EAE5; --surface:#FFFFFF; --surface-2:#F3F5F1; --surface-3:#EAEEE9;
   --ink:#101A19; --ink-2:#3D4B49; --muted:#697A76;
@@ -30,14 +30,11 @@
 }
 
 *{box-sizing:border-box;}
-/* The document root never scrolls: `#app` is the one scroller. Otherwise a
-   drag on a short screen rubber-bands the whole page and shows what is behind
-   it, and a drag that starts on the stop slider can move the panel against
-   the finger. The root paints the app's own ground so nothing behind the app
-   is another colour.
-   `text-size-adjust` stops iOS enlarging text when the phone turns to
-   landscape. It recomputes that enlargement only for what it lays out again,
-   so on turning back some text stayed large until the screen was rebuilt. */
+/* Keep the document fixed and let `#app` scroll. Otherwise a drag on a
+ * short screen can overscroll the page, expose its background, or move the
+ * stop panel during a slider gesture. Paint the root with the app's ground.
+ * Disable iOS text enlargement on rotation: when rotating back from landscape,
+ * text that was not laid out again could retain the enlarged size until rebuild. */
 html{background:var(--ground);overscroll-behavior:none;-webkit-text-size-adjust:100%;text-size-adjust:100%;}
 #app{position:fixed;inset:0;overflow-y:auto;overscroll-behavior:contain;}
 body{
@@ -53,28 +50,24 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
   font-size:12px;color:var(--muted);
 }
 svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none;}
-/* The dot in a state pill is filled for a live state and a hollow ring
-   otherwise, so running and stopped differ by shape as well as by colour —
-   load-bearing for anyone who cannot rely on colour alone. */
+/* Filled and hollow dots distinguish running and stopped states by shape
+ * for readers who cannot rely on colour. */
 .dot{width:9px;height:9px;border-radius:50%;background:var(--live);flex:none;}
 .dot.is-hollow{background:none;border:2px solid var(--muted);}
 
-/* ---------- primary controls ---------- */
 .btn{
   display:inline-flex;align-items:center;justify-content:center;gap:9px;
   min-height:52px;padding:0 18px;border-radius:14px;font-size:16px;font-weight:500;
   background:var(--surface);border:1px solid var(--line-2);color:var(--ink);
   transition:filter .12s,background .12s;
-  /* An anchor can wear this class — the preview's way out of the frame is a
-     real link, so that the engine opens it in a context of its own — and an
-     anchor arrives underlined. Without this it reads as a bare link sitting
-     inside a button's border, which is what the device screenshot showed. */
+  /* The preview exit is an anchor so the browser opens a separate context.
+   * Remove its default underline so the label matches the button styling,
+   * as verified in a device screenshot. */
   text-decoration:none;
 }
-/* Guarded to real pointers: on a touch device, an unguarded :hover rule
-   spends the first tap applying the hover state instead of activating the
-   control, so activating it takes a second tap. Every :hover rule in this
-   file carries this guard for that reason. */
+/* Restrict hover rules to devices that support hover. On touch devices an
+ * unguarded rule can consume the first tap applying hover, requiring a
+ * second tap to activate the control. */
 @media (hover: hover){
   .btn:hover{filter:brightness(.98);}
 }
@@ -82,33 +75,24 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 .btn--accent{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:700;}
 .btn--halt{background:var(--halt);border-color:var(--halt);color:#fff;font-weight:700;}
 .btn--halt-outline{border-color:var(--halt);color:var(--halt);background:transparent;}
-/* Amber, not red: for an action that is risky but still fully permitted —
-   starting a second session in an occupied folder, say — as distinct from
-   .btn--halt-outline's "this destroys something". Keeping the two separate is
-   the point; a warning that borrows the halt token overstates what is only a
-   caution and collides with what Stop/Remove mean elsewhere in the app. */
+/* Use amber for permitted actions that require caution, such as launching
+ * in an occupied folder. Reserve halt colours for Stop and destructive
+ * actions such as Remove. */
 .btn--warn-outline{border-color:var(--warn);color:var(--warn);background:transparent;}
-/* Same outline shape as the two above, in the accent token — for a control
-   that is neither destructive nor a caution, just the primary affordance on
-   a screen that already has a filled accent button elsewhere (or, as on the
-   stopped-session screen, no room for a second filled one next to Stop's
-   halt styling). */
+/* Use an accent outline for a primary action when the screen already has
+ * a filled accent button or when another filled button would compete with
+ * Stop on the stopped-session screen. */
 .btn--accent-outline{border-color:var(--accent-line);color:var(--accent);background:transparent;}
 .btn--tall{min-height:58px;flex-direction:column;gap:1px;padding:9px 18px;}
 .btn--tall small{font-family:var(--mono);font-size:11.5px;opacity:.82;font-weight:400;}
 .btn[disabled]{opacity:.42;cursor:not-allowed;}
 .btn--sm{min-height:44px;padding:0 14px;font-size:14px;border-radius:11px;}
 
-/* A plain-text way out of a screen — the folder picker's only exit while it
-   is still loading, and the session detail screen's only exit at all. Text
-   rather than a boxed button on purpose (the prototype's own back link), but
-   still a full 44px target rather than the bare 24px line of text it was
-   before this rule existed. */
-/* The 8px of inner padding is what the label is inset by, so the margin has to
-   put the *text* on the screen's gutter, not the box. Both session screens
-   build their shell without padding of their own, so a -8px margin — which
-   assumes a padded parent — rendered this at x=-8, half under the bezel, while
-   everything below it sat at 14px. 6px + 8px is that same gutter. */
+/* Keep the prototype's text back link while providing a 44px target. It
+ * is the folder picker's only exit during loading and the session's exit. */
+/* Align the label with the 14px gutter: 6px margin plus 8px padding.
+ * Session shells have no parent padding. A -8px margin put the label at
+ * x=-8, under the bezel, while the content below started at 14px. */
 .back-btn{
   display:inline-flex;align-items:center;min-height:44px;padding:0 8px;
   margin-left:6px;font-size:15.5px;font-weight:500;color:var(--accent);
@@ -117,27 +101,20 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
   .back-btn:hover{background:var(--surface-2);border-radius:9px;}
 }
 
-/* The session screen is a column locked to the *visual* viewport: the bar on
-   the visible top, the composer and the sliders on the visible bottom, and the
-   trace taking exactly what is between (`flex:1` below — the engine computes
-   "the space that is left", which two rounds of arithmetic got wrong). Fixed,
-   so the document has nothing to scroll: on iOS the keyboard shrinks only the
-   visual viewport and the browser scrolls to reveal the focused composer, and
-   an in-flow column is carried off the top of the phone by that scroll. The
-   height and a translateY tracking `visualViewport.offsetTop` are written from
-   script (`lockColumnToVisualViewport`, session.ts), because a fixed element
-   is anchored to the *layout* viewport and does not follow the pan on its own;
-   the `100vh`/`100dvh` here is the resting fallback for an engine with no
-   `visualViewport` at all (an engine that does not know `dvh` rejects the
-   second assignment and keeps the first). */
+/* Fix the session column to the visual viewport, with the bar above and
+ * composer and sliders below the flexible trace. On iOS the keyboard shrinks
+ * only the visual viewport, and scrolling to the focused composer moves an
+ * in-flow column off screen. Fixed elements follow the layout viewport, so
+ * `lockColumnToVisualViewport` in session.ts sets height and a translation
+ * from `visualViewport.offsetTop` to follow the pan. Use flex sizing rather
+ * than manual subtraction for the trace's remaining height. Without
+ * `visualViewport`, use `100dvh`, falling back to `100vh` on older engines. */
 .session-column{
   position:fixed;top:0;left:0;right:0;height:100vh;height:100dvh;
   display:flex;flex-direction:column;background:var(--ground);
 }
-/* Everything in the column keeps its own size; only the trace yields. Without
-   the blanket `flex:none`, a tight viewport squeezes the slots and the
-   composer instead of the pane — the same automatic-minimum trap the tool
-   rows already document below. */
+/* Only the conversation pane should shrink. Without `flex:none` on the
+ * other slots, a short viewport compresses the composer and controls instead. */
 .session-column > *{flex:none;}
 /* Author display rules otherwise override the browser's hidden rule, leaving
    the parent trace/composer visible and focusable under the Spawned pane. */
@@ -147,19 +124,18 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 .session-pane-switch{display:flex;gap:3px;margin:6px 12px 12px;padding:3px;border:1px solid var(--line);border-radius:12px;background:var(--surface-3);}
 .session-pane-tab{flex:1 1 50%;border:0;border-radius:9px;background:transparent;color:var(--muted);font-size:14px;font-weight:600;}
 .session-pane-tab[aria-selected="true"]{background:var(--surface);color:var(--ink);box-shadow:0 1px 3px #0001;}
-/* A delegation's detail in the child pane, and the parent's folded link:
-   the eyebrow names the status, the bubbles below it are the words. */
+/* Delegation status uses an eyebrow label to distinguish it from the
+ * message bubbles in the child pane and the parent's folded link. */
 .native-activity{display:flex;flex-direction:column;gap:6px;margin:6px 0;}
 .native-delegation .eyebrow{margin:6px 0 4px;}
-/* A link to one child is labelled with the child's name or, before the name
-   is known, its id: `native-` and 64 hex digits with no break in them. It
-   breaks anywhere and grows taller rather than run off the phone; the button
-   keeps its 44px minimum. */
+/* Before a child's name arrives, its label can be `native-` followed by
+ * 64 unbroken hex digits. Wrap the label and grow the button vertically
+ * so it stays within the phone while retaining a 44px target. */
 .spawn-child-link{max-width:100%;min-width:0;overflow-wrap:anywhere;word-break:break-word;text-align:left;padding-top:8px;padding-bottom:8px;}
 .spawned-child-section{display:flex;flex-direction:column;gap:8px;margin:4px 0 18px;}
 .spawned-child-section h3{font-size:15px;margin:0;}
-/* One closed disclosure for everything the control plane could not match to a
-   child; its summary is the finger target, its contents stay folded. */
+/* Keep records the control plane could not attribute to a child in one
+ * closed disclosure. Its summary provides the touch target. */
 .native-diagnostics{margin:0 0 18px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2);}
 .native-diagnostics-summary{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:10px 12px;box-sizing:border-box;cursor:pointer;font-size:13.5px;font-weight:600;color:var(--ink-2);}
 .native-diagnostics-count{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--muted);}
@@ -176,8 +152,7 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 .spawned-nickname{font-size:12px;font-weight:400;color:var(--muted);}
 .spawned-child > .bulk-row-select{grid-row:1;grid-column:3;}
 .spawned-child > .hint{grid-row:2;grid-column:2 / -1;}
-/* The parent's answer, drawn in the child's own pane under the message it
-   answered. */
+/* Show the parent's reply under the message it answers in the child's pane. */
 .native-peer-turn{display:flex;flex-direction:column;gap:6px;padding:4px 0;}
 .peer-turn-answered{margin:0;padding:6px 10px;border-left:3px solid var(--line-2);color:var(--ink-2);font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere;}
 .spawned-child .hint{margin:4px 2px 0;}
@@ -186,78 +161,58 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 .native-attribution-diagnostic,.native-read-only,.native-scope-copy,.native-owner-limitation,.native-cancel-status,.native-stop-caveat{padding:8px 12px;color:var(--muted);}
 .native-actionbar{display:flex;flex-direction:column;gap:8px;}
 
-/* First in a column that never scrolls, so the way out of a session is on
-   screen from anywhere in a long conversation. */
+/* Keep the session exit visible throughout a long conversation. */
 .session-top{
   display:flex;align-items:center;gap:10px;
   background:var(--ground);border-bottom:1px solid var(--line);
 }
-/* At the narrowest supported phone width, a removable tree adds one more
-   header action beside Files. Preserve every target while letting the title
-   absorb the squeeze; the inter-item air is the only expendable width. */
+/* A removable tree adds an action beside Files at the narrowest phone
+ * width. Reduce gaps so every target retains its size and the title shrinks. */
 @media (max-width:340px){.session-top{gap:2px;}}
-/* The way out is a fixed affordance, not a thing that yields. A flex item
-   shrinks by default, and its automatic minimum is its *min-content* width —
-   for this label that is the word `Sessions`, so the bar was free to squeeze
-   the button until the `‹` fell onto a line of its own. Nothing overflowed and
-   the folder button was untouched, which is why every containment assertion
-   here passed straight through it. `flex:none` puts the whole squeeze on the
-   `h2` below, which is the element built to absorb it. Scoped to this bar: the
-   explorer's own nav sizes its title with `flex:1` and a zero basis, so its
-   back button is never asked to shrink in the first place. */
+/* Prevent the back button from shrinking to its min-content width, which
+ * wrapped `‹` above `Sessions` while containment checks still passed.
+ * The title must shrink instead. Scope this to the session bar: the explorer
+ * uses a zero-basis `flex:1` title and does not shrink its back button. */
 .session-top .back-btn{flex:none;}
 .session-trailing-actions{display:flex;align-items:center;gap:0;flex:none;}
 .spawned-edit-button,.home-edit-button{display:inline-flex;align-items:center;justify-content:center;border-radius:10px;font-size:12px;font-weight:650;color:var(--accent);}
 .spawned-edit-button[hidden],.home-edit-button[hidden]{display:none;}
 .session-remove-slot{display:contents;}
-/* The session id yields first. It is the least useful thing in the bar to a
-   reader who already knows which session they opened, and letting it wrap
-   would make the pinned bar grow instead of the name shrinking. */
+/* Shorten the session title before other header content. Wrapping it
+ * would increase the fixed bar's height. */
 .session-top h2{
   margin:0;font-size:16px;min-width:0;flex:1;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
-/* The title is a control now, and the `<h2>` *contains* the `<button>` rather
-   than being replaced by one — an `h2` inside a `button` is invalid, and
-   swapping the tag would drop the rule above with the ellipsis in it. So the
-   three properties that make a name shrink readably have to reach one element
-   further down: `overflow:hidden` alone clips, and clipping without the
-   ellipsis is a name that just stops.
-
-   The two `min-width:0`s are what let it shrink at all — a flex item's
-   automatic minimum is its min-content width, which for an unbroken folder
-   name is the whole name. The chevron is `flex:none` so the squeeze lands on
-   the text and never on the glyph that says the title opens something; its
-   44px box is set inline, beside the files button's, because it is the
-   geometry `assertTargets` measures and it has to hold whether or not this
-   stylesheet is the one a build shipped with. */
+/* Keep the button inside the heading: an `h2` inside a button is invalid,
+ * and replacing the heading loses its ellipsis rule. Apply overflow,
+ * no-wrap and ellipsis to the inner text as well, so shortening is visible.
+ * Both `min-width:0` rules allow unbroken folder names to shrink below their
+ * min-content width. Keep the chevron fixed in size so it remains recognisable.
+ * Its 44px target, like Files, is set inline for `assertTargets` to measure
+ * even if the stylesheet is stale. */
 .session-top h2 .title-btn{min-width:0;max-width:100%;}
 .session-top h2 .title-text{
   min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
-/* The `now` line's label, in the register the sheet's own hints are set in,
-   with the value beside it left in the harness's own case and weight — it is
-   the one string on this screen the app must not restyle into a claim. */
+/* Style the `now` label like the sheet's hints. Preserve the harness's
+ * reported model value in its original case and weight to avoid implying
+ * that it matches an offered model. */
 .sheet .model-now-label{text-transform:uppercase;letter-spacing:.1em;font-size:11px;}
 .sheet .model-now{color:var(--ink);font-family:var(--mono);}
-/* The tick, only ever drawn where the offered string and the reported string
-   are equal — see `model-sheet.ts` for why one harness never gets one. */
+/* Show a tick only for an exact offered/reported string match. The
+ * model-sheet.ts comparison excludes harnesses whose strings cannot match. */
 .sheet .model-tick{color:var(--accent);font-weight:700;}
 
-/* The folder and model line under the bar. It had no rule of its own at all,
-   so it inherited .eyebrow and nothing else, and a path with no space in it
-   ran straight off the side of the screen. The text is shortened to the last
-   two components before it gets here (`shortDir`), which is what makes the
-   line readable; this is what stops a single long folder name from overflowing
-   anyway. `anywhere` rather than ellipsis on purpose — the end of the path is
-   the part that says where you are, and clipping removes exactly that. */
+/* The context path is shortened to two components by `shortDir`, but an
+ * unbroken folder name can still overflow. Wrap anywhere to preserve the
+ * end of the path, which identifies the folder, rather than clipping it. */
 .session-context{overflow-wrap:anywhere;}
 
-/* ---------- session list ---------- */
 .brand{font-family:var(--sans);font-size:20px;font-weight:700;letter-spacing:.01em;flex:1;}
 .pad{padding:16px;}
-/* Where a launch outcome lands when its browser closed before it resolved —
-   worded neutrally since the same box carries both a success and a failure. */
+/* Use neutral styling for launch outcomes after the folder browser closes,
+ * since the notice can report success or failure. */
 .launch-notice{
   margin:0 16px 12px;padding:10px 13px;border-radius:12px;
   background:var(--surface-3);color:var(--ink-2);font-size:13.5px;line-height:1.4;
@@ -275,13 +230,12 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
   .row:hover{background:var(--surface-3);}
 }
 .row::before{content:'';position:absolute;left:0;top:0;bottom:0;width:4px;background:transparent;z-index:2;}
-/* A stretched hit target, so the whole row is tappable without nesting a
-   button inside a button — the Remove control has to be a real sibling. */
+/* Make the full row tappable while keeping Remove as a sibling button.
+ * Nested buttons are invalid. */
 .rowhit{position:absolute;inset:0;z-index:0;}
 .row > .main,.row > .chev{position:relative;z-index:1;pointer-events:none;}
-/* Positioned, so they paint above `.rowhit` — which is itself positioned with
-   z-index 0 and would otherwise cover an ordinary in-flow button, leaving a
-   control that is present, wired, and impossible to hit. */
+/* Position these controls above `.rowhit`. Otherwise its positioned
+ * z-index 0 target covers in-flow buttons and prevents taps reaching them. */
 .row > .remove,.row > .bell{position:relative;z-index:1;}
 .row.is-running::before{background:var(--live);}
 .row.is-flagged::before{background:var(--warn);}
@@ -300,9 +254,8 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 }
 .statepill.is-live{background:var(--live-soft);color:var(--live);}
 .statepill.is-warn{background:var(--warn-soft);color:var(--warn);}
-/* A resident blocked on a person, so it does not read the same as one that is
-   only thinking. Beside the state pill rather than replacing it — the state
-   is still what it is, this says only that it is waiting on the operator. */
+/* Distinguish requests awaiting the operator from computation in progress.
+ * Keep the lifecycle state pill as well: waiting does not replace that state. */
 .pending-badge{
   display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;
   font-size:11.5px;font-weight:600;letter-spacing:.01em;
@@ -315,38 +268,33 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
   background:var(--warn-soft);color:var(--warn);font-size:12.5px;line-height:1.35;
 }
 .reasonline svg{margin-top:2px;}
-/* A group under a lost link shows history, not a live claim — dimmed rather
-   than styled with any colour that could read as "still fine". */
+/* Dim cached rows after link loss so their historical state cannot be
+ * interpreted as a current status report. */
 .rows.is-stale{opacity:.6;}
 .row .summary{
   font-size:13.5px;line-height:1.35;color:var(--ink-2);margin-top:3px;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
 }
 
-/* remove affordance. Hidden unless the group it sits in says the list is in
-   edit mode, so the rule holds whether or not a row built the control. */
+/* Enforce edit-mode visibility even when the row already contains Remove. */
 .row .remove{
   display:none;align-items:center;justify-content:center;gap:6px;flex:none;
   min-width:44px;min-height:44px;padding:0 12px;border-radius:11px;
   background:var(--halt-soft);color:var(--halt);font-size:13.5px;font-weight:500;
 }
 .rows.is-editing .row .remove{display:inline-flex;}
-/* A refused Remove has to read as refused without the halt colour doing the
-   work: it loses the tint, takes the muted ink, and — the part colour cannot
-   say — its label changes from "Remove" to "Stop first". */
+/* A disabled removal also changes its label from Remove to Stop first,
+ * so refusal is identifiable without colour. */
 .row .remove[disabled]{background:var(--surface-3);color:var(--muted);cursor:not-allowed;}
 
-/* The per-session notification toggle. On every row in both modes, since it
-   reports a state as well as setting one. A 44px square with a 20px glyph in
-   it: the target is the square, not the icon's own box, which is what the
-   font-size here sizes (svg.i is 1em). */
+/* Keep notification state visible in both list modes. The 44px square is
+ * the target, while the 20px font size sizes only the `svg.i` glyph. */
 .row .bell{
   display:inline-flex;align-items:center;justify-content:center;flex:none;
   width:44px;height:44px;border-radius:11px;font-size:20px;color:var(--muted);
 }
-/* On is a filled bell in a tinted square; off is a hollow outline on nothing.
-   The fill is what carries the state — the tint only reinforces it, the same
-   way the state pill's dot does. */
+/* Use a filled bell for on and an outline for off so state remains
+ * identifiable without the background tint. */
 .row .bell[data-bell="on"]{color:var(--accent);background:var(--accent-soft);}
 @media (hover: hover){
   .row .bell:hover{background:var(--surface-3);}
@@ -355,12 +303,9 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 .row .bell[disabled]{opacity:.42;cursor:not-allowed;}
 svg.i.is-filled{fill:currentColor;}
 
-/* ---------- the confirmation sheet ---------- */
-/* Fixed, not appended into the scroll: the question is about the row behind
-   it, and a sheet that scrolls away from the list it covers is a modal the
-   user can lose. The scrim is what makes it modal — the list stays visible so
-   the removal is still situated, and stays unreachable so it cannot be tapped
-   while an irreversible question is open. */
+/* Fix the confirmation sheet so it cannot scroll away from the affected
+ * row. The scrim keeps the list visible for context while blocking taps
+ * during an irreversible confirmation. */
 .sheetwrap{
   position:fixed;inset:0;z-index:30;display:flex;align-items:flex-end;justify-content:center;
   background:var(--scrim);
@@ -372,15 +317,13 @@ svg.i.is-filled{fill:currentColor;}
 }
 .sheet h3{margin:0 0 2px;font-size:18px;font-weight:700;line-height:1.3;}
 .sheet p{margin:0;font-size:14px;line-height:1.45;color:var(--ink-2);}
-/* The banner is laid out for the session screen's own margins; inside the
-   sheet the padding is already there. */
+/* The sheet already supplies padding, so remove the session banner's margins. */
 .sheet .statusbanner{margin:8px 0 2px;}
 .sheet .btn{margin-top:4px;}
-/* Where a removal's outcome lands once no sheet is up to carry it: between the
-   header and New session, on the list's own 16px gutter rather than the
-   session screen's 14px. */
+/* Show removal outcomes between the header and New session after the
+ * sheet closes. Align with the list's 16px gutter, rather than the session's 14px. */
 .statusbanner[data-forget-notice]{margin:4px 16px 10px;}
-/* Sits directly over the rows whose bells it is about, on the same gutter. */
+/* Align alert errors with the notification rows they describe. */
 .statusbanner[data-alerts-blocked]{margin:10px 16px 2px;}
 
 .banner{
@@ -406,7 +349,6 @@ svg.i.is-filled{fill:currentColor;}
   display:grid;place-items:center;color:var(--muted);font-size:26px;margin-bottom:4px;
 }
 
-/* ---------- breadcrumb + browser ---------- */
 .crumbs{
   flex:none;display:flex;align-items:center;gap:2px;padding:9px 12px;
   background:var(--surface);border-bottom:1px solid var(--line);
@@ -423,16 +365,13 @@ svg.i.is-filled{fill:currentColor;}
 .crumb[aria-current="page"]{color:var(--ink);font-weight:700;background:var(--surface-3);}
 .crumbs .slash{color:var(--line-2);font-family:var(--mono);font-size:13px;}
 
-/* The full absolute path of where the picker is standing right now. Mono, and
-   clipped with an ellipsis rather than left to wrap at the 16px body size the
-   div would otherwise inherit — an absolute path from the filesystem root has
-   no natural line break. */
+/* An absolute path may have no spaces. Keep it on one shortened line
+ * rather than wrapping at the inherited body text size. */
 .browse-path{
   font-family:var(--mono);font-size:12.5px;color:var(--muted);
   padding:7px 14px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
 }
-/* A server refusal, distinguished from ordinary body copy by the same halt
-   tokens the rest of the app uses for something that stopped the user. */
+/* Use halt tokens to distinguish server refusals from ordinary body text. */
 .browse-error{
   margin:10px 14px 0;padding:9px 11px;border-radius:10px;
   background:var(--halt-soft);color:var(--halt);font-size:13px;line-height:1.4;
@@ -440,9 +379,8 @@ svg.i.is-filled{fill:currentColor;}
 .browse-notice{
   margin:10px 14px 0;padding:9px 11px;border-radius:10px;
   background:var(--accent-soft);color:var(--ink);font-size:13px;line-height:1.4;
-  /* A refusal names a path, which is one unbreakable token: without this it
-     runs off the right edge and the end of the sentence cannot be read. The
-     trace detail already uses the same rule for the same reason. */
+  /* Refusals can contain unbroken paths. Wrap them so the end of the
+   * message remains readable, as in trace detail. */
   overflow-wrap:anywhere;word-break:break-word;
 }
 .browse-loading{
@@ -456,16 +394,14 @@ svg.i.is-filled{fill:currentColor;}
 @media (hover: hover){
   .dirrow:hover{background:var(--surface-3);}
 }
-/* The row itself is a div, not a button — data-dir/data-occupied live here
-   while `.rowhit` (a real button, positioned first) is the stretched hit
-   target, so the whole row is tappable without nesting a button inside one. */
+/* Keep row metadata on the div and forward taps through its contents to
+ * the stretched `.rowhit` button. This avoids nested buttons. */
 .dirrow > .fold,.dirrow > .main,.dirrow > .chev{position:relative;z-index:1;pointer-events:none;}
 .dirrow .fold{color:var(--accent);font-size:20px;flex:none;}
 .dirrow .main{flex:1;min-width:0;}
 .dirrow .name{font-size:16px;font-weight:500;}
 .dirrow .meta{font-size:12.5px;color:var(--muted);display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:1px;}
 .dirrow .chev{color:var(--line-2);}
-/* ---------- workspace landing and top-level resident chooser ---------- */
 .workspaces-shell{width:min(760px,100%);margin:0 auto;padding:8px 14px 28px;}
 .home-slot{display:contents;}
 .home-deploy-slot .deploycard{margin:0 0 2px;}
@@ -478,8 +414,8 @@ svg.i.is-filled{fill:currentColor;}
 .workspaces-top-actions{display:flex;align-items:center;gap:8px;}
 .workspaces-link{display:inline-flex;align-items:center;min-height:30px;padding:0 10px;border:1px solid var(--line-2);border-radius:999px;background:var(--surface);font-size:12px;color:var(--ink-2);}
 .workspaces-link.is-lost{border-color:var(--halt);background:var(--halt-soft);color:var(--halt);}
-/* Linked is the ordinary state: a green dot, in a box as tall as a finger so
-   the top row keeps its height, and no words. */
+/* Keep the linked indicator's row at touch-target height even though the
+ * ordinary linked state displays only a dot. */
 .workspaces-link.is-linked{min-height:44px;padding:0 6px;border:0;background:none;}
 .workspace-settings{display:inline-flex;align-items:center;justify-content:center;flex:none;width:44px;height:44px;border-radius:11px;font-size:21px;color:var(--ink-2);}
 .workspaces-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:8px;}
@@ -487,22 +423,19 @@ svg.i.is-filled{fill:currentColor;}
 .workspace-list{display:flex;flex-direction:column;gap:10px;}
 .workspace-card{position:relative;padding:12px;border:1px solid var(--line);border-radius:17px;background:var(--surface);}
 .workspace-card > .rowhit{border-radius:inherit;}
-/* The routing button stretches behind readable content. Independent resident
-   and notification controls stay above it as siblings, never nested buttons. */
+/* Keep resident and notification buttons above the stretched routing
+ * button as siblings, avoiding nested buttons. */
 .workspace-card > :not(.rowhit){position:relative;z-index:1;pointer-events:none;}
 .workspace-card button:not(.rowhit),.workspace-card label,.workspace-card input{pointer-events:auto;}
 .workspace-heading{display:flex;flex-direction:column;align-items:stretch;gap:6px;}
 .bulk-removal-controls{display:flex;flex-direction:column;align-items:stretch;gap:8px;min-width:0;}
 .bulk-removal-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;}
-/* Remove sits at the row's end, away from Select all. */
 .bulk-removal-toolbar [data-forget-many]{margin-left:auto;}
 .bulk-removal-controls button{flex:none;}
-/* A real checkbox. The input is the whole 44px square at zero opacity, so a
-   finger, a pointer, the keyboard and a screen reader all meet the native
-   control; the box a person sees is the sibling span, drawn from the input's
-   own :checked / :disabled / :focus-visible state. Opacity rather than
-   display:none or a 1px clip, because a hidden input is not a hit target and
-   `assertTargets` measures the input itself. */
+/* Retain a native checkbox for touch, pointer, keyboard and screen readers.
+ * Its transparent input covers the full 44px target that `assertTargets`
+ * measures. Hiding or clipping it would remove that hit area. The sibling
+ * span draws the input's checked, disabled and focus-visible states. */
 .bulk-row-select{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:44px;height:44px;cursor:pointer;}
 .bulk-row-select input{position:absolute;inset:0;z-index:1;width:44px;height:44px;margin:0;opacity:0;cursor:inherit;}
 .bulk-row-select .bulk-row-box{position:relative;width:24px;height:24px;border:2px solid var(--line-2);border-radius:6px;background:var(--surface);transition:background .12s,border-color .12s;}
@@ -513,12 +446,11 @@ svg.i.is-filled{fill:currentColor;}
 .bulk-row-select input:disabled{cursor:not-allowed;}
 .bulk-row-select input:disabled + .bulk-row-box{opacity:.4;border-style:dashed;}
 .bulk-removal-controls button:disabled{opacity:.48;cursor:not-allowed;}
-/* Read by assistive technology, invisible to everyone else. Not display:none,
-   which removes it from the accessibility tree as well. */
+/* Preserve the accessibility-tree entry. Using `display:none` would hide
+ * the content from assistive technology too. */
 .vh{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0;}
-/* The dot before a spawned child's name. Filled from the scheme's own live and
-   halt tokens; the unknown state is the muted grey with a ring, so it reads
-   as "not decided" rather than as a paler red or green. */
+/* Use a hollow grey ring for unknown child state so it cannot be mistaken
+ * for a lighter active or inactive dot. */
 .status-dot{position:relative;display:inline-block;flex:none;width:10px;height:10px;border-radius:50%;background:var(--muted);}
 .status-dot.is-active{background:var(--live);}
 .status-dot.is-inactive{background:var(--halt);}
@@ -540,27 +472,26 @@ svg.i.is-filled{fill:currentColor;}
 .workspace-resident-main{display:flex;align-items:center;gap:8px;min-width:0;flex:1;}
 .resident-name{display:block;max-width:100%;min-height:44px;text-align:left;font-size:15.5px;font-weight:550;overflow-wrap:anywhere;}
 .resident-meta{font-size:12px;line-height:1.35;color:var(--muted);overflow-wrap:anywhere;}
-/* Operator, verbatim: "sometimes, the name of Petunio (current resident)
-   distortionates to read vertically" and "Why doesn't the grey text stay at the
-   same level as 'Petunio'. Also, the orphan 'you' looks ugly all alone." The
-   name takes the width it needs and breaks only at spaces; the grey line takes
-   the rest, right-aligned, and wraps only between its parts. */
+/* The current resident's name sometimes wrapped vertically, with grey metadata
+ * on a separate line and the final word of waiting for you alone on a line.
+ * Keep the name level with the metadata. Give the name space first, then
+ * right-align metadata and wrap it only between its parts. */
 .workspace-resident-main .resident-name{flex:0 1 auto;min-width:0;overflow-wrap:break-word;max-width:60%;}
-/* A word too long for its box breaks rather than spilling over the grey line: spaces still win,
-   and min-width:0 lets the box be narrower than the word. */
+/* Allow a word wider than the name box to break before it overlaps the
+ * metadata. Spaces remain preferred break points, and `min-width:0` lets
+ * the box shrink below the word's width. */
 .workspace-resident-main .resident-meta{flex:1 1 0;min-width:min-content;text-align:right;overflow-wrap:normal;text-wrap:balance;}
 .meta-part{white-space:nowrap;}
-/* An edit row: the box first, then the name over its meta line, and no bell.
-   The name is plain text here (a tap means "select"), so it needs no 44px of
-   its own and keeps to one line wherever it fits. */
+/* In edit mode the name is plain text because a row tap selects it. It
+ * needs no independent 44px target. Stack metadata below it after the checkbox. */
 .workspace-resident.is-selecting{flex-wrap:nowrap;justify-content:flex-start;}
 .is-selecting .workspace-resident-main{flex-direction:column;align-items:stretch;gap:0;}
 .is-selecting .workspace-resident-main .resident-name{min-height:0;flex:none;max-width:100%;}
 .is-selecting .workspace-resident-main .resident-meta{flex:none;text-align:left;}
 .resident-blocked{color:var(--warn);}
-/* Operator, verbatim: "the new resident button (+) should be more squared."
-   A 44px square with an 8px corner, drawn here and nowhere inline, so the
-   device gate measures what ships. */
+/* The New resident (+) button needs squarer corners. Keep its shape in CSS,
+ * without an inline override, so the device gate measures the shipped
+ * 44px box and 8px corners. */
 .workspace-new{display:inline-flex;align-items:center;justify-content:center;flex:none;width:44px;height:44px;padding:0;min-height:44px;border-radius:8px;}
 .workspace-new .i{width:22px;height:22px;stroke-width:2.4;}
 .workspace-empty{margin:0;text-align:center;color:var(--muted);font-size:14px;}
@@ -568,9 +499,8 @@ svg.i.is-filled{fill:currentColor;}
 .workspace-resident .bell[data-bell="on"]{color:var(--accent);background:var(--accent-soft);}
 @media (hover: hover){.workspace-resident .bell:hover{background:var(--surface-3);}.workspace-resident .bell[data-bell="on"]:hover{background:var(--accent-soft);filter:brightness(.98);}}
 .workspace-resident .bell[disabled]{opacity:.42;cursor:not-allowed;}
-/* No height of its own and no inner scroll: the page is the one scroller, so
-   the launch actions follow the wheel on the same scroll. Operator ruling:
-   "Remove inner limit". */
+/* Let the page scroll the wheel and launch actions together. The operator
+ * requires no inner height limit or separate launch-panel scroll. */
 .launch-dock{gap:4px;}
 .launch-heading{display:flex;align-items:center;gap:8px;min-height:44px;}
 .launch-heading h3{flex:1;margin:0;font-size:14px;}
@@ -585,8 +515,8 @@ svg.i.is-filled{fill:currentColor;}
 .launch-harness-choice{display:flex;align-items:center;gap:5px;min-width:0;min-height:44px;padding:0 7px;border:1px solid var(--line-2);border-radius:10px;background:var(--surface-2);font-size:12px;}
 .launch-models{grid-template-columns:1fr;}
 .launch-harness-choice:has(input:checked){border-color:var(--accent);background:var(--accent-soft);color:var(--ink);font-weight:650;}
-/* A small drawn ring under a transparent 44px radio: the tap area and the
-   keyboard focus stay the native input's, as with .bulk-row-select. */
+/* Keep the native radio's touch area and keyboard focus at 44px while
+ * drawing a smaller ring, as with `.bulk-row-select`. */
 .launch-radio{position:relative;display:inline-flex;flex:none;width:44px;height:44px;align-items:center;justify-content:center;}
 .launch-radio input{position:absolute;inset:0;z-index:1;width:44px;height:44px;margin:0;opacity:0;cursor:pointer;}
 .launch-radio i{box-sizing:border-box;width:20px;height:20px;border-radius:50%;border:2px solid var(--line-2);background:var(--surface);}
@@ -604,30 +534,23 @@ svg.i.is-filled{fill:currentColor;}
   display:flex;align-items:center;gap:8px;min-height:48px;padding:0 13px;
   border:1.5px solid var(--line-2);border-radius:13px;background:var(--surface-2);
 }
-/* The focus signal belongs to the whole field, not to the text line inside it.
-   The global :focus-visible ring is drawn on the element that has focus — the
-   bare input — which is a rectangle the height of one line of text, sitting
-   inside a 22px-radius box that is already showing focus through its border.
-   Cleared there and re-drawn here, so the ring follows the control the thumb
-   actually aims at. */
+/* Draw focus around the whole field. The global `:focus-visible` outline
+ * otherwise surrounds only the one-line input inside the rounded box.
+ * Clear that input outline and draw the field outline here. */
 .field:focus-within{border-color:var(--accent);outline:2px solid var(--accent);outline-offset:2px;}
-/* font-size is 16px, not the mono family's usual smaller sizes elsewhere in
-   this stylesheet: iOS Safari zooms the page into a focused field below
-   16px and does not zoom back out once it blurs, so the operator's next tap
-   lands on the browser's zoom handling instead of the control underneath
-   it. */
+/* Keep input text at least 16px. iOS Safari zooms smaller focused inputs
+ * and does not zoom out on blur, causing the next tap to operate the
+ * browser's zoom handling instead of the intended control. */
 .field input{
   flex:1;border:0;background:none;font:inherit;font-family:var(--mono);font-size:16px;
   color:var(--ink);min-width:0;padding:12px 0;
 }
 .field input:focus-visible{outline:none;}
 .field input::placeholder{color:var(--muted);font-family:var(--sans);}
-/* The composer's field: a textarea rather than the single-line input above,
-   so it needs its own vertical padding and the properties that let it grow —
-   `resize:none` because the box's height is driven by `growToFit`, not the
-   user's hand, and `overflow-y:auto` for the scroll that takes over once it
-   hits COMPOSER_MAX_ROWS. `min-height:44px` keeps the one-line box a real tap
-   target, which `npm run check:targets` measures in a real browser. */
+/* The composer textarea grows through `growToFit`, so disable manual
+ * resizing and enable scrolling at `COMPOSER_MAX_ROWS`. Keep its one-line
+ * height at least 44px for the target measured by `check:targets`, with
+ * textarea-specific vertical padding. */
 .field textarea{
   flex:1;border:0;background:none;font:inherit;color:var(--ink);min-width:0;
   line-height:1.35;resize:none;overflow-y:auto;min-height:44px;padding:11px 0;
@@ -639,11 +562,8 @@ svg.i.is-filled{fill:currentColor;}
 .hint.is-halt{color:var(--halt);}
 .hint.is-live{color:var(--live);}
 
-/* ---------- trace ---------- */
 .trace{display:flex;flex-direction:column;gap:12px;padding:16px 14px 8px;}
-/* The stopped-session screen's trace: settled history, not a conversation
-   still in progress. The dimming is the visual cue that nothing here can
-   still change. */
+/* Dim stopped-session history to distinguish it from an active conversation. */
 .trace-tail--settled{opacity:.72;}
 .tline{display:flex;flex-direction:column;gap:3px;max-width:100%;}
 .tlabel{
@@ -653,22 +573,19 @@ svg.i.is-filled{fill:currentColor;}
 .tbubble{
   padding:10px 13px;border-radius:15px;font-size:14.5px;line-height:1.45;
   background:var(--surface);border:1px solid var(--line);
-  /* A model's reply is written with paragraphs and lists. The default
-     `normal` collapses every newline into a space and delivers it as one
-     undifferentiated stream — the text arrives whole and only the layout
-     loses it. The trace detail below already does this, for the same reason. */
+  /* Preserve reply paragraphs and lists. Normal whitespace collapses their
+   * newlines even though the received text is intact. */
   white-space:pre-wrap;
-  /* `overflow-wrap:anywhere`, not `word-break:break-word` — see the comment
-     on `.approval-acts .btn` below for why: only `anywhere` also shrinks this
-     element's min-content width, and `.tline` (a flex item, `max-width:92%`)
-     will not shrink below it. A reply with no break opportunity — a signed
-     URL, a base64 blob, a long path in a tool result — ran past the right
-     edge of the bubble and off the screen under `break-word` alone. */
+  /* Use `overflow-wrap:anywhere` to reduce min-content width. With only
+   * `word-break:break-word`, a `.tline.is-model` flex item with
+   * `max-width:92%` could not shrink below an unbroken URL, base64 value
+   * or path and overflowed the phone. */
   overflow-wrap:anywhere;
 }
 .tline.is-user{align-items:flex-end;align-self:flex-end;max-width:84%;}
 .tline.is-user .tbubble{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);border-bottom-right-radius:5px;}
-/* A prompt typed into a found Claude Code: on the asking side, but not the operator's own bubble. */
+/* A found Claude prompt belongs on the asking side but must remain
+ * distinguishable from this operator's sent messages. */
 .tline.is-found-prompt{align-items:flex-end;align-self:flex-end;max-width:84%;}
 .tline.is-found-prompt .tbubble{border-style:dashed;border-bottom-right-radius:5px;}
 .tline.is-model{align-self:flex-start;max-width:92%;}
@@ -688,15 +605,12 @@ svg.i.is-filled{fill:currentColor;}
 .writegrant-details code{font:12px/1.45 var(--mono);overflow-wrap:anywhere;}
 .writegrant-warnings{border-left:2px solid var(--warn);padding-left:10px;}
 .writegrant-warnings li{padding:2px 0;}
-/* Not in the prototype's own example screen, which never shows a withheld or
-   unrecognised record — muted and italic keeps it legible as a footnote about
-   the trace rather than something the model said, consistent with how the
-   rest of the system marks something as informational rather than content. */
+/* Keep withheld or unrecognised-record notes legible but visually distinct
+ * from model statements, using the trace's informational styling. */
 .tline.is-note .tbubble{color:var(--muted);font-style:italic;}
-/* The one bubble that is not a record of anything the resident saw: a chat
-   this device sent but the control plane could not deliver. Dashed rather
-   than solid, in the halt colour, so it reads as unsettled at a glance next
-   to the ordinary sent bubbles either side of it. */
+/* A failed-delivery bubble represents a device send the control plane
+ * could not deliver, rather than a resident trace record. Use a dashed halt
+ * border to distinguish its unsettled status from adjacent sent bubbles. */
 .tline.is-undelivered .tbubble{
   background:none;border:1.5px dashed var(--halt);color:var(--ink);
 }
@@ -705,36 +619,29 @@ svg.i.is-filled{fill:currentColor;}
   font-family:var(--sans);
 }
 .chat-fail .i{width:13px;height:13px;flex:none;}
-/* A send whose receipt never came: it may have arrived, so it is a quiet note
-   in the muted grey, at the red line's size and place, not a failure. Its
-   dismiss control sits directly in the row and draws in the same grey. */
+/* A missing receipt leaves delivery uncertain, so use a muted note rather
+ * than failure styling. Match the failure row's size and placement, with
+ * a dismiss control in the same grey. */
 .chat-unknown{
   display:flex;align-items:center;gap:5px;align-self:flex-end;max-width:84%;
   color:var(--muted);font-size:12px;font-family:var(--sans);
 }
 details.tool{
   border:1px solid var(--line);border-radius:12px;background:var(--surface);overflow:hidden;
-  /* `.trace` is a flex column, so every row here is a flex item — and an item
-     whose `overflow` is not `visible` has an automatic minimum size of zero.
-     The `overflow:hidden` above (which keeps the corners rounded) therefore
-     lets flexbox squeeze these rows to a hairline as soon as the column is
-     tight, and the squeeze gets worse with every row that arrives. Message
-     bubbles set no `overflow`, so they keep their content size and the tool
-     rows lose all of theirs: on the device a trace became bands of blank grey
-     between the messages, with everything the resident actually did inside
-     them. Nothing about the row's own markup showed it — the text was in the
-     DOM the whole time. */
+  /* The trace is a flex column. Tool rows use `overflow:hidden` for rounded
+   * corners, which allows a zero automatic minimum size. Without disabling
+   * shrink, each new row further compressed tool rows while message bubbles
+   * retained their content size. On device the tool text remained in the DOM
+   * but rendered as blank grey hairlines between messages. */
   flex-shrink:0;
 }
 details.tool summary{
   display:block;cursor:pointer;list-style:none;
 }
 details.tool summary::-webkit-details-marker{display:none;}
-/* The row inside the summary, not the summary itself. A <summary> styled
-   `display:flex` loses its default `list-item` display, and WebKit then lays
-   its children out nowhere: on iOS every tool call rendered as a hairline
-   strip with invisible text while still taking taps. The height rule has to
-   live on something that is unambiguously a flex container. */
+/* Apply flex and target height to the inner row. Styling `<summary>`
+ * itself as flex made WebKit render invisible children in a hairline strip
+ * on iOS, while taps still reached the summary. */
 details.tool summary .toolrow{
   display:flex;align-items:center;gap:8px;padding:10px 12px;
   font-family:var(--mono);font-size:12.5px;color:var(--ink-2);
@@ -747,128 +654,92 @@ details.tool pre{
   margin:0;padding:0 12px 12px;font-family:var(--mono);font-size:12px;line-height:1.5;
   color:var(--ink-2);white-space:pre-wrap;word-break:break-word;
 }
-/* ---------- the approval card ----------
-   A tool disclosure that is also a control. It borrows `details.tool`'s shape
-   so it reads as part of the trace rather than as a modal over it — the
-   resident is blocked, but the conversation around it is still there to read —
-   and takes the accent border because it is the one row on this screen that is
-   waiting on a person. */
+/* Keep approval controls within the trace's tool-disclosure layout so the
+ * blocked conversation remains readable. An accent border distinguishes
+ * the request awaiting the operator from ordinary tool records. */
 details.tool.approval{border-color:var(--accent-line);border-width:1.5px;}
 details.tool.approval summary .toolname{color:var(--accent);}
-/* What the request is about, held to one line. Without `min-width:0` a flex
-   item refuses to shrink below the width of its own longest unbreakable run,
-   and a tool input is where those live: a signed URL, an artifact id, a
-   base64 payload. The row then grows past the screen and carries the
-   timestamp beside it off the side. The full input is in the `<pre>` under a
-   disclosure that is open by default, so the clipped end is never the only
-   copy of anything. */
+/* Allow the tool-input summary to shrink below an unbroken URL, artifact
+ * id or base64 value, or it pushes the timestamp off screen. Shortening is
+ * safe because the full input remains in the initially open disclosure. */
 .toolrow .toolline{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-/* Pushed to the trailing edge of the summary, so the tool name and what it
-   would do keep the space they need on a phone-width row. `flex:none` so it
-   is the line above that yields, not the time — a timestamp shrunk to a few
-   characters says nothing at all. */
+/* Keep the full timestamp readable at the trailing edge. Let the input
+ * summary shrink instead. */
 .approval-when{margin-left:auto;padding-left:8px;color:var(--muted);font-size:11.5px;flex:none;}
 .approval-body{display:flex;flex-direction:column;gap:10px;padding:0 12px 12px;}
 .approval-why{font-size:14px;line-height:1.45;color:var(--ink);}
 .approval-ask{font-size:15px;line-height:1.4;color:var(--ink);font-weight:600;}
 .approval-questions{display:flex;flex-direction:column;gap:12px;}
 .approval-question{display:flex;flex-direction:column;gap:7px;}
-/* Wrapping, not a fixed row: a card can carry two decisions or eight options,
-   and the ones past the edge of a phone are the ones that go unmeasured and
-   untapped. Each control keeps its own full height as it wraps. */
+/* Wrap decisions and options while preserving target height. A fixed row
+ * can put some of a card's two decisions or eight options off screen. */
 .approval-acts{display:flex;flex-wrap:wrap;gap:8px;}
-/* `overflow-wrap:anywhere` specifically, and not the `word-break:break-word`
-   this file uses elsewhere: only `anywhere` also shrinks the element's
-   min-content size, and a flex item will not shrink below that. Neither the
-   harness's rule text nor a model's option label is written to fit a phone —
-   an artifact id or a signed URL in one of them drew a button a couple of
-   thousand pixels wide, tall enough to pass the 44px rule with almost all of
-   itself under the bezel. `min-width:0` alone would narrow the box and leave
-   the label spilling out of it, which is worse than the overflow it replaces:
-   the button then measures as fitting while the words nobody can read are the
-   whole meaning of the tap. */
+/* Use `overflow-wrap:anywhere` to reduce the flex item's min-content size.
+ * An unbroken artifact id or URL in a rule or option label produced a
+ * button thousands of pixels wide that still passed the 44px height check.
+ * Using only `min-width:0` narrows the box but leaves its label overflowing,
+ * so containment measurements can pass while the choice remains unreadable. */
 .approval-acts .btn{flex:1 1 40%;min-height:48px;overflow-wrap:anywhere;text-align:center;}
-/* An option carries its description under its label, so the two are read as
-   one control rather than as a label with a footnote beside it. */
+/* Keep an option's description within its control so it is read together
+ * with the label. */
 .approval-option{flex-direction:column;gap:2px;padding:9px 14px;text-align:center;}
 .approval-option small{font-size:11.5px;font-weight:400;color:var(--muted);line-height:1.3;}
-/* Chosen, not sent: a multi-select answer goes nowhere until Send is tapped,
-   so the state has to be visible on the option itself. Carried on
-   `aria-pressed` as well, which is what a screen reader reads and what the
-   tail's rebuild restores the choice from. */
+/* Multi-select choices are not submitted until Send. Show selection on
+ * each option and in `aria-pressed` for screen readers and restoration
+ * after a tail rebuild. */
 .approval-option.is-chosen{background:var(--accent-soft);border-color:var(--accent);font-weight:700;}
-/* Where a question that offered no options is answered. It borrows `.field`
-   above for the box, its focus ring and its text size, so a text box on a card
-   is drawn by the same rule as the composer's and the deploy card's rather
-   than by a second one that drifts from them. */
+/* Reuse `.field` for free-text answers so their box, focus ring and text
+ * size stay consistent with the composer and deploy card. */
 .approval-answer{width:100%;box-sizing:border-box;}
-/* What a field that does not echo promises, in the register the card uses for
-   a footnote about itself rather than for something a person has to act on. */
+/* Style the secret-field explanation as informational text rather than
+ * an action request. */
 .approval-secret{font-size:12.5px;line-height:1.4;color:var(--muted);}
-/* The Send that finishes a multi-select answer: its own row under the options,
-   never wrapped in beside them, because it does something different from the
-   controls above it. */
+/* Give Send its own row because submitting a multi-select answer differs
+ * from selecting an option. */
 .approval-questions [data-answer]{width:100%;}
-/* Why there is nothing to tap. Muted and italic, the same register the trace
-   uses for a footnote about itself rather than something the model said. */
+/* Distinguish the explanation of a closed approval from model statements
+ * using the trace's informational styling. */
 .approval-closed{
   font-size:13px;line-height:1.45;color:var(--muted);font-style:italic;
   border-left:2px solid var(--line-2);padding-left:10px;
 }
-/* The status banner sits inside the card here, not in a slot of its own with
-   the screen's gutter around it. */
+/* The card supplies spacing, so remove the banner's screen-gutter margins. */
 .approval-body .statusbanner{margin:0;}
 
 .tresult{
   font-family:var(--mono);font-size:12px;color:var(--muted);padding:7px 12px;
   border-left:2px solid var(--line-2);
 }
-/* The two rows that cut across the conversation rather than sitting in it —
-   the gap marker (records this app does not have) and a lifecycle mark (the
-   session stopped, was picked up, ended). One declaration, two class names on
-   purpose: `.gapmark` is queried by tests and by the target-check harness as
-   "a gap is on screen", and a lifecycle mark wearing that class would answer
-   yes to a question about something else entirely. */
+/* Share geometry for gap and lifecycle separators, but retain distinct
+ * classes. Tests and the target harness use `.gapmark` to detect missing
+ * records. Applying it to lifecycle marks would produce false gap reports. */
 .gapmark, .lifemark-line{display:flex;align-items:center;gap:10px;}
 .gapmark .rule, .lifemark-line .rule{flex:1;height:1px;background:var(--line-2);}
 .gapmark{padding:2px 2px;}
-/* Not a bubble. Nobody said these — they are what happened to the session
-   between the things that were said, so they read as a division of the
-   conversation rather than a contribution to it. The dot follows the state
-   pill's vocabulary: `.dot` filled for a session that is up, `.dot.is-hollow`
-   otherwise, so live and ended differ by shape and not only by colour. */
+/* Present lifecycle events as conversation divisions, rather than speaker
+ * bubbles. Filled and hollow dots distinguish live and ended states by
+ * shape as well as colour, matching state pills. */
 .lifemark{display:flex;flex-direction:column;gap:4px;padding:2px 2px;}
 .lifemark .dot{width:7px;height:7px;}
-/* A death nothing could confirm is not a death, and it is the one mark that
-   asks the operator to go and look at the machine. It gets the halt colour;
-   the ordinary ends do not, because a session stopping on purpose is not an
-   alarm and colouring it as one would spend the register on the wrong row. */
+/* A lost state means termination is unconfirmed and requires checking the
+ * machine. Use halt colour for that warning. Ordinary intentional stops
+ * should not appear to be alarms. */
 .lifemark.is-lost .dot{border-color:var(--halt);}
 .lifemark.is-lost .eyebrow{color:var(--halt);}
-/* What the mark could not say in two words, and — where the transition was
-   not one the operator chose — the server's own account of it. Under the rule
-   and in the muted register the trace uses for a footnote about itself rather
-   than something the model said. `overflow-wrap:anywhere` for the reason the
-   comment on `.tbubble` gives: these are server-supplied sentences and a
-   `break-word` here would not shrink the row's min-content width. */
+/* Style the lifecycle explanation, including server reasons for unrequested
+ * transitions, as information rather than a model statement. Use
+ * `overflow-wrap:anywhere` to reduce min-content width for unbroken text,
+ * which `break-word` alone does not reduce. */
 .lifemark-said{
   font-size:12.5px;line-height:1.45;color:var(--muted);font-style:italic;
   padding:0 26px;text-align:center;overflow-wrap:anywhere;
 }
-/* A record this tunnel did not witness: the session was carried on at a
-   keyboard and the words were read back out of the harness's own transcript
-   afterwards. The claim a reader needs is not "this is different" but "this is
-   weaker" — the same words, a second-hand account of them — so the row is
-   drawn a shade back from the conversation around it rather than in a register
-   of its own. The row also says so in `data-imported`, which is what a test or
-   an agent reads; this is for the person holding the phone.
-
-   Dashed rather than tinted, because the bubble's border colour is already
-   carrying two meanings (accent for the operator, line for the model) and a
-   third would collide with one of them. The user bubble's border matches its
-   own background, so it is given a visible one here or the dash would draw
-   nothing at all on exactly the rows the operator most needs marked — their
-   own words, coming back to them from somewhere else. */
+/* Imported records come from the harness transcript after keyboard use,
+ * rather than direct tunnel capture. Dim them and mark them with
+ * `data-imported` to distinguish their weaker provenance for people and tests.
+ * Use dashed borders because border colour already distinguishes operator
+ * and model bubbles. Give user bubbles a contrasting border too: their
+ * normal border matches their background and would hide the dash. */
 .is-imported{opacity:.88;}
 .is-imported .tbubble{border-style:dashed;}
 .tline.is-user.is-imported .tbubble{border-color:var(--accent-line);}
@@ -896,18 +767,15 @@ details.tool.approval summary .toolname{color:var(--accent);}
 }
 .haltbar .btn{flex:1;}
 .haltbar .slider{flex:1;}
-/* A column, not a row: Send is under the field rather than beside it, so a
-   thumb reaching for the box cannot land on the control that sends it. */
+/* Place Send below the field to reduce accidental sends while reaching
+ * for the composer. */
 .composer{
   flex:none;display:flex;flex-direction:column;align-items:stretch;gap:9px;
   padding:10px 14px;background:var(--surface);border-top:1px solid var(--line);
 }
 .composer .field{flex:none;border-radius:22px;}
-/* iOS Safari zooms the page into any focused field whose font size is
-   below 16px, and does not zoom back out once the field blurs — the
-   operator's next tap is then spent on the browser's own zoom handling
-   instead of reaching the control underneath it. 16px is the threshold at
-   or above which it leaves the page alone. */
+/* Keep textarea text at least 16px to prevent iOS focus zoom, which
+ * persists after blur and can consume the operator's next tap. */
 .composer .field textarea{font-family:var(--sans);font-size:16px;}
 .composer-actions{position:relative;display:flex;align-items:stretch;gap:9px;}
 .composer-actions .slider{flex:1 1 auto;min-width:0;}
@@ -924,11 +792,17 @@ details.tool.approval summary .toolname{color:var(--accent);}
   -webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 3px),#000 0);
   mask:radial-gradient(farthest-side,transparent calc(100% - 3px),#000 0);
 }
-.dictate-button[data-recording]::after{
-  content:'';position:absolute;inset:3px;border-radius:50%;border:2px solid var(--accent-line);
-  animation:dictation-pulse 1.4s ease-in-out infinite;
+/* Recording shows on the button itself: a solid fill and a ring that
+ * pulses outward. Preparing the microphone and checking the last words
+ * pulse the ring more slowly, on the resting button. No status line says
+ * either. */
+.dictate-button[data-recording]{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);}
+.dictate-button[data-recording]::after,.dictate-button[data-dictation-busy]::after{
+  content:'';position:absolute;inset:-6px;border-radius:50%;border:2px solid var(--accent);
+  pointer-events:none;animation:dictation-pulse 1.3s ease-out infinite;
 }
-@keyframes dictation-pulse{50%{opacity:.25;transform:scale(.88);}}
+.dictate-button[data-dictation-busy]::after{animation-duration:2.6s;}
+@keyframes dictation-pulse{from{transform:scale(.92);opacity:.9;}to{transform:scale(1.3);opacity:0;}}
 .dictate-button:disabled{opacity:.42;cursor:not-allowed;}
 .dictation-status{
   position:absolute;width:0;height:0;padding:0;overflow:hidden;pointer-events:none;
@@ -938,45 +812,36 @@ details.tool.approval summary .toolname{color:var(--accent);}
   z-index:3;top:3px;left:58px;right:65px;width:auto;height:auto;max-height:25px;
   padding:1px 5px;border-radius:7px;background:var(--surface-3);box-shadow:0 0 0 1px var(--line);
 }
-/* A terminal warning can coexist with an enabled Send. Give its compact
-   two-line notice the upper half of the track and keep the Send affordance
-   explicit underneath it instead of painting one over the other. */
+/* A terminal warning can coexist with enabled Send. Put the two-line
+ * notice above the Send label so both remain readable. */
 .composer-actions:has(.dictation-status:not(:empty)) .slider--send .slider-label{
   transform:translateY(14px);font-size:12px;
 }
 @media (prefers-reduced-motion: reduce){
-  .dictate-button[data-recording]::after{animation:none;}
+  .dictate-button[data-recording]::after,.dictate-button[data-dictation-busy]::after{animation:none;opacity:.6;}
 }
 
-/* ---------- slide to confirm ----------
-   Deliberately plain layout. This renders on WebKit and the layout gate
-   renders on Chromium, which is how an entire screen's tool rows once shipped
-   as blank hairlines: flex on a block container, absolute positioning inside
-   a positioned parent, and a transform in pixels — nothing that needs a second
-   browser's opinion.
-
-   The knob is 44px inside a 52px track (4px at top and bottom), and its travel
-   is set from `KNOB_INSET` in slider.ts, so these two numbers have to stay in
-   step. */
+/* Use flex on block containers, absolute positioning within positioned
+ * parents, and pixel transforms for WebKit compatibility. Chromium-only
+ * layout checks previously missed invisible WebKit tool rows.
+ * Keep the 44px knob and its 4px insets within the 52px track consistent
+ * with `KNOB_INSET` in slider.ts, which determines travel. */
 .slider{
   position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;
   min-height:52px;border-radius:26px;overflow:hidden;
   background:var(--surface-3);border:1px solid var(--line);color:var(--ink);
   user-select:none;-webkit-user-select:none;touch-action:pan-y;cursor:pointer;
 }
-/* The `min-width` is the knob's own footprint (44px plus its 4px inset), so
-   the resting fill is the same size whether or not anything has been measured
-   yet — the width slider.ts sets is computed from a live `offsetWidth`, which
-   reads zero on a track that has not been laid out. */
+/* Keep the resting fill at the knob's 44px width plus its 4px inset before
+ * layout. The width set by slider.ts depends on `offsetWidth`, which is
+ * zero before the track is laid out. */
 .slider-fill{position:absolute;left:0;top:0;bottom:0;width:0;min-width:48px;background:var(--accent-soft);}
 .slider--halt .slider-fill{background:var(--halt-soft);}
 .slider-label{position:relative;font-weight:700;font-size:15px;line-height:1.2;color:var(--ink);}
 .slider-cap{position:relative;font-size:11px;line-height:1.2;color:var(--muted);}
-/* The knob is the only part that moves, and it is the tap target the 44px rule
-   is about. `touch-action:none` here is what keeps iOS from claiming the drag
-   as a page scroll halfway along; the track around it stays `pan-y`, since the
-   gesture only ever starts on the knob and a 52px strip that refused to scroll
-   the screen would be its own small defect. */
+/* Prevent iOS from converting a knob drag into page scrolling. Keep
+ * `pan-y` on the surrounding track so gestures outside the knob can still
+ * scroll, rather than blocking scrolling across a 52px strip. */
 .slider-knob{
   position:absolute;left:4px;top:4px;width:44px;height:44px;border-radius:50%;
   background:var(--accent);color:var(--accent-ink);
@@ -984,84 +849,67 @@ details.tool.approval summary .toolname{color:var(--accent);}
   touch-action:none;box-shadow:var(--shadow);
 }
 .slider--halt .slider-knob{background:var(--halt);color:#FFFFFF;}
-/* Armed says the swipe has gone far enough while the finger is still down —
-   without it the only way to find out is to let go and see. */
+/* Show that a swipe has reached the confirmation threshold before release. */
 .slider[data-slider="armed"]{border-color:var(--accent);}
 .slider--halt[data-slider="armed"]{border-color:var(--halt);}
-/* `disabled` does not exist on the element this control is built from, so
-   unavailability is carried on a class and on aria-disabled — and it has to
-   *look* unavailable, or a gesture that produces nothing has no visible
-   reason why. */
+/* This element has no native disabled attribute. Pair the class and
+ * `aria-disabled` with a visible disabled state so an ignored gesture
+ * has an apparent reason. */
 .slider.is-disabled{opacity:.42;cursor:not-allowed;}
 
-/* index.html sets viewport-fit=cover, so content can otherwise sit under the
-   home indicator and the notch. The composer is no longer the last thing on
-   the session screen — the halt control and its status are below it — so the
-   clearance belongs to the slot that ends the screen. */
+/* The viewport uses cover mode, so content needs clearance from the home
+ * indicator and notch. Put bottom clearance on the final stop/status slot
+ * rather than the composer above it. */
 .dock, .stop-slot { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
-/* Unless something is already covering that edge. `env(safe-area-inset-bottom)`
-   describes the phone and not the moment, so with the keyboard up it goes on
-   reserving 34px for a home indicator the keys are sitting on top of — which,
-   with the column pinned to the visible region, is a grey band between the
-   sliders and the keyboard rather than clearance. The attribute is written by
-   `lockColumnToVisualViewport` (pwa/src/views/session.ts), which is the only
-   thing that knows how much of the screen is left. */
+/* Remove bottom clearance when the keyboard covers the home indicator.
+ * The static safe-area inset can otherwise reserve 34px as a grey band
+ * above the keyboard. The `lockColumnToVisualViewport` function in
+ * session.ts sets this attribute from the available visual viewport. */
 .session-column[data-bottom-covered] .stop-slot { padding-bottom: 0; }
 .statusbar-pad { padding-top: env(safe-area-inset-top); }
 
-/* ---------- the file explorer, and the reader inside it ---------- */
-/* A column locked to the viewport, on the same reasoning as `.session-column`:
-   the reader's text scrolls inside a bounded box, and the rail beside it is as
-   tall as the box rather than as tall as the file. `100dvh` after `100vh` is
-   the same progressive pair — an engine that does not know `dvh` rejects the
-   second assignment and keeps the first. */
+/* Bound the reader to the viewport so its text scrolls and its rail has
+ * the reader box's height, rather than the full file's height. Use `100dvh`
+ * when supported, with `100vh` as the older-engine fallback. */
 .files-column{
   position:fixed;top:0;left:0;right:0;height:100vh;height:100dvh;
   display:flex;flex-direction:column;background:var(--ground);
 }
-/* Everything keeps its own size; only the body yields. Without the blanket
-   `flex:none` a long listing squeezes the nav and the path field instead of
-   scrolling, which is the automatic-minimum trap the session column already
-   documents. */
+/* Only the body should shrink and scroll. Without `flex:none` on the
+ * other slots, long listings compress the navigation and path field. */
 .files-column > *{flex:none;}
 .filesnav{
   display:flex;align-items:center;gap:9px;padding:4px 4px 4px 0;
   background:var(--ground);border-bottom:1px solid var(--line);
 }
-/* The file's own name, and the first thing to give way: it is the longest
-   token in the bar and the one that can be read from the path field below. */
+/* Shorten the title first because the path field repeats the file name. */
 .filestitle{
   flex:1;font-size:16px;font-weight:600;min-width:0;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
 .pathfield{margin:9px 12px;}
-/* `~` sits outside the input's value, so nothing has to be stripped back off
-   before a path goes on the wire. Mono and at the input's own size, or the two
-   halves of one path read as two different things. */
+/* Keep `~` outside the value so it need not be stripped before sending a
+ * path. Match the input's font and size so both parts read as one path. */
 .pathglyph{
   font-family:var(--mono);font-size:16px;color:var(--muted);flex:none;
 }
 .hint-slot,.notice-slot{flex:none;}
 .hint-slot:not(:empty){padding:0 15px 6px;}
 
-/* Only one of the two bodies is on screen at a time, and the other is removed
-   from the layout rather than left empty: two `flex:1` slots would each take
-   half the column, and the listing would scroll inside the top half of the
-   screen with nothing in the bottom. */
+/* Remove the inactive body from layout. Two visible `flex:1` slots would
+ * split the column, leaving the listing in the top half and empty space below. */
 .entries-slot,.reader-slot{flex:1 1 auto;min-height:0;}
 .entries-slot{overflow-y:auto;-webkit-overflow-scrolling:touch;}
 .reader-slot{display:flex;}
 [data-files-mode="reader"] .entries-slot{display:none;}
 [data-files-mode="listing"] .reader-slot{display:none;}
 
-/* The reader: text on the left, the rail on the right, and nothing at the
-   foot — no wrap toggle and no jump-to-end, by the operator's own correction.
-   Wrapping is not a mode here, it is the only behaviour. */
+/* The operator requires wrapping text with a right-hand rail and no
+ * footer wrap toggle or jump-to-end control. */
 .reader{display:flex;flex:1;min-height:0;width:100%;background:var(--surface);}
-/* `position:relative` so a window's `offsetTop` is measured against the
-   scroller rather than against the fixed column above it: the reader asks
-   which evicted windows are on screen by comparing the two, and an origin one
-   header away from the scroller answers about the wrong part of the file. */
+/* Make window `offsetTop` relative to the scroller. Visibility comparisons
+ * for evicted windows otherwise use the fixed column's origin, shifted by
+ * the header, and identify the wrong part of the file. */
 .reader-body{
   position:relative;flex:1;min-width:0;overflow-y:auto;-webkit-overflow-scrolling:touch;
   padding:9px 4px 18px 10px;
@@ -1069,20 +917,18 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .reader .text{
   font-family:var(--mono);font-size:13px;line-height:1.6;color:var(--ink-2);
 }
-/* The window on screen while the ball is somewhere else. Dimmed rather than
-   blanked: the words are still the file, just not the part being aimed at. */
+/* While the rail targets a different window, dim the current file text
+ * rather than blanking it. */
 .reader .text.is-stale{opacity:.4;}
-/* A row per line, so a wrapped line stays beside its number instead of
-   starting back under the gutter. */
+/* Keep wrapped text beside its line number instead of wrapping under
+ * the number gutter. */
 .rline{display:flex;gap:8px;min-height:1.6em;}
 .rline .ln{
   flex:none;min-width:3.2em;text-align:right;color:var(--line-2);
   font-variant-numeric:tabular-nums;user-select:none;
 }
-/* `pre-wrap` because a file's own spacing is its meaning, and `anywhere`
-   because a minified bundle is one token with no break opportunity in it —
-   without the second, a single line runs off the right of the screen and the
-   rail goes with it. */
+/* Preserve file whitespace and wrap even unbroken minified bundles.
+ * Otherwise one long line pushes both text and rail off screen. */
 .rline .lt{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;}
 .reader-wait{padding:20px 6px;color:var(--muted);font-size:14px;}
 .reader-refusal{padding:14px;}
@@ -1091,26 +937,24 @@ details.tool.approval summary .toolname{color:var(--accent);}
   margin:9px 2px 0;font-size:13px;color:var(--muted);line-height:1.45;
 }
 
-/* The rail. Wider than the drawn 26px because the ball inside it is a touch
-   target and the frame was drawn at 270px to a phone's 390px; the disc it
-   draws is the same size relative to the screen. */
+/* Scale the drawn 26px rail from the design's 270px frame to a 390px
+ * phone, allowing room for the touch target while preserving the disc's
+ * size relative to the screen. */
 .rail{
   width:34px;flex:none;position:relative;
   border-left:1px solid var(--line);background:var(--surface-2);
-  touch-action:none;   /* or the page pans instead of the ball moving */
+  touch-action:none;   /* Prevent page panning during rail drags. */
 }
 .rail .track{
   position:absolute;left:15px;top:10px;bottom:10px;width:4px;
   background:var(--line-2);border-radius:2px;
 }
-/* The box that carries the ball and its tag together, placed by a percentage
-   of the rail plus a `translateY` of its own height — see `placeBall`. Its
-   height is the ball's, which is what makes the ball's travel exactly
-   `rail.clientHeight - ball.offsetHeight`. */
+/* Keep the ball and tag in one box with the ball's height. Percentage
+ * placement plus its own-height translation in `placeBall` then gives
+ * travel of `rail.clientHeight - ball.offsetHeight`. */
 .railat{position:absolute;left:0;right:0;height:44px;}
-/* 44px tall and the full width of the rail, because it is a control a thumb
-   has to find and hold. The disc the design draws is smaller and is drawn by
-   the pseudo-element inside it — the hit area is not the ornament. */
+/* Provide a full-width, 44px-tall touch target for holding the rail ball.
+ * Draw the smaller disc inside it without shrinking the hit area. */
 .ball{
   position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
   cursor:grab;touch-action:none;
@@ -1128,11 +972,9 @@ details.tool.approval summary .toolname{color:var(--accent);}
   box-shadow:0 2px 8px rgba(16,26,25,.35);pointer-events:none;
 }
 
-/* ---------- the deploy card ----------
-   The one screen where a tap installs software as root. A block above the
-   session rows, not a floating sheet over them or a screen of its own
-   (operator's own confirmed reading of "overlay", from drawn options,
-   2026-08-20) — see `deploy.ts`'s module comment for the full reasoning. */
+/* Keep root software installation approval above the session rows, rather
+ * than in a floating sheet or a separate screen, so it remains visible.
+ * The deploy.ts module comment explains this placement. */
 .deploycard{
   margin:0 14px 12px;padding:14px;border-radius:16px;
   background:var(--surface);border:1.5px solid var(--accent-line);
@@ -1142,10 +984,8 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .deploycard-expires{font-family:var(--mono);font-size:12px;color:var(--muted);flex:none;}
 .deploycard-row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;font-size:13.5px;}
 .deploycard-label{color:var(--muted);flex:none;}
-/* The full hash is the one non-negotiable field most likely to get clipped
-   in a card this size — `overflow-wrap:anywhere` is what a signed URL
-   elsewhere in this stylesheet is given for the same reason, and a 64-hex-
-   character run has no break opportunity of its own at all. */
+/* Keep the full hash readable. Its 64 unbroken hex characters need
+ * `overflow-wrap:anywhere` to fit within the card. */
 .deploycard-hash{display:flex;flex-direction:column;align-items:flex-end;gap:2px;min-width:0;}
 .deploycard-hash-short{font-family:var(--mono);font-weight:700;font-size:14px;}
 .deploycard-hash-full{
@@ -1165,18 +1005,14 @@ details.tool.approval summary .toolname{color:var(--accent);}
 }
 .deploycard-fine{margin:0;font-size:11.5px;line-height:1.4;color:var(--muted);}
 .deploycard-approve{display:flex;flex-direction:column;gap:8px;}
-/* `.field` already sets its input to 16px (see that rule's own comment on
-   why: iOS zooms a focused field below that size and does not zoom back
-   out). Centred and spaced out here only because a PIN reads more legibly
-   that way, not because the size rule needs restating. */
+/* Space and centre PIN digits for legibility. The `.field` input rule
+ * already sets the 16px minimum that prevents iOS focus zoom. */
 .deploycard-pin-field input{font-family:var(--mono);letter-spacing:.2em;text-align:center;}
 .deploycard-pin-error{color:var(--halt);font-size:12.5px;}
 .deploycard-verifying{color:var(--muted);font-size:12.5px;}
-/* The root card reuses the deploy card's box and approve control. The command
-   is the one thing on it that matters, so it is set in monospace on a panel of
-   its own and broken anywhere: an argument is often one long unbroken run, and
-   one that pushed the card past the screen's edge would hide the end of what
-   is being approved. */
+/* Keep the entire approved command readable in the root card. Monospace
+ * separates it from surrounding text, and wrapping unbroken arguments
+ * prevents the card from hiding the command's end off screen. */
 .rootcard-title{font-size:15px;font-weight:650;overflow-wrap:anywhere;}
 .rootcard-command{
   display:block;padding:9px 11px;border-radius:11px;background:var(--surface-3);
@@ -1185,40 +1021,32 @@ details.tool.approval summary .toolname{color:var(--accent);}
 }
 .rootcard-cwd{font-family:var(--mono);font-size:12.5px;color:var(--ink-2);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-all;}
 
-/* The masthead's enrolment control — the trigger for the key ceremony a
-   staged build's approve card depends on: an empty set of pinned signers at
-   the desk means every deploy is refused by design, and this is the one
-   control on the phone that can change that. Beside the build id
-   (`.masthead-row`, `list.ts`), not in the main app bar above it. */
-/* Stretched, not right-aligned. `flex-end` was for the masthead corner this
-   control used to hang off; on a screen of its own that left the button pinned
-   to the right edge with a field of empty space beside it — which is most of
-   what "ugly" meant. Found by opening a device screenshot; no assertion here
-   was looking at it. */
+/* The Settings enrolment control starts the deploy-key exchange. Deploys
+ * are refused until a signer is pinned at the desk. This is the phone's
+ * control for beginning that enrolment. */
+/* Stretch the control across its Settings column. Right alignment left
+ * it at the edge beside empty space, as observed in a device screenshot
+ * but missed by assertions. */
 .deployenroll{display:flex;flex-direction:column;align-items:stretch;gap:6px;}
-/* Settings groups, separated by a rule so a heading does not sit on the
-   previous group's last sentence. */
+/* Separate Settings groups so a heading does not appear attached to the
+ * previous group's last sentence. */
 .settings-screen .setgrp{border-top:1px solid var(--line);padding:16px 16px 20px;}
 .settings-screen .setgrp:first-of-type{border-top:0;}
 .settings-screen .session-top{padding:6px 8px 6px 10px;border-bottom:1px solid var(--line);}
-/* The column's width, as the button above it: the operator's rule that every
-   white box in a column is the column's width. */
+/* Keep white panels the full column width, as required by the operator. */
 .deployenroll-panel{
   box-sizing:border-box;width:100%;display:flex;flex-direction:column;gap:8px;
   padding:12px;border-radius:14px;background:var(--surface);border:1.5px solid var(--line-2);
 }
-/* `hidden` is a boolean attribute, not a class, and the UA stylesheet's
-   `[hidden]{display:none}` loses to *any* author rule with a selector at
-   least as specific — including this file's own `.deployenroll-panel{
-   display:flex }` above, regardless of source order. Measured on a real
-   phone-width render: without this, `panel.hidden = true` still computed
-   `display:flex` and the panel sat open, 368px tall, on every session list.
-   The fingerprint block just below needs the identical override for the
-   identical reason. */
+/* Author display rules override the browser's `[hidden]` rule, regardless
+ * of source order. Without this override, setting `panel.hidden` still
+ * computed `display:flex`: a phone-width render showed the 368px panel
+ * open on every session list. Apply the override to the fingerprint block
+ * for the same reason. */
 .deployenroll-panel[hidden]{display:none;}
 .deployenroll-intro{margin:0;font-size:12.5px;color:var(--ink-2);line-height:1.4;}
-/* Same reasoning as `.deploycard-pin-field` above: `.field` already sets
-   16px, this only centres and spaces the digits for legibility. */
+/* Space and centre PIN digits for legibility. The `.field` rule already
+ * provides the 16px minimum that prevents iOS focus zoom. */
 .deployenroll-pin-field input{font-family:var(--mono);letter-spacing:.2em;text-align:center;}
 .deployenroll-mismatch{color:var(--halt);font-size:12.5px;}
 .deployenroll-buttons{display:flex;gap:8px;justify-content:flex-end;}
@@ -1231,24 +1059,19 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .deployenroll-hint{display:flex;flex-direction:column;gap:6px;margin-top:4px;font-size:12.5px;color:var(--muted);}
 .deployenroll-hint[hidden]{display:none;}
 
-/* ---------- the preview: one file shown as the document it is ---------- */
-/* The screen reuses `.files-column`, `.filesnav` and `.pathfield`: it is the
-   same frame the explorer and the reader are drawn in, with the frame's
-   contents in place of the listing, and the operator arrives at it from a row
-   in that listing. Only what is new to it is below. */
+/* Reuse the explorer and reader's `.files-column`, `.filesnav` and
+ * `.pathfield` layout for previews opened from listing rows, substituting
+ * the document for the listing. */
 
-/* The path line, which here is text rather than an input: a preview is opened
-   from a row that was tapped, never from a path somebody typed. It keeps the
-   field's shape so the two screens do not step sideways. */
+/* A preview path is display text because previews open from tapped rows.
+ * Keep the input field's shape so navigation between screens does not
+ * shift the path's position. */
 .pathfield.is-static{
   align-items:center;background:var(--surface-2);
 }
-/* The path yields and the size does not. `previewPath` cuts a long path in the
-   middle — the drawing's own `~/drafts/design/…/state-of-play.html` — and this
-   is what makes the number beside it safe regardless: `flex:none` on the size
-   means the shrinking happens here, so the end of the line can never be the
-   thing that is lost. The ellipsis is the backstop for what a character budget
-   misjudges, and it eats the path, not the size. */
+/* Let the path shrink while keeping the size readable. The `previewPath`
+ * function shortens a path's middle, but character limits cannot guarantee
+ * fit. Ellipsis clips any remaining overflow without removing the size. */
 .pathtext{
   flex:1 1 auto;min-width:0;font-family:var(--mono);font-size:14px;color:var(--ink-2);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
@@ -1256,50 +1079,47 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .pathsize{
   flex:none;font-family:var(--mono);font-size:14px;color:var(--muted);white-space:nowrap;
 }
-/* The one control at the right of the app screen's bar: the App switch
-   (`.word-switch` carries the 44px minimum). */
+/* Keep room at the bar's end for App, whose `.word-switch` supplies a
+ * 44px target. */
 .source-slot{flex:none;padding-right:8px;}
 
-/* ---------- the app screen: one app, framed on its own origin ---------- */
-/* The back bar is the explorer's `.filesnav`; the frame takes the rest of the
-   column, and the app inside scrolls itself. */
+/* Reuse the explorer bar and give the frame the remaining height. The
+ * framed app manages its own scrolling. */
 .app-body{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;background:var(--surface-3);}
-/* The App switch, off, hides the app's column rather than removing it, so the
-   frame and the document in it survive. `[hidden]` alone loses to `.files-column`'s
-   `display:flex`. */
+/* Hiding the column when App is off preserves the iframe and document.
+ * Override `.files-column`'s `display:flex`, which defeats `[hidden]` alone. */
 .files-column[hidden]{display:none;}
 .app-frame{flex:1;width:100%;border:0;background:#FFFFFF;}
 .app-status{margin:auto 14px;}
-/* What is left of the column after the bar and the path: the one control or
-   the one line this screen draws sits centred in it. */
+/* The preview's document, or its status centred, in the remaining area. */
 .preview-body{
   flex:1 1 auto;min-height:0;display:flex;background:var(--surface-3);
 }
-/* The one control on a PDF's screen, when the hand-off to the phone's own
-   viewer could not be made automatically. Centred in the space a document
-   would have taken, because it is the only thing on it. */
-.preview-open{margin:auto;min-width:180px;}
-/* Waiting, refused, or told nothing at all — one line, centred in the space
-   the document would have taken, so an outcome is where the operator is
-   already looking. */
+/* The in-app PDF viewer fills the document area, on the preview screen and
+ * as a `.tex` file's App view. Its pages scroll inside the frame. The
+ * ground matches the viewer's own, so nothing flashes while it loads. */
+.pdf-frame{
+  flex:1 1 auto;align-self:stretch;display:block;width:100%;min-height:0;
+  border:0;background:#444;
+}
+/* Place pending, refused and unanswered status in the document area
+ * where the operator expects the outcome. */
 .preview-status{
   margin:auto;padding:24px 18px;max-width:34ch;text-align:center;
   font-size:14px;line-height:1.5;color:var(--ink-2);
 }
 
-/* The dismiss control on every red and yellow message: a 44px target at the
-   banner's end that draws in the banner's own colour. The negative margins
-   keep a 44px box from making the banner taller than its text. */
+/* Keep dismiss targets at 44px in the banner's colour. Negative margins
+ * prevent their height from enlarging short banners. */
 [data-dismiss]{
   margin:-10px -8px -10px auto;flex:none;width:44px;height:44px;
   display:inline-flex;align-items:center;justify-content:center;color:inherit;
 }
 [data-dismiss] .i{width:14px;height:14px;}
 
-/* A one-word switch (`wordSwitch` in parts.ts): the app screen's App. The
-   checkbox is laid over the whole label, transparent,
-   so the word and the track are one 44px target; the track and knob are what
-   is drawn. Its state is what the screen is in, never the tap. */
+/* Overlay the transparent checkbox on the full label so the word and
+ * track form one 44px target. Draw the track and knob underneath and
+ * reflect the screen's current state rather than the last tap. */
 .word-switch{
   position:relative;display:inline-flex;align-items:center;gap:10px;min-height:44px;padding-left:8px;
   font-size:14px;font-weight:600;color:var(--ink-2);
@@ -1316,9 +1136,9 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .word-switch input:checked ~ .scripts-track{background:var(--accent);}
 .word-switch input:checked ~ .scripts-track .scripts-knob{transform:translateX(18px);}
 .word-switch input:focus-visible ~ .scripts-track{outline:2px solid var(--accent);outline-offset:2px;}
-/* Settings switches, reusing the word switch's drawing. The "?" is a 44px
-   target with a 22px drawn circle; `hidden` rules are spelled out because
-   these rules set `display` and would beat the UA's. */
+/* Reuse word-switch styling in Settings. Keep the help target at 44px
+ * with a 22px circle, and override hidden display explicitly wherever
+ * author display rules would defeat the browser's hidden rule. */
 .setting-switch{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line);}
 .setting-words{flex:1;min-width:0;}
 .setting-word{font-size:15px;font-weight:600;}
@@ -1336,10 +1156,9 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .setting-help::after{content:'';position:absolute;width:22px;height:22px;border:1.5px solid currentColor;border-radius:50%;}
 .setting-help[aria-expanded="true"]{color:var(--accent);}
 
-/* ---------- formatted model bubbles ----------
-   A model bubble drawn from markdown (`renderMarkdown`, views/markdown.ts).
-   The bubble's own `pre-wrap` is for plain text; formatted, the structure
-   comes from the elements and stray newlines between them must not add gaps. */
+/* Formatted model bubbles use element structure from `renderMarkdown`
+ * in views/markdown.ts. Disable plain-text `pre-wrap` so whitespace
+ * between elements does not introduce extra gaps. */
 .tbubble.is-md{white-space:normal;}
 .md > :first-child{margin-top:0;} .md > :last-child{margin-bottom:0;}
 .md p{margin:0 0 8px;}
@@ -1356,18 +1175,16 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .md blockquote{margin:0 0 8px;padding:2px 0 2px 10px;border-left:3px solid var(--line-2);color:var(--ink-2);}
 .md hr{border:0;border-top:1px solid var(--line);margin:8px 0;}
 .md a{color:var(--accent);text-decoration:underline;overflow-wrap:anywhere;}
-/* A table is as wide as its columns need and scrolls sideways inside the
-   bubble, rather than squeezing every cell to one word per line. */
+/* Scroll wide tables inside the bubble instead of compressing cells to
+ * one word per line. */
 .md-table{overflow-x:auto;margin:0 0 8px;-webkit-overflow-scrolling:touch;}
 .md table{border-collapse:collapse;font-size:13px;line-height:1.35;}
 .md th,.md td{border:1px solid var(--line);padding:5px 8px;text-align:left;white-space:nowrap;}
 .md th{background:var(--surface-3);font-weight:600;}
 
-/* ---------- the thinking gears ----------
-   Just above the message box, at its right, out of the composer's flow: the
-   box and the conversation never move as they come and go. Their size and
-   the gears' places are set by views/gears.ts, which keeps the two meshed;
-   the periods here are the ones it turns them at (a test reads both). */
+/* Position thinking gears outside composer flow so appearing or hiding
+ * them moves neither the composer nor conversation. The views/gears.ts
+ * geometry keeps them meshed. Tests compare its periods with these animations. */
 .composer{position:relative;}
 .thinking-gears{position:absolute;right:22px;bottom:calc(100% + 5px);color:var(--accent);pointer-events:none;}
 [data-thinking][hidden]{display:none;}
@@ -1377,19 +1194,15 @@ details.tool.approval summary .toolname{color:var(--accent);}
 @keyframes tg-cw{to{transform:rotate(360deg);}}
 @keyframes tg-ccw{to{transform:rotate(-360deg);}}
 @media (prefers-reduced-motion: reduce){.thinking-gears .gear{animation:none;}}
-/* The strip they sit in, kept free at the end of the conversation while the
-   switch is on, so they never cover the last message: 44px under it, with the
-   tail's gap and padding. Content at the end of the scroller rather than
-   padding on it, because padding is a floor on how far the column's one
-   flexible child can shrink, and with the keyboard up that floor pushed the
-   sliders under it. */
+/* Reserve space after the last message for the gears while enabled: 44px
+ * including tail gap and padding. Use content rather than scroller padding,
+ * which sets a minimum shrink height that pushed sliders under the keyboard. */
 .session-column[data-thinking-strip] > .trace-tail::after{content:'';flex:none;height:24px;}
 
-/* Settings → Weekly limits: the compaction ring beside each harness, and one
-   (A row is held at its answered height — padding, border, the name and two
-   lines — so a reading landing after the group is drawn moves nothing below.)
-   44px button under the rows saying how old the numbers are and asking again.
-   `hidden` is spelled out where a rule here sets `display`. */
+/* Keep weekly-limit rows at their answered height, including padding,
+ * border, name and two text lines, so a late reading does not move content
+ * below. The 44px button reports age and refreshes the readings. Override
+ * hidden display explicitly where author display rules would defeat it. */
 .limit-row{display:flex;align-items:center;gap:12px;padding:8px 0;border-top:1px solid var(--line);min-height:calc(17px + 15px * 1.5 + 2 * 12.5px * 1.4);box-sizing:border-box;}
 .limit-ring{flex:none;display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;}
 .limits-refused{margin-top:6px;}
@@ -1397,7 +1210,7 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .limits-check:disabled{cursor:default;}
 .limits-check .limits-again{color:var(--accent);font-weight:600;}
 
-/* The short deploy card: the audit facts sit under one disclosure. */
+/* Keep deploy audit details under one disclosure to shorten the card. */
 .deploycard-inventory{font-size:13.5px;color:var(--ink-2);}
 .deploycard-details summary{
   display:flex;align-items:center;justify-content:space-between;min-height:44px;cursor:pointer;
@@ -1412,9 +1225,8 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .deploycard-cause{margin-top:4px;font-size:12.5px;opacity:.85;overflow-wrap:anywhere;}
 .deploycard-details .deploycard-commit{margin-top:4px;}
 
-/* The pairing screens (views/pairing.ts). Every field and box is the column's
-   width inside the screen's margins, and the computer's text gets at least
-   three lines, by the operator's layout rules for this screen. */
+/* The operator requires full-column pairing fields and boxes within
+ * screen margins, with at least three lines for the computer's text. */
 .pairing{padding:16px;display:flex;flex-direction:column;gap:12px;align-items:stretch;}
 .pairing h2{margin:0;font-size:20px;}
 .pairing p{margin:0;font-size:14px;color:var(--ink-2);}
@@ -1422,21 +1234,18 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .pair-field input,.pair-field textarea{box-sizing:border-box;width:100%;min-width:0;min-height:44px;padding:8px 12px;border:1.5px solid var(--line-2);border-radius:11px;background:var(--surface);font:16px/1.4 var(--mono);color:var(--ink);}
 .pair-field textarea{min-height:calc(3 * 1.4em + 20px);resize:vertical;}
 
-/* Every command and code the app shows (`codeBox` in views/parts.ts): a grey
-   box at the body size that scrolls sideways rather than wrapping, as a code
-   block reads in a Markdown document. Full column width, by the operator's
-   rule that every box in a column is the column's width. */
+/* Keep command and code boxes at body text size, full column width,
+ * with horizontal scrolling and preserved lines as in Markdown code blocks,
+ * as required by the operator. */
 .codebox{box-sizing:border-box;width:100%;font-family:var(--mono);font-size:16px;line-height:1.5;background:var(--surface-3);border:1px solid var(--line);border-radius:8px;padding:10px 12px;overflow-x:auto;white-space:pre;color:var(--ink);}
 
-/* The rename field under the device in hand (views/settings.ts). */
 .rename-editor{display:flex;flex-direction:column;gap:8px;}
 .rename-editor[hidden]{display:none;}
 
-/* The model wheel at launch (views/model-wheel.ts), turning like a phone's
-   time picker. The band is the choice and takes no tap. Every row is a whole
-   44px button; the shrink is set on its inner face only, so a row's touch
-   target never shrinks with it. The fade is a mask on the scroller, which
-   changes no box. Heights are set inline from WHEEL_ROW_PX. No tilt. */
+/* The model wheel selects the row in its band without an extra tap.
+ * Scale only each row's inner face so its 44px button target remains full
+ * size. A scroller mask fades content without changing geometry. Inline
+ * heights come from `WHEEL_ROW_PX`. Keep the rows untilted. */
 .model-wheel{position:relative;user-select:none;-webkit-user-select:none;}
 .model-wheel-band{position:absolute;left:0;right:0;border-radius:10px;background:var(--accent-soft);pointer-events:none;}
 .model-wheel-scroller{position:relative;overflow-y:scroll;scroll-snap-type:y mandatory;scrollbar-width:none;overscroll-behavior:contain;
@@ -1449,3 +1258,62 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .model-wheel-name{font-family:var(--mono);font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink-2);}
 .model-wheel-row[data-centred] .model-wheel-name{font-weight:600;color:var(--ink);}
 .model-wheel-tag{font-size:12px;color:var(--muted);margin-left:8px;flex:none;}
+
+/* The file screen: the editor, or a file's rendered view, between the bar
+ * and one bottom bar that holds the microphone alone. The editor's own text
+ * (13px mono, line height 1.6, ink-2) is set by the editor module. */
+.files-column > .file-body{
+  flex:1 1 auto;min-height:0;position:relative;display:flex;flex-direction:column;
+  background:var(--surface);overflow:hidden;
+}
+.file-body > .editor-host{flex:1;min-height:0;}
+.file-body > .editor-host .cm-editor{height:100%;}
+.file-body > .md{
+  flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;box-sizing:border-box;
+  padding:16px 18px 40px;font-size:16px;line-height:1.5;color:var(--ink);
+}
+.file-body > .md h3{font-size:19px;}
+.file-body > .md h4{font-size:16.5px;}
+/* Spaced like the chat's microphone row. No safe-area inset is added: the
+ * operator rejected a thicker bar twice. */
+.edit-bar{
+  position:relative;
+  display:flex;align-items:center;justify-content:center;gap:9px;padding:10px 14px;
+  border-top:1px solid var(--line);background:var(--surface);
+}
+/* A failed dictation is said beside the microphone, inside the bar, so the
+ * bar never grows. */
+.edit-bar .dictation-status:not(:empty){
+  left:calc(50% + 36px);right:14px;top:50%;transform:translateY(-50%);max-height:none;text-align:left;
+}
+.edit-bar[hidden]{display:none;}
+/* Undo sits where the App switch is, and only one of them shows. */
+.undo-btn{
+  flex:none;width:44px;height:44px;display:inline-flex;align-items:center;justify-content:center;
+  border:0;border-radius:11px;background:none;color:var(--accent);
+}
+.undo-btn .i{width:24px;height:24px;}
+.undo-btn[hidden],.word-switch[hidden]{display:none;}
+.file-line{display:flex;align-items:flex-start;}
+[data-file-lines] > .banner{margin:0;}
+.file-retry{
+  display:block;width:100%;min-height:44px;padding:0 3px;border:0;background:none;
+  font:inherit;text-align:left;
+}
+[data-too-large-to-edit]{padding:0 15px 6px;}
+/* The version on disk in red, the operator's in green. */
+.diff{
+  max-height:50vh;overflow:auto;border:1px solid var(--line);border-radius:10px;
+  font:13px/1.5 var(--mono);
+}
+.diff > div{padding:2px 8px;white-space:pre-wrap;overflow-wrap:anywhere;}
+.diff > .del{background:var(--halt-soft);}
+.diff > .add{background:var(--live-soft);}
+.diff > .head{background:var(--surface-3);color:var(--muted);font-family:var(--sans);font-size:12px;}
+/* In landscape on a phone the code gets the height: no path field, and a
+ * slimmer bottom bar. */
+@media (orientation:landscape) and (max-height:520px){
+  [data-editor-screen] > .pathfield{display:none;}
+  .edit-bar{padding:6px 14px;}
+  .edit-bar .dictate-button{flex-basis:40px;width:40px !important;height:40px !important;}
+}

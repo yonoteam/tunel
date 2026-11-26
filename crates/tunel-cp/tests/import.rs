@@ -1,10 +1,6 @@
-//! Carrying a keyboard's conversation across at pick-up.
-//!
-//! The unit tests beside `daemon/transcript.rs` cover the translation — what a
-//! real transcript means. This file covers what the *control plane* does with
-//! it: which records reach the phone and which only reach the store, what the
-//! trace says about where they came from, and whether picking the same session
-//! up twice carries the same words twice.
+//! Check daemon import of keyboard transcripts: selective live delivery, complete persisted
+//! history, explicit imported provenance and durable deduplication. Translation of individual
+//! transcript records is tested beside `daemon/transcript.rs`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,8 +12,7 @@ use tunel_cp::registry::{ImportCursor, Registry, ResidentRecord, ResidentState};
 use tunel_cp::store::TraceStore;
 use tunel_cp::testing::{self, CollectedLink, CpBuilder};
 
-/// Launches nothing and confirms nothing, so a test can name a state and have
-/// it stay named.
+/// Launch no processes while tests seed registry states directly.
 struct InertLauncher;
 
 impl ResidentLauncher for InertLauncher {
@@ -35,21 +30,14 @@ impl ResidentLauncher for InertLauncher {
     }
 }
 
-/// When the session went down. Every transcript timestamp below is after this,
-/// so the held period is the whole of the fixture written by `held`.
+/// Place every fixture transcript record after this stop timestamp.
 const STOPPED_AT: u64 = 1_786_713_000_000;
 
-/// A control plane in the shape the import actually runs in: **bound**, the
-/// daemon's own construction, with an adapter listener of its own.
-///
-/// `CpBuilder::new_temp` would be shorter and is the wrong shape. It builds
-/// through `Cp::open` — the one-shot CLI's constructor, a process that must
-/// never write the trace, because its per-process sequence cache collides with
-/// the running daemon's on the very channel it would be writing. A file of
-/// import tests driven through that handle demonstrates the forbidden shape
-/// working, which is how a pick-up in a one-shot process came to write the store
-/// without a single test noticing. The import now asserts it is bound, so this
-/// harness is what the tests below are allowed to use.
+/// The fixture uses a bound daemon handle because only the daemon may append trace records. One-shot
+/// `Cp::open` handles have independent sequence caches and would collide with the daemon on
+/// shared channels. Do not substitute `CpBuilder::new_temp`: it calls `Cp::open` and would
+/// test imports through the forbidden one-shot writer. The import path asserts daemon
+/// ownership. The builder used here binds the daemon adapter listener.
 struct Harness {
     cp: Arc<Cp>,
     dir: tempfile::TempDir,
@@ -68,8 +56,7 @@ impl Harness {
         self.cfg.clone()
     }
 
-    /// A collector on the daemon's own link socket, so a test asserts on what
-    /// actually crossed the link rather than on what the outbox holds.
+    /// Collect actual link output rather than inspecting only the outbox.
     fn collect_link(&self) -> CollectedLink {
         let listener = std::os::unix::net::UnixListener::bind(&self.cfg.tunnel_socket)
             .expect("bind the collecting link");
@@ -120,7 +107,6 @@ fn register(cp: &Harness, model_id: &str, session_id: &str, dir: &Path) {
         .unwrap();
 }
 
-/// One transcript line in the harness's own shape.
 fn line(uuid: &str, at: &str, role: &str, content: serde_json::Value) -> String {
     serde_json::json!({
         "type": role,
@@ -131,9 +117,7 @@ fn line(uuid: &str, at: &str, role: &str, content: serde_json::Value) -> String 
     .to_string()
 }
 
-/// A held period of five records: two complete exchanges and then a prompt the
-/// session was killed before it could answer. Written where the harness would
-/// have written it for a session anchored at `dir`, under a throwaway home.
+/// Write two completed exchanges and a final unanswered prompt under a temporary harness home.
 fn held(home: &Path, dir: &Path, session_id: &str) {
     let slug: String = dir
         .to_string_lossy()
@@ -181,8 +165,7 @@ fn held(home: &Path, dir: &Path, session_id: &str) {
     std::fs::write(project.join(format!("{session_id}.jsonl")), text).unwrap();
 }
 
-/// Every record the link actually carried, in order, as
-/// `(type, subtype-or-role, the first text in it)`.
+/// Represent imported link records as `(type, subtype-or-role, first text)` in delivery order.
 fn delivered(link: &CollectedLink) -> Vec<(String, String, String)> {
     link.sent()
         .into_iter()
@@ -212,7 +195,6 @@ fn first_text(body: &serde_json::Value) -> String {
         .to_string()
 }
 
-/// Every imported record in the store, whether or not it was delivered.
 fn stored(cp: &Harness, model_id: &str) -> Vec<(u64, String)> {
     let store = TraceStore::open(&cp.config().store_dir, u64::MAX).unwrap();
     store
@@ -236,13 +218,9 @@ fn stored(cp: &Harness, model_id: &str) -> Vec<(u64, String)> {
         .collect()
 }
 
-/// The whole shape of a pick-up, in one test, because each half of it is
-/// satisfied by an implementation that gets the other half wrong. An import
-/// that published everything would put the operator's whole afternoon on a
-/// screen they did not ask for; one that published nothing would leave them
-/// looking at a gap marker with no idea what is behind it. The account has to
-/// be complete in the *store* and selective on the *link*, and only asserting
-/// both says so.
+/// Check complete storage and selective delivery together. Publishing all imported history
+/// would flood the phone, while publishing none would hide even the most recent exchange
+/// behind a gap.
 #[test]
 fn a_pick_up_shows_the_last_exchange_and_leaves_the_rest_behind_the_gap_marker() {
     let cp = harness();
@@ -299,9 +277,8 @@ fn a_pick_up_shows_the_last_exchange_and_leaves_the_rest_behind_the_gap_marker()
         "the store does not hold the whole held period, so the gap marker leads nowhere"
     );
 
-    // The two records nobody was sent still took sequences of their own,
-    // between the ones that were: that run of missing sequences *is* the gap
-    // the phone draws its marker over.
+    // Undelivered records still consume sequences in storage. Their missing live sequences are
+    // how the phone detects the history gap.
     let seqs: Vec<u64> = stored(&cp, "proj-aaaa")
         .into_iter()
         .map(|(s, _)| s)
@@ -313,9 +290,8 @@ fn a_pick_up_shows_the_last_exchange_and_leaves_the_rest_behind_the_gap_marker()
     );
 }
 
-/// A message the session was stopped before answering says so on the wire.
-/// Without it the operator comes back to their own last question sitting at the
-/// bottom of the conversation looking like something the model ignored.
+/// The importer marks the final unanswered prompt so a killed turn cannot appear to have been ignored or
+/// answered.
 #[test]
 fn the_message_that_was_never_answered_is_marked_as_such() {
     let cp = harness();
@@ -345,10 +321,8 @@ fn the_message_that_was_never_answered_is_marked_as_such() {
     );
 }
 
-/// An imported record is told from a witnessed one by reading a field, never by
-/// reading the prose. A record the tunnel actually saw and one it read out of
-/// another program's file are different claims about what is true, and an agent
-/// exploring a trace has to be able to tell them apart mechanically.
+/// The importer uses a structured type to distinguish imported transcript data from live adapter records.
+/// Consumers of `Trace` records must not infer provenance from prose.
 #[test]
 fn every_imported_record_declares_itself_on_the_wire() {
     let cp = harness();
@@ -357,9 +331,8 @@ fn every_imported_record_declares_itself_on_the_wire() {
     std::fs::create_dir_all(&dir).unwrap();
     register(&cp, "proj-aaaa", "sess-1", &dir);
     held(&home, &dir, "sess-1");
-    // A witnessed record, written the way a resident's own output is, so this
-    // test can show the two are distinguishable rather than only that one of
-    // them carries a field.
+    // Include a live-style record as a control so imported type assertions distinguish both
+    // paths.
     testing::record_trace(
         &cp,
         "proj-aaaa",
@@ -398,8 +371,8 @@ fn every_imported_record_declares_itself_on_the_wire() {
         ],
         "witnessed and imported records are not distinguishable by their kind"
     );
-    // And the imported ones say where they came from, which "not witnessed"
-    // alone does not.
+    // Imported records must also identify terminal origin, not merely absence of live
+    // observation.
     let sources: Vec<String> = store
         .range("trace/proj-aaaa", 0, u64::MAX)
         .unwrap()
@@ -416,16 +389,9 @@ fn every_imported_record_declares_itself_on_the_wire() {
     assert_eq!(sources, vec!["terminal"; 6]);
 }
 
-/// Two cycles, and the transcript has not changed between them. Without a
-/// durable cursor the second pick-up carries the same conversation across
-/// again, and the trace this round exists to make trustworthy fills with
-/// duplicates of an afternoon that happened once.
-///
-/// The registry is deliberately put back exactly as it stood before the first
-/// import, `state_since` included. That is what makes this a test of the
-/// *cursor*: leave `state_since` where the first pick-up moved it and the
-/// second import writes nothing whether or not a cursor exists, and the test
-/// passes with the feature deleted.
+/// Restore the original stopped state and timestamp before the second import to isolate cursor
+/// deduplication. Keeping the updated timestamp would exclude all fixture records even without
+/// a cursor, allowing the test to pass without deduplication.
 #[test]
 fn a_second_pick_up_carries_nothing_across_a_second_time() {
     let cp = harness();
@@ -454,9 +420,7 @@ fn a_second_pick_up_carries_nothing_across_a_second_time() {
         "the cursor does not name the last record carried across"
     );
 
-    // Back to a stopped session waiting to be picked up, with the same
-    // `state_since` it had before — the state the operator's second
-    // stop → terminal → pick-up cycle would find it in, minus any new words.
+    // Restore the original stopped timestamp while retaining the cursor.
     {
         let mut registry = Registry::load_or_create(&cp.config().registry_path).unwrap();
         let mut rec = registry.get("proj-aaaa").unwrap().clone();
@@ -474,9 +438,8 @@ fn a_second_pick_up_carries_nothing_across_a_second_time() {
     );
 }
 
-/// The third cycle is the one that has to keep working. A cursor that stopped a
-/// re-import by refusing to import anything ever again would pass the test
-/// above and lose every word said at a keyboard afterwards.
+/// Append new transcript content after setting a cursor so an implementation that blocks every
+/// subsequent import cannot pass.
 #[test]
 fn a_later_terminal_conversation_is_still_carried_after_a_cursor_is_set() {
     let cp = harness();
@@ -488,7 +451,6 @@ fn a_later_terminal_conversation_is_still_carried_after_a_cursor_is_set() {
 
     testing::import_held_period(&cp, "proj-aaaa", &home);
 
-    // The operator goes back to the terminal and says one more thing.
     let slug: String = dir
         .to_string_lossy()
         .chars()
@@ -541,16 +503,9 @@ fn a_later_terminal_conversation_is_still_carried_after_a_cursor_is_set() {
     );
 }
 
-/// An import that stopped between two records written in the same millisecond
-/// must carry the second one across afterwards.
-///
-/// This is the shape a per-record cursor really produces — the cursor is written
-/// after each record, so a store failure or a process that died mid-period
-/// leaves it naming the first of a pair sharing a millisecond. A bound that
-/// closed that millisecond then excluded the sibling from every later import:
-/// not duplicated, not reported, simply gone from the account. Everywhere else
-/// this import takes a visible duplicate over a silent loss, and the cursor has
-/// to take the same trade.
+/// Persist cursors per record. After failure between records with one timestamp, the next
+/// import must admit unimported UUIDs in that millisecond rather than permanently discard
+/// them. Prefer possible duplicates to silent loss if identity is insufficient.
 #[test]
 fn a_record_sharing_the_cursors_millisecond_is_still_carried_after_a_partial_import() {
     let cp = harness();
@@ -577,7 +532,7 @@ fn a_record_sharing_the_cursors_millisecond_is_still_carried_after_a_partial_imp
                 "user",
                 serde_json::json!("what I typed"),
             ),
-            // Its own millisecond, shared with the record above.
+            // Use the preceding record's timestamp with a distinct UUID.
             line(
                 "a-1",
                 "2026-08-14T14:00:01.500Z",
@@ -595,9 +550,7 @@ fn a_record_sharing_the_cursors_millisecond_is_still_carried_after_a_partial_imp
     )
     .unwrap();
 
-    // Exactly what an import that wrote the first record and then failed leaves
-    // behind: the cursor names that record and its own millisecond, and nothing
-    // else.
+    // Seed the cursor left after the first record succeeds and the next append fails.
     {
         let mut registry = Registry::load_or_create(&cp.config().registry_path).unwrap();
         registry
@@ -626,9 +579,8 @@ fn a_record_sharing_the_cursors_millisecond_is_still_carried_after_a_partial_imp
         ],
         "a record sharing the interrupted cursor's millisecond was lost rather than carried"
     );
-    // And the cursor now names every record carried out of the last
-    // millisecond, not only the last of them — which is what keeps the same
-    // trade available to the import after this one.
+    // Retain every imported UUID at the final timestamp so retry can distinguish
+    // already-copied records from their unimported siblings.
     let registry = Registry::load_or_create(&cp.config().registry_path).unwrap();
     assert_eq!(
         registry
@@ -641,9 +593,8 @@ fn a_record_sharing_the_cursors_millisecond_is_still_carried_after_a_partial_imp
     );
 }
 
-/// The other half of the same property: an open millisecond must not become a
-/// duplicate. Two records sharing one, both carried, and the next pick-up
-/// carries neither again.
+/// Admitting unimported UUIDs at the cursor timestamp must not duplicate UUIDs already copied
+/// there.
 #[test]
 fn two_records_in_one_millisecond_are_carried_once_and_not_again() {
     let cp = harness();
@@ -703,8 +654,7 @@ fn two_records_in_one_millisecond_are_carried_once_and_not_again() {
          is either lost or about to be imported twice"
     );
 
-    // Back to a session waiting to be picked up, with the stamp it had before —
-    // so the only thing that can stop a re-import is the cursor.
+    // Restore the old stopped timestamp so only the cursor can suppress reimport.
     {
         let mut registry = Registry::load_or_create(&cp.config().registry_path).unwrap();
         let mut rec = registry.get("proj-aaaa").unwrap().clone();
@@ -722,10 +672,8 @@ fn two_records_in_one_millisecond_are_carried_once_and_not_again() {
     );
 }
 
-/// The transcript is another program's file and may be a shape this one does
-/// not understand. What must never happen is a reconstruction: the operator is
-/// told the words could not be read, and the trace says so at the point where
-/// they would have been.
+/// If the transcript cannot be read, append an unreadable note at the import position rather
+/// than inventing conversation content.
 #[test]
 fn a_transcript_that_cannot_be_read_becomes_a_note_and_never_a_record() {
     let cp = harness();
@@ -734,7 +682,8 @@ fn a_transcript_that_cannot_be_read_becomes_a_note_and_never_a_record() {
     std::fs::create_dir_all(&dir).unwrap();
     register(&cp, "proj-aaaa", "sess-1", &dir);
     held(&home, &dir, "sess-1");
-    // Present, and past the bound this will read.
+    // Enlarge an existing transcript beyond the read bound so this cannot pass through the
+    // missing-file case.
     let slug: String = dir
         .to_string_lossy()
         .chars()
@@ -776,8 +725,7 @@ fn a_transcript_that_cannot_be_read_becomes_a_note_and_never_a_record() {
         "the note does not say why it could not be read: {:?}",
         bodies[0]
     );
-    // And no cursor, so a transcript that becomes readable later is still
-    // carried across.
+    // Leave the cursor unset so a later readable transcript remains eligible for import.
     let registry = Registry::load_or_create(&cp.config().registry_path).unwrap();
     assert!(
         registry
@@ -789,9 +737,8 @@ fn a_transcript_that_cannot_be_read_becomes_a_note_and_never_a_record() {
     );
 }
 
-/// A session nobody touched at a keyboard must produce nothing at all — not a
-/// boundary, not a note. Every pick-up runs this path, and a record on each one
-/// would be a rule drawn across a conversation that was never interrupted.
+/// A missing transcript adds no import boundary or unreadable note, avoiding a false keyboard
+/// interruption on every pick-up.
 #[test]
 fn a_pick_up_with_no_transcript_writes_nothing() {
     let cp = harness();
@@ -811,20 +758,17 @@ fn a_pick_up_with_no_transcript_writes_nothing() {
     assert!(stored(&cp, "proj-aaaa").is_empty());
 }
 
-/// The path is derived from the registry's own session id and the resident's
-/// own directory. Nothing a device supplied reaches it, and it does not travel
-/// through the device-path interpreter: that module's contract is
-/// device-supplied paths, and a containment check that also means "paths we
-/// derived ourselves" is a check with two meanings.
+/// Derive transcript lookup from registry session and directory values. Do not apply the
+/// device-path interpreter, whose containment contract is for device-supplied paths rather
+/// than harness state.
 #[test]
 fn a_transcript_is_found_by_the_registry_session_id_and_nothing_else() {
     let cp = harness();
     let home = cp.dir.path().join("home");
     let dir = cp.dir.path().join("project");
     std::fs::create_dir_all(&dir).unwrap();
-    // Filed under a project directory that has nothing to do with the
-    // resident's own, which is what a transcript that relocated mid-session
-    // looks like on disk.
+    // Place the transcript under another project to exercise a session relocated during
+    // keyboard work.
     let elsewhere = home.join(".claude/projects/-some-other-project");
     std::fs::create_dir_all(&elsewhere).unwrap();
     std::fs::write(
@@ -848,10 +792,8 @@ fn a_transcript_is_found_by_the_registry_session_id_and_nothing_else() {
     assert_eq!(labels, vec!["keyboard_resume", "said at a keyboard"]);
 }
 
-/// Words said *before* the session went down are already in the trace — the
-/// tunnel watched them happen. The transcript holds them too, so an import with
-/// no lower bound would carry the whole conversation across as a second, ghost
-/// copy of itself.
+/// The importer uses the stop timestamp as a lower bound so transcript records already delivered live are
+/// not imported again.
 #[test]
 fn the_conversation_the_tunnel_already_witnessed_is_not_carried_again() {
     let cp = harness();
@@ -872,14 +814,14 @@ fn the_conversation_the_tunnel_already_witnessed_is_not_carried_again() {
     std::fs::write(
         project.join("sess-1.jsonl"),
         [
-            // Before the stop: the tunnel saw this.
+            // Model a record already delivered before stop.
             line(
                 "w-1",
                 "2026-08-14T12:00:00.000Z",
                 "user",
                 serde_json::json!("said while the tunnel was watching"),
             ),
-            // After it: nobody here saw this.
+            // Model a keyboard record after stop.
             line(
                 "u-1",
                 "2026-08-14T14:00:01.000Z",
@@ -904,10 +846,8 @@ fn the_conversation_the_tunnel_already_witnessed_is_not_carried_again() {
     );
 }
 
-/// A resident's own working directory is where the harness anchors its
-/// transcript, and a path reaching it through a symlink derives a different
-/// slug. The harness resolves the link before it builds one, so this must too
-/// or the fast path finds nothing for every session started through one.
+/// Canonicalise the working directory before deriving the harness project slug. Otherwise
+/// sessions launched through symlinks miss the transcript fast path.
 #[test]
 fn a_directory_reached_through_a_symlink_still_finds_its_transcript() {
     let cp = harness();
@@ -917,8 +857,7 @@ fn a_directory_reached_through_a_symlink_still_finds_its_transcript() {
     std::fs::create_dir_all(&real).unwrap();
     std::os::unix::fs::symlink(&real, &via_link).unwrap();
     held(&home, &real, "sess-1");
-    // The registry names the session through the symlink; only the resolved
-    // path produces the slug the harness filed the transcript under.
+    // Use a symlink spelling in the registry while the transcript is under its canonical slug.
     register(&cp, "proj-aaaa", "sess-1", &via_link);
 
     testing::import_held_period(&cp, "proj-aaaa", &home);
@@ -930,12 +869,9 @@ fn a_directory_reached_through_a_symlink_still_finds_its_transcript() {
     );
 }
 
-/// A record the harness wrote about its own machinery is not something anybody
-/// said. Two shapes matter here and both were measured in a real transcript: a
-/// `user` record marked `isMeta`, which is the "Continue from where you left
-/// off." a resume injects, and the synthetic assistant placeholder that closes
-/// a turn whose answer was never persisted. Carrying either would make a turn
-/// nobody answered look answered.
+/// Exclude harness metadata from conversation import. Measured Claude transcript shapes
+/// include `isMeta` resume prompts and synthetic assistant placeholders. Importing them would
+/// make an unanswered turn appear answered.
 #[test]
 fn the_harness_notes_to_itself_are_not_carried_as_things_that_were_said() {
     let cp = harness();
@@ -1022,16 +958,13 @@ fn the_harness_notes_to_itself_are_not_carried_as_things_that_were_said() {
     );
 }
 
-// The pick-up path itself — a resume carrying the held period across before it
-// relaunches anything — is in `tests/import_on_resume.rs`, alone in a file
-// because it has to build a control plane with `HOME` pointing at a directory
-// a test may write into, and `HOME` is process state.
+// Tests in `tests/import_on_resume.rs` exercise the pick-up path with a controlled HOME. Keep
+// those process-wide environment changes isolated from other import fixtures.
 
-/// Sub-agents a session spawned while it was held at a keyboard exist only in
-/// the transcripts Claude Code keeps beside the owner's: nothing restates them
-/// on stdout after a resume (measured, 2.1.296). A pick-up carries each into a
-/// row of its own, below the parent its `.meta.json` names, in a state that
-/// claims nothing about how it ended, and never twice.
+/// Claude Code 2.1.296 did not restate keyboard-spawned sub-agents on stdout after resume.
+/// Import their adjacent transcripts into distinct child rows, using `.meta.json` parent
+/// relationships and `NativeState::Unknown` rather than guessing an end state. Repeated
+/// pick-up must not duplicate them.
 #[test]
 fn a_pick_up_carries_sub_agents_spawned_at_the_keyboard_into_rows_of_their_own() {
     const SESSION: &str = "b92f0a1f-db8d-46b2-bbb6-3d54e72ec524";
@@ -1041,7 +974,8 @@ fn a_pick_up_carries_sub_agents_spawned_at_the_keyboard_into_rows_of_their_own()
     std::fs::create_dir_all(&dir).unwrap();
     register(&cp, "proj-aaaa", SESSION, &dir);
     {
-        // An owner children can be bound beneath: its own execution owner.
+        // Set the resident as its own execution and authority owner so native children can
+        // bind beneath it.
         let mut registry = Registry::load_or_create(&cp.config().registry_path).unwrap();
         let mut owner = registry.get("proj-aaaa").unwrap().clone();
         owner.execution.execution_owner_id = "proj-aaaa".into();
@@ -1095,8 +1029,8 @@ fn a_pick_up_carries_sub_agents_spawned_at_the_keyboard_into_rows_of_their_own()
         Some(proto::payload::NativeState::Unknown)
     );
     drop(registry);
-    // Opened per read and dropped at once: a store held open across an
-    // import locks the import out.
+    // Release each store handle after reading so the next import is not blocked by a retained
+    // lock.
     let config = cp.config();
     let bodies = |id: &str| -> Vec<serde_json::Value> {
         let store = TraceStore::open(&config.store_dir, u64::MAX).unwrap();
@@ -1126,7 +1060,7 @@ fn a_pick_up_carries_sub_agents_spawned_at_the_keyboard_into_rows_of_their_own()
         once,
         "a second pick-up carries nothing again"
     );
-    // Nothing a child wrote is in the owner's conversation.
+    // Keep child output out of the owner's conversation.
     let owner = bodies("proj-aaaa")
         .iter()
         .map(|b| b.to_string())

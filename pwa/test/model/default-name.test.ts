@@ -1,7 +1,5 @@
-// The phone's prediction of the name the server gives a launch that names
-// none. It mirrors the server's allocator (`default_resident_name` in
-// `crates/tunel-cp/src/registry.rs`, pinned by `a_default_name_is_*` in
-// `crates/tunel-cp/tests/registry.rs`); these cases are the same ones.
+// Match the server's `default_resident_name` allocator in
+// `crates/tunel-cp/src/registry.rs` and its `a_default_name_is_*` test cases.
 import { test, expect } from 'vitest';
 import {
   predictDefaultName, predictLaunchName, MAX_RESIDENT_NAME_CHARS,
@@ -41,7 +39,7 @@ test('a clip that lands after a space does not leave one before the number', () 
   const base = `${'a'.repeat(MAX_RESIDENT_NAME_CHARS - 3)} bcd`;
   const held = predictDefaultName(base, [])!;
   expect(held).toBe(base.slice(0, MAX_RESIDENT_NAME_CHARS));
-  // Room for the folder part is max - 2; that cut ends right after the space.
+  // Reserving two characters for the suffix cuts the basename after a space.
   expect(predictDefaultName(base, [held])).toBe(`${'a'.repeat(MAX_RESIDENT_NAME_CHARS - 3)} 2`);
 });
 

@@ -1,5 +1,3 @@
-// The launch decision table: what a `launch` event means for the app, given
-// what it currently knows.
 import { test, expect } from 'vitest';
 import {
   launchOutcome, phoneSized, LAUNCH_REFUSAL_SENTENCE, type LaunchEvent, type LaunchContext,
@@ -19,10 +17,8 @@ test('pending puts no line on the landing, retires the last attempt\'s, and does
   expect(action.openModel).toBeUndefined();
   expect(action.notice).toBeUndefined();
   expect(action.clearsNotice).toBe(true);
-  // The browse screen the tap came from still says the launch is under way.
   expect(action.progress).toBe('starting…');
-  // Pending never settles the launch — a later event with this nonce must
-  // still be able to match it.
+  // Keep the nonce pending so the eventual outcome can still match it.
   expect(action.terminal).toBeFalsy();
 });
 
@@ -115,12 +111,11 @@ test('an unacknowledged launch says nothing was heard and to check before retryi
   const e: LaunchEvent = { kind: 'launch', nonce: 'mine', state: 'unacknowledged' };
   const action = launchOutcome(ctx(false, 'mine', 'reporter'), e);
   expect(action.openModel).toBeUndefined();
-  // Denies knowing either way, so it names no outcome and no resident.
+  // Without acknowledgement, do not claim a launch outcome or name a resident.
   expect(action.notice).toBe('No answer. Check the list before retrying.');
 });
 
-// --- terminal: which events settle a launch, so the app knows when it is
-// safe to clear the nonce it is waiting to hear about. ---
+// Terminal outcomes allow the app to clear the pending launch nonce.
 
 test('a started launch settles it', () => {
   const e: LaunchEvent = { kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'started', modelId: 'm3' };
@@ -141,22 +136,19 @@ test('unacknowledged settles it', () => {
 });
 
 test('a stale terminal event for a launch that a newer one has superseded does not settle the newer nonce, so the newer launch is still delivered', () => {
-  // Launch A is sent (pendingNonce would become 'nonceA' here); before it
-  // resolves, the user launches again as B, which supersedes A as the nonce
-  // the app is waiting to hear about — the same bookkeeping app.ts does in
-  // its onLaunch handler.
+  // Seed launch B as pending after it supersedes unanswered launch A, as
+  // `onLaunch` does in the app.
   let pendingNonce: string | null = 'nonceB';
 
-  // A's 30-second timeout finally arrives, late. Its nonce no longer matches
-  // what's pending, so it must say nothing and settle nothing.
+  // A's late timeout must not settle B's pending nonce.
   const staleTimeoutForA: LaunchEvent = { kind: 'launch', nonce: 'nonceA', state: 'unacknowledged' };
   const staleAction = launchOutcome(ctx(false, pendingNonce), staleTimeoutForA);
   expect(staleAction).toEqual({});
-  if (staleAction.terminal) pendingNonce = null; // mirrors app.ts's applyLaunch
-  expect(pendingNonce).toBe('nonceB'); // must survive A's late arrival
+  if (staleAction.terminal) pendingNonce = null; // Apply the app's terminal-outcome rule.
+  expect(pendingNonce).toBe('nonceB');
 
-  // B's real ack arrives next. It must still match and navigate, which would
-  // not happen if A had wiped the pending nonce.
+  // Clearing the nonce on A's timeout would prevent B's answer from matching
+  // and navigating to its resident.
   const bAck: LaunchEvent = {
     kind: 'launch', nonce: 'nonceB', state: 'acknowledged', result: 'started', modelId: 'resident-b',
   };
@@ -170,8 +162,6 @@ test('a server error chain is cut to the clause a person needs', () => {
     .toBe('reading /home/op/Programs/my_projects/tunel/tmp/Unlistable');
 });
 
-// Operator (second card, 11 November): a launch refused because its model is no
-// longer offered says "That model is no longer available. Pick another."
 test('a model_not_offered refusal reads as the operator\'s sentence, whole', () => {
   const e: LaunchEvent = {
     kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused', reason: 'model_not_offered',

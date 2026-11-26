@@ -1,33 +1,13 @@
-//! No lifecycle path reads a resident's trace while holding that resident's
-//! stop gate.
+//! Lifecycle operations must not scan a resident's trace while holding its
+//! stop gate. Stops, resumes, handoffs, forgets, exits, shim loss and pending
+//! mark drains share that gate, so work inside it delays remote Stop.
 //!
-//! The gate serialises everything that can change one resident's state: a
-//! stop, a resume, a handoff, a forget, a clean exit, a lost shim, and the
-//! drain that pays what a transition owed the trace. A remote stop is the one
-//! thing in this product that has to work when a harness is wedged, so
-//! whatever a stop queues behind is part of how long it takes to arrive.
-//!
-//! `TraceStore::range` reads a channel's whole file. A trace channel has no
-//! size limit and is never pruned, so a single call is unbounded work whose
-//! cost is the length of the conversation — and a scan of it under the gate
-//! made the stop path slower the longer the operator had been talking to the
-//! model, which is precisely backwards.
-//!
-//! There was such a scan and it is gone. That, on its own, is a fact about
-//! today's code rather than a property the tree keeps: a test asserting "no
-//! unbounded read happens" would pass on an empty channel, on a channel it
-//! never seeded, and on a tree where the reading function had simply been
-//! deleted — so it would say nothing at all about the version of this
-//! codebase where somebody adds one back. These tests seed a conversation of
-//! several thousand records first and then count, through the store's own
-//! `range_reads`, how many whole-channel reads each gate-holding path
-//! performed. The answer must be none.
-//!
-//! What the counter cannot see, and is not asked to: the history and tail
-//! replies in `daemon::commands` do read ranges, deliberately — that is what
-//! a phone asking for scrollback is for. They are served from the tunnel
-//! dispatch path and take no stop gate, which is why these tests can assert
-//! an absolute zero rather than a delta around one.
+//! The store's `range` reads a whole channel. Even with channel eviction,
+//! scanning under the gate makes stop latency depend on retained trace size.
+//! Seed and verify a substantial channel, then count whole-channel reads
+//! with `range_reads` across each gate-holding operation. Require zero.
+//! History and tail requests intentionally read ranges outside this gate
+//! and are not exercised in these measurements.
 
 use proto::testing::{wait, wait_past, PROCESS_START};
 use std::path::{Path, PathBuf};
@@ -41,38 +21,22 @@ use tunel_cp::registry::{Registry, ResidentRecord, ResidentState};
 use tunel_cp::store::TraceStore;
 use tunel_cp::testing::{self, CpBuilder};
 
-/// Long enough that reading it is unmistakably the cost of the whole
-/// conversation rather than a rounding error, and short enough to seed in a
-/// second. The number is load bearing in one direction only: these tests
-/// measure reads, not milliseconds, so a smaller channel would still catch a
-/// reintroduced scan — but it would stop demonstrating *why* one matters, and
-/// the next person shortening it would have nothing telling them what they
-/// were removing.
+/// Seed enough records to represent a substantial conversation. Assertions
+/// count reads rather than elapsed time, so smaller fixtures would still
+/// detect scans but would not demonstrate their whole-channel work.
 const SEEDED_RECORDS: usize = 3_000;
 
-/// The on-disk path a channel maps to under the store's own naming — read
-/// through `TraceStore` rather than joined by hand, since a channel like
-/// `trace/m1` is percent-encoded and not treated as a path separator.
+/// The helper uses the store's percent-encoded filename mapping rather than
+/// treating the slash in a channel name as a path separator.
 fn channel_file(store_dir: &Path, channel: &str) -> PathBuf {
     TraceStore::open(store_dir, u64::MAX)
         .unwrap()
         .channel_path(channel)
 }
 
-/// Fills a resident's channel with a conversation, through the same
-/// `record_trace` a harness's own words arrive on, so what is on disk is what
-/// production would hold rather than a file written beside the store.
-///
-/// Going through the daemon's own store also keeps it the only writer of that
-/// channel: `TraceStore` caches the next sequence per process, so a second
-/// handle appending to the same file would hand out sequences the daemon has
-/// already spent.
-///
-/// Returns nothing, and the caller checks the file afterwards. The seeding is
-/// the part of these tests that can silently stop happening — a channel that
-/// was never written makes every assertion below true for the wrong reason —
-/// so it is verified from the filesystem, not assumed from this function
-/// having been called.
+/// Append through the daemon's store so it remains the only sequence writer.
+/// A second store handle could reuse cached sequences. Verify the seeded file
+/// separately so an empty fixture cannot make the no-read assertions pass.
 fn seed_conversation(cp: &Cp, model_id: &str) {
     for i in 0..SEEDED_RECORDS {
         testing::record_trace(
@@ -83,10 +47,7 @@ fn seed_conversation(cp: &Cp, model_id: &str) {
                 "message": {
                     "content": [{
                         "type": "text",
-                        // Padded so the channel is a real file rather than a
-                        // few kilobytes: a scan's cost is bytes read, and a
-                        // test whose whole conversation fits in one block
-                        // would be measuring nothing anybody would notice.
+                        // Pad records so a whole-channel scan reads more than a few blocks.
                         "text": format!("record {i}: {}", "conversation ".repeat(16)),
                     }],
                 },
@@ -96,9 +57,8 @@ fn seed_conversation(cp: &Cp, model_id: &str) {
     }
 }
 
-/// Asserts the seeded channel is really on disk and really long, so a
-/// regression in the seeding cannot quietly turn the assertions below into
-/// claims about an empty file.
+/// Verify fixture size independently so missing seed writes cannot make
+/// no-scan assertions pass over an empty channel.
 fn assert_seeded(store_dir: &Path, model_id: &str) {
     let path = channel_file(store_dir, &format!("trace/{model_id}"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
@@ -130,22 +90,19 @@ fn start_one(cp: &Cp, dir: &Path) -> String {
     cp.start_resident(&proj, &mandate, Some("x")).unwrap()
 }
 
-/// The headline property, against a real resident and a real kill.
-///
-/// `stop_resident` is the whole of what a `stop` frame from the phone runs in
-/// this process: the gate, the declaration, the launcher's freeze/kill/confirm,
-/// the registry write, and the drain that writes the `stopped` mark into the
-/// trace. All of it is inside the measured span.
+/// The test measures the complete `stop_resident` call, including the gate,
+/// restart or stop declaration, launcher termination and confirmation, registry
+/// write and stopped-mark drain. The test uses a real child resident for the
+/// kill path.
 #[test]
 fn a_stop_reads_none_of_the_trace_however_long_the_conversation() {
     let dir = tempfile::tempdir().unwrap();
-    // Bound but never dialled: nothing here asks what crossed the link, and a
-    // listener with no reader would only give the drain thread a socket to
-    // fill. The path has to exist for the config to be well formed.
+    // Bind the configured path without dialing it. No delivery assertions
+    // need a collector, and an unread connected socket could fill and block.
     let _listener = std::os::unix::net::UnixListener::bind(dir.path().join("cp.sock")).unwrap();
     let builder = CpBuilder::new(dir.path())
-        // Stays up until it is killed, so the stop below has something to
-        // confirm dead rather than a harness that had already exited.
+        // Keep the harness live until Stop so the test reaches the kill path
+        // instead of only confirming prior absence.
         .claude_bin(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/idle-claude.sh"
@@ -159,8 +116,8 @@ fn a_stop_reads_none_of_the_trace_however_long_the_conversation() {
         let _ = testing::serve_adapter(runner);
     });
     let id = start_one(&cp, dir.path());
-    // The resident's own report that it is up. Stopping something that had
-    // not started would exercise the `not-found` arm and never reach the kill.
+    // Wait for the harness report so Stop cannot take the not-found path
+    // before the resident starts.
     wait_past(
         PROCESS_START,
         "the resident to report itself running",
@@ -185,11 +142,9 @@ fn a_stop_reads_none_of_the_trace_however_long_the_conversation() {
          queue behind the whole conversation, which is unbounded and grows"
     );
 
-    // The stop's kill closes the resident's shim, and the close is handled on
-    // the adapter thread — `announce_lost_resident` takes the same gate, and
-    // the drain beside it takes it again. That work is not inside the call
-    // above, so it is waited for rather than assumed finished: the property is
-    // about every holder of the gate, not only the one the test called.
+    // Shim-close processing takes the same gate on the adapter thread
+    // after Stop returns. Wait for it before asserting that this additional
+    // gate holder also performed no range reads.
     wait("the resident's shim to close after the kill", || {
         Ok((!testing::shim_is_connected(&cp, &id)).then_some(()))
     });
@@ -202,13 +157,9 @@ fn a_stop_reads_none_of_the_trace_however_long_the_conversation() {
     testing::shutdown(&cp);
 }
 
-/// Launches and kills nothing, and says so.
-///
-/// The remaining gate holders — handoff, pick-up, forget — are about what the
-/// registry and the trace do, not about processes, and driving them against
-/// real ones would make the test's answer depend on how fast a shim happens to
-/// close. `liveness` answers `Gone` because nothing this double launched is
-/// ever alive.
+/// The tests use a launcher double for registry and trace operations so their
+/// measurement boundaries do not depend on asynchronous process exits. The
+/// double reports gone because this double starts no real units.
 #[derive(Default)]
 struct PretendsLauncher;
 
@@ -227,25 +178,17 @@ impl ResidentLauncher for PretendsLauncher {
     }
 }
 
-/// The other four holders of the gate, in the order a session actually meets
-/// them: hand a session to a terminal, pay what that transition owed the
-/// trace, pick it back up, stop it, and remove it.
-///
-/// Driven against a launcher double rather than real units, so each step's
-/// count is read at a point the test chose rather than whenever a process
-/// happened to die. The count is checked after every one of them: a single
-/// check at the end would say the total was wrong without saying which path
-/// spent it, and the next person would be back to bisecting by hand.
+/// Check range-read counts after handoff, mark drain, pick-up, stop and
+/// forget separately so a failure identifies the operation that scanned.
+/// A launcher double keeps those boundaries independent of shim exit timing.
 #[test]
 fn no_lifecycle_path_reads_the_trace_it_holds_the_gate_for() {
     let dir = tempfile::tempdir().unwrap();
     let _listener = std::os::unix::net::UnixListener::bind(dir.path().join("cp.sock")).unwrap();
     let builder = CpBuilder::new(dir.path()).launcher(Arc::new(PretendsLauncher));
     let cfg = builder.config();
-    // `bind`, not `open`: the drain declines to run on an unbound control
-    // plane, because an unbound one is a one-shot CLI process and must not
-    // write the trace. An `open` here would make the drain step below a no-op
-    // that passes for the wrong reason.
+    // Bind a daemon fixture because one-shot `open` refuses mark drains.
+    // Otherwise a drain that did nothing would incorrectly satisfy this test.
     let cp = builder.bind();
 
     let model_id = "tunel-scan";
@@ -256,8 +199,7 @@ fn no_lifecycle_path_reads_the_trace_it_holds_the_gate_for() {
             unit: unit_for(model_id),
             dir: dir.path().join("proj"),
             mandate_path: dir.path().join("proj/agents/mandate.md"),
-            // A handoff has nothing to hand over without one, and a pick-up
-            // has nothing to resume.
+            // Provide a resumable session so handoff and pick-up can execute.
             session_id: Some("sess-scan".to_string()),
             state: ResidentState::Running,
             last_trace_ts: 0,
@@ -305,10 +247,8 @@ fn no_lifecycle_path_reads_the_trace_it_holds_the_gate_for() {
         "a handoff read the trace under the gate"
     );
 
-    // What the handoff owed the trace, written now. The drain takes the same
-    // gate every path above does, and the record it writes says where the
-    // boundary was — which is exactly the question the deleted scan used to
-    // answer by reading the channel back.
+    // Drain the pending handoff mark under the lifecycle gate. Its
+    // transition boundary must be available without scanning the trace.
     testing::drain_marks_for(&cp, model_id);
     assert_eq!(
         testing::trace_range_reads(&cp),
@@ -336,9 +276,8 @@ fn no_lifecycle_path_reads_the_trace_it_holds_the_gate_for() {
         "a stop read the trace under the gate"
     );
 
-    // Last, because it deletes the channel everything above was measured
-    // against — and because removing a trace is the one thing here that
-    // cannot be undone, which is why it holds the gate at all.
+    // Forget last because it irreversibly deletes the channel used by
+    // the preceding measurements. Its gate prevents concurrent lifecycle changes.
     assert_eq!(
         testing::forget_resident(&cp, model_id).unwrap(),
         "forgotten"

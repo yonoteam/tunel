@@ -54,9 +54,9 @@ fn config(scratch: &tempfile::TempDir) -> CpConfig {
 }
 
 fn singleton_is_contended(cfg: &CpConfig, error: &anyhow::Error) -> bool {
-    // The lock and singleton wrappers flatten the I/O error into text. Match
-    // the entire socket/pidfile-specific EWOULDBLOCK refusal, not its shared
-    // prefix, which also wraps permission and malformed-path failures.
+    // The lock and singleton wrappers convert the I/O error to text. Match
+    // the entire socket/pidfile-specific EWOULDBLOCK refusal, because its shared
+    // prefix also wraps permission and malformed-path failures.
     error.to_string() == format!(
         "another tunel-cp daemon already owns {} (could not lock {}: {}); refusing to start a second one",
         cfg.adapter_socket.display(),
@@ -545,8 +545,8 @@ fn a_wide_native_sibling_batch_persists_one_tombstone_snapshot() {
     tunel_cp::testing::shutdown(&cp);
 }
 
-/// The shape the operator could not clear: a stopped owner whose native
-/// children read `detached` with an unknown scope, sent owner first.
+/// Reproduces a failed removal of a stopped owner with `Detached` native children
+/// in `Unknown` scope, with the owner listed first in the request.
 #[test]
 fn one_request_retires_a_stopped_owner_named_before_its_detached_native_child() {
     let fixture = fixture(NativeState::Detached, NativeExecutionScope::Unknown);
@@ -801,9 +801,9 @@ fn native_retirement_recovers_pending_phase_with_connected_owner_without_redispa
                 && body["stage"] == "unknown")
         ));
 
-    // Keep the surviving route connected across the actual pending-phase
-    // recovery. A replay here is observable on this socket, not only in the
-    // journal after a constructor has already finished recovering.
+    // Keep the surviving owner's socket connected during `ControlRetired`
+    // recovery so an unintended redispatch is observable on the socket.
+    // Inspecting the journal after constructor recovery would miss that send.
     for _ in 0..2 {
         tunel_cp::testing::reconcile_retirements(&cp).unwrap();
         tunel_cp::testing::reconcile_coordinator_messages(&cp).unwrap();
@@ -996,8 +996,8 @@ fn startup_finishes_every_persisted_retirement_phase_without_redispatch_or_owner
                     | RetirementPhase::RegistryRemoved
                     | RetirementPhase::Forgotten
             ) {
-                // Later phases already carry the surviving participant's durable
-                // projection receipts. Seed the corresponding trace writes too.
+                // These phases require the surviving participant's durable
+                // projection receipts and their corresponding trace records.
                 let trace = TraceStore::open(&fixture.cfg.store_dir, u64::MAX).unwrap();
                 for projection in journal.projection_work().unwrap() {
                     trace
@@ -1071,7 +1071,7 @@ fn startup_finishes_every_persisted_retirement_phase_without_redispatch_or_owner
             drop(journal);
 
             // The startup app sweep can retain ResidentSafety's singleton
-            // claim after Cp drops. Await that actual release on restart;
+            // claim after `Cp` drops. Await its release on restart.
             // every error other than singleton contention fails immediately.
             let reopen = || {
                 proto::testing::wait(

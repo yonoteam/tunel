@@ -7,6 +7,10 @@ import { Phone } from './phone.js';
 import { installDeterministicMicrophone } from './fixtures/fake-media.js';
 import { testWindow } from '../helpers/test-window.js';
 import { DICTATION_MARKER } from '../../src/dictation.js';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { EditorView } from '@codemirror/view';
+import { editorIn } from '../../src/views/editor-screen.js';
 
 const required = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, required));
@@ -16,6 +20,8 @@ const SUFFIX = ' with the equation later.';
 const PARTIAL = 'x squared plus y squared';
 const FINAL = 'x squared plus y squared equals r squared';
 
+/** The composer's microphone acts on pointerdown: the first tap starts and
+ * the next one stops. */
 function pointer(type: string, pointerId = 41): PointerEvent {
   const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0 }) as PointerEvent;
   Object.defineProperties(event, {
@@ -49,16 +55,16 @@ async function waitClosed(phone: Phone, stack: Stack, ingress: string): Promise<
     const state = await stack.asrState();
     return state.closed.includes(ingress) && !state.active.some((entry) => entry.ingress_id === ingress);
   }, 10_000);
-  // A relay reconnect may immediately restate an in-flight Start. Do not call
-  // a transient EOF authoritative cleanup: the same ingress must remain gone.
+  // A relay reconnect can restate an in-flight Start immediately. Require
+  // the same ingress to stay inactive after EOF before declaring cleanup.
   await testWindow(100, 'the closed ASR ingress remains inactive');
   const settled = await stack.asrState();
   expect(settled.closed).toContain(ingress);
   expect(settled.active.some((entry) => entry.ingress_id === ingress)).toBe(false);
 }
 
-/** The composer is locked while dictation owns it by cancelling `beforeinput`,
- * not by `readOnly`, so the lock is read by offering the field a keystroke. */
+/** Probe a keystroke because dictation locks by canceling `beforeinput`,
+ * rather than setting `readOnly`. */
 function typingBlocked(input: HTMLTextAreaElement): boolean {
   const probe = new InputEvent('beforeinput', {
     inputType: 'insertText', data: 'x', cancelable: true, bubbles: true,
@@ -67,27 +73,22 @@ function typingBlocked(input: HTMLTextAreaElement): boolean {
   return probe.defaultPrevented;
 }
 
-/** How many times a press the control plane itself answered `busy` is made
- *  again. That `busy` is its registry admission finding the registry lock
- *  held for an instant (by the resident start just before, or a sweep), and
- *  it clears on its own. A count, not a time. */
+/** The bound limits retries for control-plane registry-lock `busy`, which can occur
+ * during resident startup or a sweep and clears after the transaction.
+ * Count attempts rather than waiting a fixed interval. */
 const CONTROL_PLANE_BUSY_PRESSES = 5;
 
-/** How many Starts the fake speech service has accepted. It journals a Start
- *  before it answers, so a failure that arrives with this count unchanged was
- *  never reached by the speech service. */
+/** The ASR peer journals Start before answering, distinguishing its busy
+ * response from a refusal that never reached the service. */
 function asrStarts(stack: Stack): number {
   return stack.asrJournal().filter((entry) => entry.kind === 'start').length;
 }
 
-/** A gate for the fake microphone: this press's audio waits until the speech
- *  service has answered its Start. A service's `busy` reads as busy only
- *  while the control plane has counted no audio for the request, and it
- *  reads the answer on its own tick, so audio that overtakes the answer turns
- *  the fake service's deliberate busy into `unavailable` under load. A real
- *  service answers in its own time; the story's subject is the busy, not
- *  that race. The answer is the phone's failure (the service's busy, or the
- *  control plane's own), or a Start the service took in any other mode. */
+/** The callback holds fixture audio until Start is answered. ASR `busy` is classified as
+ * busy only before the control plane counts audio. Under load, audio can
+ * overtake the asynchronously read response and convert it to `unavailable`.
+ * End the gate on a phone failure, or on an accepted Start outside busy mode,
+ * so the deliberate busy scenario does not depend on response timing. */
 function speechServiceAnswered(stack: Stack, phone: Phone): () => Promise<void> {
   return async () => {
     const starts = asrStarts(stack);
@@ -100,14 +101,10 @@ function speechServiceAnswered(stack: Stack, phone: Phone): () => Promise<void> 
   };
 }
 
-/** The protocol's retryable `busy` comes from two places with different
- * answers. The control plane's own registry admission answers it, without
- * reaching the speech service, when another transaction holds the registry
- * lock at that instant; parallel stories make that likely. That press is
- * simply made again. The fake speech service in `busy` mode answers it on
- * purpose, after journalling the Start: that one is retried once, after
- * `onBusy`, and a second is a failure. Every other failure remains an
- * immediate test failure. */
+/** Distinguish two `busy` sources. Registry-lock contention refuses before
+ * ASR and permits bounded repeated presses. The fake ASR busy mode journals
+ * Start and allows one retry after `onBusy`. A second ASR busy or any
+ * non-busy failure must fail immediately. */
 async function pressWithBusyRetry(
   stack: Stack,
   phone: Phone,
@@ -123,6 +120,7 @@ async function pressWithBusyRetry(
     const failuresBefore = phone.dictationFailures().length;
     const startsBefore = asrStarts(stack);
     button.dispatchEvent(pointer('pointerdown', pointerId));
+    button.dispatchEvent(pointer('pointerup', pointerId));
     await phone.until(what, () =>
       ready() || phone.dictationFailures().length > failuresBefore, 15_000);
     if (ready()) return;
@@ -153,7 +151,9 @@ async function dictate(stack: Stack, phone: Phone, expected = FINAL, onBusy?: ()
       && (phone.$('[data-chat]') as HTMLTextAreaElement).value
         === DICTATION_MARKER + PREFIX + PARTIAL + SUFFIX,
   41, onBusy);
-  button.dispatchEvent(pointer('pointerup'));
+  // Recording is shown on the button alone.
+  expect(phone.$('[data-dictation-status]')!.textContent).toBe('');
+  button.dispatchEvent(pointer('pointerdown', 43));
   expect(button.hasAttribute('data-recording')).toBe(false);
   await phone.until('the final replaces the partial and the composer unlocks', () => {
     const input = phone.$('[data-chat]') as HTMLTextAreaElement;
@@ -194,9 +194,9 @@ runIf('dictation crosses the real stack, marks its provenance, preserves context
       await phone.untilTakesMessages(modelId);
       phone.slide('[data-send]');
       await phone.until('the settled draft alone is echoed after explicit Send', () =>
-        // `Phone.screen()` is textContent, so HTML renders the marker's line
-        // break without preserving the newline byte that remains in the
-        // textarea, frame, and harness input.
+        // The helper `Phone.screen()` reads textContent, which omits the
+        // marker's rendered line break. The textarea, frame and harness
+        // input retain its newline byte.
         phone.screen().includes(
           `echo: ${DICTATION_MARKER.trimEnd()}${PREFIX}${FINAL}${SUFFIX}`,
         ), 20_000);
@@ -239,20 +239,19 @@ runIf('busy and no-speech outcomes leave an editable honest draft and the next r
       await pressWithBusyRetry(stack, phone, button, 'the busy request reaches the speech service', () =>
         asrStarts(stack) > 0);
       await phone.until('busy is reported', () => phone.screen().includes('Transcription failed.'));
-      // The sentence is shared with `unavailable`, so the reason is read too.
+      // Check the protocol reason because `unavailable` uses the same visible sentence.
       expect(phone.dictationFailures().at(-1)).toMatchObject({ stage: 'admission', reason: 'busy' });
       expect(typingBlocked(input)).toBe(false);
       expect(input.value).toBe(PREFIX + ORIGINAL + SUFFIX);
       await waitClosed(phone, stack, latestIngress(stack));
-      // The next presses are released as soon as recording starts, so their
-      // audio must not wait on anything.
+      // Release audio without a gate for presses ended immediately after recording starts.
       microphone.holdAudioUntil(null);
 
       await stack.setAsrMode('no-speech');
       input = seedSelection(phone);
       await pressWithBusyRetry(stack, phone, button, 'recording starts', () =>
         button.hasAttribute('data-recording'), 42);
-      button.dispatchEvent(pointer('pointerup', 42));
+      button.dispatchEvent(pointer('pointerdown', 44));
       await phone.until('a contradictory no-speech final keeps the visible partial', () =>
         phone.screen().includes('Final check failed. Edit the draft if needed.') && !typingBlocked(input));
       expect(input.value).toBe(DICTATION_MARKER + PREFIX + 'x squared plus y squared' + SUFFIX);
@@ -281,11 +280,12 @@ runIf('changing the next fake-ASR mode cannot rewrite an accepted request', asyn
         stack.asrJournal().some((entry) => entry.kind === 'append'));
       const ingress = latestIngress(stack);
       await stack.setAsrMode('ordinary');
-      button.dispatchEvent(pointer('pointerup'));
+      button.dispatchEvent(pointer('pointerdown', 45));
       await phone.until('request A Finish is held despite changing request B mode', () =>
         stack.asrJournal().some((entry) => entry.ingress_id === ingress && entry.kind === 'finish'));
       await testWindow(100, 'a dynamic mode would have completed request A');
-      expect(typingBlocked(input)).toBe(true); // held finalizing: still locked
+      // Keep the composer locked while request A is held in finalization.
+      expect(typingBlocked(input)).toBe(true);
       expect(input.value).toBe(PREFIX + ORIGINAL + SUFFIX);
       expect((await stack.asrState()).active).toContainEqual(
         expect.objectContaining({ ingress_id: ingress, mode: 'held', finished: true }),
@@ -330,10 +330,15 @@ runIf('a Direct result sent while Noise is down is not replayed and a later requ
       await testWindow(250, 'a retained Direct result would replay immediately after live');
       expect(input.value).toBe(PREFIX + ORIGINAL + SUFFIX);
       expect(phone.screen()).not.toContain(PARTIAL);
+      // Lifting or losing the pointer no longer ends a recording. Leaving
+      // the conversation does.
       button.dispatchEvent(pointer('pointercancel'));
+      expect(button.hasAttribute('data-recording')).toBe(true);
+      phone.tap('[data-back]');
       await waitClosed(phone, stack, ingress);
 
       await stack.setAsrMode('ordinary');
+      await openComposer(phone, modelId);
       seedSelection(phone);
       await dictate(stack, phone);
       const starts = stack.asrJournal().filter((entry) => entry.kind === 'start');
@@ -351,7 +356,7 @@ runIf('navigation after accepted Finish ignores a lost cancel and the next reque
       const input = seedSelection(phone);
       const button = phone.$('[data-dictate]') as HTMLButtonElement;
       await pressWithBusyRetry(stack, phone, button, 'partial arrives', () => input.value.includes(PARTIAL));
-      button.dispatchEvent(pointer('pointerup'));
+      button.dispatchEvent(pointer('pointerdown', 45));
       await phone.until('Finish reaches ASR', () => stack.asrJournal().some((entry) => entry.kind === 'finish'));
       const ingress = latestIngress(stack);
       phone.tap('[data-back]');
@@ -386,7 +391,7 @@ runIf('a hung final reaches the shipped deadline, unlocks, and does not consume 
       const button = phone.$('[data-dictate]') as HTMLButtonElement;
       await pressWithBusyRetry(stack, phone, button, 'the partial arrives before the hung final', () =>
         input.value.includes(PARTIAL));
-      button.dispatchEvent(pointer('pointerup'));
+      button.dispatchEvent(pointer('pointerdown', 45));
       await phone.until('the real final deadline unlocks the composer', () =>
         !typingBlocked(input) && phone.screen().includes('Final check timed out.'), 35_000);
       expect(input.value).toBe(DICTATION_MARKER + PREFIX + PARTIAL + SUFFIX);
@@ -449,7 +454,7 @@ runIf('an invalidated real bearer fails visibly and leaves the selected draft ed
         button.hasAttribute('data-recording')
           && stack.asrJournal().some((entry) => entry.kind === 'append'));
       await stack.restartControlPlane();
-      button.dispatchEvent(pointer('pointerup'));
+      button.dispatchEvent(pointer('pointerdown', 45));
       await phone.until('the normal capability route reports the invalidated bearer', () =>
         !typingBlocked(input) && phone.screen().includes('Transcription failed.'), 20_000);
       expect(input.value).toBe(PREFIX + ORIGINAL + SUFFIX);
@@ -457,3 +462,112 @@ runIf('an invalidated real bearer fails visibly and leaves the selected draft ed
     }, { asrMode: 'held' });
   } finally { microphone.restore(); }
 }, 150_000);
+
+runIf('the editor microphone types at the cursor without focusing the editor or marking the words', async () => {
+  const microphone = installDeterministicMicrophone();
+  try {
+    await story('dictation-editor', async (stack) => {
+      const dir = path.join(stack.dir, 'work', 'iota');
+      mkdirSync(dir, { recursive: true });
+      const BEFORE = 'Notes: ';
+      const AFTER = '\nend\n';
+      writeFileSync(path.join(dir, 'notes.txt'), BEFORE + AFTER);
+      const modelId = await stack.startResident('iota');
+      const phone = new Phone(stack);
+      microphone.holdAudioUntil(speechServiceAnswered(stack, phone));
+      await phone.open();
+      await openComposer(phone, modelId);
+      phone.tap(`[data-open-files="${modelId}"]`);
+      await phone.until('notes.txt is listed', () => phone.$('[data-entry="notes.txt"]'), 15_000);
+      phone.tap('[data-entry="notes.txt"] .rowhit');
+      await phone.until('the file is in the editor', () =>
+        editorIn(phone.root, modelId, 'notes.txt')?.text() === BEFORE + AFTER, 15_000);
+      const editor = editorIn(phone.root, modelId, 'notes.txt')!;
+      const view = EditorView.findFromDOM(phone.$('.cm-editor') as HTMLElement)!;
+      view.dispatch({ selection: { anchor: BEFORE.length } });
+      const mic = phone.$('.edit-bar [data-dictate]') as HTMLButtonElement;
+      const status = phone.$('.edit-bar [data-dictation-status]') as HTMLElement;
+      await phone.until('the microphone takes a tap', () => !mic.disabled, 10_000);
+
+      // The editor's microphone acts on pointerup. Registry-lock contention
+      // can refuse a first tap as busy, as for the composer.
+      for (let taps = 0; ; taps += 1) {
+        const failures = phone.dictationFailures().length;
+        const down = pointer('pointerdown', 51 + taps);
+        mic.dispatchEvent(down);
+        expect(down.defaultPrevented).toBe(true);
+        mic.dispatchEvent(pointer('pointerup', 51 + taps));
+        await phone.until('the partial lands at the cursor', () =>
+          editor.text() === BEFORE + PARTIAL + AFTER || phone.dictationFailures().length > failures, 15_000);
+        if (editor.text() === BEFORE + PARTIAL + AFTER) break;
+        expect(phone.dictationFailures().at(-1)).toMatchObject({ stage: 'admission', reason: 'busy' });
+        if (taps >= CONTROL_PLANE_BUSY_PRESSES) throw new Error('dictation admission stayed busy');
+        await phone.until('the busy attempt releases the microphone', () =>
+          !mic.hasAttribute('data-recording') && !mic.hasAttribute('data-dictation-busy'), 10_000);
+      }
+      expect(mic.hasAttribute('data-recording')).toBe(true);
+      expect(status.textContent).toBe('');
+      expect(view.hasFocus).toBe(false);
+
+      mic.dispatchEvent(pointer('pointerdown', 70));
+      mic.dispatchEvent(pointer('pointerup', 70));
+      await phone.until('the final replaces the partial', () =>
+        editor.text() === BEFORE + FINAL + AFTER && !mic.hasAttribute('data-dictation-busy'), 15_000);
+      expect(editor.text()).not.toContain(DICTATION_MARKER.trim());
+      expect(editor.selection()).toEqual({ from: BEFORE.length + FINAL.length, to: BEFORE.length + FINAL.length });
+      expect(view.hasFocus).toBe(false);
+      expect(status.textContent).toBe('');
+
+      // Back is the save: the dictated words reach the file as they are.
+      phone.tap('[data-file-back]');
+      await phone.until('the dictated words are saved', () =>
+        readFileSync(path.join(dir, 'notes.txt'), 'utf8') === BEFORE + FINAL + AFTER, 15_000);
+    }, { asrMode: 'ordinary' });
+  } finally { microphone.restore(); }
+}, 120_000);
+
+runIf('leaving the editor during a recording ends it and its unchecked words never reach the file', async () => {
+  const microphone = installDeterministicMicrophone();
+  try {
+    await story('dictation-editor-leave', async (stack) => {
+      const dir = path.join(stack.dir, 'work', 'kappa');
+      mkdirSync(dir, { recursive: true });
+      const TEXT = 'Notes: \nend\n';
+      writeFileSync(path.join(dir, 'notes.txt'), TEXT);
+      const modelId = await stack.startResident('kappa');
+      const phone = new Phone(stack);
+      microphone.holdAudioUntil(speechServiceAnswered(stack, phone));
+      await phone.open();
+      await openComposer(phone, modelId);
+      phone.tap(`[data-open-files="${modelId}"]`);
+      await phone.until('notes.txt is listed', () => phone.$('[data-entry="notes.txt"]'), 15_000);
+      phone.tap('[data-entry="notes.txt"] .rowhit');
+      await phone.until('the file is in the editor', () =>
+        editorIn(phone.root, modelId, 'notes.txt')?.text() === TEXT, 15_000);
+      const editor = editorIn(phone.root, modelId, 'notes.txt')!;
+      EditorView.findFromDOM(phone.$('.cm-editor') as HTMLElement)!.dispatch({ selection: { anchor: 7 } });
+      const mic = phone.$('.edit-bar [data-dictate]') as HTMLButtonElement;
+      await phone.until('the microphone takes a tap', () => !mic.disabled, 10_000);
+      for (let taps = 0; ; taps += 1) {
+        const failures = phone.dictationFailures().length;
+        mic.dispatchEvent(pointer('pointerdown', 81 + taps));
+        mic.dispatchEvent(pointer('pointerup', 81 + taps));
+        await phone.until('the partial lands at the cursor', () =>
+          editor.text().includes(PARTIAL) || phone.dictationFailures().length > failures, 15_000);
+        if (editor.text().includes(PARTIAL)) break;
+        expect(phone.dictationFailures().at(-1)).toMatchObject({ stage: 'admission', reason: 'busy' });
+        if (taps >= CONTROL_PLANE_BUSY_PRESSES) throw new Error('dictation admission stayed busy');
+        await phone.until('the busy attempt releases the microphone', () =>
+          !mic.hasAttribute('data-recording') && !mic.hasAttribute('data-dictation-busy'), 10_000);
+      }
+      const ingress = latestIngress(stack);
+
+      phone.tap('[data-file-back]');
+      await phone.until('the folder is back on screen', () => phone.$('[data-entry="notes.txt"]'), 15_000);
+      await waitClosed(phone, stack, ingress);
+      // The leave found nothing typed: the file is as it was, and no save was asked.
+      expect(readFileSync(path.join(dir, 'notes.txt'), 'utf8')).toBe(TEXT);
+      expect(phone.screen()).not.toContain('This file was not saved.');
+    }, { asrMode: 'ordinary' });
+  } finally { microphone.restore(); }
+}, 120_000);

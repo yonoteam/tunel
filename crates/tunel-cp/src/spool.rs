@@ -1,24 +1,21 @@
-//! The shim's on-disk backlog: records that could not be handed to the control
-//! plane, held until they can be.
+//! The shim's on-disk backlog of records the control plane did not accept,
+//! kept until they can be delivered.
 //!
-//! Lives in the library rather than in the binary so its lifetime can be
-//! tested directly. That lifetime is the whole subtlety: an empty spool is
-//! litter, and a spool holding records is evidence.
+//! It is in the library rather than in the binary so the file's lifetime can be
+//! tested directly. That lifetime is the subtle part: an empty spool file
+//! should be removed, and a spool holding records or loss counts must be kept.
 
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::PathBuf;
 
-/// Records that could not be delivered, held on disk until they can be.
-///
-/// On disk rather than in memory because it survives nothing else: the spool
-/// exists for the seconds a control plane is restarting, and the file makes
-/// the backlog visible to whoever is looking at the machine rather than hidden
-/// inside a process's heap.
+/// The spool is kept on disk rather than in memory. It covers the seconds a
+/// control plane is restarting, and a file makes the backlog visible to an
+/// operator inspecting the machine instead of hiding it in a process's heap.
 pub struct Spool {
     path: PathBuf,
     max_bytes: u64,
-    /// Opened on first use, so a resident whose control plane never goes away
-    /// never creates a file at all.
+    /// Opened on first use, so a resident whose control plane never becomes
+    /// unreachable never creates a file.
     file: Option<std::fs::File>,
     bytes: u64,
     dropped_records: u64,
@@ -41,13 +38,12 @@ impl Spool {
         self.bytes > 0 || self.dropped_records > 0
     }
 
-    /// Bytes currently held on disk.
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
 
-    /// Records refused for want of room, and what they would have weighed.
-    /// Counted rather than stored, so this is the only trace of them.
+    /// Records dropped because the spool was full. They are counted, not
+    /// stored, so this count is the only record of them.
     pub fn dropped_records(&self) -> u64 {
         self.dropped_records
     }
@@ -56,7 +52,8 @@ impl Spool {
         self.dropped_bytes
     }
 
-    /// The ceiling, for the record the shim sends once a drain succeeds.
+    /// The ceiling, reported in the record the shim sends once a drain
+    /// succeeds.
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
     }
@@ -65,22 +62,22 @@ impl Spool {
         &self.path
     }
 
-    /// Clears the loss counters, once the loss they describe has been reported
-    /// to the control plane. Until then they are the only record of it.
+    /// Clears the loss counters. Call it only after the loss has been reported
+    /// to the control plane, because until then the counters are its only
+    /// record.
     pub fn forget_losses(&mut self) {
         self.dropped_records = 0;
         self.dropped_bytes = 0;
     }
 
-    /// The spool holds the resident's own trace, which carries everything the
-    /// harness said, so it is created owner-only — the same rule the registry
-    /// and the trace store follow.
+    /// The spool holds the resident's trace, including all harness output, so
+    /// it is created owner-only, as the registry and the trace store are.
     fn file(&mut self) -> std::io::Result<&mut std::fs::File> {
         if self.file.is_none() {
             use std::os::unix::fs::OpenOptionsExt as _;
-            // Truncating: a spool left behind by an earlier run of this model
-            // describes a process that is gone, and replaying it would put
-            // another resident's records on this one's trace.
+            // Truncated because a spool left by an earlier run of this model
+            // belongs to a process that has exited, and replaying it would put
+            // that run's records on this resident's trace.
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .read(true)
@@ -93,13 +90,13 @@ impl Spool {
         Ok(self.file.as_mut().expect("just opened"))
     }
 
-    /// Adds one line, or counts it as lost.
+    /// Appends one line, or counts it as lost.
     ///
-    /// The *newest* record is what a full spool drops. The records already
-    /// held are the older half of the same outage and carry the context the
-    /// later ones continue from, so dropping from the front would leave a
-    /// transcript that starts mid-thought; and dropping the newest needs no
-    /// rewrite of a file that is by then at its ceiling.
+    /// A full spool drops the *newest* record. The records already held are
+    /// the start of the same outage and give the context the later ones
+    /// continue from, so dropping from the front would leave a transcript that
+    /// starts mid-sentence. Dropping the newest also needs no rewrite of a file
+    /// already at its ceiling.
     pub fn push(&mut self, line: &str) {
         let len = line.len() as u64 + 1;
         if self.bytes + len > self.max_bytes {
@@ -137,21 +134,19 @@ impl Spool {
         Ok(text)
     }
 
-    /// Removes the file, if there is nothing left worth keeping.
+    /// Removes the file when it holds nothing.
     ///
-    /// Called on the way out. Under systemd the spool lives on the unit's
-    /// private tmpfs and dies with it, which is exactly the right lifetime;
-    /// outside systemd nothing cleans it up, so every `--no-systemd` run and
-    /// every test left one behind permanently.
+    /// Called at shim exit. Under systemd the spool is on the unit's private
+    /// tmpfs and is removed with it. Outside systemd nothing else removes it,
+    /// so without this call every `--no-systemd` run and every test would leave
+    /// one behind.
     ///
-    /// A spool that is still holding — undelivered records, or a count of
-    /// records dropped for want of room — is left alone. That file is the only
-    /// record that anything was lost, and deleting it would destroy precisely
-    /// what the spool exists to make visible.
+    /// A spool that is still holding undelivered records, or a count of
+    /// records dropped because it was full, is left in place. That file is the
+    /// only record of the loss.
     ///
-    /// The handle is dropped before the unlink so a spool that is used again
-    /// reopens a file that exists, rather than writing into an unlinked inode
-    /// nobody can read.
+    /// The handle is dropped before the unlink, so a spool used again reopens
+    /// a file that exists instead of writing into an unlinked inode.
     pub fn discard(&mut self) {
         if self.holding() {
             return;

@@ -13,8 +13,8 @@ const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")
 
 runIf('fixture sends wait for registration after the launch id arrives', async () => {
   await story('fixture-registration-readiness', async (stack) => {
-    // The reported setup failure was "session not connected. Try again."
-    // Hold the actual registration boundary, independently of runner speed.
+    // Hold registration independently of runner speed to reproduce the
+    // setup failure "session not connected. Try again."
     const configPath = path.join(stack.dir, 'cp.toml');
     const config = readFileSync(configPath, 'utf8');
     const entry = config.match(/^resident_bin = (.+)$/m);
@@ -24,7 +24,8 @@ runIf('fixture sends wait for registration after the launch id arrives', async (
     const gate = path.join(stack.dir, 'resident-exec.fifo');
     const entered = path.join(stack.dir, 'resident-exec-entered');
     execFileSync('mkfifo', [gate]);
-    // O_RDWR never waits for a reader. Keep it open through failure teardown.
+    // Open with O_RDWR to avoid waiting for a reader and retain the
+    // descriptor through failure teardown.
     const release = openSync(gate, 'r+');
     try {
       writeFileSync(wrapper, `#!/usr/bin/env bash
@@ -37,7 +38,7 @@ exec ${shellQuote(resident)} "$@"
       const owner = await stack.startResident('held-registration');
       await until('the launched wrapper is held before resident exec', () => existsSync(entered));
       expect(stack.registryState(owner)).toBe('starting');
-      // Early acknowledgement and one-shot chat refusal remain product behavior.
+      // Preserve early launch acknowledgement and one-shot chat refusal.
       await expect(stack.emitRecord(owner, 'deliberately-too-early')).rejects.toThrow('session not connected');
 
       type Outcome = { ok: true } | { ok: false; error: unknown };
@@ -49,8 +50,8 @@ exec ${shellQuote(resident)} "$@"
         (error: unknown) => (settled = { ok: false, error }),
       );
       await testWindow(100, 'fixture setup must remain pending while resident exec is held');
-      // A removed-wait mutant must expose the real refusal while still held,
-      // rather than fail on a later timeout or an unhandled rejection.
+      // Removing the readiness wait must expose the real refusal while held,
+      // rather than a later timeout or unhandled rejection.
       if (settled && !settled.ok) throw settled.error;
       expect(settled, 'no positive fixture send before registration').toBeUndefined();
       writeFileSync(release, 'proceed\n');
@@ -61,7 +62,7 @@ exec ${shellQuote(resident)} "$@"
         existsSync(trace) && readFileSync(trace, 'utf8').includes('"result":"echo: fixture-ready-once"'));
     } finally {
       closeSync(release);
-      // story() owns teardown, including the wrapper if a mutant fails held.
+      // The helper `story()` also tears down a wrapper left blocked by a mutation.
     }
   });
 }, 90_000);

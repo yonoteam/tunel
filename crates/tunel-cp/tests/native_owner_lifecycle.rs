@@ -266,13 +266,10 @@ fn send_authenticated_shim_message(stream: &mut UnixStream, message: &tunel_cp::
     stream.flush().unwrap();
 }
 
-/// What the daemon says when another holds the singleton lock.
 const ALREADY_OWNS: &str = "another tunel-cp daemon already owns";
 
-/// Builds the control plane that replaces one just dropped on the same state
-/// directory. The old singleton lock can outlive its daemon for an instant —
-/// a process forked while it was held keeps the descriptor until it execs — so
-/// the refusal naming it means "not yet", and any other error is a failure.
+/// Retry only singleton contention. A forked process may retain the old descriptor until exec
+/// after its daemon is dropped; any other bind error must fail.
 #[track_caller]
 fn rebind<T>(mut bind: impl FnMut() -> anyhow::Result<T>) -> T {
     wait(
@@ -285,7 +282,7 @@ fn rebind<T>(mut bind: impl FnMut() -> anyhow::Result<T>) -> T {
     )
 }
 
-/// The owner's record as it is now, read without holding the registry.
+/// Returns a cloned owner record so the caller holds no registry lock.
 fn owner_now(fixture: &Fixture) -> ResidentRecord {
     let registry = Registry::load_or_create(&fixture.cfg.registry_path).unwrap();
     registry.get(&fixture.owner_id).unwrap().clone()
@@ -668,9 +665,8 @@ fn assert_null_exit_published_once(
             })
             .count()
     };
-    // The push rides the `stopped` mark, which the daemon writes in the drain
-    // that follows the close handler, so it can land a moment after the handler
-    // reports itself finished. Wait for it, bounded.
+    // The exit push is queued by the later stopped-mark drain, so handler completion alone
+    // does not prove it was sent.
     wait("the null-code exit push", || {
         Ok((pushes() > 0).then_some(()))
     });
@@ -679,8 +675,8 @@ fn assert_null_exit_published_once(
         1,
         "eligible EOF must notify exactly once for the null-code exit"
     );
-    // And it stays one: a further drain finds nothing owed to push again. The
-    // drain runs here, and `notifications` waits for whatever it queued.
+    // A second drain must not repeat the push. The notifications helper waits for queued
+    // output.
     tunel_cp::testing::drain_marks_once(cp);
     assert_eq!(
         pushes(),
@@ -744,7 +740,6 @@ fn hard_stop_crash_child() {
     let cp = if std::env::var_os("OWNER_STOP_OPEN").is_some() {
         builder.open()
     } else {
-        // The parent dropped its control plane on this directory just before.
         rebind(|| builder.try_bind())
     };
     let barrier_hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |_| {
@@ -1292,6 +1287,7 @@ fn live_eof_claim_consumes_a_crashed_oneshot_stop_before_generic_failure() {
         .clone()
         .expect("one-shot Stop persists intent before launcher confirmation");
 
+    let completed = eof_completion_receiver(&fixture.cp);
     drop(shim);
     assert_eq!(
         contention_rx.recv_timeout(WAIT).unwrap(),
@@ -1312,6 +1308,11 @@ fn live_eof_claim_consumes_a_crashed_oneshot_stop_before_generic_failure() {
     assert_eq!(
         owner.execution.owner_hard_stop_intent, None,
         "EOF must resolve the durable intent, not generic-fail past it"
+    );
+    assert_eq!(
+        completed.recv_timeout(WAIT).unwrap(),
+        fixture.owner_id,
+        "the EOF path must finish publishing before its result is inspected"
     );
 
     tunel_cp::testing::reconcile_native_owner_effects(&fixture.cp).unwrap();
@@ -1383,10 +1384,9 @@ fn eof_second_checkpoint_gone_releases_approval_without_duplicate_exit() {
 
     drop(shim);
     selected.wait();
-    // The ordinary EOF checkpoint has already published, but its probe saw
-    // the unit alive, so nothing has been pushed yet. Hold the handler after
-    // its unlocked probe so the one-shot intent is created only before the
-    // second resolver checkpoint, whose positive Gone is what pushes.
+    // The first EOF probe observed Liveness::Alive: it published an exit without a push.
+    // Create the Stop intent before the second checkpoint, where `Liveness::Gone` permits
+    // notification.
     assert_null_exit_published_without_push(&link, &fixture.owner_id);
 
     let (mut worker, listener) = spawn_hard_stop_crash_worker(&fixture, "second-eof");
@@ -1487,8 +1487,8 @@ fn same_sweep_resolves_intent_created_after_its_recovery_pass() {
 
 #[test]
 fn hard_stop_intent_fences_authenticated_promotion_and_captures_prior_promotion() {
-    // Stop first: a fresh authenticated connection is allowed to write trace
-    // and session metadata while the lifecycle generation remains fenced.
+    // With Stop intent already persisted, authenticated session metadata may change while
+    // lifecycle promotion remains blocked.
     let later = fixture();
     let fixture = fixture();
     set_owner_starting(&fixture);
@@ -1564,8 +1564,8 @@ fn hard_stop_intent_fences_authenticated_promotion_and_captures_prior_promotion(
     drop(shim);
     stop_live_adapter(&fixture.cp, adapter);
 
-    // Promotion first: Stop captures and consumes the newer Running epoch,
-    // never the earlier Starting stamp.
+    // When promotion precedes Stop, the intent must capture the newer `ResidentState::Running`
+    // `state_since`.
     set_owner_starting(&later);
     let adapter = start_live_adapter(&later.cp);
     let mut shim = connect_authenticated_shim(&later.cp, &later.cfg, &later.owner_id);
@@ -2059,8 +2059,8 @@ fn daemon_replay_finishes_registry_projection_after_native_store_commit() {
     } = fixture;
     drop(cp);
 
-    // Model a crash after NativeStore's owner event was durable but before the
-    // shared Registry projected the outcome and cleared each exact debt.
+    // Simulate a crash after the `NativeStore` owner event commits but before the registry
+    // projects the outcome recorded in `owner_native_lifecycle_debt` and clears that field.
     let native = NativeStore::open(&cfg.store_dir).unwrap();
     for (_, key, _) in &children {
         native

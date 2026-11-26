@@ -1,19 +1,23 @@
 //! Native command dispatch, cancellation, validation, and owner outcomes.
 //!
-//! Transactions in this module move whole. In particular, cancellation owns
-//! the owner lifecycle claims, projection gate, durable delivery phases, final
-//! socket authorization, write, and settlement interpretation in one path.
+//! Each transaction in this module stays whole in one function, and no other
+//! path assembles it from parts. In particular, cancellation takes the owner's
+//! lifecycle claims and the projection gate, writes the durable delivery
+//! phases, performs the final socket authorization and the write, and
+//! interprets the settlement, all in one path.
 
+use super::lifecycle_claims::LifecycleClaim;
 use super::{
     commands, lifecycle, CancelNativeHooks, Cp, Liveness, NativeDispatchRequest,
     OwnerHardStopIntentResolution, ResidentRecord, ResidentState, ShimWrite, StopMode,
 };
+use super::{
+    natives::{NativeProjectionGuard, Natives},
+    DaemonParts, NotInOneShot,
+};
 use proto::frame::now_ms;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
-#[cfg(feature = "testing")]
-use std::sync::atomic::Ordering;
-use std::sync::Mutex;
 
 fn native_capability_allows(
     capabilities: proto::payload::NativeCapabilities,
@@ -27,9 +31,10 @@ fn native_capability_allows(
     }
 }
 
-/// Keep the state check shared by both durable projections. Cancellation has
-/// one deliberate difference from input controls: a `Discovered` task is
-/// cancellable when the current measured contract grants that capability.
+/// The state check that dispatch and cancellation share. Cancellation differs
+/// from input controls in one deliberate way: a `Discovered` task can be
+/// cancelled when the current measured harness contract grants that
+/// capability.
 fn native_dispatch_state_active(
     state: proto::payload::NativeState,
     command: &crate::adapter::NativeCommand,
@@ -176,12 +181,13 @@ fn snapshot_native_dispatch_records(
 }
 
 impl Cp {
-    /// Replays every shared-Registry owner outcome into the daemon-exclusive
-    /// NativeStore. A debt is cleared only in the same Registry replacement
-    /// that projects NativeStore's resulting state, so either side of a crash
-    /// boundary is safe to repeat.
+    /// Applies to the native store, which only the daemon opens, every owner
+    /// outcome recorded in the shared registry and not yet applied there. A
+    /// recorded outcome is removed only in the same registry write that
+    /// projects the native store's resulting state, so a crash on either side
+    /// of that write leaves a state that is safe to apply again.
     pub(super) fn reconcile_native_owner_lifecycle_debts(&self) -> anyhow::Result<()> {
-        if self.native_store.is_none() {
+        if self.daemon().is_err() {
             return Ok(());
         }
         let owners = self.registry.with(|registry| {
@@ -198,26 +204,28 @@ impl Cp {
                 .collect::<std::collections::BTreeSet<_>>())
         })?;
         for owner_id in owners {
-            let gate = self.stop_gate(&owner_id);
-            let _local = gate.lock().expect("owner lifecycle gate");
-            let _lifecycle = self.resident_lifecycle_lock(&owner_id)?;
-            self.drain_native_owner_lifecycle_debts_locked(&owner_id)?;
+            let gate = self.lifecycle.gate(&owner_id);
+            let local = gate.lock();
+            let claim = local.flock(&self.cfg.store_dir)?;
+            self.drain_native_owner_lifecycle_debts_locked(&claim)?;
         }
         Ok(())
     }
 
-    /// Resolves one persisted hard Stop claim while the caller owns the
-    /// resident-local lifecycle gate followed by the stable cross-process
-    /// lifecycle flock. Registry reads/writes are intentionally short and the
-    /// fresh liveness probe runs between them, outside Registry/native/shim
-    /// locks. A handled intent fences the caller's previously observed event,
-    /// including when Alive or stale evidence merely clears the claim. A
-    /// current-generation disk emergency claim survives Alive until death is
-    /// confirmed, even if disk admission has since recovered.
+    /// Resolves one persisted hard Stop intent while the caller holds the
+    /// resident's local lifecycle gate and then its cross-process lifecycle
+    /// flock. Registry reads and writes are deliberately short, and the fresh
+    /// liveness probe runs between them, outside the registry, native and
+    /// shim locks. Any result other than `NoIntent` tells the caller not to
+    /// apply the event it observed earlier, including when an `Alive` probe
+    /// or a stale intent only clears the intent. A disk-emergency intent of
+    /// the current generation stays recorded through an `Alive` probe until
+    /// the unit is confirmed gone, even if disk admission has recovered.
     pub(super) fn reconcile_owner_hard_stop_intent_locked(
         &self,
-        owner_id: &str,
+        claim: &LifecycleClaim<'_>,
     ) -> anyhow::Result<OwnerHardStopIntentResolution> {
+        let owner_id = claim.model_id();
         let current = self.registry.with(|registry| {
             Ok(registry.get(owner_id).and_then(|record| {
                 record
@@ -232,9 +240,9 @@ impl Cp {
         };
 
         if current.state != intent.state || current.state_since != intent.state_since {
-            // A later lifecycle generation makes this abandoned claim
-            // obsolete. Remove only the exact stale claim and do not let this
-            // invocation's older observation answer for the newer row.
+            // The record has moved to a later lifecycle generation, so this
+            // intent is stale. Only that exact intent is removed, and the
+            // caller's older observation is not applied to the newer row.
             self.registry.with(|registry| {
                 registry
                     .clear_owner_hard_stop_intent(owner_id, &intent)
@@ -245,8 +253,9 @@ impl Cp {
 
         match self.launcher.liveness(&current.unit) {
             Liveness::Unknown(_) => {
-                // Uncertainty is neither evidence to consume the operator's
-                // stop nor permission to write an ordinary failed/lost state.
+                // An unknown liveness neither confirms the operator's stop, so
+                // the intent stays, nor allows writing an ordinary failed or
+                // lost state.
                 Ok(OwnerHardStopIntentResolution::Handled)
             }
             Liveness::Alive => {
@@ -276,14 +285,14 @@ impl Cp {
                         )
                         .map(|_| ())
                 })?;
-                // This singleton daemon owns the pending approval map. A
-                // one-shot Stop only carries its own non-durable snapshot, so
-                // release live questions here, after the exact owner commit
-                // and outside Registry, while callers still hold lifecycle
-                // claims.
+                // The singleton daemon owns the pending approval map, and a
+                // one-shot Stop holds only its own in-memory copy. So the
+                // pending questions are dropped here, after the owner's
+                // outcome is committed and outside the registry transaction,
+                // while the caller still holds the lifecycle claims.
                 self.drop_pending_approvals(owner_id);
-                if self.native_store.is_some() {
-                    if let Err(error) = self.drain_native_owner_lifecycle_debts_locked(owner_id) {
+                if self.daemon().is_ok() {
+                    if let Err(error) = self.drain_native_owner_lifecycle_debts_locked(claim) {
                         tracing::warn!(owner_id, error = %error, "a confirmed owner hard Stop remains owed to native children");
                     }
                 }
@@ -292,9 +301,9 @@ impl Cp {
         }
     }
 
-    /// Rechecks every persisted claim under the same cross-process ownership
-    /// used by Stop and passive lifecycle writers. This is one entry point
-    /// into the per-owner resolver, not a separate interpretation of intents.
+    /// Resolves every persisted hard Stop intent, each under the same
+    /// lifecycle claims that Stop and the passive lifecycle writers take. It
+    /// calls the per-owner resolver and does not interpret intents itself.
     pub(super) fn reconcile_owner_hard_stop_intents(&self) -> anyhow::Result<()> {
         let owners = self.registry.with(|registry| {
             Ok(registry
@@ -305,19 +314,24 @@ impl Cp {
                 .collect::<Vec<_>>())
         })?;
         for owner_id in owners {
-            let gate = self.stop_gate(&owner_id);
-            let _local = gate.lock().expect("owner lifecycle gate");
-            let _lifecycle = self.resident_lifecycle_lock(&owner_id)?;
-            self.reconcile_owner_hard_stop_intent_locked(&owner_id)?;
+            let gate = self.lifecycle.gate(&owner_id);
+            let local = gate.lock();
+            let claim = local.flock(&self.cfg.store_dir)?;
+            self.reconcile_owner_hard_stop_intent_locked(&claim)?;
         }
         Ok(())
     }
 
-    /// The caller holds the owner's local lifecycle gate and stable
-    /// cross-process claim. Native projection follows those claims; Registry
-    /// transactions are short and never span launcher or socket I/O.
-    fn drain_native_owner_lifecycle_debts_locked(&self, owner_id: &str) -> anyhow::Result<usize> {
-        let Some(native_store) = &self.native_store else {
+    /// The caller holds the owner's local lifecycle gate and cross-process
+    /// flock. The native projection gate is taken after those claims, and
+    /// registry transactions are short and never span launcher or socket
+    /// I/O.
+    fn drain_native_owner_lifecycle_debts_locked(
+        &self,
+        claim: &LifecycleClaim<'_>,
+    ) -> anyhow::Result<usize> {
+        let owner_id = claim.model_id();
+        let Some(natives) = self.daemon().ok().map(DaemonParts::natives) else {
             return Ok(0);
         };
         let debts = self.registry.with(|registry| {
@@ -338,10 +352,7 @@ impl Cp {
             return Ok(0);
         }
 
-        let _projection = self
-            .native_projection_gate
-            .lock()
-            .expect("native projection gate");
+        let projection = natives.project();
         let mut settled = 0;
         for (child_id, debt) in debts {
             let current = self
@@ -376,7 +387,7 @@ impl Cp {
             };
 
             let projection_state = {
-                let store = native_store
+                let store = natives
                     .lock()
                     .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?;
                 let (admission, stored) = store.lookup(&key);
@@ -394,7 +405,13 @@ impl Cp {
                     {
                         anyhow::bail!("native lifecycle debt disagrees with NativeStore");
                     }
-                    store.apply(&key, debt.native_generation, debt.outcome.event(), now_ms())?;
+                    store.apply(
+                        &projection,
+                        &key,
+                        debt.native_generation,
+                        debt.outcome.event(),
+                        now_ms(),
+                    )?;
                     let (after_admission, after) = store.lookup(&key);
                     if after_admission == crate::native::NativeStoreOutcome::Tombstoned {
                         None
@@ -423,26 +440,25 @@ impl Cp {
         Ok(settled)
     }
 
-    /// Appends every durable native cancellation settlement as the existing
-    /// correlated control ack, then clears only the exact receipt whose append
-    /// succeeded. A crash between append and clear may replay the same ack but
-    /// cannot lose it or authorize dispatch into a newer generation.
+    /// Appends every durable native cancellation settlement as the control ack
+    /// correlated with its command, then clears only the receipt whose append
+    /// succeeded. A crash between the append and the clear may cause the same
+    /// ack to be appended again, but cannot lose it or authorize a dispatch to
+    /// a newer generation.
     pub(super) fn reconcile_native_cancel_settlements(&self) -> anyhow::Result<()> {
-        let Some(native_store) = &self.native_store else {
+        let Some(natives) = self.daemon().ok().map(DaemonParts::natives) else {
             return Ok(());
         };
-        let _projection = self
-            .native_projection_gate
-            .lock()
-            .expect("native projection gate");
-        self.reconcile_native_cancel_settlements_locked(native_store)
+        let projection = natives.project();
+        self.reconcile_native_cancel_settlements_locked(&projection, natives)
     }
 
     fn reconcile_native_cancel_settlements_locked(
         &self,
-        native_store: &Mutex<crate::native::NativeStore>,
+        projection: &NativeProjectionGuard<'_>,
+        natives: &Natives,
     ) -> anyhow::Result<()> {
-        let records = native_store
+        let records = natives
             .lock()
             .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?
             .records();
@@ -457,25 +473,22 @@ impl Cp {
                 receipt.result.as_wire(),
             ))?;
             #[cfg(feature = "testing")]
-            if self
-                .cancel_settlement_fail_after_append
-                .swap(false, Ordering::SeqCst)
-            {
+            if self.test_hooks.take_cancel_settlement_failure() {
                 anyhow::bail!("injected crash boundary after durable cancellation ack append");
             }
-            native_store
+            natives
                 .lock()
                 .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?
-                .acknowledge_cancel_settlement(&record.key, &receipt)?;
+                .acknowledge_cancel_settlement(projection, &record.key, &receipt)?;
         }
         Ok(())
     }
 
     /// Publishes a direct cancellation outcome unless the durable lifecycle
-    /// projection already captured a stronger correlated settlement. In that
-    /// case the receipt itself is emitted and cleared under the same
-    /// projection gate, so a fast terminal result does not create an ordinary
-    /// duplicate ack.
+    /// projection has already recorded a stronger settlement for the same
+    /// command. In that case the settlement receipt is published and cleared
+    /// under the same projection gate, so a terminal result that arrives
+    /// quickly does not produce a second, ordinary ack.
     pub(super) fn ack_native_cancel_command(
         &self,
         model_id: &str,
@@ -483,16 +496,13 @@ impl Cp {
         nonce: &str,
         result: &str,
     ) -> anyhow::Result<()> {
-        let Some(native_store) = &self.native_store else {
+        let Some(natives) = self.daemon().ok().map(DaemonParts::natives) else {
             return self.publish(commands::frame_for_cancel_native_ack(
                 model_id, generation, nonce, result,
             ));
         };
-        let _projection = self
-            .native_projection_gate
-            .lock()
-            .expect("native projection gate");
-        let has_receipt = native_store
+        let projection = natives.project();
+        let has_receipt = natives
             .lock()
             .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?
             .records()
@@ -504,7 +514,7 @@ impl Cp {
                     })
             });
         if has_receipt {
-            self.reconcile_native_cancel_settlements_locked(native_store)
+            self.reconcile_native_cancel_settlements_locked(&projection, natives)
         } else {
             self.publish(commands::frame_for_cancel_native_ack(
                 model_id, generation, nonce, result,
@@ -518,48 +528,54 @@ impl Cp {
         self.reconcile_native_cancel_settlements()
     }
 
-    /// Persists the confirmed owner event together with each active child's
-    /// typed generation-bound effect. One-shot `Cp::open` writes this durable
-    /// debt too; only the singleton daemon owns and drains NativeStore.
+    /// Persists the confirmed owner event together with its typed effect on
+    /// each active child, bound to the child's generation. A one-shot
+    /// `Cp::open` also records this outcome in the registry, but only the
+    /// singleton daemon opens the native store and applies the outcome to
+    /// it.
     pub(super) fn apply_confirmed_owner_outcome(
         &self,
-        owner_id: &str,
+        claim: &LifecycleClaim<'_>,
         event: &lifecycle::Event,
         outcome: crate::native::NativeOwnerLifecycleOutcome,
     ) -> anyhow::Result<Option<ResidentState>> {
+        let owner_id = claim.model_id();
         if outcome != crate::native::NativeOwnerLifecycleOutcome::OperatorHardStop
-            && self.reconcile_owner_hard_stop_intent_locked(owner_id)?
+            && self.reconcile_owner_hard_stop_intent_locked(claim)?
                 != OwnerHardStopIntentResolution::NoIntent
         {
-            // The fresh intent decision is stronger than the caller's
-            // previously computed generic Failed/HandedOff event. In
-            // particular, Alive/stale clearing and Unknown retention must not
-            // fall through to invalidate that intent in this invocation.
+            // The fresh decision on the intent takes precedence over the
+            // generic `Failed` or `HandedOff` event the caller computed
+            // earlier. In particular, after an `Alive` or stale intent is
+            // cleared, or an intent is kept on `Unknown`, this call must not
+            // go on to apply the caller's event.
             return Ok(None);
         }
         let written = self
             .registry
             .with(|registry| registry.apply_with_native_owner_outcome(owner_id, event, outcome))?;
-        if self.native_store.is_some() {
-            if let Err(error) = self.drain_native_owner_lifecycle_debts_locked(owner_id) {
+        if self.daemon().is_ok() {
+            if let Err(error) = self.drain_native_owner_lifecycle_debts_locked(claim) {
                 tracing::warn!(owner_id, error = %error, "a confirmed owner outcome remains owed to native children");
             }
         }
         Ok(written)
     }
 
-    /// A refused pick-up whose unit is confirmed gone: the record goes back
-    /// to what `snapshot` held, with a stopped mark carrying `reason` and the
-    /// owner's `Failed` outcome for its native children, in one registry
-    /// transaction. A hard Stop intent outranks it, as it does
+    /// Restores a refused pick-up whose unit is confirmed gone. In one
+    /// registry transaction the record returns to what `snapshot` held, with
+    /// a stopped mark carrying `reason` and the owner's `Failed` outcome for
+    /// its native children. A hard Stop intent takes precedence over it, as
+    /// it does over
     /// [`apply_confirmed_owner_outcome`](Self::apply_confirmed_owner_outcome).
     pub(super) fn restore_refused_pick_up(
         &self,
-        owner_id: &str,
+        claim: &LifecycleClaim<'_>,
         snapshot: &crate::registry::ResidentRecord,
         reason: &str,
     ) -> anyhow::Result<()> {
-        if self.reconcile_owner_hard_stop_intent_locked(owner_id)?
+        let owner_id = claim.model_id();
+        if self.reconcile_owner_hard_stop_intent_locked(claim)?
             != OwnerHardStopIntentResolution::NoIntent
         {
             return Ok(());
@@ -572,8 +588,8 @@ impl Cp {
                 crate::native::NativeOwnerLifecycleOutcome::Failed,
             )
         })?;
-        if self.native_store.is_some() {
-            if let Err(error) = self.drain_native_owner_lifecycle_debts_locked(owner_id) {
+        if self.daemon().is_ok() {
+            if let Err(error) = self.drain_native_owner_lifecycle_debts_locked(claim) {
                 tracing::warn!(owner_id, error = %error, "a confirmed owner outcome remains owed to native children");
             }
         }
@@ -589,15 +605,17 @@ impl Cp {
         } else if mode == StopMode::Stop {
             crate::native::NativeOwnerLifecycleOutcome::OperatorHardStop
         } else {
-            // Interrupt confirms the old owner generation ended but starts a
-            // replacement session writer. It is not the owner's hard Stop.
+            // An interrupt confirms that the old owner generation ended, and
+            // starts a replacement session writer. It is not the owner's hard
+            // Stop.
             crate::native::NativeOwnerLifecycleOutcome::Failed
         }
     }
 
     /// Checks native ancestry before the ordinary first-message promotion and
-    /// again at dispatch. The independent owner's authenticated identity stays
-    /// the only peer identity; child identity is never accepted as a shim id.
+    /// again at dispatch. The independent owner's authenticated identity is
+    /// the only peer identity. A child identity is never accepted as a shim
+    /// id.
     pub(super) fn validate_native_ancestry(
         &self,
         owner_id: &str,
@@ -635,7 +653,12 @@ impl Cp {
             &envelope.event,
             crate::native::NativeEventKind::Record { .. }
         );
-        if let Some(retirements) = self.retirement_store.as_ref().filter(|_| !record_only) {
+        if let Some(retirements) = self
+            .daemon()
+            .ok()
+            .map(DaemonParts::retirement)
+            .filter(|_| !record_only)
+        {
             if retirements
                 .lock()
                 .expect("retirement store")
@@ -646,16 +669,17 @@ impl Cp {
             }
         }
         let store = self
-            .native_store
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("native store is unavailable"))?;
+            .daemon()
+            .map_err(|not| not.saying("native store is unavailable"))?
+            .natives();
         let (admission, record) = store
             .lock()
             .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?
             .lookup(&key);
         match &envelope.event {
-            // A record names a child but proves nothing about it; routing
-            // decides whether it lands there or with the unidentified.
+            // A record names a child but proves nothing about it. Routing
+            // decides whether it is appended to the child's channel or to the
+            // unidentified channel.
             crate::native::NativeEventKind::Record { .. } => Ok(()),
             crate::native::NativeEventKind::Child { .. } => match (admission, record) {
                 (NativeStoreOutcome::Tombstoned, _) => anyhow::bail!("native key is tombstoned"),
@@ -743,8 +767,8 @@ impl Cp {
     /// Routes chat for a native row only when its durable key, measured
     /// capability, generation, and authenticated owner connection still match
     /// at the point of the adapter write. There is deliberately no fallback
-    /// to `UserMessage` on the owner id: that would steer child text into the
-    /// parent's conversation.
+    /// to `UserMessage` on the owner id, because that would send text meant
+    /// for the child into the parent's conversation.
     pub(super) fn send_to_native_resident(
         &self,
         model_id: &str,
@@ -794,11 +818,12 @@ impl Cp {
 
     /// Requests one cooperative cancel against the identity and generation
     /// currently stored for a native conversation. The durable delivery phase,
-    /// not `NativeState::Cancelling` alone, is the duplicate fence: Prepared
-    /// can safely retry because no write was entered, while WriteMayHaveStarted
-    /// and Sent return the existing pending result without another command.
-    /// Owner lifecycle serialization precedes the native projection gate, so
-    /// a confirmed stop cannot race the final authorization or write.
+    /// not `NativeState::Cancelling` alone, prevents a duplicate command.
+    /// `Prepared` can be retried safely because no write was started, while
+    /// `WriteMayHaveStarted` and `Sent` return the existing pending result
+    /// without sending another command. The owner's lifecycle claims are taken
+    /// before the native projection gate, so a confirmed stop cannot run
+    /// concurrently with the final authorization or the write.
     pub(super) fn cancel_native(
         &self,
         model_id: &str,
@@ -851,10 +876,10 @@ impl Cp {
             write,
         } = hooks;
 
-        // Resolve the child only far enough to find its lifecycle owner. The
-        // durable authorization is read again after acquiring that owner's
-        // shared local/cross-process lifecycle claims, so a stale preliminary
-        // read cannot authorize a write against a replacement binding.
+        // The child is read only far enough to find its lifecycle owner. The
+        // durable authorization is read again after the owner's local gate and
+        // cross-process flock are held, so a stale first read cannot authorize
+        // a write to a replacement binding.
         let initial = self.registry.with(|registry| {
             Ok(registry.get(model_id).map(|record| {
                 (
@@ -872,18 +897,22 @@ impl Cp {
         if owner_id.is_empty() {
             return Ok("not-native");
         }
-        let owner_gate = self.stop_gate(&owner_id);
-        let _owner_lifecycle_gate = owner_gate.lock().expect("owner lifecycle gate");
-        let _owner_lifecycle = self.resident_lifecycle_lock(&owner_id)?;
+        let owner_gate = self.lifecycle.gate(&owner_id);
+        let owner_local = owner_gate.lock();
+        let owner_claim = owner_local.flock(&self.cfg.store_dir)?;
 
-        // An outcome written by a separate one-shot process may still be
-        // waiting for this daemon's exclusive NativeStore. Settle it before
-        // cancellation evaluates the child, so it cannot be reset to active.
-        self.drain_native_owner_lifecycle_debts_locked(&owner_id)?;
-        let _projection = self
-            .native_projection_gate
-            .lock()
-            .expect("native projection gate");
+        // An outcome written by a separate one-shot process may not yet be
+        // applied to the native store, which only this daemon opens. It is
+        // applied before cancellation evaluates the child, so the child cannot
+        // be set back to active.
+        self.drain_native_owner_lifecycle_debts_locked(&owner_claim)?;
+        // The gate belongs to the native store. A one-shot process has
+        // neither, so it takes no gate here, and fails below at the point
+        // where the store is required.
+        let projected = self.daemon().ok().map(|daemon| {
+            let natives = daemon.natives();
+            (natives, natives.project())
+        });
         let record = self
             .registry
             .with(|registry| Ok(registry.get(model_id).cloned()))?;
@@ -927,10 +956,11 @@ impl Cp {
             harness_session_id: binding.harness_session_id.clone(),
             native_agent_id: binding.native_agent_id.clone(),
         };
-        let native = self
-            .native_store
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("native store is unavailable"))?;
+        let Some((native, projection)) = &projected else {
+            return Err(NotInOneShot::new()
+                .saying("native store is unavailable")
+                .into());
+        };
         let (admission, stored) = native
             .lock()
             .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?
@@ -1002,11 +1032,11 @@ impl Cp {
             return Ok("unsupported");
         }
 
-        // Preparation and Registry projection are both recoverable while the
-        // operation is still Prepared. The durable `WriteMayHaveStarted` edge
-        // is written immediately before the actual socket write; after that,
-        // even a partial/failed write is conservatively pending and is never
-        // blindly retried.
+        // Preparation and the registry projection can both be recovered while
+        // the operation is still `Prepared`. The durable `WriteMayHaveStarted`
+        // phase is written just before the socket write. After it, even a
+        // partial or failed write is treated as pending and is never retried
+        // without evidence.
         let admitted_epoch = std::cell::Cell::new(None);
         let operation_key = key.clone();
         let result = self.send_native_control_command_after_authorized(
@@ -1021,6 +1051,7 @@ impl Cp {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?
                     .prepare_cancellation(
+                        projection,
                         &operation_key,
                         requested_generation,
                         nonce,
@@ -1040,6 +1071,7 @@ impl Cp {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?
                     .mark_cancellation_write_entered(
+                        projection,
                         &operation_key,
                         requested_generation,
                         nonce,
@@ -1056,15 +1088,17 @@ impl Cp {
                     match native.lock() {
                         Ok(store) => {
                             if let Err(error) = store.mark_cancellation_sent(
+                                projection,
                                 &key,
                                 requested_generation,
                                 nonce,
                                 owner_epoch,
                                 now_ms(),
                             ) {
-                                // The write already succeeded. Keep the durable
-                                // write-may-have-started fence and answer pending; a
-                                // bookkeeping failure can never authorize a retry.
+                                // The write succeeded. The durable phase stays
+                                // `WriteMayHaveStarted` and the answer is pending,
+                                // because a failed phase write must never authorize
+                                // a retry.
                                 tracing::warn!(model_id, error = %error, "native cancellation was sent but its sent phase could not be persisted");
                             }
                         }
@@ -1247,12 +1281,12 @@ impl Cp {
             harness_session_id: binding.harness_session_id.clone(),
             native_agent_id: binding.native_agent_id.clone(),
         };
-        self.native_store
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("native store is unavailable"))?
+        self.daemon()
+            .map_err(|not| not.saying("native store is unavailable"))?
+            .natives()
             .lock()
             .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?
-            .apply(&key, record.execution.native_generation, event, now_ms())?;
+            .apply_for_test(&key, record.execution.native_generation, event, now_ms())?;
         self.adopt_native_projection_with_hook(
             &key,
             state,
@@ -1277,9 +1311,12 @@ impl Cp {
         before_projection: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let store = self
-            .native_store
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("native store is unavailable"))?;
+            .daemon()
+            .map_err(|not| not.saying("native store is unavailable"))?
+            .natives();
+        // The store is only read here, inside the registry transaction that
+        // adopts the child, so no projection gate is taken. Cancellation, which
+        // changes the binding before this call, holds the gate across it.
         self.registry.with(|registry| {
             before_projection()?;
             let parent = store
@@ -1426,9 +1463,9 @@ impl Cp {
             })
             .ok_or_else(|| anyhow::anyhow!("native identity is unavailable"))?;
         let store = self
-            .native_store
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("native store is unavailable"))?;
+            .daemon()
+            .map_err(|not| not.saying("native store is unavailable"))?
+            .natives();
         let (admission, stored) = store
             .lock()
             .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?
@@ -1465,9 +1502,9 @@ impl Cp {
                     .registry
                     .with(|registry| snapshot_native_dispatch_records(registry, model_id))?;
                 let store = self
-                    .native_store
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("native store is unavailable"))?;
+                    .daemon()
+                    .map_err(|not| not.saying("native store is unavailable"))?
+                    .natives();
                 let (admission, stored) = store
                     .lock()
                     .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?
@@ -1549,9 +1586,9 @@ impl Cp {
             ))
         })?;
         let store = self
-            .native_store
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("native store is unavailable"))?;
+            .daemon()
+            .map_err(|not| not.saying("native store is unavailable"))?
+            .natives();
         let store = store
             .lock()
             .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?;

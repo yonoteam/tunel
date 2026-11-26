@@ -6,8 +6,8 @@ import { closureBlocker, isBulkRemovalEligible } from '../../src/model/bulk-remo
 import type { NativeControls } from '../../src/model/types.js';
 import { activityRow, allNativeCapabilities, noNativeCapabilities } from '../helpers/activity-row.js';
 
-// Literal outcomes characterize the current differences between consumers.
-// In particular, reconfiguring is live but its Spawned dot stays neutral.
+// Preserve consumer-specific lifecycle policy: `reconfiguring` is live,
+// while its Spawned indicator is neutral.
 const independent = [
   // state, live, stop, pick up, decide, spawned, remove root, remove child, retire, blocker
   ['starting', true, true, false, true, 'active', false, false, false, 'child is still active'],
@@ -65,7 +65,8 @@ describe.each(independent)('independent %s', (
   });
 });
 
-// Controls use native_state ?? state, while dot/closure use native_state alone.
+// Native controls fall back to outer state, while status indicators and
+// closure blockers require native state.
 // Columns: direct input, cancel, retire, context, model, compact.
 const controlsByWord = {
   discovered: [false, 'enabled', false, true, false, false],

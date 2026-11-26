@@ -1,24 +1,25 @@
-//! What `tunel-cp` hands `tunel-sandbox` for one launch, and the files that
-//! launch owns on the host.
+//! The policy `tunel-cp` passes to `tunel-sandbox` for one launch, and the
+//! host files that launch owns.
 //!
 //! A unit is started as `tunel-sandbox --policy <file> -- <target argv>`. The
 //! sandbox builds the unit's write boundary in a user and mount namespace of
-//! its own and then becomes the target, so the target keeps the unit's main
-//! pid and cgroup. The policy is rendered by `tunel_sandbox::policy::render`,
-//! the same library the sandbox parses it with, so the two cannot disagree on
-//! a word.
+//! its own and then execs the target, so the target keeps the unit's main pid
+//! and cgroup. The policy is rendered by `tunel_sandbox::policy::render`, in
+//! the same library the sandbox parses it with, so the two cannot interpret a
+//! word differently.
 //!
-//! Every launch owns a policy and temporary directories under a store-specific
-//! 0700 root on host /tmp. The canonical store pathname keys the root; launches
-//! never share their temporary directories. A managed tmpfiles exclusion keeps
-//! backing alive across control-plane restarts and system cleanup.
+//! Every launch owns a policy and temporary directories under a 0700 root on
+//! the host's `/tmp`. The root's name is derived from the canonical store
+//! pathname, and launches never share temporary directories. A tmpfiles
+//! exclusion installed by the desk installer keeps these directories through
+//! control-plane restarts and the system's periodic `/tmp` cleaning.
 //!
-//! The directory is removed once its unit is positively gone: by the stop
+//! A launch directory is removed once its unit is confirmed gone: by the stop
 //! path when the launcher confirms the stop, by the launch itself when the
 //! start fails, by a later successful start of the same unit, by forget, and
 //! at daemon startup for every unit that is not running. An app's unit name
-//! is reused for every app opened on its port, so the same rules are what
-//! give each open a tmp of its own.
+//! is reused for every app opened on its port, so these rules are also what
+//! give each app open its own tmp.
 
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -33,24 +34,25 @@ use crate::launcher::LaunchSpec;
 /// it: there is no fallback to systemd's own namespace properties.
 pub const DEFAULT_SANDBOX_BIN: &str = "/usr/local/bin/tunel-sandbox";
 
-/// Legacy backing under `store_dir`, retained only for confirmed-gone cleanup.
+/// The launch directory location used before the root moved to `/tmp`, kept
+/// only so that cleanup of confirmed-gone units also clears it.
 const SANDBOX_DIR: &str = "sandbox";
 
 /// The refusal steps `tunel-sandbox` names when it cannot create the user and
 /// mount namespace at all. On a host that restricts unprivileged user
-/// namespaces this is what an unloaded or missing AppArmor profile looks
-/// like, so it is reported as the sandbox being unusable rather than as a
-/// failed harness.
+/// namespaces, these are the failures a missing or unloaded AppArmor profile
+/// produces, so they are reported as the sandbox being unusable rather than
+/// as a failed harness.
 const NAMESPACE_STEPS: [&str; 4] = ["unshare", "setgroups", "uid_map", "gid_map"];
 
 /// The prefix of every line `tunel-sandbox` writes about itself.
 const LINE_PREFIX: &str = "tunel-sandbox: ";
 
-/// The sandbox on this server cannot build a unit's view: it is missing,
-/// answers with another interface version, or was refused the namespace it
-/// needs. A launch refused for this reason is one the operator fixes at the
-/// desk, by running the installer again, so it is told apart from a harness
-/// that failed to start.
+/// The sandbox on this server cannot set up a unit's filesystem view: it is
+/// missing, reports another interface version, or was refused the namespace
+/// it needs. The operator fixes this at the desk by running the installer
+/// again, so the refusal is reported apart from a harness that failed to
+/// start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxUnavailable {
     pub detail: String,
@@ -64,17 +66,17 @@ impl std::fmt::Display for SandboxUnavailable {
 
 impl std::error::Error for SandboxUnavailable {}
 
-/// The environment variable a debug build reads a file path from: while that
-/// file exists, every launch through the development launchers (which run no
-/// sandbox) is refused as the sandbox being unavailable. Test-only, like the
-/// other `TUNEL_TEST_*` switches: a release build never reads it. It exists so
-/// the walkthrough, whose stack runs without systemd, can show what a phone is
-/// told on a server whose sandbox is missing. The file is looked for on every
-/// launch, so a story can turn the refusal on and off as it goes.
+/// The environment variable from which a debug build reads a file path. While
+/// that file exists, every launch through the development launchers (which run
+/// no sandbox) is refused as the sandbox being unavailable. Like the other
+/// `TUNEL_TEST_*` switches it is test-only, and a release build never reads
+/// it. It lets the walkthrough, whose stack runs without systemd, show what a
+/// phone displays on a server whose sandbox is missing. The file is checked on
+/// every launch, so a story can turn the refusal on and off while it runs.
 pub const TEST_ONLY_SANDBOX_REFUSAL_ENV: &str = "TUNEL_TEST_ONLY_SANDBOX_REFUSAL";
 
-/// The refusal [`TEST_ONLY_SANDBOX_REFUSAL_ENV`] asks for, if it asks now.
-/// Always `Ok` in a release build.
+/// The refusal [`TEST_ONLY_SANDBOX_REFUSAL_ENV`] requests at this moment, if
+/// any. Always `Ok` in a release build.
 pub fn test_only_refusal(unit: &str) -> Result<(), SandboxUnavailable> {
     #[cfg(debug_assertions)]
     return refusal_named_by(
@@ -88,7 +90,7 @@ pub fn test_only_refusal(unit: &str) -> Result<(), SandboxUnavailable> {
     }
 }
 
-/// The refusal a switch file at `path` asks for: one while the file exists.
+/// Refuses while a switch file exists at `path`.
 #[cfg(debug_assertions)]
 fn refusal_named_by(path: Option<&std::ffi::OsStr>, unit: &str) -> Result<(), SandboxUnavailable> {
     match path {
@@ -102,8 +104,7 @@ fn refusal_named_by(path: Option<&std::ffi::OsStr>, unit: &str) -> Result<(), Sa
 }
 
 impl SandboxUnavailable {
-    /// Whether `err`, or anything beneath it in its chain, is the sandbox
-    /// being unavailable.
+    /// Whether `err`, or any cause in its chain, is a `SandboxUnavailable`.
     pub fn in_chain(err: &anyhow::Error) -> bool {
         err.chain().any(|cause| cause.is::<SandboxUnavailable>())
     }
@@ -115,8 +116,8 @@ pub struct SandboxLayout {
     /// `<private_root>/<unit>/<launch id>`.
     pub launch_dir: PathBuf,
     /// The user manager's credential tree, `$XDG_RUNTIME_DIR/credentials`.
-    /// Every unit hides it; a unit with a credential of its own gets that one
-    /// directory back, read-only.
+    /// Every unit hides it. A unit with a credential of its own has that one
+    /// directory bound back, read-only.
     pub credentials: PathBuf,
 }
 
@@ -135,12 +136,12 @@ impl SandboxLayout {
         })
     }
 
-    /// Bound at `/tmp` inside the unit.
+    /// The host directory bound at `/tmp` inside the unit.
     pub fn tmp(&self) -> PathBuf {
         self.launch_dir.join("tmp")
     }
 
-    /// Bound at `/var/tmp` inside the unit.
+    /// The host directory bound at `/var/tmp` inside the unit.
     pub fn var_tmp(&self) -> PathBuf {
         self.launch_dir.join("var-tmp")
     }
@@ -165,7 +166,8 @@ pub fn new_launch_id() -> String {
     )
 }
 
-/// Host backing is keyed by the canonical Unix pathname, not a store alias.
+/// The private root's name is derived from the canonical store pathname, so
+/// two spellings of the same store share one root.
 pub fn private_root_in(base: &Path, euid: u32, store_dir: &Path) -> anyhow::Result<PathBuf> {
     use sha2::{Digest as _, Sha256};
     use std::os::unix::ffi::OsStrExt as _;
@@ -194,7 +196,8 @@ fn component(value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Pure metadata predicate, including foreign ownership without a chown fixture.
+/// A pure check of the root's metadata, so a test can cover a root owned by
+/// another user without a `chown` fixture.
 pub fn private_root_metadata_valid(directory: bool, owner: u32, mode: u32, uid: u32) -> bool {
     directory && owner == uid && mode & 0o7777 == 0o700
 }
@@ -224,17 +227,20 @@ fn create_private_directory(path: &Path) -> anyhow::Result<()> {
     validate_directory(path)
 }
 
-/// Path helper for callers sharing a launcher's explicitly injected backing base.
+/// The unit's directory under `base`, for callers that share a launcher's
+/// injected base directory.
 pub fn unit_dir_in(base: &Path, store_dir: &Path, unit: &str) -> anyhow::Result<PathBuf> {
     component(unit)?;
     Ok(private_root_in(base, euid(), store_dir)?.join(unit))
 }
 
-/// One query, including draining its pipe, must fit this bound.
+/// The time limit for one tmpfiles configuration query, including reading
+/// all of its output.
 pub const PRIVATE_TMP_QUERY_DEADLINE: Duration = Duration::from_secs(5);
 pub const PRIVATE_TMP_CONFIG_MAX_BYTES: usize = 1024 * 1024;
 
-/// Query-specific transport seam: fixtures supply an executable, never an env bypass.
+/// Runs `executable` as `systemd-tmpfiles`. Test fixtures substitute an
+/// executable here, so no environment variable can bypass the query.
 #[doc(hidden)]
 pub fn read_private_tmp_config_from(executable: &Path) -> anyhow::Result<String> {
     use std::io::Read as _;
@@ -317,7 +323,8 @@ pub fn read_host_private_tmp_config() -> anyhow::Result<String> {
     read_private_tmp_config_from(Path::new("/usr/bin/systemd-tmpfiles"))
 }
 
-// Decode only tmpfiles field quoting/C escapes, not glob equivalence or specifiers.
+// Decodes only tmpfiles field quoting and C escapes. It does not evaluate
+// glob equivalence or specifiers.
 fn rule_fields(line: &str) -> (Vec<(String, bool)>, bool) {
     let mut fields = Vec::new();
     let mut value = Vec::new();
@@ -466,8 +473,8 @@ fn at_or_under_tmp(path: &Path) -> bool {
     path.starts_with("/tmp") || path.starts_with("/var/tmp")
 }
 
-/// A resident's policy, from the same inputs the old systemd properties were
-/// built from:
+/// A resident's policy, built from the same inputs as the systemd properties
+/// it replaces:
 ///
 /// - `ProtectSystem=strict` with `ProtectHome=read-only` is the sandbox's
 ///   read-only pass, which every policy gets without a line for it;
@@ -504,7 +511,7 @@ pub fn resident_policy(spec: &LaunchSpec, layout: &SandboxLayout) -> Vec<Directi
         // has run, so it is writable when present and skipped when absent.
         // The project stays mandatory even when it is that directory. A
         // granted root never needs the same exception: a grant of a path
-        // that is already writable is already authorized and adds no root.
+        // that is already writable adds no writable root.
         let optional = others.contains(&path) && !project.contains(&Some(path.clone()));
         out.push(Directive::Rw { path, optional });
     }
@@ -528,8 +535,8 @@ pub fn resident_policy(spec: &LaunchSpec, layout: &SandboxLayout) -> Vec<Directi
     out
 }
 
-/// An app's policy: a resident's confinement, narrowed, from the same inputs
-/// the old systemd properties were built from:
+/// An app's policy, narrower than a resident's, built from the same inputs as
+/// the systemd properties it replaces:
 ///
 /// - `ProtectSystem=strict` with `ProtectHome=read-only` is the read-only
 ///   pass, as for a resident;
@@ -575,10 +582,10 @@ pub fn app_policy(l: &crate::app::launch::AppLaunch, layout: &SandboxLayout) -> 
     out
 }
 
-/// The control paths as `hide?` lines: those private tmp covers are dropped,
-/// and so is any path inside another one in the list, because the outer
-/// cover already makes it unreachable and the sandbox refuses a hide nested
-/// in a hide.
+/// The control paths to emit as `hide?` lines. Paths that the private tmp
+/// covers are dropped, and so is any path inside another one in the list,
+/// because the outer hide already makes it unreachable and the sandbox
+/// refuses a hide nested in a hide.
 pub fn hidden(paths: &[PathBuf]) -> Vec<PathBuf> {
     let kept: Vec<&PathBuf> = paths.iter().filter(|p| !at_or_under_tmp(p)).collect();
     let mut out: Vec<PathBuf> = Vec::new();
@@ -620,8 +627,9 @@ pub fn check(directives: &[Directive]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Asks the sandbox which interface it speaks. `run` executes one argv within
-/// a deadline and returns its exit and output, as the launcher's runner does.
+/// Asks the sandbox for its interface version. `run` executes one argv within
+/// a deadline and returns its exit status and output, as the launcher's
+/// runner does.
 pub fn check_interface(
     sandbox_bin: &Path,
     run: impl FnOnce(&[String]) -> anyhow::Result<crate::launcher::Ran>,
@@ -650,9 +658,9 @@ pub fn check_interface(
     Ok(())
 }
 
-/// Creates the credential tree, `0700`, if the user manager has not yet, so
-/// the hide always has something to cover. An existing tree is left as the
-/// manager made it.
+/// Creates the credential tree at `0700` if the user manager has not created
+/// it yet, so the hide always has a directory to cover. An existing tree is
+/// left unchanged.
 pub fn ensure_credentials_tree(tree: &Path) -> anyhow::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -698,9 +706,9 @@ pub fn prepare_launch_dir(layout: &SandboxLayout, directives: &[Directive]) -> a
     Ok(())
 }
 
-/// Removes a directory tree the sandbox's target may have filled with modes
-/// that forbid it — a directory left `0500` by a build, say. Every entry is
-/// owned by the operator, so making a directory searchable and writable
+/// Removes a directory tree in which the sandbox's target may have left modes
+/// that block removal, such as a directory left `0500` by a build. Every entry
+/// is owned by the operator, so making a directory searchable and writable
 /// again is always permitted. Symbolic links are removed, never followed.
 fn remove_tree(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(path) {
@@ -794,16 +802,16 @@ fn clean_unit(root: &Path, unit: &str, keep: Option<&str>) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Removes every launch directory of `unit` but `keep`. Called once the unit
-/// is positively gone (`keep` is `None`), or right after a start that the
+/// Removes every launch directory of `unit` except `keep`. Called once the
+/// unit is confirmed gone (`keep` is `None`), or right after a start that the
 /// manager confirmed, when the unit's name can belong to no other launch
 /// (`keep` is that start's id).
 pub fn remove_unit_launch_dirs_in(base: &Path, store: &Path, unit: &str, keep: Option<&str>) {
     let result = (|| -> anyhow::Result<()> {
         let [current, legacy] = roots(base, store)?;
         clean_unit(&current, unit, keep)?;
-        // A confirmed new start uses current backing, so no legacy directory
-        // can belong to it, even if its launch id happens to equal `keep`.
+        // A confirmed new start uses the current root, so no directory in the
+        // old location can belong to it, even if its launch id equals `keep`.
         clean_unit(&legacy, unit, None)
     })();
     if let Err(error) = result {
@@ -811,7 +819,7 @@ pub fn remove_unit_launch_dirs_in(base: &Path, store: &Path, unit: &str, keep: O
     }
 }
 
-/// The units with launch directories in the current and legacy roots.
+/// The units with launch directories in the current or the old location.
 pub fn units_with_launch_dirs_in(base: &Path, store: &Path) -> Vec<String> {
     let result = (|| -> anyhow::Result<Vec<String>> {
         let mut units = std::collections::BTreeSet::new();
@@ -836,8 +844,8 @@ pub fn units_with_launch_dirs_in(base: &Path, store: &Path) -> Vec<String> {
     })
 }
 
-/// Removes launch directories only for units `is_gone` positively confirms gone.
-/// Reboots or a crashed control plane can leave them behind; a unit whose state
+/// Removes launch directories only for units that `is_gone` confirms gone. A
+/// reboot or a crashed control plane can leave them behind. A unit whose state
 /// cannot be read keeps them.
 pub fn sweep_launch_dirs_in(base: &Path, store: &Path, is_gone: impl Fn(&str) -> bool) {
     for unit in units_with_launch_dirs_in(base, store) {
@@ -847,22 +855,23 @@ pub fn sweep_launch_dirs_in(base: &Path, store: &Path, is_gone: impl Fn(&str) ->
     }
 }
 
-/// What a unit's journal says about the sandbox, if anything.
+/// The sandbox's refusal line found in a unit's journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxJournal {
-    /// The sandbox could not create its namespace: the line that says so.
+    /// The line reporting that the sandbox could not create its namespace.
     Namespace(String),
-    /// The sandbox refused for another reason (a path, the policy): the line.
+    /// The line of a refusal for another reason, such as a path or the
+    /// policy.
     Other(String),
 }
 
 /// Reads a unit's journal, one message per line (`journalctl -o cat`), for
 /// the sandbox's own refusal. Only a line that starts with the sandbox's
-/// prefix is the sandbox's: the unit's target writes to the same journal,
-/// and its output quoting the prefix mid-line must never read as the sandbox
-/// refusing. A namespace refusal wins over any other line, because it is the
-/// one that explains all the rest. An `ignored` line is the sandbox reporting
-/// a submount it could not make read-only, not a refusal, and is skipped.
+/// prefix counts as the sandbox's, because the unit's target writes to the
+/// same journal and its output may quote the prefix mid-line. A namespace
+/// refusal takes precedence over any other line, because it causes the rest.
+/// An `ignored` line reports a submount the sandbox could not make read-only,
+/// is not a refusal, and is skipped.
 pub fn classify_journal(journal: &str) -> Option<SandboxJournal> {
     let mut other = None;
     for message in journal.lines() {
@@ -883,12 +892,12 @@ pub fn classify_journal(journal: &str) -> Option<SandboxJournal> {
     other
 }
 
-/// What a failed unit's journal says about the sandbox, read through `read`
-/// (which runs the query, bounded by the deadline it is handed, and gives its
-/// output, or `None` when it could not be read). journald takes a unit's
-/// output in on its own schedule, so the read made straight after a refused
-/// start can miss the sandbox's line. A first read that finds nothing is
-/// therefore made once more, within the same deadline, and never after it.
+/// Classifies a failed unit's journal, read through `read` (which runs the
+/// query within the deadline it is given and returns the output, or `None`
+/// when it could not be read). journald ingests a unit's output on its own
+/// schedule, so a read made immediately after a refused start can miss the
+/// sandbox's line. A first read that finds nothing is therefore repeated once,
+/// within the same deadline and never after it.
 pub fn read_failed_journal(
     deadline: std::time::Instant,
     mut read: impl FnMut(std::time::Instant) -> Option<String>,
@@ -902,13 +911,15 @@ pub fn read_failed_journal(
     read(deadline).as_deref().and_then(classify_journal)
 }
 
-#[cfg(test)]
+// Debug builds only, like the switch itself, because a release build has no
+// `refusal_named_by` to test.
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
 
-    /// The switch is read on every launch: the same launch is refused while
-    /// the file is there and allowed once it has gone, so a walkthrough story
-    /// can turn it on and off within one running daemon.
+    /// The switch is read on every launch: a launch is refused while the file
+    /// exists and allowed once it is removed, so a walkthrough story can turn
+    /// it on and off within one running daemon.
     #[test]
     fn the_refusal_switch_follows_its_file_on_every_launch() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/sbx-switch");

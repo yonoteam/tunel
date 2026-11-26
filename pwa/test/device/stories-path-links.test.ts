@@ -11,8 +11,8 @@ const runIf = test.runIf(deviceCanRun(deviceReady(), process.env.TUNEL_REQUIRE_D
 interface SocketHold { hold: boolean; queue: (() => void)[] }
 declare global { interface Window { pathLinkSocket: SocketHold } }
 
-/** Hold actual encrypted WebSocket deliveries in order. No answer is
- * manufactured: releasing the queue hands the real resolver's bytes to Conn. */
+// Hold encrypted WebSocket deliveries in order. Releasing the queue delivers
+// the real resolver responses to `Conn` without constructing substitute answers.
 function installSocketHold(): void {
   const state: SocketHold = { hold: false, queue: [] };
   window.pathLinkSocket = state;
@@ -54,7 +54,7 @@ runIf('path-links-screen', async () => {
     const words = await screen.box(`[data-path-link="${HELD_PATH}"] code`);
     await screen.page.touchscreen.tap(words.x + words.width / 2, words.y + words.height / 2);
     await screen.waitForText('HELD-IMPORT-FILE');
-    expect(await screen.page.locator('[data-files-path]').inputValue()).toBe(HELD_PATH);
+    expect(await screen.page.locator('[data-file-path]').inputValue()).toBe(HELD_PATH);
   });
 }, 120000);
 

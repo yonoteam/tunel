@@ -17,11 +17,12 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Release signature tests need minisign; stage.sock transport tests need socat.
+      # Release signature tests need minisign, and stage.sock transport tests need socat.
       - run: |
           echo 'debconf debconf/frontend select Noninteractive' | sudo debconf-set-selections
           sudo apt-get update && sudo apt-get install -y minisign socat
-      # The real-sandbox tests run the build under `target/`, which has no AppArmor profile (`CONTRIBUTING.md`). The runner is disposable.
+      # The test build under `target/` has no AppArmor profile (`CONTRIBUTING.md`).
+      # Allow its user namespaces on this disposable runner for real-sandbox tests.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # The gate's capped runner and resident tests need the runner account's user manager.
       - run: |
@@ -29,7 +30,7 @@ jobs:
           sudo systemctl start "user@$(id -u).service"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
           echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
-      # Exercise the same scope and limits the gate uses, before installing tools.
+      # Verify the gate's scope and limits before installing tools.
       - name: capped user scope works
         run: |
           scripts/capped.sh bash -eu -c '
@@ -49,7 +50,8 @@ jobs:
           node-version: '26.12.0'
           cache: npm
           cache-dependency-path: pwa/package-lock.json
-      # This Node release bundles npm 11.20.0, used to validate the lockfile.
+      # Pin npm separately from Node to match the version used to validate the lockfile.
+      - run: npm install -g npm@12.2.3
       - name: Toolchain and runner resources
         run: |
           node --version

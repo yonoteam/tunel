@@ -318,7 +318,7 @@ fn restart_waits_for_retained_startup_singleton_ownership() {
         let result = rebind::probe(&builder.config(), builder.try_bind())?;
         if result.is_none() {
             contentions += 1;
-            // The real descriptor stays held until the helper observes it.
+            // Release the descriptor only after the probe observes singleton contention.
             drop(retained.take());
         }
         Ok(result)
@@ -475,8 +475,7 @@ fn failed_grant_outcome_append_does_not_reenter_the_held_lifecycle_claim() {
         GrantPhase::Failed
     );
 
-    // Reacquire both the in-process resident gate and stable lifecycle flock
-    // after the process-bound proof has returned.
+    // Verify both lifecycle locks can be reacquired after the subprocess completes.
     let launcher = Arc::new(RecordingLauncher::default());
     let mut cfg = CpBuilder::new(tmp.path())
         .launcher(launcher.clone())
@@ -848,8 +847,8 @@ fn dispatcher_rejects_old_generation_revision_and_changed_session_bindings() {
             }
             _ => unreachable!(),
         }
-        // Keep the correct revision case distinct from the fixture's live one;
-        // the other two fail at the earlier generation/session comparison.
+        // Ensure the revision case reaches the revision check. The other cases fail at
+        // generation or session comparison.
         if changed == "revision" {
             assert_ne!(effective.revision, binding.effective_revision);
         }
@@ -1200,8 +1199,8 @@ fn daemon_recovery_after_each_durable_phase_never_double_launches_an_ambiguous_g
                 usize::from(phase != GrantPhase::AwaitingRegistration)
             );
         }
-        // Reopening the daemon and replaying recovery must preserve the same
-        // may-have-started fence instead of entering systemd a second time.
+        // Persisted may-have-started evidence must prevent another launch after reopening the
+        // daemon.
         let cp = cp_with_launcher(tmp.path(), launcher.clone());
         tunel_cp::testing::recover_write_grants(&cp);
         grant_workers_finish(&cp);
@@ -1214,8 +1213,8 @@ fn daemon_recovery_after_each_durable_phase_never_double_launches_an_ambiguous_g
 
 #[test]
 fn worker_saturation_retries_durable_recovery_and_rollback_without_queue_growth() {
-    // Startup recovery remains durable when all global worker permits are in
-    // use; repeated reconciliation must not create queued claims or launches.
+    // Saturation must leave recovery in durable state, with no deferred in-memory claims or
+    // launches.
     let tmp = tempfile::tempdir().unwrap();
     let (operation, _, _, _) = operation_fixture(tmp.path(), GrantPhase::ApprovedDesired);
     let id = operation.id.clone();
@@ -1243,9 +1242,8 @@ fn worker_saturation_retries_durable_recovery_and_rollback_without_queue_growth(
         GrantPhase::AwaitingRegistration
     );
 
-    // A registration mismatch cannot schedule its immediate rollback while
-    // saturated, but the durable RollingBack phase is retried after permits
-    // return, exactly once under the same operation id.
+    // A registration mismatch persists `GrantPhase::RollingBack` even when no worker permit is
+    // free. Retry that operation once permits return.
     let rollback_tmp = tempfile::tempdir().unwrap();
     let (rollback_op, _, _, owner) =
         operation_fixture(rollback_tmp.path(), GrantPhase::AwaitingRegistration);
@@ -1311,7 +1309,6 @@ fn awaiting_registration_status_crosses_the_persisted_deadline_without_changing_
     assert_eq!(state["detail"], "awaiting owner registration");
     drop(cp);
 
-    // The origin and resulting deadline are durable across a daemon reopen.
     let cp = cp_with_launcher(tmp.path(), launcher.clone());
     let at_deadline = tunel_cp::testing::operation_status_at(&cp, &owner, &id, since + deadline);
     let tunel_cp::adapter::McpResponse::OperationStatus { state, .. } = at_deadline else {
@@ -1429,8 +1426,8 @@ fn hard_stop_settles_under_the_owner_gate_before_recovery_can_pass_it() {
             "hard-stop-gate-released"
         );
 
-        // A phase runner is made runnable while Stop is paused exactly
-        // between releasing the resident gate and performing grant settlement.
+        // Pause Stop immediately after it releases the resident gate. Settlement must already
+        // be durable when a grant worker acquires the gate.
         let worker_cp = Arc::clone(&cp);
         let worker_id = id.clone();
         let worker_started_tx = events_tx.clone();
@@ -1447,8 +1444,8 @@ fn hard_stop_settles_under_the_owner_gate_before_recovery_can_pass_it() {
         let phase_before_worker = tunel_cp::testing::grant_operation(&cp, &id).unwrap().phase;
         let phase_when_worker_entered =
             if phase == GrantPhase::RollingBack && phase_before_worker == GrantPhase::Failed {
-                // Rollback rechecks its phase before taking the gate; correct Stop
-                // has already made this worker a no-op before it starts.
+                // Rollback checks `GrantPhase::Failed` before taking the gate and returns
+                // without work.
                 worker_thread.join().unwrap();
                 phase_before_worker
             } else {
@@ -1681,9 +1678,9 @@ fn terminal_grant_notice_waits_for_known_resume_and_replays_idempotently_after_d
         Some(tunel_cp::grant::GrantOutcomeNoticeDelivery::Dispatching)
     );
 
-    // Simulate a daemon crash after sending but before the shim's ack reaches
-    // it. The durable Dispatching record must replay with the same operation
-    // id on the next authenticated owner-session registration.
+    // Simulate a crash between notice dispatch and acknowledgement.
+    // A durable `GrantOutcomeNoticeDelivery::Dispatching` record must replay the same operation
+    // id on authenticated owner-session registration.
     drop(peer);
     drop(cp);
     let reopened = cp_with_launcher(tmp.path(), launcher.clone());
@@ -1721,8 +1718,6 @@ fn terminal_grant_notice_waits_for_known_resume_and_replays_idempotently_after_d
             .outcome_notice_delivery,
         Some(tunel_cp::grant::GrantOutcomeNoticeDelivery::Delivered)
     );
-    // A duplicate ack and later reconnect must not deliver a second terminal
-    // model notice.
     tunel_cp::testing::deliver_registered_shim_message(
         &reopened,
         tunel_cp::adapter::ShimToCp::GrantOutcomeAck {
@@ -2580,13 +2575,11 @@ fn write_grant_allow_rechecks_expiry_after_waiting_for_owner_gate() {
     assert_eq!(grants.operations().count(), 0);
 }
 
-// --- A relaunch refused because the server's sandbox cannot be used --------
-
 const SANDBOX_SENTENCE: &str =
     "The sandbox on the server is missing or out of date. Run the installer again at the desk.";
 
-/// Stops confirm; every launch is refused as the sandbox being unavailable;
-/// the unit reads as `liveness`.
+/// Returns `StopOutcome::Stopped` and refuses launches with `SandboxUnavailable`. Liveness is
+/// independently configurable.
 struct NoSandboxLauncher {
     liveness: Mutex<Liveness>,
 }
@@ -2644,9 +2637,8 @@ fn grant_phase_records(tmp: &std::path::Path, owner: &str) -> Vec<(String, Optio
         .collect()
 }
 
-/// The replacement's launch was refused for the sandbox. Its outcome stays
-/// as unknown as the grant machine says it is; the phone gets the same phase
-/// again, now with the sentence that says what to do.
+/// A refused replacement remains in `GrantPhase::AwaitingRegistration`. Re-record that phase
+/// with the sandbox repair instruction.
 #[test]
 fn a_replacement_refused_for_the_sandbox_re_records_its_phase_with_the_sentence() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2675,9 +2667,8 @@ fn a_replacement_refused_for_the_sandbox_re_records_its_phase_with_the_sentence(
     );
 }
 
-/// The rollback's launch was refused for the sandbox and the unit is
-/// confirmed gone: the grant fails, as it would for any refused rollback,
-/// and the `failed` record carries the sentence.
+/// With `Liveness::Gone`, a refused rollback reaches `GrantPhase::Failed` and records the sandbox
+/// repair instruction.
 #[test]
 fn a_rollback_refused_for_the_sandbox_that_fails_says_so_with_the_sentence() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2698,9 +2689,8 @@ fn a_rollback_refused_for_the_sandbox_that_fails_says_so_with_the_sentence() {
     );
 }
 
-/// The rollback's launch was refused for the sandbox, but the unit cannot be
-/// confirmed gone, so the grant stays rolling back; the phone gets that phase
-/// again with the sentence.
+/// Without `Liveness::Gone`, a refused rollback stays in `GrantPhase::RollingBack` and records the
+/// sandbox repair instruction.
 #[test]
 fn a_rollback_refused_for_the_sandbox_that_stays_rolling_back_says_so_with_the_sentence() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2724,10 +2714,8 @@ fn a_rollback_refused_for_the_sandbox_that_stays_rolling_back_says_so_with_the_s
     );
 }
 
-/// A rollback that stayed rolling back is retried once its unit is gone. The
-/// retry fails the grant without launching, and says so: the phone's last
-/// record for it must not still read `rolling-back` while the store holds
-/// `failed`. The retry has no launch error of its own, so it gives no cause.
+/// Once `Liveness::Gone` permits `GrantPhase::Failed`, publish that phase so the phone agrees with
+/// the store. This retry has no launch error to report.
 #[test]
 fn a_rollback_retried_after_its_unit_is_gone_records_that_it_failed() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2757,8 +2745,7 @@ fn a_rollback_retried_after_its_unit_is_gone_records_that_it_failed() {
     );
 }
 
-/// Every launch is refused for the sandbox, but only after another writer has
-/// moved the grant on (`from` to `to`) while the launch was in flight.
+/// Changes the grant from `from` to `to` during launch, then returns `SandboxUnavailable`.
 struct MovedOnLauncher {
     cp: std::sync::OnceLock<std::sync::Weak<tunel_cp::daemon::Cp>>,
     operation_id: String,
@@ -2821,8 +2808,8 @@ fn moved_on_cp(
     cp
 }
 
-/// A grant that has moved on while its replacement launch was refused for the
-/// sandbox gets no record: never a phase the store no longer holds.
+/// A concurrent transition to `GrantPhase::RollingBack` must prevent publication of a stale
+/// `GrantPhase::AwaitingRegistration` reason.
 #[test]
 fn a_replacement_refused_for_the_sandbox_after_the_grant_moved_on_records_nothing_more() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2851,8 +2838,8 @@ fn a_replacement_refused_for_the_sandbox_after_the_grant_moved_on_records_nothin
     );
 }
 
-/// A rollback whose launch was refused for the sandbox after the grant moved
-/// on to `failed` elsewhere gets no record either.
+/// A concurrent transition to `GrantPhase::Failed` must prevent publication of a stale
+/// `GrantPhase::RollingBack` reason.
 #[test]
 fn a_rollback_refused_for_the_sandbox_after_the_grant_moved_on_records_nothing() {
     let tmp = tempfile::tempdir().unwrap();

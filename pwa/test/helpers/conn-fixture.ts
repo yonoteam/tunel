@@ -1,7 +1,6 @@
 /**
- * The paired-connection fixture the connection suites share: a client `Conn`
- * wired to a fake transport, with the server half of the Noise session in the
- * test's hands so it can read what the client sent and answer it.
+ * Connection tests control the server half of the Noise session to decrypt
+ * client requests and encrypt replies over a fake transport.
  */
 import { expect } from 'vitest';
 import { Conn, type Transport, type ConnEvent } from '../../src/conn.js';
@@ -14,7 +13,6 @@ import { XXResponder } from './xx-responder.js';
 
 const textEnc = new TextEncoder();
 
-// A fake transport whose "server" side we drive by hand.
 export function fakeTransport() {
   let onBin: (b: Uint8Array) => void = () => {};
   let onClose: () => void = () => {};
@@ -29,9 +27,7 @@ export function fakeTransport() {
   return { t, sent, feed: (b: Uint8Array) => onBin(b), drop: () => onClose() };
 }
 
-// A paired client/server Session pair with the client wired to a fake
-// transport, which is what a connection test needs before it can speak.
-export function pairedConn(opts: { readAnswerTimeoutMs?: number; resolveAnswerTimeoutMs?: number;
+export function pairedConn(opts: { readAnswerTimeoutMs?: number; writeAnswerTimeoutMs?: number; resolveAnswerTimeoutMs?: number;
   finishedAnswerTimeoutMs?: number; previewAnswerTimeoutMs?: number;
   approvalAckTimeoutMs?: number; cacheSize?: number } = {}): {
   conn: Conn; events: ConnEvent[]; cache: TraceCache;
@@ -63,9 +59,8 @@ export function serverSend(feed: (b: Uint8Array) => void, session: { encrypt(p: 
   feed(session.encrypt(textEnc.encode(JSON.stringify(msg))));
 }
 
-// The session's cipher state advances with every message, so each one may be
-// decrypted exactly once and in order: this reads only what is new since the
-// last call and keeps what it has already seen.
+// The cipher state advances per message. Decrypt each message once, in send
+// order, and retain decoded messages across calls.
 export interface SentMsg {
   op: string; channel?: string; from_seq?: number; to_seq?: number; from_part?: number;
   after_seq?: number; tail?: number;
@@ -83,14 +78,11 @@ export function clientReader(sent: (Uint8Array | string)[], session: { decrypt(b
     rangeRequests(): { from_seq: number; to_seq: number }[] {
       return drain().map((m) => ({ from_seq: m.from_seq!, to_seq: m.to_seq! }));
     },
-    /** The most recent range_request, whole. Read through the same cursor as
-     *  `rangeRequests`, because a message may be decrypted exactly once and in
-     *  order — reaching straight for the newest entry works only while every
-     *  message sent happens to be a range request. */
+    /** The reader uses the shared cursor: decrypting only the newest entry would skip
+     *  other request types and desynchronise the cipher state. */
     lastRangeRequest(): SentMsg | undefined {
       return drain().at(-1);
     },
-    /** Every subscribe sent so far, whole, read through the same cursor. */
     subscribes(): SentMsg[] {
       drain();
       return seen.filter((m) => m.op === 'subscribe');
@@ -98,7 +90,6 @@ export function clientReader(sent: (Uint8Array | string)[], session: { decrypt(b
   };
 }
 
-/** The frame body of the last `send_frame` the client emitted. */
 export function lastSentFrame(
   sent: (Uint8Array | string)[],
   session: { decrypt(b: Uint8Array): Uint8Array },
@@ -111,17 +102,11 @@ export function lastSentFrame(
   return decoded.frame;
 }
 
-/** Every frame of one type sent so far (`read` unless the caller names
- *  another, every type for `null`), in order, read through a cursor.
- *
- *  A cursor rather than a fresh pass, for `clientReader`'s reason: the
- *  session's cipher state advances with every message, so each one may be
- *  decrypted exactly once and in order. A test that sends, reads, sends and
- *  reads again — which is what a scrub is — would otherwise try to decrypt the
- *  first message a second time and fail with `invalid tag`.
- *
- *  Whole rather than newest-only, unlike `lastSentFrame`, which works only
- *  while a test sends one thing. */
+/** Return cumulative frames in send order, filtered by type (`null` keeps
+ *  all types). The cursor decrypts each message once. Re-reading from the
+ *  start after another send, as reader scrubbing does, would fail with
+ *  `invalid tag` because the cipher state has advanced. Unlike
+ *  `lastSentFrame`, this supports tests with multiple sends. */
 export function readReader(
   sent: (Uint8Array | string)[],
   session: { decrypt(b: Uint8Array): Uint8Array },
@@ -141,7 +126,7 @@ export function readReader(
   };
 }
 
-/** An ordinary published control record, so the channel has something to lose. */
+/** Seed control history so a test can detect lost records. */
 export function controlRecord(seq: number): Frame {
   return {
     v: PROTO_V, channel: 'control', seq, ts: seq, type: 'models',
@@ -149,51 +134,41 @@ export function controlRecord(seq: number): Frame {
   };
 }
 
-/** What `connected()` set up for one `sent`/`conn` pair, so `sentFramesIn` and
- *  `deliverFrameTo` below can reach the transport and the server session
- *  without either being threaded through every call in a test. Keyed on both,
- *  because the two helpers are handed different halves of what a test already
- *  has in scope: `sentFramesIn` only ever sees `sent`, and `deliverFrameTo`
- *  only ever sees `conn`. */
+/** Index the transport, session and shared reader by both `sent` and `conn`.
+ *  This lets `sentFramesIn` and `deliverFrameTo` use their existing arguments
+ *  without requiring every test call to pass the session and transport. */
 const readerLinks = new WeakMap<
   object,
   { feed: (b: Uint8Array) => void; session: ReturnType<XXResponder['intoSession']>; reader: () => Frame[] }
 >();
 
-/** A ready `Conn` over a fake transport, for the read-queueing and preview
- *  suites (`conn-reads.test.ts`, `conn-preview.test.ts`) — thin sugar over `pairedConn`, which already does the handshake
- *  and the wiring this needs. `opts` reaches the constructor, so a test can
- *  pass `readAnswerTimeoutMs` the way every other deadline test does. */
+/** Read-queueing and preview tests share this connection's decrypt cursor.
+ *  Constructor options allow tests to exercise request deadlines. */
 export async function connected(
   opts: { readAnswerTimeoutMs?: number; previewAnswerTimeoutMs?: number } = {},
 ): Promise<{
   conn: Conn; sent: (Uint8Array | string)[]; events: ConnEvent[]; cache: TraceCache;
 }> {
   const { conn, sent, events, cache, feed, serverSession } = pairedConn(opts);
-  // No type filter: one cursor reads every frame this connection sends, and
-  // the accessors below pick out the kind they are about. A cursor per kind
-  // cannot work — the session's cipher state advances with every message, so
-  // the second cursor to reach a message throws rather than skipping it.
+  // Decrypt all frame types through one cursor, then filter. Separate
+  // cursors would decrypt a message twice and fail as the cipher advances.
   const link = { feed, session: serverSession, reader: readReader(sent, serverSession, null) };
   readerLinks.set(sent, link);
   readerLinks.set(conn, link);
   return { conn, sent, events, cache };
 }
 
-/** Every frame sent so far on a connection `connected()` set up, of every
- *  kind, cumulative across calls. This is the one cursor there can be, so a
- *  suite filters what it returns rather than reading `sent` itself. */
+/** Results accumulate across calls. Filter these decoded frames rather
+ *  than decrypting `sent` again, which would desynchronise the cipher. */
 export function sentFramesIn(sent: (Uint8Array | string)[]): Frame[] {
   return readerLinks.get(sent)!.reader();
 }
 
-/** Delivers one frame to `conn` as the server would, whatever it is. */
 export function deliverFrameTo(conn: Conn, frame: Frame): void {
   const link = readerLinks.get(conn)!;
   serverSend(link.feed, link.session, { op: 'frame', frame });
 }
 
-/** The bytes of a base64 string, for checking a signature a frame carries. */
 export function fromB64(s: string): Uint8Array {
   const bin = atob(s);
   const out = new Uint8Array(bin.length);
@@ -201,17 +176,15 @@ export function fromB64(s: string): Uint8Array {
   return out;
 }
 
-/** A root card as the updater publishes one, with an argv and a cwd that
- *  only survive signing if they are signed exactly as they arrived. */
+/** The bidi character, empty argument and space in the path detect changes
+ *  to `argv` or `cwd` before signing the updater's card. */
 export const ROOT_CARD = {
   request_id: 'rr-1', model_id: 'tunel-a1', argv: ['sh', '-c', 'echo a\u202eb', ''], cwd: '/srv/odd dir',
   requested_at: 1, expires_at: 2,
 };
 
-/** The snapshot a card drawn from `ROOT_CARD` hands its approve control. */
 export const SNAP = { request_id: ROOT_CARD.request_id, argv: ROOT_CARD.argv, cwd: ROOT_CARD.cwd };
 
-/** A frame on `update`, the channel root cards and their results arrive on. */
 export function rootFrame(seq: number, type: string, body: unknown): Frame {
   return { v: PROTO_V, channel: 'update', seq, ts: 1, type, content_type: 'application/json', body };
 }

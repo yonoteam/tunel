@@ -7,12 +7,10 @@
 # Non-destructive and idempotent: re-running installs the current binary and
 # restarts the unit. It never edits tunneld.toml and never touches wg0.conf.
 #
-# Run by install.sh on a full install, and on its own to upgrade the helper.
-# NOT run by update-deploy.sh, and NOT in the deploy
-# bundle's allowlist (crates/tunel-updated/src/bundle.rs permits bin/tunneld,
-# bin/tunel-cp, bin/tunel-resident, pwa/ and meta.json). The same rule the
-# updater follows, for the same reason: a bad build of a root component must
-# not be able to ship itself.
+# Called by install.sh, or separately to upgrade the helper. Neither
+# update-deploy.sh nor a phone bundle installs it. The allowlist in
+# crates/tunel-updated/src/bundle.rs excludes both root components to prevent
+# phone-approved deployments from replacing either root component.
 set -euo pipefail
 
 PREFIX="${PREFIX:-/etc/tunel}"
@@ -59,12 +57,11 @@ echo
 echo "-- socket (expect srw-rw---- root tunneld)"
 ls -l "$SOCKET" 2>&1 || { echo "!! socket missing"; exit 1; }
 
-# Two probes, and each answers a question the other cannot.
-#
-# 1. Garbage gets `bad-signature` back. That proves the binary just installed
-#    is the process answering on this socket -- an `is-active` says only that
-#    something with that unit name is running, which an older build satisfies
-#    perfectly.
+# The unsigned probe checks request rejection. The signed probe below checks
+# whether `wg` can run under the unit's hardening.
+# After the restart, a `bad-signature` reply confirms request rejection on
+# this socket, without requiring an enrolled device's key.
+# Neither that reply nor `is-active` identifies which build is running.
 echo
 echo "-- probe: a garbage request must be refused"
 reply="$(printf '{"not":"a request"}\n' | timeout 5 socat - "UNIX-CONNECT:$SOCKET" 2>/dev/null || true)"
@@ -74,13 +71,10 @@ case "$reply" in
     *) echo "!! unexpected reply: $reply"; exit 1 ;;
 esac
 
-# 2. An address nothing holds gets `unknown-address`. This is the one probe
-#    that proves the *hardening* works: reaching that answer means `wg show`
-#    actually ran under CapabilityBoundingSet, RestrictAddressFamilies and
-#    ProtectSystem=strict. The unit file is reasoned rather than measured, and
-#    this is the measurement. It needs a real signature, so it is only run
-#    when a device is enrolled -- with no devices there is nothing to sign as,
-#    and the request would stop at the enrolment check before reaching `wg`.
+# A signed request for an absent address should return `unknown-address`,
+# proving `wg show` ran under CapabilityBoundingSet, RestrictAddressFamilies
+# and ProtectSystem=strict. This script skips that probe because it needs
+# an enrolled device's signing key. An unsigned request cannot reach `wg`.
 echo
 echo "-- probe: wg show must run under this unit's hardening"
 echo "   (skipped: needs an enrolled device's key to sign with. Run a real"

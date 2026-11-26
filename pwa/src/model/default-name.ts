@@ -1,19 +1,16 @@
 import type { ActivityRow } from './types.js';
 
-/** Mirrors `proto::action::MAX_RESIDENT_NAME_CHARS`, counted in characters
- *  (code points) the way Rust's `chars()` counts them. */
+/** The name limit is in Unicode code points, counted like Rust’s `chars()`, matching
+ * `proto::action::MAX_RESIDENT_NAME_CHARS`. */
 export const MAX_RESIDENT_NAME_CHARS = 80;
 
-/** The name the server gives a launch that names none, predicted on the
- *  phone: the folder's own name when no resident holds it, otherwise
- *  `<folder> N` with the lowest N from 2 that none holds, so a freed number
- *  is handed out again. Clipped to the name ceiling with the number kept
- *  whole and the folder's part cut from the end and re-trimmed.
+/** Predict the registry’s default: the unused folder basename, else the
+ * lowest free suffix N ≥ 2. Reuse freed suffixes. Clip the basename to the
+ * name limit, retaining the complete suffix and trimming its end.
  *
- *  A prediction, not an authority: the server allocates inside the registry
- *  transaction and another device can take the name first. `undefined` where
- *  the folder has no usable name of its own, which is where the server falls
- *  back to a derivation this side cannot reproduce. */
+ * The registry allocates transactionally and another device can take this
+ * name first, so this is only a hint. Return `undefined` for an unusable
+ * basename because the server’s fallback cannot be reproduced here. */
 export function predictDefaultName(basename: string, names: Iterable<string>): string | undefined {
   const base = basename.trim();
   if (base === '') return undefined;
@@ -29,22 +26,17 @@ export function predictDefaultName(basename: string, names: Iterable<string>): s
   }
 }
 
-/** The last component of `path`, which is what a launch there is named
- *  after; '' for the root. */
+/** Return an empty basename for the root directory. */
 export function folderBasename(path: string): string {
   return path.split('/').filter((part) => part.length > 0).at(-1) ?? '';
 }
 
-/** Every name the registry holds, read off the activity map: the server's
- *  allocator and its "already used" check count every record's name, a
- *  sub-agent's included. A found Claude Code has no record — it is a process
- *  seen running, never registered — so its name takes nothing. */
+/** The function counts every registry record, including native children, to match the
+ * server’s allocator. Exclude found Claude processes, which have no record. */
 export function registeredNames(rows: readonly ActivityRow[]): string[] {
   return rows.filter((row) => row.origin !== 'found').map((row) => row.name);
 }
 
-/** `predictDefaultName` for a launch of the folder at `path`, against
- *  `registeredNames`. */
 export function predictLaunchName(path: string, rows: readonly ActivityRow[]): string | undefined {
   return predictDefaultName(folderBasename(path), registeredNames(rows));
 }

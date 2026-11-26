@@ -1,37 +1,28 @@
-//! Which open connection an answer from the control plane belongs to.
+//! Route control-plane answers to the requesting connection. A device may have
+//! both an installed app and a Safari tab open. The device-level
+//! [`crate::App::direct`] map reaches only the newest connection, where a reply
+//! to the older connection's request would be discarded as unsolicited.
+//! Uncorrelated answers retain device-level routing for compatibility.
 //!
-//! A device can hold more than one connection at once — the installed app and
-//! a Safari tab on the same phone — and [`crate::App::direct`] is keyed by
-//! device, so it reaches only the newest. An answer to a question the older
-//! one asked went there, and a page that never asked it discarded it. This
-//! records, per question, the connection that asked, so the answer returns to
-//! that connection; an answer that carries no correlation still takes the
-//! device route, which is what either side writes when it is older than this.
+//! Correlation uses three forms:
 //!
-//! Three keys, one per shape of question:
+//! - Tail and range requests carry a daemon-generated `ask` id echoed in the reply.
+//! - Nonce-routed requests, including reads, previews and launch-model queries,
+//!   carry a device-generated nonce echoed in the reply.
+//! - A usage check has no echoed token. The control plane runs one at a time
+//!   and sends one answer to all requesting devices, so record every waiting
+//!   connection for each device.
 //!
-//! - a tail or a range request carries an `ask` id this daemon mints and the
-//!   control plane echoes;
-//! - a `read`, `resolve_paths`, `found_transcript`, `finished_children`,
-//!   `preview` or `launch_models` carries the device's own nonce, which its
-//!   answer echoes;
-//! - a usage check carries none that its answer echoes, because the control
-//!   plane runs one check at a time and answers every device that asked while
-//!   it ran with one message — so its route is the set of connections waiting.
+//! Routes are in memory until answered or the requesting connection closes.
+//! Every nonce-bearing forwarded command also records a refusal route, used
+//! only for `request_refused`. Published acknowledgements such as `stop_ack`
+//! need no direct answer route, but their refusals still need to reach the
+//! connection that sent the command. A refusal sent to another connection
+//! would be discarded while the requester waited for its deadline.
 //!
-//! Nothing here is durable. A route lives as long as the connection that asked
-//! or until its answer arrives, whichever is first.
-//!
-//! Apart from those three, every command that carries a nonce also leaves a
-//! **refusal route**, read only by a `request_refused`: the control plane's
-//! word that it could not carry the command out. A `stop` or a `compact` is
-//! acknowledged by publishing, so it has no answer route, and without one its
-//! refusal would take the device route to the newest connection — a page that
-//! never sent it, which discards it while the page that did waits out its
-//! deadline. A refusal route is never taken for a command that succeeds, so
-//! each connection keeps at most [`MAX_REFUSAL_ROUTES_PER_CONN`] and drops its
-//! oldest first; a dropped one only sends a refusal the device route's way,
-//! as every refusal went before.
+//! Successful commands do not consume refusal routes. Bound them per
+//! connection by [`MAX_REFUSAL_ROUTES_PER_CONN`], evicting the oldest first.
+//! An evicted refusal route falls back to device-level routing.
 
 use proto::command::{CommandKind, Direct};
 use proto::frame::Frame;
@@ -42,12 +33,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, Mutex};
 
-/// The most refusal routes one connection holds. A phone has a handful of
-/// commands in flight at once, so the oldest of more than this is a command
-/// that was answered some other way long ago.
+/// The limit bounds retained refusal routes even when commands succeed through
+/// published acknowledgements and never consume a refusal route. The bound
+/// assumes a phone has only a few commands in flight, so an evicted route
+/// belongs to a command already answered through another route.
 pub const MAX_REFUSAL_ROUTES_PER_CONN: usize = 64;
 
-/// The connection that asked, and when.
 #[derive(Clone)]
 pub struct Asker {
     pub conn: u64,
@@ -57,45 +48,36 @@ pub struct Asker {
 
 #[derive(Default)]
 struct Maps {
-    /// By ask id, with the device the request came from.
+    /// The map retains each ask's originating device for cross-device
+    /// validation.
     asks: HashMap<u64, (String, Asker)>,
-    /// By `(device, nonce)`.
     nonces: HashMap<(String, String), Asker>,
-    /// By device: every connection waiting for a usage answer, at most once
-    /// each.
+    /// The map keeps each connection at most once among a device's usage
+    /// waiters.
     usage: HashMap<String, Vec<Asker>>,
-    /// By `(device, nonce)`, for a `request_refused` alone, each with its
-    /// order of arrival. The order is what eviction reads: it sorts as
-    /// `asked_at` does, and two routes stamped within one clock tick still
-    /// tell apart which came first.
+    /// Evict by arrival order, which distinguishes requests recorded within
+    /// one clock tick even when their `asked_at` timestamps are equal.
     refusals: HashMap<(String, String), (u64, Asker)>,
-    /// The next arrival order handed out above.
     refusal_order: u64,
 }
 
 #[derive(Default)]
 pub struct AnswerRoutes {
     maps: Mutex<Maps>,
-    /// Counts connection ids, which never leave this process. Ask ids are not
-    /// drawn from it: see [`AnswerRoutes::fresh_ask`].
+    /// Connection ids stay within this process. Ask ids can cross restarts and
+    /// need the separate scheme in [`AnswerRoutes::fresh_ask`].
     conns: AtomicU64,
 }
 
 impl AnswerRoutes {
-    /// A new connection's id. The first is `1`.
     pub fn next_id(&self) -> u64 {
         self.conns.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// An ask id: random, nonzero, and not held by any live route.
-    ///
-    /// Random rather than counted because an ask id leaves this process and
-    /// can come back after it has restarted. The control plane holds its
-    /// outbox while the link is down and drains it into the next one, so an
-    /// answer to a question the previous daemon routed can arrive at a daemon
-    /// whose counter has started again — and a counter starting at one would
-    /// hand that stale answer the route of a fresh request with the same
-    /// number, on whatever device made it.
+    /// Choose a nonzero random id not held by a live route. The control plane
+    /// retains its outbox while disconnected, so a reply can arrive after this
+    /// daemon restarts. A restarted counter could reuse that reply's id for a
+    /// new request, potentially routing the stale reply to another device.
     fn fresh_ask(live: &HashMap<u64, (String, Asker)>) -> u64 {
         loop {
             let ask = OsRng.next_u64();
@@ -105,9 +87,8 @@ impl AnswerRoutes {
         }
     }
 
-    /// Records the connection asking `msg`, before it is sent to the control
-    /// plane, so the answer cannot arrive ahead of its route. A tail or range
-    /// request is given its ask id here.
+    /// The method records the route before sending so a reply cannot arrive
+    /// before its route exists. Assign tail and range ask ids here.
     pub async fn stamp(&self, msg: &mut TunToCp, conn: u64, tx: &mpsc::Sender<ServerMsg>) {
         let asker = || Asker {
             conn,
@@ -131,9 +112,8 @@ impl AnswerRoutes {
                 *ask = fresh;
                 maps.asks.insert(fresh, (device_id.clone(), asker()));
             }
-            // How the answer finds its asker is the command table's to say, so
-            // a kind given a direct answer there is routed here without a
-            // second list to remember.
+            // Read routing from the command table so adding a direct answer does
+            // not require updating a separate kind list.
             TunToCp::Inbound { device_id, frame } => {
                 match CommandKind::from_wire(&frame.kind).and_then(|kind| kind.spec().direct) {
                     Some(Direct::ByNonce) => {
@@ -150,9 +130,8 @@ impl AnswerRoutes {
                     None => {}
                 }
             }
-            // The answer to an open carries the opener's nonce and is routed
-            // by it, as a preview's is, so it reaches the connection that
-            // asked and not the device's newest.
+            // Route open-app answers by nonce to the requesting connection, as for
+            // previews. Device routing would reach only the newest connection.
             TunToCp::OpenApp {
                 device_id, frame, ..
             } => {
@@ -167,8 +146,6 @@ impl AnswerRoutes {
         }
     }
 
-    /// Records a refusal route, dropping this connection's oldest past
-    /// [`MAX_REFUSAL_ROUTES_PER_CONN`].
     fn stamp_refusal(maps: &mut Maps, device: String, nonce: String, asker: Asker) {
         let conn = asker.conn;
         let order = maps.refusal_order;
@@ -192,13 +169,10 @@ impl AnswerRoutes {
         }
     }
 
-    /// Takes the route for `ask` if it was asked by `device`.
-    ///
-    /// An answer naming another device's ask is dropped and the route left
-    /// where it is, so that the asker can still be answered: the control plane
-    /// takes the device from the session that asked, so a mismatch is an
-    /// answer this daemon did not route, and it must neither deliver nor
-    /// consume.
+    /// The method neither delivers nor consumes an ask route when the reply
+    /// names a different device. The control plane takes device identity from
+    /// the requesting session, so a mismatch is not an answer to this route.
+    /// Preserve the route for the correct reply.
     pub async fn take_ask(&self, device: &str, ask: u64) -> Option<Asker> {
         let mut maps = self.maps.lock().await;
         match maps.asks.get(&ask) {
@@ -232,8 +206,10 @@ impl AnswerRoutes {
             .unwrap_or_default()
     }
 
-    /// Drops every route this connection holds. Called when it closes: an
-    /// answer for it afterwards reaches no one rather than another connection.
+    /// Remove connection-specific routes at close, releasing their sender clones.
+    /// A later reply with a nonzero ask id is dropped rather than routed to
+    /// another connection. Replies with ask zero use device-level routing.
+    /// Nonce replies also fall back to device-level routing when their route is gone.
     pub async fn forget_conn(&self, conn: u64) {
         let mut maps = self.maps.lock().await;
         maps.asks.retain(|_, (_, a)| a.conn != conn);
@@ -245,9 +221,8 @@ impl AnswerRoutes {
         });
     }
 
-    /// Takes the refusal route for `(device, nonce)`: the connection that sent
-    /// the command a `request_refused` names. Leaves every answer route alone,
-    /// so a refusal never uses up the route an ordinary answer would take.
+    /// Consume refusal routes separately from answer routes so a refusal lookup
+    /// does not consume the route reserved for an ordinary answer.
     pub async fn take_refusal(&self, device: &str, nonce: &str) -> Option<Asker> {
         self.maps
             .lock()
@@ -257,8 +232,8 @@ impl AnswerRoutes {
             .map(|(_, asker)| asker)
     }
 
-    /// How many refusal routes this connection holds. Counted apart from
-    /// [`AnswerRoutes::pending_for_conn`], which is about answers.
+    /// The method counts refusal routes separately from
+    /// [`AnswerRoutes::pending_for_conn`].
     #[doc(hidden)]
     pub async fn refusal_routes_for_conn(&self, conn: u64) -> usize {
         let maps = self.maps.lock().await;
@@ -268,8 +243,7 @@ impl AnswerRoutes {
             .count()
     }
 
-    /// How many answer routes this connection holds, across the three answer
-    /// maps. Refusal routes are not answers and are not counted here.
+    /// The method counts all three answer maps, excluding refusal routes.
     #[doc(hidden)]
     pub async fn pending_for_conn(&self, conn: u64) -> usize {
         let maps = self.maps.lock().await;
@@ -284,8 +258,6 @@ impl AnswerRoutes {
     }
 }
 
-/// The correlation token a frame carries: `body.nonce`, or else the `nonce`
-/// inside the signed envelope's `body.payload`, which is a JSON string.
 pub fn nonce_of(frame: &Frame) -> Option<String> {
     let body = frame.body.as_ref()?;
     if let Some(nonce) = body.get("nonce").and_then(serde_json::Value::as_str) {
@@ -333,8 +305,6 @@ mod tests {
         assert_eq!(nonce_of(&frame(serde_json::json!({ "path": "a" }))), None);
     }
 
-    /// The message a command of `kind` reaches the control plane as, carrying
-    /// `nonce` where that command carries one.
     fn forwarded(kind: proto::command::CommandKind, device: &str, nonce: &str) -> TunToCp {
         use proto::command::{Auth, Route};
         let spec = kind.spec();
@@ -361,9 +331,9 @@ mod tests {
         }
     }
 
-    /// Every kind the table answers by nonce has its answer routed to the
-    /// connection that asked, even when a newer connection of the same device
-    /// asked something too, and no other kind leaves an answer route by nonce.
+    /// Every forwarded kind the command table answers by nonce retains the
+    /// requesting connection's route even when a newer connection of the same
+    /// device asks another question. Other forwarded kinds retain no nonce answer route.
     #[tokio::test]
     async fn every_direct_by_nonce_kind_is_answered_to_the_connection_that_asked() {
         use proto::command::{CommandKind, Direct, Route};

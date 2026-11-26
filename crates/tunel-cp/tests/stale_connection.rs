@@ -1,24 +1,11 @@
-//! A message read from a connection older than the record's current state.
+//! Buffered messages from a stopped shim must not restore `Running`.
+//! The lifecycle table receives only state and event, so promotion must also
+//! compare connection registration time with `state_since`. A connection
+//! registered before a `Stopped`, `HandedOff` or `Starting` stamp cannot
+//! promote that record. Test both first-message and `session_started` promotion.
 //!
-//! The defect these pin is a stop that comes undone. A resident is killed
-//! mid-turn, the kill is confirmed, `stopped` is written — and then a message
-//! the dead process had already buffered arrives on its socket, is read as
-//! positive liveness, and lifts the record back to `running`. The operator
-//! watched the stop land and the session is on the map as alive.
-//!
-//! The lifecycle table cannot answer this: it is handed an event and a state
-//! and never learns which connection the event came from. The rule is
-//! `Cp::promote_if_fresh` — a connection that registered before the record's
-//! current state was written cannot promote a `stopped`, `handed-off` or
-//! `starting` record — and these are its instrument. There are two promotion
-//! sites, the serve loop's first-message promotion and the `session_started`
-//! arm of `on_shim_message`, and each has its own test here because each could
-//! be left behind on its own.
-//!
-//! The other half of the property is that the rule must not trade one lie for
-//! another: a shim whose connection was refused before its model could be
-//! verified writes `stopped` over a live resident, and its reconnect is the
-//! only thing that rescues it. Every test below asserts the recovery too.
+//! Fresh connections must still promote records, including recovery after
+//! a refused unverified connection set a live resident's record to `Stopped`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::sync::{mpsc, Arc, Mutex};
@@ -29,8 +16,6 @@ use proto::testing::{wait, window};
 use tunel_cp::daemon::{Cp, CpConfig, StopMode};
 use tunel_cp::launcher::{LaunchSpec, Liveness, Peer, ResidentLauncher, StopOutcome};
 use tunel_cp::registry::ResidentState;
-
-// -- Copied from `tests/daemon.rs`, which owns the originals ---------------
 
 struct FakeTunnel {
     _dir: tempfile::TempDir,
@@ -64,8 +49,7 @@ fn config(t: &FakeTunnel, dir: &std::path::Path) -> CpConfig {
         heartbeat_ms: 50,
         browse_root: None,
         preview_socket: None,
-        // The shipped ceilings. A test that means to drive one names it for
-        // itself; nothing here is about what a resident may take.
+        // Use standard resident ceilings. These tests do not exercise resource limits.
         memory_max: "8G".into(),
         tasks_max: 4096,
         cpu_weight: 50,
@@ -73,13 +57,9 @@ fn config(t: &FakeTunnel, dir: &std::path::Path) -> CpConfig {
     }
 }
 
-/// Launches nothing, answers one fixed liveness, and reports one fixed stop
-/// outcome.
-///
-/// The outcome matters more than it looks: `NotFound` is a confirmed kill with
-/// nothing to bring back, so an interrupt through it settles the record
-/// `stopped` and never relaunches. Only `Stopped` reaches the relaunch, which
-/// is the arm one test below is about.
+/// Return fixed stop and liveness outcomes without launching processes.
+/// An interrupt relaunches after `Stopped`, whereas `NotFound` confirms absence
+/// and leaves the record stopped without relaunch.
 struct FakeLauncher {
     liveness: Liveness,
     stop: StopOutcome,
@@ -115,8 +95,8 @@ fn shim_connection(socket: &std::path::Path, model_id: &str) -> std::os::unix::n
     sock
 }
 
-/// Waits until a message sent to `model_id` lands on this connection, which is
-/// how a test can tell the daemon has finished binding it.
+/// Wait for routed message delivery to establish that the daemon bound
+/// this connection to the resident.
 #[track_caller]
 fn becomes_the_residents(cp: &Cp, sock: &std::os::unix::net::UnixStream, model_id: &str) {
     let mut reader = BufReader::new(sock.try_clone().unwrap());
@@ -139,15 +119,12 @@ fn reaches(cp: &Cp, id: &str, state: ResidentState) {
     })
 }
 
-/// How long a stale message is given to (wrongly) move the record before the
-/// test reads it: there is no signal for a message the daemon refused.
+/// Observe unchanged state after a stale message, since refusal emits
+/// no signal for the test to await.
 const REFUSAL_WINDOW: Duration = Duration::from_millis(300);
-/// Long enough for a thread to park on the held registry transaction.
+/// The time allowed for a contender to block on the held registry transaction.
 const QUEUE_WINDOW: Duration = Duration::from_millis(200);
 
-// -- The fixture these tests share ----------------------------------------
-
-/// A served control plane with one registered resident and nothing running.
 struct Stack {
     cp: Arc<Cp>,
     adapter: std::path::PathBuf,
@@ -208,12 +185,9 @@ fn a_session_started(model_id: &str) -> serde_json::Value {
     serde_json::json!({ "op": "session_started", "model_id": model_id, "session_id": "sess" })
 }
 
-// -- The tests -------------------------------------------------------------
-
-/// A session announcement is one fact: the harness is running *and* the
-/// session it can resume is known. Publishing those in separate registry
-/// transactions lets an interrupt land between them and turn a requested
-/// restart into a stop because it sees no session to relaunch.
+/// Register the resumable session and running state atomically. Otherwise
+/// an interrupt between those writes could find no session and stop without
+/// the requested relaunch.
 #[test]
 fn session_started_records_the_session_and_running_state_atomically() {
     let stack = a_served_resident();
@@ -255,9 +229,8 @@ fn session_started_records_the_session_and_running_state_atomically() {
     assert_eq!(after.session_id.as_deref(), Some("sess"));
 }
 
-/// The `session_started` arm of `on_shim_message`. The connection has already
-/// promoted the record once, so the serve loop's first-message promotion is
-/// spent and this is the only site left that can move the record.
+/// The initial harness message already exercised serve-loop promotion.
+/// A later `session_started` isolates the remaining promotion path.
 #[test]
 fn a_message_from_a_connection_older_than_the_stop_is_not_believed() {
     let stack = a_served_resident();
@@ -271,7 +244,7 @@ fn a_message_from_a_connection_older_than_the_stop_is_not_believed() {
     cp.stop_resident(id, StopMode::Stop).unwrap();
     reaches(cp, id, ResidentState::Stopped);
 
-    // What the killed process had already buffered.
+    // Model a message buffered before the process was killed.
     say(&first, a_session_started(id));
     window(
         REFUSAL_WINDOW,
@@ -283,19 +256,17 @@ fn a_message_from_a_connection_older_than_the_stop_is_not_believed() {
         "a message from the connection the stop killed undid the stop"
     );
 
-    // And the other half: a connection that registered *after* the stop is a
-    // live process, and is believed. Without this the rule would have traded a
-    // stop that comes undone for a live resident recorded dead.
+    // A connection registered after the stop must still promote the record.
+    // Otherwise blocking stale messages would also prevent live recovery.
     let second = shim_connection(&stack.adapter, id);
     becomes_the_residents(cp, &second, id);
     say(&second, a_session_started(id));
     reaches(cp, id, ResidentState::Running);
 }
 
-/// The serve loop's own promotion, which runs on a connection's first message
-/// of any kind before `on_shim_message` sees it. Nothing here ever reaches the
-/// `session_started` arm: the connection is stopped out from under it while it
-/// has still said nothing but `hello`.
+/// After `hello` binds the connection, stop before its first harness
+/// message. A trace then tests first-message promotion without entering
+/// the `session_started` handler.
 #[test]
 fn a_first_message_from_a_connection_older_than_the_stop_does_not_promote_it() {
     let stack = a_served_resident();
@@ -329,15 +300,10 @@ fn a_first_message_from_a_connection_older_than_the_stop_does_not_promote_it() {
     reaches(cp, id, ResidentState::Running);
 }
 
-/// The interleaving that actually happens, rather than the tidy one above.
-///
-/// The reader is not late by 300 ms; it is parked on the registry lock the
-/// stop is holding, and lands the instant the stop releases it. Both writers
-/// are queued behind a transaction held open, the stop first, so the order
-/// they arrive in is the one the defect needs. Rust's `Mutex` promises no
-/// queueing order, so the assertion is the property rather than the
-/// interleaving: whichever of the two lands first, a confirmed kill leaves the
-/// record `stopped`.
+/// The test blocks both stop and message processing on a held registry
+/// transaction, starting the stop first. Mutex acquisition order is
+/// unspecified, so the test asserts the invariant for either order: a confirmed
+/// kill leaves `Stopped`.
 #[test]
 fn a_late_message_that_reaches_the_registry_behind_the_kill_is_still_not_believed() {
     let stack = a_served_resident();
@@ -357,7 +323,8 @@ fn a_late_message_that_reaches_the_registry_behind_the_kill_is_still_not_believe
     };
     window(QUEUE_WINDOW, "the stop parks on the held transaction");
 
-    // Queued behind the stop, reading a record that still says `running`.
+    // Submit a session announcement while the stop is blocked and the
+    // record still reports `Running`.
     say(&first, a_session_started(id));
     window(QUEUE_WINDOW, "the late message parks behind the stop");
 
@@ -374,28 +341,16 @@ fn a_late_message_that_reaches_the_registry_behind_the_kill_is_still_not_believe
     );
 }
 
-/// A restarted `starting`, which nothing on the record tells from a freshly
-/// launched one.
-///
-/// `stop --interrupt` declares a restart, kills, and relaunches, leaving the
-/// record `starting` for the new harness to promote. The old process's
-/// buffered message is stale by exactly the same measure as a stop's — it
-/// registered before `starting` was stamped — and the two cases cannot be told
-/// apart by reading the record: `apply` clears `reason` on every state write
-/// and `RestartDeclared` carries none, so a restarted `starting` and a freshly
-/// launched one are byte-identical. The registration time is what separates
-/// them, and it is not on the record at all.
-///
-/// The counterpart — a *fresh* launch's first message still promoting out of
-/// `starting` — is not repeated here: it is what
-/// `a_message_from_a_connection_older_than_the_stop_is_not_believed` opens
-/// with, where a connection made after `start_resident` stamped the record
-/// speaks once and the record goes `running`. If guarding `starting` had cost
-/// the first promotion, that test could not reach its own subject.
+/// An interrupt stamps `Starting` before killing and relaunching. The old
+/// connection predates that stamp and must not promote the replacement.
+/// Neither `Starting` nor its cleared reason distinguishes a fresh launch
+/// from a restart. Connection registration time supplies that distinction.
+/// Fresh-launch promotion is already a prerequisite of
+/// `a_message_from_a_connection_older_than_the_stop_is_not_believed`.
 #[test]
 fn a_message_from_the_connection_an_interrupt_killed_does_not_promote_the_relaunch() {
-    // A confirmed kill with something to bring back: only that outcome reaches
-    // the relaunch, and the relaunch is what leaves the record `starting`.
+    // Use `Stopped` to trigger relaunch. The fixture's default `NotFound`
+    // would settle stopped instead and never exercise `Starting` promotion.
     let stack = a_served_resident_stopping_with(StopOutcome::Stopped);
     let (cp, id) = (&stack.cp, &stack.id);
 
@@ -415,7 +370,6 @@ fn a_message_from_the_connection_an_interrupt_killed_does_not_promote_the_relaun
         },
     );
 
-    // A reported session is what makes this a restart rather than a stop.
     cp.stop_resident(id, StopMode::Interrupt).unwrap();
     reaches(cp, id, ResidentState::Starting);
 
@@ -426,11 +380,9 @@ fn a_message_from_the_connection_an_interrupt_killed_does_not_promote_the_relaun
          fresh launch's — the sentence this test's doc comment rests on"
     );
 
-    // `session_started`, not a trace: a trace record promotes nothing, and this
-    // connection has already spent the serve loop's one first-message
-    // promotion, so the `on_shim_message` arm is the only site left. It is
-    // still the registered connection at this point, so what refuses it is the
-    // stamp comparison and not a replacement having taken its place.
+    // Use `session_started` because a later trace cannot repeat the first
+    // message's promotion. Keep the old connection registered so the timestamp
+    // check, rather than connection replacement, prevents its promotion.
     say(&first, a_session_started(id));
     window(
         REFUSAL_WINDOW,
@@ -442,9 +394,8 @@ fn a_message_from_the_connection_an_interrupt_killed_does_not_promote_the_relaun
         "a message from the connection the interrupt killed promoted the relaunch"
     );
 
-    // And the relaunched harness, whose connection registered after the restart
-    // was declared, is believed — or the rule would have traded a stop that
-    // comes undone for a resident that can never leave `starting`.
+    // The replacement connection must promote `Starting` to `Running`
+    // so the stale-message check does not prevent successful relaunch.
     let second = shim_connection(&stack.adapter, id);
     becomes_the_residents(cp, &second, id);
     say(&second, a_session_started(id));

@@ -1,29 +1,21 @@
-// A PDF a resident wrote, on a real engine at iPhone metrics.
-//
-// The walkthrough proves the halves meet: a token is minted, the app sends
-// this view to it, and the URL answers with the file's bytes and the route's
-// own headers. What it cannot do is run an engine: jsdom navigates nowhere
-// and lays nothing out, so "what does the operator actually see", and "what
-// does a real engine do with that navigation", have no answer there.
-//
-// This file answers those, and is careful about which of them it can answer.
-// **This engine draws no PDF.** WebKit on Linux has no viewer and turns the
-// navigation into a download, so nothing here is evidence that a PDF is drawn,
-// scrolls or zooms; a phone showed that. What is measured here is everything
-// around it: that the view is sent to a minted token, what that token serves,
-// what the screen is left on, and what a file that is *not* a PDF leaves on
-// screen.
-//
-// `afterEach(teardownLiveDeviceStory)` is not optional: a device test file
-// without it leaks a real `tunneld`, a real `tunel-cp` and a real resident
-// every time a story times out, which is exactly when `deviceStory`'s own
-// `finally` does not run.
+// The in-app PDF viewer in WebKit at iPhone metrics. pdf.js draws each page
+// into a canvas inside a frame sandboxed with `allow-scripts` alone, so this
+// engine can measure what it cannot for a PDF framed as itself: ink on the
+// pages near the screen, the last page reached by scrolling and then drawn,
+// how many canvases are alive while a long paper scrolls, and a zoom that
+// redraws at twice the raster. A pass here is confirmed in simulator (WebKit,
+// iPhone metrics). Pinch feel, momentum scrolling in a frame and canvas memory
+// on iOS are the phone's to confirm.
+// A timeout can leave `deviceStory` suspended before its `finally` runs.
+// The `afterEach` hook stops the daemons and resident in that case.
 import { test, expect, afterEach } from 'vitest';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
+import type { Frame } from 'playwright';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
+import { PDF_PAGE_HEIGHT, PDF_PAGE_WIDTH, pdfFixture } from '../helpers/pdf-fixture.js';
 
 afterEach(async () => {
   await teardownLiveDeviceStory();
@@ -32,13 +24,8 @@ afterEach(async () => {
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
-/* ---------------------------------------------------------------------------
- * The fixtures
- * ------------------------------------------------------------------------- */
 
-/** A page a model saved under a PDF name: a heading, and a script that would
- *  say so if it ever ran. It is not a PDF, so nothing may ever lay the first
- *  out or run the second. */
+// A page saved under a PDF filename must never render or execute its script.
 const PAGE_WITH_A_SCRIPT = `<!doctype html><meta charset=utf-8>
 <title>Findings</title>
 <body style="font:16px system-ui">
@@ -47,48 +34,9 @@ const PAGE_WITH_A_SCRIPT = `<!doctype html><meta charset=utf-8>
 <script>console.log('SCRIPT-RAN')</script>
 </body>`;
 
-/** A one-page PDF with something visibly on the page, built here rather than
- *  checked in.
- *
- *  Two properties it needs and a minimal `%PDF` header does not have. It has
- *  to be **valid enough for a viewer to open** — a real cross-reference table
- *  whose offsets are computed from the bytes, not zeroes — because "the PDF
- *  did not render" is worth nothing as a finding if the fixture was malformed.
- *  And it has to **paint something**: a page with no content stream renders as
- *  a white rectangle, which no screenshot can tell from a frame that rendered
- *  nothing at all. So it draws a black square over most of the page, using no
- *  font, since a missing font is one more way a page can come out blank for a
- *  reason that is not the question being asked. Every byte is ASCII, so the
- *  string is the file. */
-function onePagePdf(): string {
-  const content = '0 0 0 rg\n20 20 160 160 re\nf\n';
-  const bodies = [
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R >>',
-    `<< /Length ${content.length} >>\nstream\n${content}endstream`,
-  ];
-  let out = '%PDF-1.4\n';
-  const offsets: number[] = [];
-  bodies.forEach((body, i) => {
-    offsets.push(out.length);
-    out += `${i + 1} 0 obj\n${body}\nendobj\n`;
-  });
-  const startxref = out.length;
-  out += `xref\n0 ${bodies.length + 1}\n0000000000 65535 f \n`;
-  for (const off of offsets) out += `${String(off).padStart(10, '0')} 00000 n \n`;
-  out += `trailer\n<< /Size ${bodies.length + 1} /Root 1 0 R >>\nstartxref\n${startxref}\n%%EOF\n`;
-  return out;
-}
-
-/** Seeds one resident's own working directory. Written after the launch:
- *  `startResident` creates the directory itself, and the explorer reads the
- *  filesystem on demand rather than from anything captured at launch.
- *
- *  Copied from `stories-reader.test.ts` rather than imported, for the reason
- *  every helper in every device and walkthrough story file is a copy:
- *  importing out of a test file loads it, and its stories then run a second
- *  time — more real stacks in a worker already running one. */
+// Write after `startResident` creates the working directory. The explorer reads
+// files on demand, not from a launch-time snapshot. Keep the helper local:
+// importing a test file runs its stories again.
 function seed(stackDir: string, resident: string, files: Record<string, string>): void {
   const work = path.join(stackDir, 'work', resident);
   for (const [rel, body] of Object.entries(files)) {
@@ -98,25 +46,17 @@ function seed(stackDir: string, resident: string, files: Record<string, string>)
   }
 }
 
-/* ---------------------------------------------------------------------------
- * Reaching the preview
- * ------------------------------------------------------------------------- */
 
-/** Opens the explorer the way a finger does: the folder button in the session
- *  header. A locator `.tap()` and not `Screen.tap`, which takes visible text —
- *  the button's only content is an SVG glyph. Copied from
- *  `stories-reader.test.ts`. */
+// Use a locator tap because the folder button has only an SVG glyph,
+// whereas `Screen.tap` selects visible text.
 async function openFiles(screen: Screen): Promise<void> {
   await screen.waitForSelector('[data-open-files]');
   await screen.page.locator('[data-open-files]').first().tap();
   await screen.waitForSelector('[data-files-shell]');
 }
 
-/** Every `/preview/` URL the page asks for, whether the engine answers it as
- *  a response or turns it into a download, from before anything is tapped.
- *
- *  This engine has no PDF viewer and downloads one, and which of the two
- *  events it raises for that is its own business, so both are recorded. */
+// Record the app's fetches of a preview capability, and any download: a
+// download would mean the view had been handed to the engine's own viewer.
 function watchPreviewRequests(screen: Screen): string[] {
   const seen: string[] = [];
   screen.page.on('response', (r) => {
@@ -126,13 +66,8 @@ function watchPreviewRequests(screen: Screen): string[] {
   return seen;
 }
 
-/** One GET of a preview URL against the stack's own HTTPS surface, from this
- *  test process rather than from the page: the status, the content type and
- *  the body.
- *
- *  `rejectUnauthorized: false` because each stack provisions its own
- *  certificate authority, so the certificate is untrusted rather than wrong.
- *  The body is decoded as text, which is exact for `onePagePdf`. */
+// Each stack provisions its own CA, so the Node client disables certificate
+// trust checking. Text decoding preserves this ASCII PDF fixture exactly.
 function getPreview(url: string): Promise<{ status: number; contentType: string; body: string }> {
   return new Promise((resolve, reject) => {
     const req = https.request(url, { rejectUnauthorized: false }, (res) => {
@@ -149,16 +84,13 @@ function getPreview(url: string): Promise<{ status: number; contentType: string;
   });
 }
 
-/* ---------------------------------------------------------------------------
- * The stories
- * ------------------------------------------------------------------------- */
 
 runIf('a page under a PDF name is never shown: the screen says nothing came back', async () => {
   await deviceStory('preview-pdf-only', async (stack, screen) => {
     await stack.startResident('alpha');
     seed(stack.dir, 'alpha', { 'notreally.pdf': PAGE_WITH_A_SCRIPT });
-    // Opened before the watcher, which needs a page to listen on, and before
-    // the tap, so no request the app makes can be missed.
+    // Create the page before registering listeners, and register before tapping
+    // the file so no preview request is missed.
     await screen.open();
     await screen.resize(414, 896);
     const requested = watchPreviewRequests(screen);
@@ -168,43 +100,35 @@ runIf('a page under a PDF name is never shown: the screen says nothing came back
     await screen.waitForText('notreally.pdf');
     await screen.page.locator('[data-entry="notreally.pdf"] .rowhit').tap();
 
-    // The server mints nothing for a file that does not begin as a PDF, and a
-    // refused preview has no shape on the wire. So the phone reaches its own
-    // preview deadline, and the state that deadline has always produced. The
-    // wait is for that deadline to fire.
+    // A non-PDF file produces no token and no preview-specific refusal.
+    // Wait for the app's preview deadline to produce the unanswered state.
     await screen.waitForSelector('[data-preview-state="unanswered"]', 30000);
 
-    // Nothing was fetched, nothing is framed, nothing is offered, and the
-    // page a model wrote was neither laid out nor run on this origin.
+    // Verify that the page neither renders nor runs on the app origin.
     expect(requested, 'no token was minted, so nothing may be asked for').toEqual([]);
     expect(await screen.page.locator('iframe').count(), 'a page is never framed').toBe(0);
-    expect(await screen.page.locator('[data-preview-open]').count()).toBe(0);
     expect(await screen.page.locator('[data-scripts-switch]').count()).toBe(0);
     expect(await screen.page.locator('[data-preview-source]').count()).toBe(0);
     expect(screen.page.url()).not.toContain('/preview/');
     expect(screen.consoleMessages()).not.toContain('SCRIPT-RAN');
     expect(await screen.page.locator('body').innerText()).not.toContain('Findings');
 
-    // The whole screen, at the Home Screen app's size, for the controller to
-    // look at: the way back, the file's name, its path and size, and the one
-    // sentence.
+    // Capture the full Home Screen-sized view for inspection of navigation,
+    // file metadata and the unanswered message.
     await screen.assertNoOverflow();
     await screen.shot('preview-pdf-only');
 
-    // The one control on it is finger-sized at every width the app is held
-    // to, and nothing runs off the edge.
+    // Check the Back target at every supported test width.
     for (const width of [320, 375, 390, 414]) {
       await screen.resize(width, 896);
       const b = await screen.box('[data-preview-back]');
       expect(b.height, `${width}px: the way back is ${b.height}px tall`).toBeGreaterThanOrEqual(44);
       expect(b.width, `${width}px: the way back is ${b.width}px wide`).toBeGreaterThanOrEqual(44);
       await screen.assertNoOverflow();
-      // The narrowest width, photographed while the screen is at it.
       if (width === 320) await screen.shot('preview-pdf-only-320');
     }
     await screen.resize(414, 896);
 
-    // The explorer is still underneath, on the folder the tap was made in.
     await screen.page.locator('[data-preview-back]').tap();
     await screen.waitForSelector('[data-files-shell]');
     expect(await screen.page.locator('[data-entry="notreally.pdf"]').count()).toBe(1);
@@ -214,7 +138,7 @@ runIf('a page under a PDF name is never shown: the screen says nothing came back
 
 runIf('a preview is redeemable a second time, and a restart is not a second try', async () => {
   await deviceStory('preview-reload', async (stack, screen) => {
-    const pdf = onePagePdf();
+    const pdf = pdfFixture(1, 'paper');
     await stack.startResident('alpha');
     seed(stack.dir, 'alpha', { 'paper.pdf': pdf });
     await screen.open();
@@ -226,15 +150,13 @@ runIf('a preview is redeemable a second time, and a restart is not a second try'
     await screen.page.locator('[data-entry="paper.pdf"] .rowhit').tap();
     await expect.poll(
       () => requested.length,
-      { timeout: 15000, message: 'the view was never sent to the document' },
+      { timeout: 15000, message: 'the app never fetched the document' },
     ).toBeGreaterThan(0);
     const url = requested[0]!;
     expect(url).toMatch(/\/preview\/[0-9a-f]{64}$/);
 
-    // A reload is a second GET, and a viewer pages a document by range, so a
-    // token spent by its first request would draw nothing. Asserted rather
-    // than argued: the same URL is fetched twice more, and each time it is the
-    // file, as a PDF, byte for byte.
+    // Reloads and viewer range requests reuse a token. Fetch it twice more
+    // to catch a token incorrectly consumed by the first request.
     for (const attempt of ['a second request', 'a third request']) {
       const r = await getPreview(url);
       expect(r.status, attempt).toBe(200);
@@ -242,13 +164,9 @@ runIf('a preview is redeemable a second time, and a restart is not a second try'
       expect(r.body, attempt).toBe(pdf);
     }
 
-    // What a *page* reload costs, measured rather than assumed. The app keeps
-    // its navigation in memory and persists only which directory each
-    // session's explorer was last in, so a discarded and relaunched web view
-    // comes back to the session list rather than to the document — the token
-    // is not asked for again, and the operator taps the file a second time.
-    // Stated here because "a preview survives a reload" is otherwise read as a
-    // promise this app does not make.
+    // App navigation is in memory. Only each session's last explorer directory
+    // is persisted, so reloading returns to the session list without fetching the
+    // preview again. The operator must reopen the file.
     const before = requested.length;
     await screen.reload();
     await screen.waitForSelector('[data-resident]');
@@ -257,73 +175,230 @@ runIf('a preview is redeemable a second time, and a restart is not a second try'
   });
 }, 180000);
 
-runIf('a PDF sends this view to the viewer, leaving the folder behind it', async () => {
+
+/** The viewer's frame, through the browser's frame tree: the sandbox makes its
+ *  document unreachable from the app's own scripts. */
+async function viewer(screen: Screen): Promise<Frame> {
+  await screen.waitForSelector('iframe[data-pdf-frame]');
+  const handle = await screen.page.$('iframe[data-pdf-frame]');
+  const frame = await handle!.contentFrame();
+  expect(frame, 'the viewer frame has a document').not.toBe(null);
+  return frame!;
+}
+
+interface Drawn {
+  readonly n: number; readonly top: number; readonly bottom: number;
+  /** The raster's width in pixels, and how many sampled pixels are dark. */
+  readonly canvas: { readonly width: number; readonly ink: number } | null;
+}
+
+/** Every page placeholder, where it is in the frame's screen, and what its
+ *  canvas holds. Ink is read from the pixels, never from the element's
+ *  presence: a blank canvas is still a canvas. */
+async function pages(f: Frame): Promise<{ screen: number; scrollY: number; end: number; pages: Drawn[] }> {
+  return await f.evaluate(() => {
+    const out: { n: number; top: number; bottom: number; canvas: { width: number; ink: number } | null }[] = [];
+    for (const el of Array.from(document.querySelectorAll<HTMLElement>('.page'))) {
+      const r = el.getBoundingClientRect();
+      const c = el.querySelector('canvas');
+      let canvas: { width: number; ink: number } | null = null;
+      if (c && c.width > 0 && c.height > 0) {
+        // The fixture's black square is in each page's top left third.
+        const d = c.getContext('2d')!.getImageData(0, 0, Math.ceil(c.width / 2), Math.ceil(c.height / 3)).data;
+        let ink = 0;
+        for (let i = 0; i < d.length; i += 4 * 5) if (d[i]! < 60 && d[i + 1]! < 60 && d[i + 2]! < 60 && d[i + 3]! > 200) ink += 1;
+        canvas = { width: c.width, ink };
+      }
+      out.push({ n: Number(el.dataset.page), top: r.top, bottom: r.bottom, canvas });
+    }
+    return {
+      screen: innerHeight, scrollY, end: document.documentElement.scrollHeight - innerHeight, pages: out,
+    };
+  });
+}
+
+const onScreen = (p: Drawn, screen: number) => p.bottom > 0 && p.top < screen;
+const live = (ps: readonly Drawn[]) => ps.filter((p) => p.canvas !== null).length;
+
+/** Every page on the frame's screen has a canvas with ink. */
+async function visibleDrawn(screen: Screen, f: Frame, what: string): Promise<Awaited<ReturnType<typeof pages>>> {
+  let last: Awaited<ReturnType<typeof pages>> | null = null;
+  await screen.waitFor(async () => {
+    last = await pages(f);
+    const shown = last.pages.filter((p) => onScreen(p, last!.screen));
+    return shown.length > 0 && shown.every((p) => p.canvas !== null && p.canvas.ink > 0);
+  }, what);
+  return last!;
+}
+
+const PAGES = 40;
+
+// The Home Screen app's 414x896 from the context's creation. The iPhone 11
+// preset is 715px tall, and a resize was measured to report `innerHeight`
+// 896 while fixed layout and screenshots stayed at 715 (see
+// `stories-launch-wheel.test.ts`). The iPhone XR preset is 414x896 at 3x.
+const HOME_SCREEN = { device: 'iPhone XR' };
+
+runIf('a forty-page PDF is drawn in the app: ink near the screen, the last page by scrolling, bounded canvases, zoom', async () => {
   await deviceStory('preview-pdf', async (stack, screen) => {
     await stack.startResident('delta');
-    const pdf = onePagePdf();
+    const pdf = pdfFixture(PAGES, 'paper');
     seed(stack.dir, 'delta', { 'paper.pdf': pdf });
     await screen.open();
+    const requested = watchPreviewRequests(screen);
 
     await screen.tap('delta');
     await openFiles(screen);
     await screen.waitForText('paper.pdf');
-
-    const fetched: string[] = [];
-    screen.page.on('response', (r) => {
-      if (r.url().includes('/preview/')) fetched.push(r.url());
-    });
-    const downloads: string[] = [];
-    screen.page.on('download', (d) => downloads.push(d.url()));
-
     await screen.page.locator('[data-entry="paper.pdf"] .rowhit').tap();
-    await expect.poll(
-      () => fetched.length + downloads.length,
-      { timeout: 15000, message: 'the view was never sent to the document' },
-    ).toBeGreaterThan(0);
-    expect([...fetched, ...downloads][0], 'sent to a minted token')
-      .toMatch(/\/preview\/[0-9a-f]{64}$/);
-    // And what that token serves is the file, as a PDF, byte for byte.
-    const served = await getPreview([...fetched, ...downloads][0]!);
-    expect(served.status).toBe(200);
-    expect(served.contentType).toBe('application/pdf');
-    expect(served.body).toBe(pdf);
 
-    // **What this engine does with that navigation, asserted rather than
-    // assumed.** It has no PDF viewer and turns the navigation into a
-    // download, so this document is still the app — which is what makes every
-    // assertion below reachable at all. Stated as an expectation rather than a
-    // silent branch: an engine that *did* commit the navigation would fail
-    // here, naming the reason, instead of skipping past assertions that had
-    // quietly stopped applying.
-    expect(
-      screen.page.url(),
-      'this engine downloads a PDF rather than navigating to it; if that has changed, '
-      + 'this story needs rewriting rather than reinterpreting',
-    ).not.toContain('/preview/');
+    const f = await viewer(screen);
+    expect(await screen.page.locator('iframe[data-pdf-frame]').getAttribute('sandbox')).toBe('allow-scripts');
+    // Laid out: every page has its place before any is drawn.
+    await screen.waitFor(async () => (await pages(f)).pages.length === PAGES, `${PAGES} pages laid out`);
+    const first = await visibleDrawn(screen, f, 'the pages on screen drawn with ink');
+    expect(first.pages[0]!.canvas!.ink, 'the first page has ink').toBeGreaterThan(0);
+    // A page is as wide as the frame, less its margins, at the screen's density.
+    const dpr = await f.evaluate(() => devicePixelRatio);
+    const fitted = first.pages[0]!;
+    expect(fitted.bottom - fitted.top, 'pages keep their shape')
+      .toBeCloseTo(((414 - 16) * PDF_PAGE_HEIGHT) / PDF_PAGE_WIDTH, 0);
+    const rasterAt1 = first.pages[0]!.canvas!.width;
+    expect(Math.abs(rasterAt1 - Math.floor((414 - 16) * dpr))).toBeLessThanOrEqual(1);
+    // The app fetched the capability itself, once, and nothing was downloaded.
+    expect(requested.filter((u) => u.includes('/preview/'))).toHaveLength(1);
+    expect(screen.page.url()).not.toContain('/preview/');
 
-    // Nothing framed, and the preview screen closed before the view was sent.
-    // That ordering is the whole of what makes the way back useful: a document
-    // restored from the engine's page cache returns as it was left, and what
-    // it is left on has to be the folder rather than a screen for a document
-    // just finished with.
-    expect(await screen.page.locator('iframe').count(), 'a PDF must not be framed').toBe(0);
-    expect(
-      await screen.page.locator('[data-preview-shell]').count(),
-      'the preview screen closes before the view goes',
-    ).toBe(0);
-    await screen.waitForSelector('[data-files-shell]');
-    expect(
-      await screen.page.locator('[data-entry="paper.pdf"]').count(),
-      'the folder is the document left behind, so the way back has somewhere to land',
-    ).toBe(1);
+    // The full Home Screen-sized view: Back, the path with its size, the paper.
+    await target(screen, '[data-preview-back]');
     await screen.assertNoOverflow();
-    await screen.shot('preview-pdf');
+    await screen.shot('preview-pdf', { fullPage: false });
 
-    // **The way back itself is not asserted anywhere, and cannot be here.**
-    // The operator asked for it after their phone left them in a viewer with
-    // no route to the app, and the answer is the engine's own history rather
-    // than anything tunel draws — so it needs an engine that commits the
-    // navigation, which this one does not. It is theirs to confirm, and the
-    // tracker says so rather than this story implying otherwise.
-  });
+    // Scroll to the end two screens at a time. The canvases near the screen are
+    // drawn, those far from it are let go: a long paper never holds every page.
+    // The viewer draws within [-1, 2] screens and releases past [-3, 4], so at
+    // most seven screens of pages, plus a page cut at each end, hold a canvas.
+    const pageHeight = fitted.bottom - fitted.top + 8;
+    const bound = Math.ceil((7 * first.screen) / pageHeight) + 2;
+    let most = live(first.pages);
+    let state = first;
+    for (let step = 0; state.scrollY < state.end - 1; step += 1) {
+      expect(step, 'the end is reached within a bounded number of screens').toBeLessThan(PAGES);
+      await f.evaluate(() => scrollBy(0, 2 * innerHeight));
+      state = await visibleDrawn(screen, f, `the pages on screen drawn after scroll ${step + 1}`);
+      most = Math.max(most, live(state.pages));
+    }
+    const last = state.pages[PAGES - 1]!;
+    expect(onScreen(last, state.screen), 'the last page is on screen').toBe(true);
+    expect(last.canvas?.ink ?? 0, 'and drawn').toBeGreaterThan(0);
+    expect(live(state.pages.slice(0, 5)), 'the first pages were let go').toBe(0);
+    expect(most, `at most ${bound} live canvases while scrolling ${PAGES} pages`).toBeLessThanOrEqual(bound);
+    await screen.shot('preview-pdf-end', { fullPage: false });
+
+    // Zoom: the parent asks, as a pinch ends. A page on screen is drawn again at
+    // twice the raster, with ink.
+    await screen.page.evaluate(() => {
+      const frame = document.querySelector('iframe[data-pdf-frame]') as HTMLIFrameElement;
+      frame.contentWindow!.postMessage({ t: 'zoom', scale: 2 }, '*');
+    });
+    await screen.waitFor(async () => {
+      const z = await pages(f);
+      return z.pages.some((p) => onScreen(p, z.screen) && p.canvas !== null && p.canvas.ink > 0
+        && Math.abs(p.canvas.width - 2 * rasterAt1) <= 2);
+    }, 'a page on screen redrawn at twice the raster');
+    await screen.shot('preview-pdf-zoom2', { fullPage: false });
+
+    // Back is drawn in the app, so the way out is on screen and lands on the folder.
+    await screen.page.locator('[data-preview-back]').tap();
+    await screen.waitForSelector('[data-files-shell]');
+    expect(await screen.count('iframe')).toBe(0);
+    expect(await screen.page.locator('[data-entry="paper.pdf"]').count()).toBe(1);
+  }, {}, HOME_SCREEN);
+}, 300000);
+
+// The operator's iPhone runs iOS 18, whose Safari lacks these built-ins, and
+// Playwright's WebKit has them. Deleting them before any script loads, in the
+// app and in the viewer's frame alike, makes this engine behave like that
+// phone for pdf.js. The modern pdf.js build calls them unguarded and cannot
+// open a PDF here, the legacy build carries its own copies and can.
+// `Promise.withResolvers` stays: Safari 17.4 has it, and the legacy build
+// calls it unguarded too.
+function removeNewerBuiltIns(): void {
+  const gone: [object, string][] = [
+    [Math, 'sumPrecise'], [Uint8Array, 'fromBase64'],
+    [Uint8Array.prototype, 'toBase64'], [Uint8Array.prototype, 'toHex'], [Uint8Array, 'fromHex'],
+    [globalThis, 'Float16Array'], [Math, 'f16round'], [Map.prototype, 'getOrInsertComputed'],
+  ];
+  for (const [owner, name] of gone) {
+    try { delete (owner as Record<string, unknown>)[name]; } catch { /* absent or fixed */ }
+    if (name in owner) Object.defineProperty(owner, name, { value: undefined, configurable: true, writable: true });
+  }
+  // Recorded now, before any page script runs: the legacy pdf.js build puts
+  // its own copies back once it loads, so a later look would find them.
+  (globalThis as Record<string, unknown>).__stillPresent = gone
+    .filter(([owner, name]) => (owner as Record<string, unknown>)[name] !== undefined)
+    .map(([, name]) => name);
+}
+
+runIf('a PDF is drawn when the engine lacks the built-ins iOS 18 lacks', async () => {
+  await deviceStory('preview-pdf-ios18', async (stack, screen) => {
+    await stack.startResident('lambda');
+    seed(stack.dir, 'lambda', { 'paper.pdf': pdfFixture(2, 'paper') });
+    await screen.open();
+    await screen.tap('lambda');
+    await openFiles(screen);
+    await screen.waitForText('paper.pdf');
+    await screen.page.locator('[data-entry="paper.pdf"] .rowhit').tap();
+    const f = await viewer(screen);
+    const present = await f.evaluate(() => (globalThis as Record<string, unknown>).__stillPresent);
+    expect(present, 'the built-ins still present in the frame before its scripts ran').toEqual([]);
+    const drawn = await visibleDrawn(screen, f, 'the first page drawn with ink');
+    expect(drawn.pages[0]!.canvas!.ink).toBeGreaterThan(0);
+  }, {}, { device: 'iPhone XR', initScript: removeNewerBuiltIns });
 }, 180000);
+
+runIf('a .tex file opens on its PDF in the app, and App off shows its source', async () => {
+  await deviceStory('preview-tex', async (stack, screen) => {
+    await stack.startResident('kappa');
+    seed(stack.dir, 'kappa', {
+      'paper/intro.tex': '\\documentclass{article}\n\\begin{document}\n\\section{Introduction}\n\\end{document}\n',
+      'paper/intro.pdf': pdfFixture(3, 'intro'),
+    });
+    await screen.open();
+    await screen.tap('kappa');
+    await openFiles(screen);
+    await screen.waitForText('paper');
+    await screen.page.locator('[data-entry="paper"] .rowhit').tap();
+    await screen.waitForText('intro.tex');
+    await screen.page.locator('[data-entry="intro.tex"] .rowhit').tap();
+
+    const f = await viewer(screen);
+    expect(await screen.count('[data-file-body] > iframe[data-pdf-frame]')).toBe(1);
+    await visibleDrawn(screen, f, 'the PDF beside the .tex file drawn with ink');
+    expect(await screen.page.locator('[data-file-switch]').isChecked()).toBe(true);
+    const sw = await target(screen, '[data-editor-screen] .word-switch');
+    const bar = await screen.box('[data-editor-screen] > .filesnav');
+    expect(bar.x + bar.width - (sw.x + sw.width), 'the switch ends at the bar\u2019s right').toBeLessThan(24);
+    expect(await screen.page.locator('[data-edit-bar]').isVisible(), 'no bottom bar over the PDF').toBe(false);
+    // The frame fills the screen below the path field.
+    const body = await screen.box('[data-file-body]');
+    const frame = await screen.box('iframe[data-pdf-frame]');
+    expect(Math.round(frame.height)).toBe(Math.round(body.height));
+    const viewportHeight = await screen.page.evaluate(() => innerHeight);
+    expect(Math.round(body.y + body.height), 'to the bottom of the screen').toBe(viewportHeight);
+    await screen.assertNoOverflow();
+    await screen.shot('preview-tex', { fullPage: false });
+
+    await screen.page.locator('[data-editor-screen] .word-switch').tap();
+    await screen.waitForSelector('[data-editor-host] .cm-content');
+    expect(await screen.count('iframe')).toBe(0);
+    await screen.shot('preview-tex-source', { fullPage: false });
+  }, {}, HOME_SCREEN);
+}, 180000);
+
+async function target(screen: Screen, sel: string): Promise<{ x: number; y: number; width: number; height: number }> {
+  const b = await screen.box(sel);
+  expect(b.height, `${sel} is ${b.height}px tall`).toBeGreaterThanOrEqual(44);
+  expect(b.width, `${sel} is ${b.width}px wide`).toBeGreaterThanOrEqual(44);
+  return b;
+}

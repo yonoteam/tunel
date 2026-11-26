@@ -1,55 +1,51 @@
-//! Advisory whole-file locks, used to order writers that live in different
-//! processes.
+//! Advisory whole-file locks that order writers in different processes.
 //!
-//! It lives in `proto` because both daemons have that shape. The control
-//! plane's registry is written by its daemon and by the operator CLI, and only
-//! one daemon at a time may own the adapter socket and the store; the tunnel
+//! The module is in `proto` because both daemons need it. The control plane's
+//! registry is written by its daemon and by the operator CLI, and only one
+//! daemon at a time may own the adapter socket and the store. The tunnel
 //! daemon's device registry is written by the daemon, by `tunneld issue-token`
-//! and by `tunneld pair`. One of those registries learned this the expensive
-//! way, and the primitive is shared rather than copied so that a fix reaches
-//! both — the two gaps closed here (a parent-directory fsync, and a hook for
-//! restoring file ownership after a root-run command) would otherwise have had
-//! to be found twice.
+//! and by `tunneld pair`. The code is shared rather than copied so that a fix
+//! applies to both registries, as the parent-directory fsync and the hook that
+//! restores file ownership after a root-run command both did.
 //!
-//! In every case the lock is taken on a *stable* file that is only ever
-//! created and locked, never renamed over. Locking the file the writers
-//! actually replace would be useless: `rename` puts a new inode at the path, so
-//! a process that opens it afterwards holds a lock on a different inode and
-//! excludes nobody.
+//! In every case the lock is taken on a separate stable file that is only
+//! ever created and locked, never renamed over. Locking the file the writers
+//! replace would exclude nobody: `rename` puts a new inode at the path, so a
+//! process that opens the path afterwards locks a different inode.
 
 use std::fs::File;
 use std::os::unix::io::AsRawFd as _;
 use std::path::Path;
 
-/// Held for as long as the lock is: `flock` is released when the last
-/// descriptor for the open file description is closed, which is what dropping
-/// this does.
+/// Holds the lock until dropped: `flock` is released when the last descriptor
+/// for the open file description is closed, and dropping this closes it.
 #[derive(Debug)]
 pub struct FileLock {
     _file: File,
 }
 
-/// Opens (creating if needed) `path` and takes an exclusive `flock` on it.
+/// Opens `path`, creating it if needed, and takes an exclusive `flock` on it.
 ///
-/// With `blocking` the call waits for whoever holds the lock; without it, a
-/// contended lock returns `Err` immediately, which is what a singleton guard
-/// wants — "someone else already owns this" is an answer, not a delay.
+/// With `blocking`, the call waits for the current holder. Without it, a
+/// contended lock returns `Err` immediately, which a singleton guard needs:
+/// when another process holds the lock, the guard refuses to start instead of
+/// waiting.
 pub fn exclusive(path: &Path, blocking: bool) -> anyhow::Result<FileLock> {
     exclusive_owned(path, blocking, None)
 }
 
-/// `exclusive`, plus the owner the lock file has to end up belonging to.
+/// Like [`exclusive`], and also sets the lock file's owner.
 ///
-/// The lock file is created by whoever opens it first, mode 0600. When that
-/// first opener is root — an installer running a pairing command against a
-/// registry the daemon's own account owns — a root-owned 0600 file is left
-/// beside the registry, and the daemon can never open it again: every later
-/// pairing, push subscription and notification choice then fails on a lock it
-/// cannot take, with the data file itself perfectly readable. So the caller
-/// passes the owner the *data* file is being kept at, and the lock follows it.
+/// The first process to open the lock file creates it, mode 0600. When that
+/// process is root (an installer running a pairing command against a registry
+/// the daemon's own account owns), it leaves a root-owned 0600 file beside the
+/// registry that the daemon can never open. Every later pairing, push
+/// subscription and notification choice then fails on the lock, while the
+/// data file stays readable. The caller therefore passes the owner of the
+/// *data* file, and the lock file is given the same owner.
 ///
-/// `None` means there is nothing to do, and that is the ordinary case: a
-/// process that is not root cannot chown at all.
+/// `None` skips the ownership change. That is the ordinary case, because a
+/// process that is not root cannot chown.
 pub fn exclusive_owned(
     path: &Path,
     blocking: bool,
@@ -65,9 +61,9 @@ pub fn exclusive_owned(
             .read(true)
             .write(true)
             .truncate(false)
-            // The lock file sits beside data that is owner-only (the store is
-            // 0700, the socket 0600); its own name and mtime leak little, but
-            // there is no reason for anyone else to be able to write it.
+            // The lock file sits beside owner-only data (the store is 0700,
+            // the socket 0600). Its name and mtime reveal little, but no other
+            // account needs to write it.
             .mode(0o600)
             .open(path)?
     };
@@ -78,10 +74,10 @@ pub fn exclusive_owned(
         let err = std::io::Error::last_os_error();
         return Err(anyhow::anyhow!("could not lock {}: {err}", path.display()));
     }
-    // Under the lock, so two processes cannot both be repairing the ownership
-    // of the same file. Unconditional rather than only-when-created: a lock
-    // file left behind by an earlier root run is exactly the state this has to
-    // repair, and it is already there by the time anyone notices.
+    // Done under the lock, so two processes cannot repair the ownership of the
+    // same file at once. Done whether or not this call created the file,
+    // because the state to repair is a lock file left by an earlier root run,
+    // which already exists.
     if let Some((uid, gid)) = owner {
         if current_owner(path) != Some((uid, gid)) {
             std::os::unix::fs::chown(path, Some(uid), Some(gid)).map_err(|e| {
@@ -92,57 +88,52 @@ pub fn exclusive_owned(
     Ok(FileLock { _file: file })
 }
 
-/// The owner of `path`, or `None` if it cannot be read.
 fn current_owner(path: &Path) -> Option<(u32, u32)> {
     use std::os::unix::fs::MetadataExt as _;
     let md = std::fs::metadata(path).ok()?;
     Some((md.uid(), md.gid()))
 }
 
-/// `path` with `suffix` appended to its file name — `registry.json` plus
-/// `.lock` is `registry.json.lock`, a sibling of the file rather than a
-/// replacement for its extension.
+/// Appends `suffix` to the file name: `registry.json` with `.lock` is
+/// `registry.json.lock`, a sibling file, not a replaced extension.
 pub fn sibling(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     path.with_file_name(name)
 }
 
-/// Replaces `path` with `text`, atomically and owner-only.
+/// Replaces `path` with `text` atomically, with mode 0600.
 ///
-/// Held here beside the locks because the two answer the same question from
-/// opposite sides: the lock orders the writers, and this makes what any one of
-/// them publishes indivisible. Every file written this way carries state whose
-/// loss disarms something — a registry holds every resident's unit name or
-/// every enrolled device, and the pending set holds every question a harness
-/// is blocked on.
+/// It is in this module because it complements the locks: a lock orders the
+/// writers, and this function makes each write all-or-nothing. Every file
+/// written this way holds state whose loss breaks a control: a registry holds
+/// every resident's unit name or every enrolled device, and the pending set
+/// holds every question a harness is blocked on.
 pub fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
     write_replacing_owned(path, text.as_bytes(), None)
 }
 
-/// `write_replacing`, plus the owner the published file has to belong to.
+/// Like [`write_replacing`], and also sets the published file's owner.
 ///
-/// `owner` is applied to the temporary **before** the rename, so the file is
-/// never published under the wrong owner even for an instant. It is what a
-/// command run as root against a file the daemon's account owns needs: root's
-/// fresh file belongs to root, after which the daemon cannot write its own
-/// state again.
+/// The owner is applied to the temporary file **before** the rename, so the
+/// file is never published under the wrong owner. A command run as root
+/// against a file the daemon's account owns needs this: otherwise root's new
+/// file belongs to root, and the daemon can no longer write its own state.
 ///
-/// The temporary name is unique to this writer. A fixed one is shared by every
-/// process writing the same file: two of them truncate and fill it, and the
-/// rename — atomic in itself — then publishes an interleaved mixture of both,
-/// which no later load can parse.
+/// The temporary name is unique to this writer. With a fixed name, two
+/// processes writing the same file both truncate and fill one temporary, and
+/// the rename, though atomic, publishes an interleaving of both that no later
+/// load can parse.
 ///
-/// The rename only means something once the bytes are down: a crash in between
-/// would otherwise publish a zero-length file, which is exactly the state that
-/// unarms whatever depended on it. And the rename itself only means something
-/// once the *directory entry* is down, which is why the parent is fsynced
-/// after it — without that, a crash can leave the directory still naming the
-/// old inode, or naming neither, with the data safely on disk and unreachable.
+/// The bytes are synced before the rename, because a crash between the write
+/// and the rename would otherwise publish a zero-length file and break
+/// whatever depended on it. The parent directory is synced after the rename,
+/// because without that a crash can leave the directory naming the old inode,
+/// or neither inode, with the new data on disk and unreachable.
 ///
-/// Created owner-only rather than at the process umask, matching the store
-/// beside it (0700) and the socket (0600). Every write creates a fresh inode,
-/// so the mode applies by construction rather than needing a fix-up afterwards.
+/// Created with mode 0600 rather than the process umask, matching the store
+/// beside it (0700) and the socket (0600). Every write creates a new inode, so
+/// the mode never needs correcting afterwards.
 pub fn write_replacing_owned(
     path: &Path,
     bytes: &[u8],
@@ -189,13 +180,13 @@ pub fn write_replacing_owned(
     Ok(())
 }
 
-/// Flushes the directory entry the rename just published.
+/// Syncs the parent directory so the entry the rename created is durable.
 ///
-/// Best-effort: a parent that cannot be opened (a path with no directory
-/// component, a filesystem that refuses `O_RDONLY` on a directory) leaves the
-/// data exactly where the un-fsynced version left it, which is the behaviour
-/// every caller already survives. Failing the write here would turn a
-/// durability improvement into a new way for a save to fail.
+/// Best effort: when the parent cannot be opened (a path with no directory
+/// component, a filesystem that refuses `O_RDONLY` on a directory), the
+/// rename is left unsynced, which every caller already tolerates. Failing the
+/// write here would turn a durability improvement into a new way for a save
+/// to fail.
 fn sync_parent(path: &Path) {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Ok(d) = std::fs::File::open(parent) {
@@ -209,13 +200,14 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    /// A group no test account is a member of, so `chown` to it is refused for
-    /// anyone who is not root. `daemon` on Debian and Ubuntu; the number is
-    /// what matters, not the name.
+    /// A group no test account belongs to, so `chown` to it is refused for
+    /// any account but root. The group is `daemon` on Debian and Ubuntu, and
+    /// only the number matters.
     const UNREACHABLE_GID: u32 = 1;
 
-    /// Exactly 0600 — the lock sits beside data as sensitive as a private key,
-    /// and "writable by its owner" is a property 0700 and 0666 share.
+    /// Exactly 0600: the lock sits beside data as sensitive as a private key,
+    /// and checking only that the owner can write would also pass 0700 and
+    /// 0666.
     #[test]
     fn a_lock_file_is_created_owner_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -225,10 +217,10 @@ mod tests {
         assert_eq!(md.permissions().mode() & 0o777, 0o600);
     }
 
-    /// `flock` is held by an open file description, not by a process, so two
-    /// opens of the same path exclude each other even here. That is the whole
-    /// reason a second `tunneld` process cannot write the registry underneath
-    /// the first.
+    /// An `flock` belongs to an open file description, not to a process, so
+    /// two opens of the same path in one process exclude each other. The same
+    /// property stops a second `tunneld` process from writing the registry
+    /// while the first holds it.
     #[test]
     fn a_second_opener_is_refused_while_the_first_holds_the_lock() {
         let dir = tempfile::tempdir().unwrap();
@@ -245,8 +237,6 @@ mod tests {
         );
     }
 
-    /// The published file carries the bytes and the mode, and nothing of the
-    /// temporary is left beside it.
     #[test]
     fn a_replacement_publishes_the_bytes_owner_only_and_leaves_no_temporary() {
         let dir = tempfile::tempdir().unwrap();
@@ -263,23 +253,15 @@ mod tests {
         assert_eq!(names, vec![std::ffi::OsString::from("registry.json")]);
     }
 
-    /// A uid and a gid this account may hand a file to, and the gid it would
-    /// otherwise have.
+    /// An ownership restore that fails is an error. The hook exists so that a
+    /// file is never left where the account that writes it next cannot open
+    /// it. Ignoring the failure would leave it there and report success: a
+    /// lock file the daemon can never take, beside a readable data file.
     ///
-    /// The ownership restore exists for a root-run command, and root is not
-    /// what the gate runs as. But the *group* half of the same `chown` call is
-    /// something an ordinary account can make when it belongs to more than one
-    /// group, so the branch is reachable here — otherwise these two tests
-    /// would be code that has never been executed anywhere but a hand-run.
-    /// An ownership restore that cannot be made is an error, not a shrug.
-    ///
-    /// The whole point of the hook is that a file must not be left where the
-    /// account that has to write it next cannot open it. Swallowing the
-    /// failure would put it exactly there and report success — a lock file the
-    /// daemon can never take, with the data beside it perfectly readable.
-    ///
-    /// Uses a group this account does not belong to, which is the one way to
-    /// make `chown` refuse without being root.
+    /// The restore is meant for a root-run command, and the gate does not run
+    /// as root. A `chown` to a group this account does not belong to is the
+    /// one way to make the call fail without root, so the test runs the
+    /// `chown` branch on every gate run.
     #[test]
     fn a_lock_that_cannot_be_handed_over_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -293,10 +275,10 @@ mod tests {
         );
     }
 
-    /// The same for the data file, and it pins the ordering as well: the
-    /// ownership is applied to the temporary *before* the rename, so a restore
-    /// that fails leaves the old contents in place. Move the `chown` after the
-    /// rename and this test finds `new` on disk.
+    /// The same check for the data file, which also pins the order: ownership
+    /// is applied to the temporary *before* the rename, so a failed restore
+    /// leaves the old contents in place. With the `chown` moved after the
+    /// rename, this test finds `new` on disk.
     #[test]
     fn a_replacement_that_cannot_be_handed_over_publishes_nothing() {
         let dir = tempfile::tempdir().unwrap();

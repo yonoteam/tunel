@@ -107,12 +107,9 @@ fn device(keys: &Keys) -> Device {
     }
 }
 
-/// A nonce log of its own for each session under test.
-///
-/// Fresh per call, and under a directory that lives as long as the process: a
-/// log shared between tests would make one test's nonce another's replay, and
-/// the tests that *are* about replay say so by opening the same path twice
-/// themselves.
+/// Allocate a fresh nonce-log path per call in a process-lifetime directory. Sharing logs
+/// would make unrelated tests trigger replay refusal. Replay tests explicitly reopen one
+/// path.
 fn nonces() -> std::sync::Arc<proto::freshness::NonceLog> {
     static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -185,15 +182,13 @@ fn subscribe_replays_gap_notice_then_available_frames() {
     assert!(!s.wants("trace/other"));
 }
 
-/// What the app asks for on `control`: everything after the end of the stream.
-/// `Number.MAX_SAFE_INTEGER`, spelled out, because the point of these two tests
-/// is what that particular request gets back.
+/// This constant matches the app’s live-only control cursor, `Number.MAX_SAFE_INTEGER`,
+/// independently of server constants.
 const LIVE: u64 = 9_007_199_254_740_991;
 
-/// The activity map is state, not an event. It is published only when it
-/// changes — re-sending an identical one redraws the phone's interface under
-/// whoever is using it — so a device that connects during a quiet spell is
-/// never sent one at all, and shows an empty list while sessions are running.
+/// Activity maps publish only when changed to avoid unnecessary redraws. A live-only
+/// control subscription must also receive the latest map, or a quiet server would show an
+/// empty resident list.
 #[test]
 fn subscribing_to_control_is_told_what_is_running_now() {
     let keys = Keys::generate();
@@ -202,8 +197,8 @@ fn subscribing_to_control_is_told_what_is_running_now() {
         "models",
         serde_json::json!({"models": [{"id": "m1", "state": "running"}]}),
     ));
-    // Quiet, as far as the map is concerned: heartbeats keep coming and say
-    // nothing about what exists.
+    // Heartbeats do not update the activity map. Subscribe while that state remains
+    // unchanged.
     for _ in 0..3 {
         hub.ingest(frame("heartbeat", serde_json::json!({})));
     }
@@ -234,11 +229,9 @@ fn subscribing_to_control_is_told_what_is_running_now() {
     assert_eq!(maps[0].body.as_ref().unwrap()["models"][0]["id"], "m1");
 }
 
-/// A map that has outgrown one frame arrives as pieces sharing its sequence,
-/// and every piece must reach a device subscribing afterwards. Holding only
-/// whole maps sent such a device nothing, which is what a phone opened after a
-/// restart showed once enough finished sub-agent rows had accumulated: "No
-/// sessions yet" over six running residents.
+/// The session retains all same-sequence pieces of an oversized activity map for new
+/// subscribers. Retaining only unsplit maps was observed to show `No sessions yet` with
+/// six residents running after finished sub-agent rows enlarged the map.
 #[test]
 fn subscribing_to_control_is_sent_every_piece_of_a_split_map() {
     let keys = Keys::generate();
@@ -278,15 +271,12 @@ fn subscribing_to_control_is_sent_every_piece_of_a_split_map() {
     assert_eq!(pieces, vec![(9, Some(0)), (9, Some(1)), (9, Some(2))]);
 }
 
-/// The force-quit case: a phone closed for long enough that heartbeats alone
-/// have carried the ring past its capacity — hours, at the deployed
-/// `replay_cap`/`heartbeat_ms` — must still be told what is running when it
-/// reopens. `subscribing_to_control_is_told_what_is_running_now` above only
-/// shows the map surviving a *few* heartbeats within a ring that still holds
-/// it; this shows it surviving enough to have evicted it from the ring
-/// outright, which is the actual defect a resident confirmed live in the
-/// directory view was not showing on the session list until an unrelated
-/// launch changed the map and forced a fresh publish.
+/// Reopening after heartbeats evict the map from the ring must still return current
+/// activity. Keeping a map only while its frames remain in the ring left a live resident
+/// absent from the session list until an unrelated launch republished activity.
+/// With the deployed `replay_cap` and `heartbeat_ms`, eviction took hours of heartbeats.
+/// The test `subscribing_to_control_is_told_what_is_running_now` covers only a few
+/// heartbeats while the map remains in the ring.
 #[test]
 fn subscribing_to_control_after_the_ring_has_evicted_the_map_is_still_told_what_is_running() {
     let keys = Keys::generate();
@@ -295,10 +285,8 @@ fn subscribing_to_control_after_the_ring_has_evicted_the_map_is_still_told_what_
         "models",
         serde_json::json!({"models": [{"id": "m1", "state": "running"}]}),
     ));
-    // Far more heartbeats than the ring's capacity, and nothing else — no
-    // change to the map at all, which is the whole point: a test that
-    // published a second map first would pass even without the fix, because
-    // republishing is exactly what already worked.
+    // Evict the unchanged map using only heartbeats. Publishing another map would mask the
+    // retention defect.
     for _ in 0..40 {
         hub.ingest(frame("heartbeat", serde_json::json!({})));
     }
@@ -329,8 +317,8 @@ fn subscribing_to_control_after_the_ring_has_evicted_the_map_is_still_told_what_
     assert_eq!(maps[0].body.as_ref().unwrap()["models"][0]["id"], "m1");
 }
 
-/// And exactly one copy: a subscription that replays the log already carries
-/// the map, and sending it again would draw the list twice.
+/// The session does not add a second activity map when ordinary replay already includes
+/// it, or the phone redraws the list twice.
 #[test]
 fn a_control_replay_that_already_carries_the_map_does_not_repeat_it() {
     let keys = Keys::generate();
@@ -360,9 +348,8 @@ fn a_control_replay_that_already_carries_the_map_does_not_repeat_it() {
     assert_eq!(maps, 1, "the activity map was sent {maps} times");
 }
 
-/// A trace channel has no state-of-the-world frame, and must not be given one:
-/// its records are the events themselves, and a repeat would be a line of the
-/// transcript appearing twice.
+/// Trace records are events, so live-only subscriptions must not receive a synthetic state
+/// replay that duplicates transcript lines.
 #[test]
 fn subscribing_to_a_trace_replays_only_what_was_asked_for() {
     let keys = Keys::generate();
@@ -385,11 +372,9 @@ fn subscribing_to_a_trace_replays_only_what_was_asked_for() {
     );
 }
 
-/// Opening a session asks for a tail, and the answer has to come from the
-/// store. The hub's ring is memory: this daemon restarts on every deploy, and a
-/// channel it has not carried since answers `Replay::Complete(empty)` — no
-/// records and no gap, so a conversation of a thousand records opens blank with
-/// nothing on screen saying anything is missing.
+/// Serve conversation tails from the durable store. A newly restarted hub can return
+/// `Replay::Complete` with no frames or gap despite a nonempty stored conversation, leaving
+/// the phone blank.
 #[test]
 fn a_subscribe_with_a_tail_is_asked_of_the_store_not_the_ring() {
     let keys = Keys::generate();
@@ -421,11 +406,9 @@ fn a_subscribe_with_a_tail_is_asked_of_the_store_not_the_ring() {
     assert!(s.wants("trace/m1"));
 }
 
-/// And even when the ring does hold the channel: the ring keeps `replay_cap`
-/// frames of whatever this daemon has carried since it started, which is a
-/// suffix of the conversation and not the conversation. Two sources answering
-/// the same question differently is how a phone came to show a different trace
-/// depending on how recently the server had been restarted.
+/// The session uses the store even when the ring contains frames. The ring retains only
+/// a suffix since daemon startup, so answering from both sources duplicates records and
+/// makes results depend on restart timing.
 #[test]
 fn a_tail_subscribe_replays_nothing_from_the_ring_even_when_it_has_frames() {
     let keys = Keys::generate();
@@ -459,10 +442,8 @@ fn a_tail_subscribe_replays_nothing_from_the_ring_even_when_it_has_frames() {
     );
 }
 
-/// The converse, and the reason the rule is written on the tail rather than on
-/// the channel: a subscribe with no tail is a reconnect carrying its own cursor,
-/// or `control`, whose log grows by thousands of heartbeats a day. Both stay on
-/// the ring, and neither may touch the store.
+/// Subscriptions without a tail use the ring: reconnects supply their own cursor, and
+/// control replay includes heartbeats that do not belong in the durable trace store.
 #[test]
 fn a_subscribe_without_a_tail_still_replays_from_the_ring() {
     let keys = Keys::generate();
@@ -500,9 +481,8 @@ fn signed_stop_forwards_with_device_identity() {
     let keys = Keys::generate();
     let mut hub = Hub::new(16);
     let mut s = SessionState::new(device(&keys), nonces());
-    // Stamped, as the app stamps every command it signs: a payload that says
-    // nothing about when it was signed is refused as stale and forwarded
-    // nowhere.
+    // Include a signing timestamp, or the boundary refuses the stop as stale before
+    // forwarding it.
     let body = signed_body(
         &keys,
         &serde_json::json!({
@@ -658,7 +638,6 @@ fn a_launch_signed_by_somebody_else_is_rejected_and_not_forwarded() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    // And nothing was handed onward.
     assert!(!effects.iter().any(|e| matches!(e, Effect::ToCp(_))));
 }
 
@@ -689,12 +668,9 @@ fn a_signed_approval_response_forwards_with_device_identity() {
     }
 }
 
-/// An approval grants a tool the authority the harness stopped to ask about, so
-/// an unsigned one must not reach the control plane at all.
-///
-/// The message is asserted, not merely that an error came back: a kind this
-/// session refuses outright also answers with an error, and a test that took
-/// any error for an answer would pass with the signature check gone.
+/// Approval authorizes a harness tool, so refuse unsigned responses before forwarding.
+/// Check the signature-specific error: accepting any error would also pass if the command
+/// became unknown and its signature guard disappeared.
 #[test]
 fn an_unsigned_approval_response_is_rejected_and_not_forwarded() {
     let keys = Keys::generate();
@@ -718,7 +694,6 @@ fn an_unsigned_approval_response_is_rejected_and_not_forwarded() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    // And nothing was handed onward.
     assert!(!effects.iter().any(|e| matches!(e, Effect::ToCp(_))));
 }
 
@@ -777,7 +752,6 @@ fn a_resume_signed_by_somebody_else_is_rejected_and_not_forwarded() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    // And nothing was handed onward.
     assert!(!effects.iter().any(|e| matches!(e, Effect::ToCp(_))));
 }
 
@@ -798,12 +772,10 @@ fn a_browse_forwards_unsigned() {
     ));
 }
 
-/// A read is admitted on the Noise session and the enrolment behind it, like
-/// `browse` and for the same reasons: it creates no process, writes nothing,
-/// and the control plane confines it to a root this boundary does not know.
-/// The boundary interprets none of the body — the path included, because
-/// `browse.rs` is the single interpreter of a device-supplied path and a second
-/// reader here would be a second place to get containment wrong.
+/// Reads create no process or writes, so session authentication and enrolment suffice
+/// without another signature. The control plane confines reads to the resident's root,
+/// which this boundary does not know. Leave path interpretation to its shared `browse.rs`
+/// resolver. Duplicating containment logic here would create another place for it to diverge.
 #[test]
 fn a_read_forwards_unsigned_with_the_sessions_device_identity() {
     let keys = Keys::generate();
@@ -827,21 +799,16 @@ fn a_read_forwards_unsigned_with_the_sessions_device_identity() {
         [Effect::ToCp(TunToCp::Inbound { device_id, frame })] => {
             assert_eq!(device_id, &keys.device_id());
             assert_eq!(frame.kind, "read");
-            // Forwarded whole and unexamined: the path is the control plane's
-            // to resolve, and this assertion is what would fail if this
-            // boundary started editing a body it does not interpret.
+            // Preserve the path verbatim for the control-plane resolver.
             assert_eq!(frame.body.as_ref().unwrap()["path"], "src/main.rs");
         }
         other => panic!("unexpected {other:?}"),
     }
 }
 
-/// The same property the `notify` arm rests on, and sharper here: a read
-/// returns the operator's file contents, so the device the answer is addressed
-/// to must be the one the Noise session authenticated. Read the id out of the
-/// body instead and one enrolled phone could have another phone's session
-/// answered with a file it asked for — an unsigned frame choosing its own
-/// recipient, with no signature check anywhere on this path to stop it.
+/// The session uses the Noise session’s device id for unsigned read replies. Taking a
+/// recipient from the body would let one phone send file contents to another phone’s
+/// session.
 #[test]
 fn a_read_naming_another_device_is_forwarded_as_the_senders_own() {
     let keys = Keys::generate();
@@ -875,15 +842,9 @@ fn a_read_naming_another_device_is_forwarded_as_the_senders_own() {
     }
 }
 
-/// Nothing this boundary will not admit reaches the control plane, and `read`
-/// buys no exemption from the two gates that were already there.
-///
-/// A sender with no enrolment never gets a `SessionState` at all — the registry
-/// lookup that builds one is in `ws.rs`, ahead of this file, and is what
-/// `serve.rs` covers for every kind at once. What is testable from here is the
-/// rest of the admission: the version gate above the match, and the arm's own
-/// word. The near-miss kind is deliberate — a `starts_with` where an equality
-/// belongs would admit an unnamed kind, and this is what would notice.
+/// Check the version gate and exact `read` kind at this boundary. Near-miss kinds detect
+/// accidental prefix matching. Enrolment rejection happens earlier in `ws.rs`, before
+/// `SessionState` construction, and is covered by `serve.rs`.
 #[test]
 fn a_read_this_boundary_cannot_admit_reaches_no_control_plane() {
     let keys = Keys::generate();
@@ -917,17 +878,10 @@ fn a_read_this_boundary_cannot_admit_reaches_no_control_plane() {
     }
 }
 
-/// What `tunel-cp`'s reader measured a window against, spelled out here rather
-/// than imported from the boundary it is testing.
-///
-/// `read.rs` shrinks a file window until the *serialized frame* fits the
-/// delivery ceiling, and it measures against placeholders as wide as every
-/// field a later hand stamps — the echoed nonce among them, at
-/// `MAX_STAMPED_BYTES`. Written as a literal for the reason `EVERY_COMMAND`'s
-/// words are written out below: taking the number from the constant under test
-/// would let the bound move and every assertion move with it, and a bound that
-/// can be widened — or set to zero — with nothing going red is not a bound
-/// anything has been shown to check.
+/// This constant pins the nonce width used when `read.rs` budgets serialized file
+/// windows. Later response stamping must fit its `MAX_STAMPED_BYTES` placeholders,
+/// including the echoed nonce. Keep an independent literal so changing the production
+/// bound cannot silently change this test’s expectation.
 const MEASURED_NONCE_BOUND: usize = 128;
 
 fn resolve_paths_with_nonce(nonce: &str) -> Frame {
@@ -965,8 +919,7 @@ fn a_resolve_paths_frame_reaches_the_control_plane_unsigned() {
 
 #[test]
 fn a_too_wide_resolve_paths_nonce_is_refused() {
-    // The proto answer budget and this boundary use one constant; it is held
-    // here to the width the reader measured with.
+    // Pin the shared protocol budget to the reader’s measured nonce width.
     assert_eq!(proto::payload::MAX_NONCE_BYTES, MEASURED_NONCE_BOUND);
     let keys = Keys::generate();
     let mut hub = Hub::new(16);
@@ -1046,15 +999,10 @@ fn read_with_nonce(nonce: &str) -> Frame {
     )
 }
 
-/// A window is cut to fit *before* the nonce is echoed onto it, so a nonce
-/// wider than the width that cutting assumed makes an already-measured frame
-/// bigger after the fact. At 40 KiB it puts a 24 KiB window past what the link
-/// will carry at all: the answer is dropped somewhere below, and the phone that
-/// asked holds a spinner nothing ever stops.
-///
-/// Both sizes, because they fail differently. The 40 KiB one is the shape that
-/// motivated the bound; the one-byte-over one is what stops the bound being
-/// quietly widened, and neither on its own would notice that.
+/// Window sizing precedes nonce echoing. A wider nonce can enlarge a measured frame past
+/// the delivery ceiling: a 40 KiB nonce with a 24 KiB window exceeds it and leaves the
+/// phone awaiting an answer. Test both that large case and one byte above the intended
+/// bound to detect accidental widening.
 #[test]
 fn a_read_whose_nonce_is_wider_than_the_window_was_measured_for_is_refused() {
     let keys = Keys::generate();
@@ -1078,15 +1026,9 @@ fn a_read_whose_nonce_is_wider_than_the_window_was_measured_for_is_refused() {
     }
 }
 
-/// The other side of the same bound, and the whole reason it is a pair: with
-/// only the refusal above, the bound could be zero — or one — and nothing here
-/// would say so, while every real read the phone sends was refused.
-///
-/// The nonce is asserted to arrive whole as well as to arrive. Trimming it to
-/// the bound would satisfy "the read was forwarded" and leave the phone a
-/// correlation token that matches nothing it asked for, which is worse than the
-/// refusal above: the request is answered, and the answer belongs to no
-/// question.
+/// The session accepts and preserves a nonce exactly at the limit. Rejection tests
+/// alone allow a zero bound, while forwarding with truncation would break answer
+/// correlation.
 #[test]
 fn a_read_whose_nonce_is_exactly_the_bound_is_still_forwarded() {
     let keys = Keys::generate();
@@ -1112,19 +1054,10 @@ fn a_read_whose_nonce_is_exactly_the_bound_is_still_forwarded() {
     }
 }
 
-/// A refusal says which command and why — in a sentence to the device, because
-/// the closed vocabulary has no word for either half of this one.
-///
-/// `RefusedCommand` has no `Read` variant, and `RefusalReason` has no reading
-/// of "too long": the nearest is `WrongType`, which means a field of the wrong
-/// JSON type, and a nonce of 40 KiB is the right type. Both sets are mirrored
-/// by hand in the phone, so a word added on this side that the app has no
-/// sentence for reaches an operator as an unreadable refusal.
-///
-/// So this refusal is answered and not recorded: the device is told, and
-/// nothing reaches the operator's trace. That is a limit of this bound rather
-/// than a property of it, and it is asserted here so that a later round adding
-/// the vocabulary has a test that names what changed.
+/// Nonce-width refusal uses a client error because `RefusedCommand` has no `Read` variant
+/// and `RefusalReason` has no length reason. The nonce is still a JSON string, so
+/// `WrongType` is inaccurate. Those closed sets are mirrored in the phone. Check the
+/// explanatory client response without adding an unsupported trace refusal.
 #[test]
 fn a_refused_read_says_which_command_and_why() {
     let keys = Keys::generate();
@@ -1138,10 +1071,8 @@ fn a_refused_read_says_which_command_and_why() {
     );
     match &effects[..] {
         [Effect::ToClient(ServerMsg::Error { message })] => {
-            // Which command, why, and the width it may not exceed. A message
-            // saying only "too long" leaves whoever reads it on the phone
-            // unable to tell which of the two things a device sends carrying a
-            // nonce was refused.
+            // Identify the command, nonce field and allowed width so the operator can
+            // distinguish this refusal from other nonce-bearing requests.
             assert!(
                 message.contains("read")
                     && message.contains("nonce")
@@ -1202,9 +1133,8 @@ fn a_forget_signed_by_somebody_else_is_rejected_and_not_forwarded() {
     ));
 }
 
-/// Choosing whether a session's news reaches this phone changes nothing but
-/// where this device's own alerts go, so the Noise session and enrolment are
-/// the whole authentication — as they are for `chat`.
+/// Notification preferences affect only the session device’s alerts, so Noise
+/// authentication and enrolment suffice, as for chat.
 #[test]
 fn an_unsigned_notify_sets_this_devices_own_opt_in() {
     let keys = Keys::generate();
@@ -1230,12 +1160,8 @@ fn an_unsigned_notify_sets_this_devices_own_opt_in() {
     }
 }
 
-/// The opt-in's owner is the session's own device and never what the frame
-/// claims. This is the whole of what makes `notify` safe to leave unsigned: a
-/// device can change where its own alerts go and nothing else. Read the id out
-/// of the body instead and an unsigned frame silences somebody else's phone,
-/// with the signature check that was never there as the only thing that would
-/// have stopped it.
+/// Unsigned `notify` must take its device id from the session. Reading the body’s claimed
+/// id would let one device disable another’s alerts.
 #[test]
 fn a_notify_naming_another_device_still_sets_only_the_senders_own() {
     let keys = Keys::generate();
@@ -1268,10 +1194,9 @@ fn a_notify_naming_another_device_still_sets_only_the_senders_own() {
     }
 }
 
-/// The off switch has to be carried too, or a bell can be rung and never
-/// silenced.
 #[test]
 fn a_notify_that_turns_it_off_says_so() {
+    // Forwarding only opt-ins would leave the operator unable to disable notifications.
     let keys = Keys::generate();
     let mut hub = Hub::new(16);
     let mut s = SessionState::new(device(&keys), nonces());
@@ -1287,8 +1212,8 @@ fn a_notify_that_turns_it_off_says_so() {
     }
 }
 
-/// A frame with nothing to name would otherwise be stored against the empty
-/// string, and the device would be subscribed to a session that cannot exist.
+/// The session rejects a missing model id instead of storing an opt-in under an empty
+/// string that names no resident.
 #[test]
 fn a_notify_with_no_model_is_refused_and_changes_nothing() {
     let keys = Keys::generate();
@@ -1314,9 +1239,8 @@ fn a_notify_with_no_model_is_refused_and_changes_nothing() {
         .any(|e| matches!(e, Effect::SetNotify { .. })));
 }
 
-/// Every distinct id stored is a key kept for the life of the enrolment and one
-/// atomic rewrite of the whole registry, so what a device can name has to have
-/// the shape a resident id really has.
+/// The session restricts stored opt-ins to valid resident-id syntax. Each new id
+/// consumes enrolment-lifetime storage and an atomic registry rewrite.
 #[test]
 fn a_notify_naming_an_implausible_session_is_refused() {
     let keys = Keys::generate();
@@ -1357,7 +1281,6 @@ fn a_notify_naming_an_implausible_session_is_refused() {
         serde_json::json!("has space"),
         "an id with a space",
     );
-    // And the shape a real one has is still accepted.
     let ok = s.handle(
         &mut hub,
         ClientMsg::SendFrame {
@@ -1370,10 +1293,8 @@ fn a_notify_naming_an_implausible_session_is_refused() {
     assert!(matches!(&ok[..], [Effect::SetNotify { .. }]));
 }
 
-/// An activity map with these ids in it, so a `notify` can be asked about a
-/// resident this server has actually heard of. Built as a body literal rather
-/// than from `ModelRow`: only `id`, `state` and `last_activity` are required,
-/// and the rest defaulting is what the reader is asked to tolerate anyway.
+/// Supply only `id`, `state` and `last_activity` in literal activity rows to exercise
+/// defaults for other fields without relying on `ModelRow` serialization.
 fn models_frame(ids: &[&str]) -> Frame {
     let rows: Vec<serde_json::Value> = ids
         .iter()
@@ -1386,13 +1307,9 @@ fn models_frame(ids: &[&str]) -> Frame {
     }
 }
 
-/// An opt-in is a key kept for the life of the enrolment, so what a device may
-/// name is bounded by what exists: the activity map is the list of what exists,
-/// and this boundary is where a name that is not on it stops.
-///
-/// The accepted half is the control. Without it this test passes just as well
-/// against a boundary that refuses every `notify` the moment any map is
-/// published, which is the whole feature broken and not a bound at all.
+/// The session bounds opt-ins to ids in the published activity map. Also accept an
+/// existing id, or rejecting every notification after map publication could pass the
+/// refusal assertion.
 #[test]
 fn a_notify_naming_a_session_the_activity_map_does_not_have_is_refused() {
     let keys = Keys::generate();
@@ -1425,7 +1342,6 @@ fn a_notify_naming_a_session_the_activity_map_does_not_have_is_refused() {
         .iter()
         .any(|e| matches!(e, Effect::SetNotify { .. })));
 
-    // The control: a session the map does have is still settable.
     let ok = s.handle(
         &mut hub,
         ClientMsg::SendFrame {
@@ -1438,13 +1354,9 @@ fn a_notify_naming_a_session_the_activity_map_does_not_have_is_refused() {
     );
 }
 
-/// The window between a launch and the first activity map that names it is
-/// real, and it is exactly when the operator taps the bell on the session they
-/// have just started. With no map to check against, "this resident does not
-/// exist" is a claim this boundary cannot make — so it does not make it.
-///
-/// Silence is not evidence of absence here, the same way `Unreachable` is not
-/// `Stopped` in the lifecycle.
+/// The session allows opt-in before the first activity map arrives, including the
+/// interval just after launch. An absent map cannot establish that a resident is
+/// missing, just as `Unreachable` does not establish `Stopped`.
 #[test]
 fn a_notify_before_any_activity_map_has_been_published_is_allowed() {
     let keys = Keys::generate();
@@ -1465,11 +1377,8 @@ fn a_notify_before_any_activity_map_has_been_published_is_allowed() {
     );
 }
 
-/// The refusal reads the *session's* device and the frame's model, never the
-/// other way round. This is the same property the accepted path rests on, and
-/// the refusal path is where it is easiest to lose: a refusal addressed to a
-/// device the frame named would be a record about somebody else's phone, in
-/// somebody else's trace.
+/// Attribute refused notifications to the session device and the requested model. A claimed
+/// device id in the body must not create a trace record attributed to another phone.
 #[test]
 fn a_refused_notify_is_still_reported_against_the_sending_device() {
     let keys = Keys::generate();
@@ -1501,11 +1410,9 @@ fn a_refused_notify_is_still_reported_against_the_sending_device() {
     assert_ne!(addressed, &victim.device_id());
 }
 
-/// The bell has to be drawn from what the server holds, not from whatever the
-/// app last remembered: two phones may sit on the same session with different
-/// answers, and a device that has just re-enrolled or reinstalled has no
-/// memory at all. Like the activity map, this is state rather than an event,
-/// so it is sent to whoever subscribes to control.
+/// Return persisted device-specific opt-ins on control subscription. Phones may choose
+/// different session alerts, and a reinstalled app has no local preference state to rely
+/// on.
 #[test]
 fn subscribing_to_control_is_told_which_sessions_notify_this_device() {
     let keys = Keys::generate();
@@ -1543,13 +1450,13 @@ fn subscribing_to_control_is_told_which_sessions_notify_this_device() {
         serde_json::json!(["m1", "m2"]),
         "the opt-ins have to arrive in a stable order, or an app comparing them redraws under the user"
     );
-    // Synthesised here rather than replayed from the channel, so it must not
-    // claim a position in the stream and hide a real frame behind its seq.
+    // A synthetic state answer must use sequence zero, or it could hide a real frame behind
+    // an invented stream position.
     assert_eq!(states[0].seq, 0);
 }
 
-/// A trace channel gets no opt-in state: it is the control channel that the
-/// interface draws its bells from, and a device may be on many traces.
+/// Return opt-in state only on control subscriptions. Trace subscriptions may be numerous
+/// and do not define the notification controls.
 #[test]
 fn subscribing_to_a_trace_is_not_told_about_opt_ins() {
     let keys = Keys::generate();
@@ -1571,8 +1478,8 @@ fn subscribing_to_a_trace_is_not_told_about_opt_ins() {
     );
 }
 
-/// A device that changes its mind and then resubscribes — the app does this on
-/// every reconnect — must not be handed back the answer it just replaced.
+/// Resubscription on reconnect must return the updated preference, not the state from
+/// before the device changed it.
 #[test]
 fn a_resubscribe_after_a_change_reflects_the_change() {
     let keys = Keys::generate();
@@ -1647,33 +1554,24 @@ fn a_subscriber_is_sent_every_piece_of_a_split_record() {
     let sent: Vec<u32> = (0..3u32)
         .filter(|&part| {
             let mut fr = trace(4);
-            fr.seq = 9; // every piece of a split record shares its sequence
+            fr.seq = 9;
             fr.part = Some(part);
             fr.parts = Some(3);
             s.on_live(&fr)
         })
         .collect();
-    // Without every piece the phone holds a record it can never rejoin, and
-    // shows nothing where the resident's largest work should be.
+    // Every part is needed to reassemble and render a split record.
     assert_eq!(sent, vec![0, 1, 2]);
 }
 
-// ---------------------------------------------------------------------------
-// The refusal `tunneld` reports to the control plane.
-//
-// `tunneld` is a system unit in a different trust domain and cannot take the
-// control plane's registry file lock, so it cannot write the refusal record
-// itself. It rejects at the boundary — the malformed frame never travels
-// deeper — and says what it rejected, so the control plane writes the record.
-// These tests pin the message's shape; the call site that raises it lives in
-// `session.rs` beside the one arm that decides what a device may send.
-// ---------------------------------------------------------------------------
+// The system daemon cannot write the control plane’s trace or acquire its registry lock.
+// Reject malformed commands here and send a typed `TunToCp::Refused` description for
+// control-plane recording. These tests pin that description’s wire shape.
 
 use proto::link::{RefusalReason, RefusedCommand};
 
-/// Every command this boundary can refuse, and every reason it can give. Both
-/// arrays are matched exhaustively below, so a variant added without a wire
-/// word fails to compile rather than reaching a trace as a surprise.
+/// These constants pin command and reason spellings independently of their
+/// serialization accessors.
 const EVERY_COMMAND: [RefusedCommand; 9] = [
     RefusedCommand::Stop,
     RefusedCommand::ApprovalResponse,
@@ -1712,9 +1610,8 @@ fn a_refusal_has_a_stable_tagged_shape() {
         r#"{"op":"refused","device_id":"d1","command":"stop","reason":"missing_field","model_id":"m1"}"#
     );
 
-    // A refused command that named no session it could be recorded against.
-    // The control plane still owes the operator the record; where it lands is
-    // its decision, and `null` is how it is told there is no session to use.
+    // A null model id leaves refusal placement to the control plane when no valid session
+    // id was supplied.
     let none = serde_json::to_string(&TunToCp::Refused {
         device_id: "d1".into(),
         command: RefusedCommand::Launch,
@@ -1742,11 +1639,9 @@ fn a_refusal_roundtrips_over_the_link() {
     assert_eq!(back, sent);
 }
 
-/// The words go into a durable trace and are read back months later, so they
-/// must not drift with a rename here — the same reason `MarkKind` states its
-/// subtypes rather than deriving them from its variant names. Two sources for
-/// one word is how they drift, so the serialized form and the accessor are
-/// asserted equal for every variant rather than written down twice.
+/// Refusal words persist in durable traces and must remain stable across Rust renames.
+/// Require serialization and `as_wire` to agree, then compare with independent literal
+/// spellings.
 #[test]
 fn every_refusal_word_is_the_word_it_serializes_as() {
     for c in EVERY_COMMAND {
@@ -1758,8 +1653,8 @@ fn every_refusal_word_is_the_word_it_serializes_as() {
         assert_eq!(json.as_str(), Some(r.as_wire()), "reason {r:?}");
     }
 
-    // Named, so that renaming one is a change to this list and not a silent
-    // change to what an operator reads in a trace six months from now.
+    // Literal expectations make protocol renames explicit rather than silently changing
+    // stored trace vocabulary.
     let commands: Vec<&str> = EVERY_COMMAND.iter().map(|c| c.as_wire()).collect();
     assert_eq!(
         commands,
@@ -1791,11 +1686,8 @@ fn every_refusal_word_is_the_word_it_serializes_as() {
     );
 }
 
-/// The whole point of the closed sets: a refusal describes what was rejected
-/// without carrying the rejected bytes. If `command` or `reason` were ever
-/// widened to a `String`, a malformed frame's own text would ride this message
-/// into the operator's trace unexamined — which is the shape a refusal record
-/// exists to avoid, not to create.
+/// The refusal restricts command and reason to closed enums. Free-form strings could
+/// copy rejected payload text into the operator’s trace.
 #[test]
 fn a_refusal_cannot_carry_free_text_from_the_frame_it_refused() {
     let hostile = r#"<script>alert(1)</script>"#;
@@ -1818,10 +1710,8 @@ fn a_refusal_cannot_carry_free_text_from_the_frame_it_refused() {
     }
 }
 
-/// `device_id` is the session's, never the frame's — the same property the
-/// `notify` arm rests on. A refusal is written into a trace the operator
-/// reads, so a frame that could name the device would let one enrolled phone
-/// author a record attributed to another.
+/// Trace refusal attribution must use the session device id. Accepting a frame-supplied id
+/// would let one enrolled phone author a refusal record attributed to another.
 #[test]
 fn a_refusal_names_the_device_from_the_session() {
     let refusal = TunToCp::Refused {
@@ -1837,33 +1727,14 @@ fn a_refusal_names_the_device_from_the_session() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The typed parse at the boundary.
-//
-// The eight signed kinds are read here with the same type the control plane
-// reads them with, from the bytes the signature covers. A payload that will
-// not read is refused and travels no further; what travels instead is the
-// description of the refusal, so the control plane can write it into the
-// operator's trace.
-// ---------------------------------------------------------------------------
+// Parse signed bytes with the same action types as the control plane. Malformed payloads
+// stop here, while typed refusal descriptions reach the control plane for trace recording.
 
-// ---------------------------------------------------------------------------
-// Freshness, and single use.
-//
-// A signature proves who wrote a command and that nothing changed it. It says
-// nothing about *when*, so a payload captured once would otherwise be a command
-// that keeps working for as long as the key stays enrolled — a stop, a forget,
-// a launch into a directory the operator once chose. Two checks close that and
-// they answer different questions: how long a captured payload is worth
-// anything at all, and whether this exact one has already been carried out.
-//
-// The `warn!` an unstamped command raises is not asserted here — this file
-// installs no tracing subscriber, and adding one for a single line would be a
-// second mechanism to keep working. The walkthrough is where that line is read,
-// off the real server log an app that does not yet stamp the field produces.
-// ---------------------------------------------------------------------------
+// Signatures establish signer and byte integrity, but do not bound replay time or count.
+// Check freshness and durable nonce spending separately. This file has no tracing
+// subscriber, so it does not assert the warning for an unstamped command. The walkthrough
+// checks that warning in the real server log.
 
-/// A signed stop naming `m1`, with whatever `issued_at` and nonce are given.
 fn stop_payload(nonce: &str, issued_at: u64) -> serde_json::Value {
     serde_json::json!({
         "action": "stop",
@@ -1873,9 +1744,9 @@ fn stop_payload(nonce: &str, issued_at: u64) -> serde_json::Value {
     })
 }
 
-/// The one command a run handed onward, having established it was not also
-/// refused. The mirror of `only_refusal`: a command that is forwarded *and*
-/// refused is the worst of both.
+/// The helper requires exactly one forwarded command and no simultaneous refusal. A
+/// command forwarded while reported refused would execute despite the trace claiming
+/// rejection.
 fn only_forwarded(effects: &[Effect]) -> &Frame {
     assert!(
         !effects
@@ -1916,14 +1787,8 @@ fn a_signed_stop_from_before_the_freshness_window_is_refused() {
     );
 }
 
-/// A stop from an app older than the field says nothing about when it was
-/// signed, and a claim that cannot be checked is not evidence: it is refused
-/// under the word a command signed too long ago already gets, rather than a
-/// second word the operator has never been shown. It was carried for one
-/// release so the server and the app could be deployed in either order — every
-/// action struct refuses an unknown field, so an app stamping before the server
-/// accepted it would have had every command refused as malformed. That release
-/// has shipped.
+/// The session treats absent `issued_at` as `RefusalReason::Stale`: the signature alone
+/// cannot establish when the stop was signed. Reuse the existing refusal vocabulary.
 #[test]
 fn a_signed_stop_with_no_issued_at_is_refused_as_stale() {
     let keys = Keys::generate();
@@ -1947,11 +1812,8 @@ fn a_signed_stop_with_no_issued_at_is_refused_as_stale() {
     );
 }
 
-/// The refusal must not spend the nonce: the same device, once it has been
-/// cold-launched onto an app that stamps the field, sends its next stop with
-/// whatever nonce it generates, and nothing about a refused command should have
-/// consumed anything. Checked here rather than assumed from the arm order,
-/// because that order is what the guard sequence in `session.rs` is for.
+/// Refuse missing timestamps before nonce spending so an updated app can use a nonce that
+/// was present in a refused command.
 #[test]
 fn an_unstamped_stop_spends_no_nonce() {
     let keys = Keys::generate();
@@ -1987,15 +1849,14 @@ fn the_same_signed_stop_sent_twice_is_carried_out_once() {
     );
     assert_eq!(only_forwarded(&first).kind, "stop");
 
-    // The identical bytes, as a capture of the first would be.
     let second = send(&mut s, &mut hub, signed_frame(&keys, "stop", payload));
     let (_, command, reason, _) = only_refusal(&second);
     assert_eq!(command, RefusedCommand::Stop);
     assert_eq!(reason, RefusalReason::Replayed);
 }
 
-/// Two devices are two namespaces. An enrolled phone must not be able to make
-/// another device's next command fail by using the nonce it is about to.
+/// Scope nonce spending by device so one enrolled phone cannot consume another phone’s next
+/// nonce.
 #[test]
 fn one_devices_nonce_does_not_spend_anothers() {
     let dir = tempfile::tempdir().unwrap();
@@ -2035,14 +1896,9 @@ fn one_devices_nonce_does_not_spend_anothers() {
     );
 }
 
-/// The property an in-process set cannot have. Every deploy restarts this
-/// daemon, so a payload captured before one would be replayable after it unless
-/// the log is on disk — which is precisely the window an attacker holding a
-/// captured payload has the most time to use.
-///
-/// The first log is **dropped** before the second is opened; a test that merely
-/// built a second `NonceLog` beside the first would pass against a set that
-/// never touched a file.
+/// Persist spent nonces across daemon restarts, including deploys, or captured commands
+/// become replayable again. Drop the first `NonceLog` before reopening its path to exclude
+/// a process-shared set that never writes to disk.
 #[test]
 fn a_stop_replayed_after_a_restart_is_still_refused() {
     let keys = Keys::generate();
@@ -2081,11 +1937,9 @@ fn a_stop_replayed_after_a_restart_is_still_refused() {
     );
 }
 
-/// The nonce is spent where the command is carried out and nowhere earlier. A
-/// payload delivered under a kind it was not signed for is refused by the
-/// re-kinding guard, and must leave the nonce unspent — otherwise anyone able
-/// to put a frame on this boundary could burn a command the operator is about
-/// to send by delivering a copy of it under the wrong kind.
+/// The session rejects a signed-action/frame-kind mismatch before spending its nonce.
+/// Otherwise a re-kinded copy could consume the nonce before the authorized command
+/// arrives.
 #[test]
 fn a_command_refused_before_it_ran_leaves_its_nonce_unspent() {
     let keys = Keys::generate();
@@ -2093,7 +1947,6 @@ fn a_command_refused_before_it_ran_leaves_its_nonce_unspent() {
     let mut s = SessionState::new(device(&keys), nonces());
     let payload = stop_payload("n1", proto::frame::now_ms());
 
-    // Signed as a stop, delivered as a forget.
     let rekinded = send(
         &mut s,
         &mut hub,
@@ -2109,8 +1962,6 @@ fn a_command_refused_before_it_ran_leaves_its_nonce_unspent() {
     );
 }
 
-/// One signed frame from this device, kinded as `kind` and carrying `payload`
-/// inside the signature.
 fn signed_frame(keys: &Keys, kind: &str, payload: serde_json::Value) -> Frame {
     frame(kind, signed_body(keys, &payload))
 }
@@ -2119,10 +1970,9 @@ fn send(s: &mut SessionState, hub: &mut Hub, frame: Frame) -> Vec<Effect> {
     s.handle(hub, ClientMsg::SendFrame { frame })
 }
 
-/// The refusal a run reported, having first established that the refused frame
-/// was not also forwarded. A refusal that still forwards is worse than no
-/// refusal at all: the malformed command runs *and* the trace says it was
-/// stopped.
+/// The helper requires exactly one refusal and no forwarded command. A refusal that
+/// also forwards would execute the malformed command while recording that it was
+/// rejected.
 fn only_refusal(effects: &[Effect]) -> (&str, RefusedCommand, RefusalReason, Option<&str>) {
     assert!(
         !effects
@@ -2150,12 +2000,9 @@ fn only_refusal(effects: &[Effect]) -> (&str, RefusedCommand, RefusalReason, Opt
     found.unwrap_or_else(|| panic!("nothing reported a refusal: {effects:?}"))
 }
 
-/// The defect the typed boundary exists for, in the state it actually occurs
-/// in: a `stop` signed over bytes that name no target. The signature is this
-/// device's own and good, so nothing about authentication catches it; the
-/// target was then completed downstream from `frame.model_id`, a routing field
-/// no signature covers, so the signed command could be pointed at any resident
-/// in transit.
+/// The session requires the stop target inside signed bytes. A valid signature without
+/// a target must not fall back to unsigned `frame.model_id`, which could be changed in
+/// transit to target another resident.
 #[test]
 fn a_signed_stop_with_no_target_inside_the_signature_is_refused_and_reported() {
     let keys = Keys::generate();
@@ -2174,15 +2021,13 @@ fn a_signed_stop_with_no_target_inside_the_signature_is_refused_and_reported() {
     assert_eq!(device_id, keys.device_id());
     assert_eq!(command, RefusedCommand::Stop);
     assert_eq!(reason, RefusalReason::MissingField);
-    // The envelope's routing field says where the record belongs. It is not
-    // the target — nothing signed it — which is exactly why the command was
-    // refused rather than completed from it.
+    // Use the unsigned envelope id only to place the refusal record, never to complete the
+    // missing signed target.
     assert_eq!(model_id, Some("m1"));
 }
 
-/// Every class of malformation the boundary can meet, and the word each is
-/// reported as. The reasons are read back out of a durable trace, so a payload
-/// reported under the wrong one describes a fault that did not happen.
+/// Classify malformed signed payloads precisely because their reason words persist in
+/// diagnostic traces.
 #[test]
 fn each_kind_of_malformed_signed_payload_is_reported_under_its_own_reason() {
     let keys = Keys::generate();
@@ -2246,18 +2091,14 @@ fn each_kind_of_malformed_signed_payload_is_reported_under_its_own_reason() {
     }
 }
 
-/// The signature covers `body.payload` and the action is read from inside it,
-/// so a payload signed for one action must not be re-kinded into another by
-/// the unsigned envelope that carries it. The control plane checks this too;
-/// the boundary refusing it means the re-kinded frame never reaches a handler
-/// at all.
+/// The session requires the signed payload action to match the frame kind before
+/// forwarding. The unsigned envelope cannot authorize a different operation, even
+/// though the control plane rechecks the mismatch.
 #[test]
 fn a_payload_signed_for_one_action_cannot_be_re_kinded_into_another() {
     let keys = Keys::generate();
     let mut hub = Hub::new(16);
     let mut s = SessionState::new(device(&keys), nonces());
-    // A well-formed forget — the operator really did sign this — carried on a
-    // frame that says `stop`.
     let effects = send(
         &mut s,
         &mut hub,
@@ -2276,28 +2117,17 @@ fn a_payload_signed_for_one_action_cannot_be_re_kinded_into_another() {
     assert_eq!(reason, RefusalReason::UnknownAction);
 }
 
-/// The same guard as above, aimed at the newest member of the signed set.
-///
-/// The two ways of getting it wrong are both here, because they fail for
-/// different reasons and only one of them is symmetrical. A payload signed to
-/// compact a session, delivered on a frame that says `set_harness_model`, is a
-/// device spending someone's signature on a standing change to the terms every
-/// later turn runs under; and a payload signed to switch the model, delivered
-/// on a frame that says `compact`, is that same signature spent on discarding
-/// the conversation instead. Neither is what the operator authorised, and both
-/// are refused before any handler sees them.
-///
-/// Mutation: in `session.rs`, delete the `if !kind.accepts(&action)` guard,
-/// or make `SignedAction::SetHarnessModel`'s `name()` answer `"compact"`. Either
-/// forwards one of these two as a command, and `only_refusal` panics on the
-/// `TunToCp::Inbound` it finds.
+/// The session rejects both compact-to-model-switch and model-switch-to-compact
+/// mismatches. One would change subsequent model use and the other would discard
+/// conversation context without authorization. Removing `kind.accepts(&action)` or
+/// making `SignedAction::SetHarnessModel::name` return `"compact"` forwards a
+/// mismatched command and fails `only_refusal`.
 #[test]
 fn a_payload_signed_for_one_action_cannot_be_re_kinded_into_a_model_switch() {
     let keys = Keys::generate();
     let mut hub = Hub::new(16);
     let mut s = SessionState::new(device(&keys), nonces());
 
-    // A well-formed compact, carried on a frame that says `set_harness_model`.
     let effects = send(
         &mut s,
         &mut hub,
@@ -2315,8 +2145,6 @@ fn a_payload_signed_for_one_action_cannot_be_re_kinded_into_a_model_switch() {
     );
     assert_eq!(reason, RefusalReason::UnknownAction);
 
-    // And the other way round: a well-formed model switch on a `compact`
-    // frame.
     let effects = send(
         &mut s,
         &mut hub,
@@ -2332,11 +2160,8 @@ fn a_payload_signed_for_one_action_cannot_be_re_kinded_into_a_model_switch() {
     assert_eq!(reason, RefusalReason::UnknownAction);
 }
 
-/// The same property the `notify` arm rests on, now that a second thing this
-/// boundary sends inward carries a device id: it comes from the session, so a
-/// body naming another device cannot author a record attributed to it. Here
-/// the naming is itself the fault — a surplus field in signed bytes — which is
-/// the only way a signed payload can carry one at all.
+/// An extra signed `device_id` is an unknown field. Refuse it while attributing the record
+/// to the session device, never the claimed device.
 #[test]
 fn a_refusal_names_the_sending_device_and_not_one_the_payload_claims() {
     let keys = Keys::generate();
@@ -2365,11 +2190,9 @@ fn a_refusal_names_the_sending_device_and_not_one_the_payload_claims() {
     assert_eq!(device_id, keys.device_id());
 }
 
-/// The record's home is checked for shape before it travels. The envelope's
-/// `model_id` is the sender's own bytes — no signature covers it — so an id
-/// that could not be a resident's names no session, and the control plane
-/// decides where such a refusal lands rather than being handed a channel name
-/// minted by whoever sent the frame.
+/// Validate the unsigned envelope’s model-id syntax before placing a refusal. If invalid,
+/// send no session id and let the control plane choose placement rather than accepting an
+/// arbitrary channel name.
 #[test]
 fn a_refusal_carries_no_session_it_cannot_vouch_for_the_shape_of() {
     let keys = Keys::generate();
@@ -2391,10 +2214,8 @@ fn a_refusal_carries_no_session_it_cannot_vouch_for_the_shape_of() {
     }
 }
 
-/// A refused frame is described, never carried. `Refused` has no field for the
-/// frame, and this is what keeps that true at the one place it is constructed:
-/// the malformed command must not travel one hop past the boundary whose whole
-/// job is stopping it.
+/// Send a typed refusal without copying the rejected payload or parser error text into
+/// effects beyond this boundary.
 #[test]
 fn a_refused_frame_itself_travels_no_further() {
     let keys = Keys::generate();
@@ -2406,16 +2227,13 @@ fn a_refused_frame_itself_travels_no_further() {
         signed_frame(
             &keys,
             "launch",
-            // The marker is the surplus field's own *name*, because that is
-            // where the sender's bytes end up: a parser's sentence for an
-            // unknown field quotes the key and not the value.
+            // Use the unknown field name as the marker because parser errors quote keys
+            // rather than their values.
             serde_json::json!({"action":"launch","nonce":"n1","hunter2":{"secret":true}}),
         ),
     );
-    // Checked over every effect, and before anything else is asserted: the
-    // ways the sender's bytes escape are the frame being forwarded after all
-    // and a parser's own sentence being copied into a message, and both are
-    // effects this would otherwise never look at.
+    // Check every effect for marker leakage, including accidental forwarding or copied
+    // parser diagnostics, before validating the refusal shape.
     let produced = format!("{effects:?}");
     assert!(
         !produced.contains("hunter2"),
@@ -2424,24 +2242,11 @@ fn a_refused_frame_itself_travels_no_further() {
     only_refusal(&effects);
 }
 
-/// What still gets through, kind by kind, in the shape the app really sends.
-/// The strict parse is a narrowing, and the thing a narrowing does wrong is
-/// refuse what was always valid — which on `stop` is the kill switch.
-///
-/// Covers the kinds that route to `TunToCp::Inbound` — the rows below are the
-/// list, so adding one here is how a new kind joins.
-/// `deploy_response` and `deploy_enroll` route to `Effect::ToUpdater`
-/// instead — a different destination entirely, not merely a different frame
-/// kind — so they get their own sibling assertion,
-/// `every_well_formed_deploy_command_reaches_the_updater_not_the_control_plane`,
-/// rather than an eighth row here that would silently need a different match
-/// arm underneath it.
-///
-/// Each row is given a nonce of its own before it is signed. The rows are the
-/// shape the app sends and every one of them writes `n1`, which is fine as a
-/// shape and is a replay as a sequence: a nonce is spent per device, not per
-/// command word, so nine commands under one token from one phone are one
-/// command and eight repeats of it.
+/// Strict parsing must still admit valid app commands, including Stop. Check control-plane
+/// `Inbound` dispatch and the separate `OpenApp` route. Deploy commands instead use
+/// `Effect::ToUpdater` and have their own tests. Assign a unique nonce per row before
+/// signing: nonce spending is per device, so the repeated literal `n1` would turn
+/// subsequent commands into replays regardless of command kind.
 #[test]
 fn every_well_formed_signed_command_still_reaches_the_control_plane() {
     let keys = Keys::generate();
@@ -2510,10 +2315,8 @@ fn every_well_formed_signed_command_still_reaches_the_control_plane() {
     .enumerate()
     {
         payload["nonce"] = serde_json::json!(format!("n{n}"));
-        // Stamped here rather than in each literal above, beside the nonce this
-        // loop already varies: every one of these is a command the app signs,
-        // and one saying nothing about when it was signed is refused as stale
-        // before its shape is ever read.
+        // Stamp each valid payload so freshness validation does not reject it before
+        // dispatch.
         payload["issued_at"] = serde_json::json!(proto::frame::now_ms());
         let effects = send(&mut s, &mut hub, signed_frame(&keys, kind, payload.clone()));
         match &effects[..] {
@@ -2522,8 +2325,8 @@ fn every_well_formed_signed_command_still_reaches_the_control_plane() {
                 assert_eq!(device_id, &keys.device_id());
                 assert_eq!(frame.kind, kind);
             }
-            // The opener is the connection, and the origin is what the
-            // control plane builds the app's from.
+            // App ownership follows the opening connection, and the control plane derives
+            // the app origin from the tunnel origin.
             [Effect::ToCp(TunToCp::OpenApp {
                 device_id,
                 conn,
@@ -2783,10 +2586,8 @@ fn forget_many_empty_and_oversized_lists_are_refused_at_the_signed_boundary() {
     }
 }
 
-/// The ceiling is the transport's, so the worst request it admits — every id
-/// as long as the tunnel allows — must still be one frame the phone can send,
-/// and must be handed onward. A ceiling raised past what fits fails here
-/// rather than as a removal a phone sends and never hears back from.
+/// The maximum bulk-forget request with maximum-length ids and nonce must fit one transport
+/// frame. Otherwise the boundary could admit a request the phone cannot send.
 #[test]
 fn forget_many_at_the_ceiling_with_the_longest_ids_fits_one_frame_and_is_forwarded() {
     let keys = Keys::generate();
@@ -2853,15 +2654,9 @@ fn native_cancel_and_bulk_forget_require_a_spendable_nonce() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The two deploy kinds: signed like the other five, but routed to the
-// updater over `card.sock` rather than to the control plane. Their re-kinding
-// guard is also different in kind, not just in words: `deploy_response`'s
-// frame kind and its payload's `action` word deliberately do not match (see
-// `CommandKind::DeployResponse`'s row in `proto::command`), which is exactly the shape a naive
-// `action.name() != frame.kind` check would refuse even when the phone did
-// everything right.
-// ---------------------------------------------------------------------------
+// Route deploy commands to the updater over `card.sock`. The `deploy_response` frame signs
+// action `deploy`, as specified by `CommandKind::DeployResponse`. Comparing action and
+// frame words directly would reject valid approvals.
 
 fn deploy_payload(
     request_id: &str,
@@ -2876,23 +2671,15 @@ fn deploy_payload(
         "serial": serial,
         "deploy_sig": "c2lnbmF0dXJlLWJ5dGVzLXBsYWNlaG9sZGVyLTY0Ynl0ZXMtbG9uZy1wYWRkZWQtb3V0IQ==",
         "nonce": nonce,
-        // Stamped as the app stamps every command it signs: an unstamped one is
-        // refused as stale and reaches neither the updater nor the trace.
+        // Include a current timestamp so the deploy command reaches dispatch instead of
+        // producing a stale refusal.
         "issued_at": proto::frame::now_ms(),
     })
 }
 
-/// Property: a well-formed, outer-signed `deploy_response` produces exactly
-/// one `Effect::ToUpdater(TunToUpdater::Response { .. })`, addressed to the
-/// *session's* device id, carrying the verified payload whole — never a
-/// `TunToCp::Inbound`, which is the wrong destination for something that
-/// creates no resident process and touches no trace.
-///
-/// Mutation: in `session.rs`, delete the `Ok(SignedAction::Deploy(_))` arm so
-/// deploy frames fall through to the generic `Ok(_) => Inbound` arm. Run by
-/// hand: the match below then sees `Effect::ToCp(TunToCp::Inbound { .. })`
-/// instead of `Effect::ToUpdater`, and this test's `match &effects[..]`
-/// panics on `other`.
+/// Forward the whole verified deploy payload as one `ToUpdater(Response)` with the session
+/// device id. Sending it through control-plane `Inbound` would target the wrong daemon.
+/// Removing deploy-specific dispatch was measured to fail this effect match.
 #[test]
 fn a_well_formed_deploy_response_reaches_the_updater_addressed_to_the_device() {
     let keys = Keys::generate();
@@ -2921,15 +2708,9 @@ fn a_well_formed_deploy_response_reaches_the_updater_addressed_to_the_device() {
     }
 }
 
-/// Property: a well-formed, outer-signed `deploy_enroll` produces exactly one
-/// `Effect::ToUpdater(TunToUpdater::Enroll { .. })`, with the device id from
-/// the session and the enroll's own `deploy_pub`/`nonce` carried through so
-/// the fingerprint answer can echo the nonce back.
-///
-/// Mutation: in `session.rs`, swap `enroll.deploy_pub` for a literal (e.g.
-/// `String::new()`) in the `Enroll` construction. Run by hand: this test's
-/// `assert_eq!(deploy_pub, "deploy-pub-key-bytes")` fails against the empty
-/// string.
+/// The session preserves deploy enrolment’s public key and nonce for the updater’s
+/// correlated fingerprint response. Replacing the key with an empty literal was
+/// measured to fail the key assertion.
 #[test]
 fn a_well_formed_deploy_enroll_reaches_the_updater_with_its_key_and_nonce() {
     let keys = Keys::generate();
@@ -2959,8 +2740,6 @@ fn a_well_formed_deploy_enroll_reaches_the_updater_with_its_key_and_nonce() {
     }
 }
 
-/// Sibling to `every_well_formed_signed_command_still_reaches_the_control_plane`:
-/// both deploy kinds land as `Effect::ToUpdater`, never as `Effect::ToCp`.
 #[test]
 fn every_well_formed_deploy_command_reaches_the_updater_not_the_control_plane() {
     let keys = Keys::generate();
@@ -2989,20 +2768,10 @@ fn every_well_formed_deploy_command_reaches_the_updater_not_the_control_plane() 
     }
 }
 
-/// A forged outer signature on a `deploy_response` is answered exactly like a
-/// forged signature on any other signed kind: an `Error` to the client, no
-/// `TunToCp::Refused` (the boundary has no evidence this device sent it), and
-/// — the property specific to deploy — no `Effect::ToUpdater` either. The
-/// missing case (`Effect::ToUpdater` on a forged signature) is exactly the
-/// failure a device's own bytes would let it reach the updater without ever
-/// having been signed by the enrolled identity key.
-///
-/// Mutation: in `session.rs`'s combined signed match arm, drop the
-/// `verify_body` gate for the deploy kinds — e.g. change the arm's guard so a
-/// `deploy_response`/`deploy_enroll` frame falls through to unsigned handling
-/// (the `chat`/`browse`/`read` treatment), forwarding the frame regardless of
-/// signature. Run by hand: this test's `assert!(!effects.iter().any(...
-/// ToUpdater ...)))` fails because the forged frame now reaches the updater.
+/// A forged outer signature must produce only a client error, with neither updater dispatch
+/// nor an attributed trace refusal: the signature does not establish this device authored
+/// the payload. Bypassing `verify_body` for deploy commands was measured to forward the
+/// forged frame and fail this test.
 #[test]
 fn a_forged_deploy_response_signature_produces_no_effect_to_updater() {
     let keys = Keys::generate();
@@ -3030,10 +2799,8 @@ fn a_forged_deploy_response_signature_produces_no_effect_to_updater() {
     }
 }
 
-/// A `deploy_enroll` with no signature at all is the same case as no
-/// signature on any other signed kind: there are no bytes to verify, so it
-/// never reaches the parse, and — the deploy-specific property — never
-/// reaches `Effect::ToUpdater`.
+/// The session rejects an absent signature before payload parsing or updater dispatch,
+/// as for other signed commands.
 #[test]
 fn a_deploy_enroll_with_no_signature_at_all_produces_no_effect_to_updater() {
     let keys = Keys::generate();
@@ -3056,36 +2823,18 @@ fn a_deploy_enroll_with_no_signature_at_all_produces_no_effect_to_updater() {
     }
 }
 
-/// The re-kinding guard, specifically at the point the table's
-/// `deploy_response` row (action word `deploy`) exists to handle: a well-formed `deploy_enroll` payload's action word
-/// carried on the `deploy_response` frame kind (and the reverse), where a
-/// check that only compared `action.name()` against `frame.kind` by exact
-/// equality would wrongly accept a `deploy_enroll` payload delivered as a
-/// `deploy_response`, since nothing would be there to refuse the mismatch at
-/// all.
-///
-/// Mutation: in `session.rs`, delete the `if !kind.accepts(&action)` guard
-/// entirely. Run by hand: the
-/// first case in this loop — a `deploy_enroll` payload under the
-/// `deploy_response` frame kind — no longer hits any refusing arm and instead
-/// falls into the `CommandKind::DeployResponse` arm, producing
-/// `Effect::ToUpdater(TunToUpdater::Response { .. })`; `only_refusal` then
-/// panics with "nothing reported a refusal". (Making `accepts` compare the
-/// action word with the frame kind's own wire word does *not*
-/// break this test — every case here uses a payload whose action word
-/// already differs from its frame's *own* kind, so a same-kind check still
-/// refuses each one; that mutation is instead caught by
-/// `a_well_formed_deploy_response_reaches_the_updater_addressed_to_the_device`,
-/// whose payload's action word genuinely is `"deploy"` under frame kind
-/// `"deploy_response"`.)
+/// The session rejects cross-kind deploy payloads through `kind.accepts(&action)`.
+/// Removing that guard was measured to route a `deploy_enroll` action as
+/// `ToUpdater(Response)` under a `deploy_response` frame, failing `only_refusal`.
+/// Comparing action words directly with frame-kind words still rejects all mismatches
+/// here, but incorrectly rejects valid `deploy` under `deploy_response`. The
+/// valid-response test detects that separate mutation.
 #[test]
 fn a_deploy_payload_cannot_be_re_kinded_across_the_two_deploy_frame_kinds() {
     let keys = Keys::generate();
     let mut hub = Hub::new(16);
     let mut s = SessionState::new(device(&keys), nonces());
 
-    // A well-formed `deploy_enroll` payload, sent under the `deploy_response`
-    // frame kind.
     let effects = send(
         &mut s,
         &mut hub,
@@ -3099,8 +2848,6 @@ fn a_deploy_payload_cannot_be_re_kinded_across_the_two_deploy_frame_kinds() {
     assert_eq!(command, RefusedCommand::DeployResponse);
     assert_eq!(reason, RefusalReason::UnknownAction);
 
-    // And the reverse: a well-formed `deploy_response` payload (action
-    // `"deploy"`), sent under the `deploy_enroll` frame kind.
     let effects = send(
         &mut s,
         &mut hub,
@@ -3114,8 +2861,6 @@ fn a_deploy_payload_cannot_be_re_kinded_across_the_two_deploy_frame_kinds() {
     assert_eq!(command, RefusedCommand::DeployEnroll);
     assert_eq!(reason, RefusalReason::UnknownAction);
 
-    // And an action belonging to a wholly different signed kind, sent as a
-    // deploy_response.
     let effects = send(
         &mut s,
         &mut hub,
@@ -3130,10 +2875,8 @@ fn a_deploy_payload_cannot_be_re_kinded_across_the_two_deploy_frame_kinds() {
     assert_eq!(reason, RefusalReason::UnknownAction);
 }
 
-/// Every class of malformation the boundary can meet on the two deploy kinds,
-/// mirroring `each_kind_of_malformed_signed_payload_is_reported_under_its_own_reason`
-/// for the original five. Refused and reported, never forwarded to the
-/// updater.
+/// Classify malformed deploy payloads by their precise refusal reasons and prevent every
+/// updater effect, independently of control-plane command tests.
 #[test]
 fn each_kind_of_malformed_deploy_payload_is_reported_under_its_own_reason() {
     let keys = Keys::generate();
@@ -3200,13 +2943,9 @@ fn each_kind_of_malformed_deploy_payload_is_reported_under_its_own_reason() {
     }
 }
 
-/// The same property the `notify`/`forget` arms rest on, now for the two
-/// kinds that route to the updater rather than the control plane: the device
-/// id an `Effect::ToUpdater` carries comes from the *session*, never from the
-/// signed payload. Neither `Deploy` nor `DeployEnroll` declares a `device_id`
-/// field at all — both `deny_unknown_fields` — so the only way a payload can
-/// even attempt to claim one is as a surplus field, which is refused before
-/// any `Effect::ToUpdater` is built.
+/// Updater effects take device identity from the session. Signed `Deploy` and
+/// `DeployEnroll` payloads reject an extra `device_id` through `deny_unknown_fields` before
+/// creating an updater effect.
 #[test]
 fn a_deploy_kind_cannot_have_its_device_id_forwarded_from_the_payload() {
     let keys = Keys::generate();
@@ -3230,9 +2969,6 @@ fn a_deploy_kind_cannot_have_its_device_id_forwarded_from_the_payload() {
     assert_eq!(device_id, keys.device_id());
     assert!(!effects.iter().any(|e| matches!(e, Effect::ToUpdater(_))));
 
-    // And on the happy path, with no such surplus field at all: the
-    // `ToUpdater` still carries the session's device id, never anything the
-    // payload could have said.
     let effects = send(
         &mut s,
         &mut hub,
@@ -3250,14 +2986,8 @@ fn a_deploy_kind_cannot_have_its_device_id_forwarded_from_the_payload() {
     }
 }
 
-/// A forged signature is not reported as a refusal. It is answered to the
-/// client exactly as it was before and nothing is recorded — the boundary has
-/// no evidence the enrolled device sent it at all, and a record naming that
-/// device would be attributing to it something anyone on the link could have
-/// written.
-///
-/// Pinned so that this stays a deliberate boundary of the refusal record
-/// rather than an omission nobody noticed.
+/// Answer forged signatures without recording an attributed refusal. The signature does not
+/// establish the enrolled device authored the command.
 #[test]
 fn a_forged_signature_is_answered_but_not_recorded_as_a_refusal() {
     let keys = Keys::generate();
@@ -3282,8 +3012,8 @@ fn a_forged_signature_is_answered_but_not_recorded_as_a_refusal() {
     }
 }
 
-/// And a body with no signed bytes at all is the same case: there is nothing
-/// to verify, so it never reaches the parse.
+/// The session rejects a missing signature before parsing, without recording an
+/// attributed command refusal.
 #[test]
 fn a_signed_kind_with_no_signature_at_all_is_answered_and_not_recorded() {
     let keys = Keys::generate();
@@ -3302,15 +3032,10 @@ fn a_signed_kind_with_no_signature_at_all_is_answered_and_not_recorded() {
     }
 }
 
-/// The defect this closes, in the operator's own terms: a `notify` whose `on`
-/// is of the wrong type silently switched their alerts *off* and wrote that to
-/// the registry. `as_bool()` answers `None` for `"true"` and for `1`, and the
-/// old default read that as "off".
-///
-/// What made it the shape this codebase says it cannot notice is what the
-/// operator would have seen: the bell renders only from the `notify_state`
-/// echo and never optimistically, so the symptom was a toggle that refuses to
-/// move, with nothing said anywhere.
+/// The session rejects non-boolean `notify.on` rather than defaulting failed
+/// `as_bool()` conversion to false. That default could silently disable alerts. Because
+/// the app draws its switch only from `notify_state`, the visible symptom would be a
+/// switch that does not change without explaining why.
 #[test]
 fn a_notify_whose_on_is_not_a_boolean_is_refused_and_never_read_as_off() {
     for bad in [
@@ -3321,9 +3046,7 @@ fn a_notify_whose_on_is_not_a_boolean_is_refused_and_never_read_as_off() {
         let keys = Keys::generate();
         let mut hub = Hub::new(16);
         let mut s = SessionState::new(device(&keys), nonces());
-        // Opt in first, so "refused" and "switched off" are distinguishable:
-        // if the refusal silently fell through to `false` this device's own
-        // set would lose the model, which is the defect.
+        // Opt in first to distinguish refusal from an unintended change to false.
         s.handle(
             &mut hub,
             ClientMsg::SendFrame {
@@ -3364,15 +3087,12 @@ fn a_notify_whose_on_is_not_a_boolean_is_refused_and_never_read_as_off() {
         assert_eq!(*reason, RefusalReason::WrongType);
         assert_eq!(model_id.as_deref(), Some("m1"));
 
-        // Nothing was written, and nothing was quietly switched off.
         assert!(
             !effects
                 .iter()
                 .any(|e| matches!(e, Effect::SetNotify { .. })),
             "an `on` of {bad} still reached the registry: {effects:?}"
         );
-        // And the operator is told, rather than left with a toggle that will
-        // not move for a reason nothing states.
         assert!(
             effects
                 .iter()
@@ -3382,8 +3102,7 @@ fn a_notify_whose_on_is_not_a_boolean_is_refused_and_never_read_as_off() {
     }
 }
 
-/// Absent is the same fault as mistyped, and for the same reason: there is no
-/// value to act on, so acting on one is inventing it.
+/// A missing `on` field must not invent a false preference. Report `MissingField` instead.
 #[test]
 fn a_notify_with_no_on_at_all_is_refused_rather_than_read_as_off() {
     let keys = Keys::generate();
@@ -3410,11 +3129,10 @@ fn a_notify_with_no_on_at_all_is_refused_rather_than_read_as_off() {
         .any(|e| matches!(e, Effect::SetNotify { .. })));
 }
 
-/// Leniency is retained where a field carries no authority. Only a *signed*
-/// payload rejects unknown fields, because there a field the signer wrote and
-/// the server ignored changes the meaning of what was signed. Rejecting them
-/// here would make every additive protocol change a version bump, and under
-/// the operator's decision every bump is a dead phone until they force-close.
+/// Tolerate extra unsigned notification fields to permit additive protocol changes. Signed
+/// payloads reject unknown fields because ignoring signed content could change the
+/// authorized meaning. Avoiding an unnecessary version bump also avoids requiring an
+/// installed app restart.
 #[test]
 fn a_notify_carrying_a_field_this_server_does_not_know_still_works() {
     let keys = Keys::generate();
@@ -3435,18 +3153,9 @@ fn a_notify_carrying_a_field_this_server_does_not_know_still_works() {
     }
 }
 
-/// The opt-in echo is `proto::payload::NotifyState`, whole — not a `json!`
-/// literal that happens to match the type the phone reads it with.
-///
-/// Asserted as the entire body rather than field by field, because the
-/// question is what the wire carries and not what one field says: a literal
-/// grows a key nobody declared without any field-wise assertion noticing, and
-/// this frame's shape is the only statement of it either side had.
-///
-/// The order is the assertion. `notify_models` is a `BTreeSet` and the type's
-/// field is a `Vec`, so the port is exactly where sortedness could be lost —
-/// and an app comparing this against what it holds redraws under the user's
-/// fingers when two identical answers arrive spelled differently.
+/// Compare the entire `NotifyState` body so undeclared extra fields cannot pass per-field
+/// assertions. Preserve order when converting `BTreeSet` to `Vec`: equivalent answers with
+/// unstable order can trigger redraws while the operator uses the controls.
 #[test]
 fn the_opt_in_echo_is_the_body_its_type_declares() {
     let models: BTreeSet<String> = ["m2", "m1", "m10"].iter().map(|s| s.to_string()).collect();
@@ -3459,20 +3168,15 @@ fn the_opt_in_echo_is_the_body_its_type_declares() {
         "the bytes the phone reads, whole"
     );
 
-    // And it reads back as the type that now builds it: a body that parsed but
-    // re-emitted a different shape would rewrite the protocol the moment the
-    // construction site moved onto the type.
+    // Require the parsed type to serialize back to the identical body, preserving the wire
+    // contract.
     let state = NotifyState::from_frame(&frame).expect("the echo is a NotifyState");
     assert_eq!(state.models, ["m1", "m10", "m2"]);
     assert_eq!(state.to_body(), *frame.body.as_ref().unwrap());
 }
 
-/// A device that asked about nothing gets an empty list, not an absent field.
-///
-/// The distinction is the whole of the bell's state on a fresh install: the
-/// app's reader defaults an absent `models` and would draw the same thing
-/// either way, so an echo that dropped the key would look right for exactly as
-/// long as nobody changed that default.
+/// Emit an explicit empty `models` array. The app currently defaults missing data to empty,
+/// which could hide an incorrectly omitted protocol field.
 #[test]
 fn a_device_opted_into_nothing_is_told_so_explicitly() {
     let frame = notify_state_frame(&BTreeSet::new());
@@ -3482,19 +3186,14 @@ fn a_device_opted_into_nothing_is_told_so_explicitly() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Compacting a resident's conversation: signed like a stop, and refused the
-// same way when the signature or the payload does not hold up.
-
 #[test]
 fn a_compact_with_a_bad_signature_is_rejected_and_not_forwarded() {
-    // The one property this boundary exists for. A device that cannot sign
-    // cannot discard the conversation a model is working from.
+    // Compaction discards conversation context, so require the enrolled signing key before
+    // forwarding.
     let keys = Keys::generate();
     let other = Keys::generate();
     let mut hub = Hub::new(16);
     let mut s = SessionState::new(device(&keys), nonces());
-    // Signed by a key this session was never paired with.
     let frame = signed_frame(
         &other,
         "compact",
@@ -3511,10 +3210,8 @@ fn a_compact_with_a_bad_signature_is_rejected_and_not_forwarded() {
 
 #[test]
 fn a_payload_signed_as_a_stop_cannot_be_delivered_as_a_compact() {
-    // The re-kinding guard, exercised through the boundary rather than by
-    // asserting on the table's action word — that is the kind's own word,
-    // so an assertion on it answers correctly before any of this exists and
-    // could never have failed.
+    // Exercise re-kinding at the boundary. Checking only the command table’s action word
+    // cannot establish enforcement in the handler.
     let keys = Keys::generate();
     let mut hub = Hub::new(16);
     let mut s = SessionState::new(device(&keys), nonces());
@@ -3531,9 +3228,8 @@ fn a_payload_signed_as_a_stop_cannot_be_delivered_as_a_compact() {
 
 #[test]
 fn a_compact_naming_no_target_is_refused_rather_than_forwarded() {
-    // The field that decides whose conversation is discarded is not one to
-    // default, and the refusal has to happen here — the boundary whose job is
-    // stopping a malformed command does not hand it one hop deeper.
+    // Require the target inside the signed compact payload. Do not forward a malformed
+    // request or supply an unsigned default target.
     let keys = Keys::generate();
     let mut hub = Hub::new(16);
     let mut s = SessionState::new(device(&keys), nonces());
@@ -3547,17 +3243,10 @@ fn a_compact_naming_no_target_is_refused_rather_than_forwarded() {
     assert_eq!(command, RefusedCommand::Compact);
 }
 
-// ---------------------------------------------------------------------------
-// Taking a device's access away. Two kinds, and they sit on opposite sides of
-// the signature rule: `revoke_device` removes an enrolled identity and the
-// tunnel peer under it, and `list_devices` is a read of what is enrolled.
-//
-// The two devices in a revoke are never the same one. The signature is the
-// *requester's* — the phone in the operator's hand — and the `device_id`
-// inside it names the *target*. A boundary that required them to match would
-// refuse every real revoke, and one that read the target from the envelope
-// would let an approval signed for one device be re-aimed at another.
-// ---------------------------------------------------------------------------
+// The signed `revoke_device` removes an enrolment and its tunnel peer, while unsigned
+// `list_devices` only reads enrolments. Revocation uses the session requester’s signature
+// and a different target id inside the signed payload. Requiring matching ids would reject
+// valid revokes. Taking the target from the unsigned envelope would permit retargeting.
 
 #[test]
 fn an_unsigned_revoke_device_is_refused_at_the_boundary() {
@@ -3599,16 +3288,9 @@ fn a_list_devices_is_answered_rather_than_refused_as_an_unknown_kind() {
     );
 }
 
-/// The property the whole revocation path rests on: the requester comes from
-/// the session and the target comes from inside the signature, and they are
-/// **different devices**. Two real keypairs, so an implementation that echoed
-/// the session's own id as the target — or read the target off the frame
-/// envelope, which no signature covers — is visible here rather than hidden
-/// behind one id standing for both.
-///
-/// Mutation: in `session.rs`'s `RevokeDevice` arm, set `target` to
-/// `self.device.device_id.clone()`. Run by hand: the `assert_eq!` on `target`
-/// fails, naming the requester where the victim should be.
+/// The test uses distinct requester and target key pairs to establish session-based
+/// requester attribution and a signed target. Setting the target to
+/// `self.device.device_id` was measured to fail the target assertion.
 #[test]
 fn a_signed_revoke_names_the_requester_from_the_session_and_the_target_from_inside_it() {
     let requester = Keys::generate();
@@ -3638,9 +3320,9 @@ fn a_signed_revoke_names_the_requester_from_the_session_and_the_target_from_insi
             assert_eq!(asked_by, &requester.device_id());
             assert_eq!(target, &victim.device_id());
             assert_eq!(nonce, "n-revoke");
-            // Verbatim, never re-serialized: the root helper checks this
-            // signature against its own copy of the registry, and a
-            // re-encoded copy of the same value is different bytes.
+            // Preserve signed bytes verbatim. The root helper verifies against its own
+            // registry, and reserializing an equivalent JSON value can change signature
+            // bytes.
             assert_eq!(
                 signed,
                 &payload.to_string(),
@@ -3652,9 +3334,8 @@ fn a_signed_revoke_names_the_requester_from_the_session_and_the_target_from_insi
     }
 }
 
-/// A revoke is never handed to the control plane. It acts on this daemon's own
-/// registry and on a WireGuard peer only the root helper can reach, neither of
-/// which `tunel-cp` has ever seen.
+/// Revocation belongs to this daemon’s device registry and the root WireGuard helper, so it
+/// must never dispatch to the resident control plane.
 #[test]
 fn a_signed_revoke_is_not_forwarded_to_the_control_plane() {
     let requester = Keys::generate();
@@ -3677,7 +3358,7 @@ fn a_signed_revoke_is_not_forwarded_to_the_control_plane() {
     );
 }
 
-/// The field that decides *whose* access is taken away is not one to default.
+/// The session never defaults the device whose access a signed revoke removes.
 #[test]
 fn a_revoke_naming_no_target_is_refused_rather_than_acted_on() {
     let keys = Keys::generate();
@@ -3701,9 +3382,8 @@ fn a_revoke_naming_no_target_is_refused_rather_than_acted_on() {
     assert_eq!(reason, RefusalReason::MissingField);
 }
 
-/// A payload the operator signed to stop a resident must not become an
-/// instruction to remove a device, and vice versa. Both directions, because
-/// each alone passes a guard that only compares one way round.
+/// The test checks rejection of stop/revoke re-kinding in both directions to detect a
+/// guard enforcing only one direction of the mismatch.
 #[test]
 fn a_revoke_payload_cannot_be_re_kinded_and_neither_can_a_stop_become_one() {
     let keys = Keys::generate();
@@ -3742,9 +3422,8 @@ fn a_revoke_payload_cannot_be_re_kinded_and_neither_can_a_stop_become_one() {
     assert_eq!(reason, RefusalReason::UnknownAction);
 }
 
-/// The listing is addressed to the device that asked, from the session — the
-/// same rule `notify` and `read` rest on. A body naming a device is not read,
-/// so one enrolled phone cannot have a listing delivered to another.
+/// The session uses the session device as the listing recipient. Ignore a claimed body
+/// id so one phone cannot direct replies into another phone’s connection.
 #[test]
 fn a_list_devices_is_addressed_to_the_asking_device_and_never_to_one_it_names() {
     let asker = Keys::generate();
@@ -3765,11 +3444,9 @@ fn a_list_devices_is_addressed_to_the_asking_device_and_never_to_one_it_names() 
     }
 }
 
-/// Asking for the usage limits makes the control plane start harness
-/// processes, so the boundary holds it to everything a signed command is held
-/// to: a signature by the enrolled key, freshness, and a nonce spent once. Only
-/// then is it forwarded — to the control plane, which is what starts them,
-/// never answered here the way `list_devices` is.
+/// Usage checks start harness processes under operator credentials. Require an enrolled
+/// signature, freshness and single-use nonce before forwarding to the control plane that
+/// starts them.
 #[test]
 fn usage_limits_is_signed_fresh_and_single_use_and_forwarded_only_then() {
     let keys = Keys::generate();
@@ -3777,7 +3454,6 @@ fn usage_limits_is_signed_fresh_and_single_use_and_forwarded_only_then() {
     let mut s = SessionState::new(device(&keys), nonces());
     let at = |ms: u64| serde_json::json!({"action":"usage_limits","nonce":"u-1","issued_at":ms});
 
-    // Unsigned: the bare payload as a body, and a signature by another key.
     let bare = send(
         &mut s,
         &mut hub,
@@ -3801,7 +3477,6 @@ fn usage_limits_is_signed_fresh_and_single_use_and_forwarded_only_then() {
         "a usage_limits signed by a key that is not enrolled was not refused: {forged:?}"
     );
 
-    // Stale: signed long enough ago that a captured copy no longer works.
     let stale = send(
         &mut s,
         &mut hub,
@@ -3820,7 +3495,6 @@ fn usage_limits_is_signed_fresh_and_single_use_and_forwarded_only_then() {
         "the envelope's session, checked for shape only"
     );
 
-    // Fresh: forwarded, once.
     let fresh = signed_frame(&keys, "usage_limits", at(proto::frame::now_ms()));
     let first = send(&mut s, &mut hub, fresh.clone());
     assert_eq!(only_forwarded(&first).kind, "usage_limits");
@@ -3830,8 +3504,8 @@ fn usage_limits_is_signed_fresh_and_single_use_and_forwarded_only_then() {
     assert_eq!(reason, RefusalReason::Replayed);
 }
 
-/// An empty nonce spends nothing, so a usage_limits carrying one would be
-/// replayable; it is refused as a malformed command instead.
+/// The session requires a nonempty usage-check nonce for replay protection. An empty
+/// value cannot identify a spent command and must fail parsing as malformed.
 #[test]
 fn usage_limits_with_an_empty_nonce_is_refused() {
     let keys = Keys::generate();
@@ -3850,9 +3524,8 @@ fn usage_limits_with_an_empty_nonce_is_refused() {
     assert_eq!(command, RefusedCommand::UsageLimits);
 }
 
-/// A payload signed for `usage_limits` cannot be delivered as a stop, and a
-/// stop's payload cannot be delivered as a usage check: the action inside the
-/// signature has to be the kind the frame claims.
+/// The signed usage-check action must match its frame kind, independently in both
+/// stop-to-usage and usage-to-stop directions.
 #[test]
 fn usage_limits_payloads_cannot_be_re_kinded_either_way() {
     let keys = Keys::generate();
@@ -3878,7 +3551,6 @@ fn usage_limits_payloads_cannot_be_re_kinded_either_way() {
     }
 }
 
-/// A found row's id: `found/<owner>/<pid>-<starttime>`.
 const FOUND_ID: &str = "found/isatools/4242-987654321";
 
 fn found_transcript_with_nonce(nonce: &str) -> Frame {
@@ -3891,10 +3563,9 @@ fn found_transcript_with_nonce(nonce: &str) -> Frame {
     }
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." A page of a Claude Code
-// conversation found running inside a resident is a read, admitted on the
-// Noise session like `read`. Quantity: what reaches the control plane, and
-// whose device id it carries when the body names another device.
+// Found Claude Code conversations are read-only and create no control authority.
+// Admit `found_transcript` on the Noise session and forward the session’s device id
+// even when the body claims another.
 #[test]
 fn a_found_transcript_request_is_forwarded_unsigned_with_the_sessions_device_id() {
     let keys = Keys::generate();
@@ -3925,9 +3596,8 @@ fn a_found_transcript_request_is_forwarded_unsigned_with_the_sessions_device_id(
     }
 }
 
-// The launch list's old ask for Ollama's model names is gone: the wheel asks
-// with a signed `launch_models`. The old kind now meets the unknown-kind
-// answer and never reaches the control plane.
+// Use signed `launch_models` for model discovery. The retired `ollama_models` kind must
+// remain unknown and never reach the control plane.
 #[test]
 fn the_retired_ollama_models_request_is_an_unknown_kind() {
     let keys = Keys::generate();
@@ -3946,9 +3616,7 @@ fn the_retired_ollama_models_request_is_an_unknown_kind() {
     }
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: whether a nonce one
-// byte past the bound a page is measured for reaches the control plane, and
-// whether one at the bound does.
+// Refuse `found_transcript` nonces above the byte bound and preserve one at the bound.
 #[test]
 fn a_found_transcript_nonce_too_wide_is_refused_at_the_boundary() {
     let keys = Keys::generate();
@@ -3979,15 +3647,11 @@ fn a_found_transcript_nonce_too_wide_is_refused_at_the_boundary() {
     }
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." A found id carries a `/`. The
-// unsigned `found_transcript` arm forwards it; `valid_model_id` rejects it,
-// which only decides the session a signed command's refusal is recorded
-// against and `notify`'s answer. A signed body naming a found id is not
-// checked here: the control plane refuses it, pinned by
-// `a_signed_command_naming_a_found_id_controls_nothing` in tunel-cp's
-// `tests/found_processes.rs`. Quantity: the arm's forwarding,
-// `valid_model_id`'s verdict, the refusal's recorded session, and `notify`'s
-// answer.
+// Found ids containing `/` are forwarded by unsigned `found_transcript` but rejected
+// by `valid_model_id`. That validation governs refusal placement and notify admission here,
+// not signed target interpretation. The control plane refuses signed found-id controls,
+// covered by `a_signed_command_naming_a_found_id_controls_nothing` in
+// `tests/found_processes.rs`.
 #[test]
 fn a_found_id_with_a_slash_is_forwarded_on_the_unsigned_arm_and_fails_valid_model_id() {
     let keys = Keys::generate();
@@ -4002,8 +3666,8 @@ fn a_found_id_with_a_slash_is_forwarded_on_the_unsigned_arm_and_fails_valid_mode
 
     assert!(!tunneld::registry::valid_model_id(FOUND_ID));
 
-    // A signed command whose envelope names a found id is recorded against no
-    // session: the id is not one a resident could have.
+    // An unsigned envelope naming a found id supplies no valid resident session for refusal
+    // placement.
     let stale = Frame {
         model_id: Some(FOUND_ID.into()),
         ..signed_frame(
@@ -4019,7 +3683,6 @@ fn a_found_id_with_a_slash_is_forwarded_on_the_unsigned_arm_and_fails_valid_mode
     assert_eq!(command, RefusedCommand::Stop);
     assert_eq!(on_session, None);
 
-    // And `notify`, the unsigned kind that does check the id, refuses it.
     let effects = send(
         &mut s,
         &mut hub,
@@ -4034,11 +3697,8 @@ fn a_found_id_with_a_slash_is_forwarded_on_the_unsigned_arm_and_fails_valid_mode
     );
 }
 
-// ---------------------------------------------------------------------------
-// `deploy_commit`: an app running the new build saying "it works". Unsigned,
-// like `notify`, and safe to leave unsigned for the same reason: the device it
-// speaks for is the session's, never one the body names.
-// ---------------------------------------------------------------------------
+// An unsigned `deploy_commit` confirms the candidate build for the authenticated session
+// device. Ignore any device id claimed in the body.
 
 fn commit_frame(body: serde_json::Value) -> Frame {
     Frame {
@@ -4048,11 +3708,7 @@ fn commit_frame(body: serde_json::Value) -> Frame {
     }
 }
 
-/// Property: an unsigned `deploy_commit` is forwarded to the updater as one
-/// `TunToUpdater::Commit`, carrying the session's device id and the body's
-/// `request_id`. A `device_id` in the body is ignored. Unsigned is accepted:
-/// the frame carries no signature at all and is still forwarded, so it is not
-/// one of the signed kinds.
+/// Forward unsigned `deploy_commit` with the session device and body request id.
 ///
 /// Mutation: build the `Commit` from `body["device_id"]` when present — the
 /// `assert_eq!(device_id, &keys.device_id())` below fails against the
@@ -4088,9 +3744,7 @@ fn an_unsigned_deploy_commit_reaches_the_updater_as_the_sessions_device() {
     }
 }
 
-/// Property: a `deploy_commit` that names no request — absent, empty, or not
-/// a string — is answered with an error and reaches neither the updater nor
-/// the control plane. There is nothing to confirm without one.
+/// The session requires a nonempty string request id before commit dispatch.
 ///
 /// Mutation: default a missing `request_id` to `""` and forward anyway — the
 /// `ToUpdater` this test forbids appears.
@@ -4112,8 +3766,8 @@ fn a_deploy_commit_naming_no_request_goes_nowhere() {
     }
 }
 
-/// A rename names the device of the session that sent it, never one the body
-/// names. Unsigned like `notify`, so the session is all that holds it shut.
+/// Unsigned renames must target the authenticated session device. A claimed body device id
+/// cannot authorize renaming another enrolment.
 #[test]
 fn a_rename_targets_the_sessions_device_and_ignores_a_device_id_in_the_body() {
     let asker = Keys::generate();
@@ -4137,7 +3791,6 @@ fn a_rename_targets_the_sessions_device_and_ignores_a_device_id_in_the_body() {
     }
 }
 
-/// A rename with no name is answered as malformed, not carried out.
 #[test]
 fn a_rename_without_a_name_is_refused_as_malformed() {
     let keys = Keys::generate();
@@ -4154,8 +3807,6 @@ fn a_rename_without_a_name_is_refused_as_malformed() {
     );
 }
 
-/// A kind nothing handles still meets the unknown-kind answer; the rename arm
-/// did not swallow it.
 #[test]
 fn an_unhandled_kind_still_falls_through_to_the_unknown_kind_answer() {
     let keys = Keys::generate();
@@ -4174,12 +3825,9 @@ fn an_unhandled_kind_still_falls_through_to_the_unknown_kind_answer() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// `root_response`: signed like a deploy, routed to the updater over
-// `card.sock`, never to the control plane. The updater verifies the inner
-// signature; this boundary checks the outer one, freshness, the nonce and the
-// shape.
-// ---------------------------------------------------------------------------
+// Route signed `root_response` to the updater over `card.sock`. This boundary verifies the
+// outer signature, freshness, nonce and payload shape. The updater verifies the inner root
+// signature.
 
 fn root_payload(decision: &str, nonce: &str) -> serde_json::Value {
     let mut payload = serde_json::json!({
@@ -4258,7 +3906,6 @@ fn a_root_response_is_refused_when_unsigned_re_kinded_stale_or_replayed() {
     let mut hub = Hub::new(16);
     let mut s = SessionState::new(device(&keys), nonces());
 
-    // Unsigned: a bare payload with no signature envelope.
     let effects = send(
         &mut s,
         &mut hub,
@@ -4269,7 +3916,6 @@ fn a_root_response_is_refused_when_unsigned_re_kinded_stale_or_replayed() {
         "an unsigned root_response reached the updater: {effects:?}"
     );
 
-    // Re-kinded, in both directions.
     for (kind, payload) in [
         ("deploy_response", root_payload("decline", "k1")),
         ("stop", root_payload("decline", "k2")),
@@ -4284,8 +3930,8 @@ fn a_root_response_is_refused_when_unsigned_re_kinded_stale_or_replayed() {
         assert!(!effects.iter().any(|e| matches!(e, Effect::ToUpdater(_))));
     }
 
-    // Stale. `issued_at` is required on this action, so an unstamped one is
-    // refused as a missing field before freshness is asked.
+    // This action requires `issued_at` at parse time. A missing field is `MissingField`
+    // before freshness checking, unlike an explicitly stale timestamp.
     let mut old = root_payload("decline", "s1");
     old["issued_at"] =
         serde_json::json!(proto::frame::now_ms() - proto::freshness::FRESHNESS_WINDOW_MS - 1);
@@ -4303,7 +3949,6 @@ fn a_root_response_is_refused_when_unsigned_re_kinded_stale_or_replayed() {
     let (_, _, reason, _) = only_refusal(&effects);
     assert_eq!(reason, RefusalReason::MissingField);
 
-    // Replayed: the same nonce twice.
     let first = send(
         &mut s,
         &mut hub,
@@ -4320,15 +3965,11 @@ fn a_root_response_is_refused_when_unsigned_re_kinded_stale_or_replayed() {
     assert_eq!(reason, RefusalReason::Replayed);
 }
 
-// ---------------------------------------------------------------------------
-// Asking which models a harness row offers at launch.
-
 fn launch_models_at(nonce: &str, ms: u64) -> serde_json::Value {
     serde_json::json!({"action":"launch_models","harness":"codex","nonce":nonce,"issued_at":ms})
 }
 
-/// The nonce a reported refusal carries, having first established there is
-/// exactly one refusal and nothing was forwarded.
+/// Establish exactly one refusal and no forwarding before reading its correlation nonce.
 fn refusal_nonce(effects: &[Effect]) -> Option<&str> {
     only_refusal(effects);
     effects.iter().find_map(|e| match e {
@@ -4337,9 +3978,8 @@ fn refusal_nonce(effects: &[Effect]) -> Option<&str> {
     })?
 }
 
-/// Answering it can start a Codex process under the operator's credentials,
-/// the reason `usage_limits` is signed; once verified it goes to the control
-/// plane, which is what can start one.
+/// Model discovery can start Codex under operator credentials, so the session requires
+/// a signed command as for usage checks, then forwards it to the control plane.
 #[test]
 fn launch_models_signed_by_the_device_is_forwarded_to_the_control_plane() {
     let keys = Keys::generate();
@@ -4362,6 +4002,45 @@ fn launch_models_signed_by_the_device_is_forwarded_to_the_control_plane() {
         }
         other => panic!("expected one forwarded frame, got {other:?}"),
     }
+}
+
+/// A save changes a file the operator owns, so it must be signed, and the
+/// signed part is forwarded whole for the control plane's own checks, with
+/// the device taken from the session.
+#[test]
+fn a_write_file_signed_by_the_device_is_forwarded_and_an_unsigned_one_is_refused() {
+    let keys = Keys::generate();
+    let mut hub = Hub::new(16);
+    let mut s = SessionState::new(device(&keys), nonces());
+    let mut part = signed_payloads::minimal("write_file");
+    part["nonce"] = serde_json::json!("0c1d");
+    let effects = send(
+        &mut s,
+        &mut hub,
+        signed_frame(&keys, "write_file", part.clone()),
+    );
+    let forwarded = only_forwarded(&effects);
+    assert_eq!(forwarded.kind, "write_file");
+    match &effects[..] {
+        [Effect::ToCp(TunToCp::Inbound { device_id, .. })] => {
+            assert_eq!(device_id, &keys.device_id())
+        }
+        other => panic!("expected one forwarded frame, got {other:?}"),
+    }
+    part["nonce"] = serde_json::json!("0c1e");
+    let bare = send(
+        &mut s,
+        &mut hub,
+        frame(
+            "write_file",
+            serde_json::json!({ "payload": part.to_string() }),
+        ),
+    );
+    assert!(
+        bare.iter()
+            .all(|e| !matches!(e, Effect::ToCp(TunToCp::Inbound { .. }))),
+        "an unsigned write_file was forwarded: {bare:?}"
+    );
 }
 
 #[test]
@@ -4458,9 +4137,9 @@ fn a_payload_signed_for_launch_models_cannot_travel_as_another_kind() {
     }
 }
 
-/// A refusal of a verified, parsed command carries that command's nonce, so the
-/// phone holding the ask can tell its own refusal from another device's. The
-/// three refusals that read the payload are the ones that can say it.
+/// Stale, replayed and re-kinded refusals carry the parsed command's nonce so the phone can
+/// match its own request, provided it is nonempty lowercase hex within `CARRIED_NONCE_MAX`.
+/// Malformed payloads have no parsed command and carry no nonce.
 #[test]
 fn a_stale_signed_command_is_refused_carrying_its_nonce() {
     let keys = Keys::generate();
@@ -4496,8 +4175,8 @@ fn a_malformed_payload_is_refused_carrying_no_nonce() {
     let keys = Keys::generate();
     let mut hub = Hub::new(16);
     let mut s = SessionState::new(device(&keys), nonces());
-    // Signed and well formed but for a surplus field: it does not parse, so
-    // there is no command whose nonce could be said to be this one.
+    // An unknown signed field prevents parsing. Do not extract a correlation nonce from
+    // unparsed payload bytes.
     let effects = send(
         &mut s,
         &mut hub,
@@ -4534,15 +4213,11 @@ fn a_nonce_that_is_not_short_hex_is_not_carried() {
     }
 }
 
-/// An empty nonce spends nothing, so a correctly signed command carrying one
-/// would pass the single-use check and could be replayed for the whole
-/// freshness window. Every signed kind but `preview` is refused it at the
-/// parse, as malformed, with no nonce on the refusal — and the parse comes
-/// before the spend, so the refusal burns nothing.
-///
-/// The second half sends the same payload with a nonce, and it is not refused
-/// as malformed: that is what shows the refusal was the nonce and nothing else
-/// about the minimal payload.
+/// The parser rejects empty nonces at parse time as malformed, without a refusal nonce
+/// or any spending. Otherwise empty values could bypass replay protection during the
+/// freshness window. Retry each fixture with a nonempty nonce and require it no longer
+/// fail as malformed, isolating nonce validation from other payload requirements.
+/// Preview retains its optional-nonce contract.
 #[test]
 fn every_signed_kind_but_preview_is_refused_an_empty_nonce_at_the_boundary() {
     let keys = Keys::generate();
@@ -4591,8 +4266,6 @@ fn every_signed_kind_but_preview_is_refused_an_empty_nonce_at_the_boundary() {
     }
 }
 
-/// Where the boundary sent a command, in the table's words: one effect, and
-/// which process it is bound for.
 fn destination(effects: &[Effect]) -> proto::command::Route {
     use proto::command::Route;
     let [effect] = effects else {
@@ -4612,12 +4285,8 @@ fn destination(effects: &[Effect]) -> proto::command::Route {
     }
 }
 
-/// One well-formed command of every kind goes where the table says it goes.
-///
-/// The table and the boundary's own `match` are two descriptions of the same
-/// dispatch; this is what keeps them one. A kind the table routes to the
-/// updater and the boundary hands to the control plane — or the reverse — fails
-/// here by name.
+/// Compare real boundary effects with every `CommandKind` route. The table and dispatch
+/// match must not disagree about the destination daemon.
 #[test]
 fn every_kind_goes_where_its_spec_routes_it() {
     use proto::command::{Auth, CommandKind};
@@ -4655,5 +4324,46 @@ fn every_kind_goes_where_its_spec_routes_it() {
             spec.route,
             "{word} went somewhere its spec does not route it: {effects:?}"
         );
+    }
+}
+
+/// The `update` log keeps every root frame since `tunneld` started. A device
+/// that subscribes to the backlog is sent only the newest request's frames.
+#[test]
+fn root_replay_through_subscribe() {
+    let keys = Keys::generate();
+    let mut hub = Hub::new(64);
+    for id in ["r1", "r2", "r3"] {
+        for kind in [proto::update::ROOT_CARD, proto::update::ROOT_RESULT] {
+            hub.ingest(Frame {
+                channel: proto::update::UPDATE.into(),
+                model_id: None,
+                ..frame(kind, serde_json::json!({"request_id": id}))
+            });
+        }
+    }
+    let mut s = SessionState::new(device(&keys), nonces());
+    let effects = s.handle(
+        &mut hub,
+        ClientMsg::Subscribe {
+            channel: proto::update::UPDATE.into(),
+            after_seq: 0,
+            tail: 0,
+        },
+    );
+    let frames: Vec<&Frame> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::ToClient(ServerMsg::Frame { frame }) => Some(frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        frames.len(),
+        2,
+        "the newest request's card and result: {frames:?}"
+    );
+    for f in frames {
+        assert_eq!(f.body.as_ref().unwrap()["request_id"], "r3");
     }
 }

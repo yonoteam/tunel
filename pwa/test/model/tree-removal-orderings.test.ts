@@ -1,14 +1,9 @@
-// Every ordering of a bounded event set, folded through `apply`, from a header
-// tree removal that is signed and still pending. Each invariant is checked only
-// across the transition it is about: link loss and navigation keep their own
-// cancellation semantics and are folded in only so that the answers and the
-// map projections meet them in every order.
-//
-// What is inspected: the state either side of each step, and the effects the
-// step returned. Effects are never executed and no event is supplied in answer
-// to one, so a sequence is exactly the events below in some order. Two are the
-// operator's own: a second Remove tap and the sheet reopened, each of which
-// must find the request still out rather than sign another.
+// Enumerate events from a pending signed header-tree removal. Check each
+// invariant only on its relevant transition. Include navigation and link loss
+// with their own cancellation rules so projections and outcomes can arrive
+// before or after either. Inspect effects without executing them or adding
+// response events. A repeated Remove tap and reopened sheet must reuse the
+// pending request rather than sign another.
 import { test, expect } from 'vitest';
 import type { AppEvent } from '../../src/model/app-model.js';
 import type { AppState, Effect } from '../../src/model/types.js';
@@ -17,8 +12,8 @@ import { headerTreeRequest, headerTreeRequestWithOtherSheet } from '../helpers/t
 
 const TREE_IDS = ['root', 'child'];
 
-/** The generation the walk captured must also be the one the map last
- *  published, or no projection ever reaches `generationStillValid`. */
+/** The helper matches the walk's captured generation to the last published map generation
+ *  so projection tests reach `generationStillValid`. */
 function seeded(state: AppState): AppState {
   return { ...state, finished: { ...state.finished, generations: new Map([['root', 'g1']]) } };
 }
@@ -61,7 +56,7 @@ const EVENTS: Record<EventNo, { label: string; event: AppEvent }> = {
     event: { kind: 'ui-forget', modelId: 'root', forgetPending: false } },
   10: { label: '10 ui-confirm-forget root (the sheet reopened)',
     event: { kind: 'ui-confirm-forget', modelId: 'root' } },
-  // After event 6 this is the request's deadline passing once reconnected.
+  // After reconnecting, this can represent the pending request's deadline.
   11: { label: '11 forget-many n1 unacknowledged',
     event: { kind: 'forget-many', nonce: 'n1', state: 'unacknowledged', modelIds: ['root', 'child'] } },
 };
@@ -72,9 +67,8 @@ type Check = (
   before: AppState, after: AppState, effects: readonly Effect[], where: string, event: AppEvent,
 ) => void;
 
-/** Folds every sequence from every start state, calling `check` only across
- *  steps whose event is one of `across`. Returns how many steps it checked, so
- *  a test whose guard is never met cannot pass by checking nothing. */
+/** The helper counts checked steps across all start states so an unmet event guard
+ *  cannot pass without assertions. */
 function everyOrdering(across: readonly EventNo[], check: Check): number {
   let checked = 0;
   for (const [name, start] of STARTS) {
@@ -116,8 +110,7 @@ test('I2: a withdrawn tree closes only its own sheet', () => {
     const walk = before.removal.tree.tree;
     if (walk === undefined || after.removal.tree.tree !== undefined) return;
     const sheet = before.removal.confirming;
-    // A closed sheet stays closed under any rule, so only an open sheet for
-    // a resident outside the walk is counted and checked.
+    // Only an open sheet outside the walk can expose incorrect closure.
     if (sheet === null || walk.roots.includes(sheet)) return;
     guarded += 1;
     expect(after.removal.confirming, where).toBe(sheet);
@@ -149,12 +142,10 @@ test('I4: an answer under an unknown nonce changes nothing it could show', () =>
   expect(checked).toBeGreaterThan(0);
 });
 
-// Not checked here: that `other`, a row before the answer, is still one after
-// it. `forget-many` never writes the activity map, so across this event set
-// `other` stays a row whatever the answer does; a mutant removing every
-// result's row from the finished store left that check passing. Nor is a
-// separate "no effect names `other`": every effect already names `root` or
-// `child`, which catches the same mutant first.
+// Activity-row preservation cannot be checked by this event set:
+// `forget-many` does not update activity, so removing every result's finished
+// row still passed that assertion. Checking that all effects name `root` or
+// `child` detects the erroneous removal without a redundant `other` check.
 test('I5: an answer\'s effects stay within its operation', () => {
   const checked = everyOrdering([1, 2], (_before, _after, effects, where) => {
     for (const effect of effects) {
@@ -182,7 +173,8 @@ test('I6: no second signed removal leaves while one naming the root is out', () 
     }
   });
   expect(guarded).toBeGreaterThan(0);
-  // A tap that no longer meets the walk is the one the model's own ids guard.
+  // Require a tap after the tree is cleared to exercise the model's pending
+  // ids guard independently of the walk.
   expect(tapAfterWalkGone).toBeGreaterThan(0);
 });
 
@@ -199,6 +191,6 @@ test('I7: the answer to a header removal reaches its sheet, whatever happened to
     expect(after.removal.forget, where).toMatchObject({ modelId: 'root', state });
   });
   expect(guarded).toBeGreaterThan(0);
-  // The case the invariant is for: the link dropped and took the walk with it.
+  // Require the link-loss case where the tree has already been cleared.
   expect(walkGone).toBeGreaterThan(0);
 });

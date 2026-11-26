@@ -20,8 +20,8 @@ fn start_args(harness_bin: &str) -> harness::StartArgs {
     }
 }
 
-/// The next connection on `listener`, bounded: a shim that never dials
-/// fails here, naming what was awaited, instead of hanging the test.
+/// Accepts the next connection on `listener` within the wait bound. A shim
+/// that never dials fails the test with `what` instead of hanging it.
 fn accept(listener: &std::os::unix::net::UnixListener, what: &str) -> UnixStream {
     listener
         .set_nonblocking(true)
@@ -35,14 +35,12 @@ fn accept(listener: &std::os::unix::net::UnixListener, what: &str) -> UnixStream
     stream
 }
 
-/// One connection's worth of what the shim said, in order.
+/// Reads `want` messages from one connection, in order.
 ///
-/// Read line by line rather than to end of stream: the shim holds its end
-/// open, so a read to EOF would wait for a process this test never ends.
+/// It reads line by line rather than to end of stream, because the shim keeps
+/// its end open and a read to EOF would never return. The read timeout makes a
+/// missing message fail the test instead of blocking it.
 fn lines_from(stream: UnixStream, want: usize) -> Vec<ShimToCp> {
-    // Bounded, so a message that never arrives fails the test instead of
-    // parking it: the shim holds its end open and a blocking read has
-    // nothing to return.
     stream.set_read_timeout(Some(WAIT)).expect("read timeout");
     let mut reader = BufReader::new(stream);
     let mut out = Vec::new();
@@ -618,7 +616,8 @@ fn a_blocked_old_reader_refusal_reaches_the_current_link_and_allows_a_same_epoch
             .and_then(|entry| entry.outcome.as_ref())
             .map(|_| ()))
     });
-    // The normal keeper drains this same current Link every interval.
+    // In production the keeper thread drains the current `Link` every
+    // interval. The test calls `drain` directly.
     link.drain().unwrap();
     let refusal = read_shim(&mut second);
     assert!(matches!(
@@ -640,7 +639,8 @@ fn a_blocked_old_reader_refusal_reaches_the_current_link_and_allows_a_same_epoch
     let accepted = accepted_rx.recv_timeout(WAIT).unwrap();
     link.send(&accepted);
     deliver_registered_shim_message(&cp.cp, read_shim(&mut second)).unwrap();
-    // Even an unnecessary transport duplicate must replay, not consume.
+    // A duplicate of an answered notice must replay the stored outcome, not
+    // reach the harness again.
     write(&mut second, &retry);
     assert_eq!(read_shim(&mut second), accepted);
     deliver_disk_notices(&cp, &state, &affected);
@@ -723,8 +723,8 @@ fn a_disk_notice_reconnect_replays_the_lost_outcome_without_writing_harness_inpu
     let outcome = wait("the real Claude sink's terminal write outcome", || {
         Ok(sink.take_resident_outcome())
     });
-    // Reconnect while the handler's receipt is still Pending. The actual
-    // sink outcome is held here as if the source had not forwarded it yet.
+    // Redial while the receipt is still `Pending`. The test holds the sink's
+    // outcome as if the source had not forwarded it yet.
     first.get_ref().shutdown(std::net::Shutdown::Both).unwrap();
     drop(first);
     link.next_attempt = Instant::now();
@@ -757,10 +757,11 @@ fn a_disk_notice_reconnect_replays_the_lost_outcome_without_writing_harness_inpu
         barrier_input["message"]["content"][0]["text"], "disk-notice-reader-barrier",
         "the Pending duplicate reached the harness before the reader barrier"
     );
-    // The delayed actual terminal outcome must use the current connection.
+    // The delayed terminal outcome must be sent on the current connection.
     link.send(&outcome);
     assert_eq!(read_message(&mut second).unwrap(), outcome);
-    // This CP also loses its confirmation; an identical resend replays it.
+    // The control plane also loses this confirmation, so an identical resend
+    // must replay it.
     writeln!(
         second.get_mut(),
         "{}",
@@ -1043,8 +1044,8 @@ fn an_early_mcp_connection_gets_its_reader_when_the_harness_sink_arrives() {
         .unwrap();
     request_rx.recv_timeout(WAIT).unwrap();
     let (sink_tx, sink_rx) = mpsc::channel();
-    // This is the production ordering: an MCP call can open the link while
-    // start_harness is still starting, before its sink is attached.
+    // Production order: an MCP call can open the link while `start_harness`
+    // is still running, before the sink is attached.
     link.attach_sink(Arc::new(ChannelSink(sink_tx)));
     release_tx.send(()).unwrap();
 
@@ -1185,9 +1186,9 @@ fn an_unanswered_valid_request_expires_its_waiter_and_client_slot_at_accept_dead
         ));
         adapter_request_tx.send(()).unwrap();
         release_peer_rx.recv().unwrap();
-        // Keep the peer silent through the relay deadline. This late
-        // response only lets the pre-fix implementation unwind cleanly
-        // after the assertion window has captured its leak.
+        // The peer stays silent until after the relay deadline. This late
+        // response only lets an implementation that leaks the waiter finish
+        // cleanly after the assertions have detected the leak.
         let mut writer = stream;
         writeln!(
             writer,
@@ -1205,7 +1206,8 @@ fn an_unanswered_valid_request_expires_its_waiter_and_client_slot_at_accept_dead
     });
 
     let (mut client, server) = UnixStream::pair().unwrap();
-    // The relay's own accept deadline, shortened; not a wait.
+    // A shortened relay accept deadline, passed to the code under test. The
+    // test does not wait on it.
     let started = Instant::now();
     let deadline = started + Duration::from_millis(180);
     let (handler_done_tx, handler_done_rx) = mpsc::sync_channel(1);
@@ -1254,8 +1256,8 @@ fn a_slow_client_beyond_the_admission_limit_is_closed_without_waiting_for_a_line
     let waiters = Arc::clone(&link.lock().unwrap().mcp_waiters);
     serve_mcp_relay(listener, link, waiters);
 
-    // Keep every connection open without sending its first byte. The
-    // admission boundary must hold before a handler thread waits on it.
+    // Every connection stays open without sending a byte. The client cap must
+    // apply before a handler thread starts reading.
     let mut clients = Vec::new();
     for _ in 0..32 {
         clients.push(UnixStream::connect(&socket_path).unwrap());
@@ -1277,14 +1279,15 @@ fn a_dripping_client_releases_its_slot_at_the_absolute_accept_deadline() {
     let clients = Arc::new(AtomicUsize::new(0));
     let permit = McpRelayClientPermit::try_acquire(Arc::clone(&clients)).unwrap();
     let (mut peer, server) = UnixStream::pair().unwrap();
-    // The relay's own accept deadline, shortened; not a wait.
+    // A shortened relay accept deadline, passed to the code under test. The
+    // test does not wait on it.
     let started = Instant::now();
     let deadline = started + Duration::from_millis(180);
     let relay = thread::spawn(move || {
         serve_mcp_client_admitted_until(server, link, waiters, permit, deadline)
     });
     let dripper = thread::spawn(move || {
-        // About 650 ms of drip, well past the deadline.
+        // About 650 ms of bytes in total, well past the 180 ms deadline.
         for _ in 0..18 {
             if peer.write_all(b"x").is_err() {
                 return;
@@ -1320,19 +1323,34 @@ fn an_overlong_private_relay_request_is_closed_without_entering_the_adapter() {
     let (mut client, server) = UnixStream::pair().unwrap();
     let relay = thread::spawn(move || serve_mcp_client(server, link, waiters));
 
-    client
+    // The relay closes as soon as it has read past the limit, without waiting
+    // for the newline. When it gets there before the newline is written, the
+    // write meets the closed socket, and that refusal is the same close the
+    // read below looks for.
+    let written = client
         .write_all(&vec![b'x'; mcp::MCP_RELAY_MAX_REQUEST_BYTES + 1])
-        .unwrap();
-    client.write_all(b"\n").unwrap();
-    client.set_read_timeout(Some(WAIT)).unwrap();
-    let mut byte = [0u8; 1];
-    let read = std::io::Read::read(&mut client, &mut byte);
-    let closed = match read {
-        Ok(count) => count == 0,
-        Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+        .and_then(|()| client.write_all(b"\n"));
+    let closed = match written {
+        Err(error) if is_closed_by_peer(&error) => true,
+        Err(error) => panic!("writing the overlong request failed: {error}"),
+        Ok(()) => {
+            client.set_read_timeout(Some(WAIT)).unwrap();
+            let mut byte = [0u8; 1];
+            match std::io::Read::read(&mut client, &mut byte) {
+                Ok(count) => count == 0,
+                Err(error) => is_closed_by_peer(&error),
+            }
+        }
     };
     assert!(closed, "overlong request connection remained open");
     relay.join().unwrap();
+}
+
+fn is_closed_by_peer(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+    )
 }
 
 #[test]
@@ -1422,9 +1440,9 @@ fn concurrent_refusal_and_trace_writes_remain_complete_adapter_lines() {
             .unwrap()
         )
         .unwrap();
-        // Let the 8 MiB shim write fill the deliberately small send
-        // buffer before reading it. The refusal writer is then forced to
-        // compete with a normal writer already in progress.
+        // The 8 MiB shim write fills the small send buffer before the test
+        // reads it, so the refusal write must contend with a normal write
+        // already in progress.
         window(
             Duration::from_millis(50),
             "the 8 MiB write fills the buffer",
@@ -1702,17 +1720,15 @@ fn a_reported_model(model_id: &str) -> ShimToCp {
     }
 }
 
-/// The control plane holds which model a resident is running in memory, so
-/// every restart of it — which is every deploy — empties that from every
-/// row until each resident happens to speak again. This is what stops the
-/// feature degrading after each deploy, and it lives here because a harness
-/// module is never told a reconnect happened.
+/// The control plane holds each resident's model in memory only, so every
+/// restart of it (every deploy) clears the model from every row until the
+/// resident sends it again. The shim resends it on reconnect, and the test is
+/// here because no harness module is notified of a reconnect.
 ///
 /// Mutation: delete the `replay_harness_model_state()` call at the end of
-/// `drain`, or the line in `connect` that arms it. Run by hand: the second
-/// connection then carries only the hello and the trace, and the
-/// `assert_eq!` on the replayed message panics on the trace it finds
-/// instead.
+/// `drain`, or the line in `connect` that sets `replay_state_pending`. Run by
+/// hand, the second connection then carries only the `Hello` and the trace,
+/// and the `assert_eq!` on the resent state fails on the trace.
 #[test]
 fn a_reconnect_re_states_the_model_the_control_plane_forgot() {
     let dir = std::env::temp_dir().join(format!("tunel-replay-{}", std::process::id()));
@@ -1733,22 +1749,20 @@ fn a_reconnect_re_states_the_model_the_control_plane_forgot() {
     ]);
     let mut link = Link::new(&args, None);
 
-    // The first connection: the announcement, then the state itself. The
-    // state is not repeated here — nothing has been forgotten yet.
+    // The first connection carries `Hello` and then the state, once.
     link.send(&a_reported_model("tunel-abcd"));
     let first = accept(&listener, "the first connection");
     let opening = lines_from(first.try_clone().unwrap(), 2);
     assert!(matches!(opening[0], ShimToCp::Hello { .. }), "{opening:?}");
     assert_eq!(opening[1], a_reported_model("tunel-abcd"));
 
-    // The control plane goes away and comes back, which is what a deploy
-    // looks like from here. Everything it knew went with it. Shut down
-    // rather than only dropped: a process forked elsewhere in this binary
-    // can hold a copy of the descriptor for an instant, and a drop alone
-    // then leaves the peer looking alive, so no redial happens.
+    // The control plane closes the connection and restarts, as in a deploy.
+    // The socket is shut down rather than only dropped: a process forked
+    // elsewhere in this test binary can hold a copy of the descriptor
+    // briefly, and after a drop alone the peer still appears connected, so
+    // no redial happens.
     first.shutdown(std::net::Shutdown::Both).unwrap();
-    // The redial floor exists to bound a shim producing records, not to
-    // make this test wait it out.
+    // Resets the redial interval so the test does not wait it out.
     link.next_attempt = Instant::now();
     link.send(&ShimToCp::Trace {
         model_id: "tunel-abcd".into(),
@@ -1766,8 +1780,7 @@ fn a_reconnect_re_states_the_model_the_control_plane_forgot() {
         a_reported_model("tunel-abcd"),
         "the model was not re-stated after the reconnect: {reopened:?}"
     );
-    // And it is ahead of the record that provoked the redial, so the state
-    // is in place before anything read alongside it.
+    // The state arrives before the record that caused the redial.
     assert!(
         matches!(reopened[2], ShimToCp::Trace { .. }),
         "{reopened:?}"
@@ -1775,13 +1788,13 @@ fn a_reconnect_re_states_the_model_the_control_plane_forgot() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A shim that never learned a model has nothing to re-state, and must not
-/// invent one or stall waiting to.
+/// A shim that never received a model state sends none on reconnect, neither
+/// an invented one nor a wait for one.
 ///
-/// Mutation: make `replay_harness_model_state` write a
-/// `HarnessModelState` with `harness_model: None` when it holds nothing.
-/// Run by hand: the reconnect then carries three messages and the second
-/// is not the trace, so the `assert!` below panics.
+/// Mutation: make `replay_harness_model_state` write a `HarnessModelState`
+/// with `harness_model: None` when it holds nothing. Run by hand, the
+/// reconnect then carries three messages, the second is not the trace, and the
+/// `assert_eq!` below fails.
 #[test]
 fn a_reconnect_says_nothing_about_a_model_nobody_reported() {
     let dir = std::env::temp_dir().join(format!("tunel-noreplay-{}", std::process::id()));
@@ -1808,7 +1821,7 @@ fn a_reconnect_says_nothing_about_a_model_nobody_reported() {
     link.send(&trace);
     let first = accept(&listener, "the first connection");
     lines_from(first.try_clone().unwrap(), 2);
-    // Shut down, not only dropped: see the test above.
+    // Shut down, not only dropped, for the reason given in the test above.
     first.shutdown(std::net::Shutdown::Both).unwrap();
 
     link.next_attempt = Instant::now();
@@ -1826,14 +1839,15 @@ fn a_reconnect_says_nothing_about_a_model_nobody_reported() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The chosen model reaches the harness half of the shim from argv, under
-/// the name the control plane writes. It is `--harness-model` and never
-/// `--model`: `--model-id` on this same command line is the *resident*.
+/// The chosen model passes from argv into the harness start arguments, under
+/// the flag the control plane writes. The flag is `--harness-model`, never
+/// `--model`, because `--model-id` on the same command line names the
+/// resident.
 ///
 /// Mutation: drop `harness_model: args.harness_model.clone()` from
-/// `start_args_for`. Run by hand: the second assertion below then reads
-/// `None` and fails, while the first — which sees only what clap parsed —
-/// stays green, which is the reason there are two.
+/// `start_args_for`. Run by hand, the second assertion then reads `None` and
+/// fails while the first, which checks only what clap parsed, passes. That is
+/// why there are two.
 #[test]
 fn the_chosen_model_reaches_the_harness_from_argv() {
     let args = Args::parse_from([
@@ -1848,8 +1862,8 @@ fn the_chosen_model_reaches_the_harness_from_argv() {
         "sonnet",
     ]);
     assert_eq!(args.harness_model.as_deref(), Some("sonnet"));
-    // And it crosses into what the harness module is actually handed. The
-    // argv alone proves only that clap read the word.
+    // The parsed argv proves only that clap read the flag. This checks the
+    // value the harness module receives.
     let start = start_args_for(&args, None, false, false).unwrap();
     assert_eq!(start.harness_model.as_deref(), Some("sonnet"));
     assert_eq!(
@@ -1858,9 +1872,9 @@ fn the_chosen_model_reaches_the_harness_from_argv() {
     );
 }
 
-/// A launch names no model, and that has to stay distinguishable from
-/// naming one: absent means the harness's own configuration decides, which
-/// is the operator's decision made somewhere this process cannot see.
+/// A launch that names no model must stay distinguishable from one that does.
+/// An absent model means the harness's own configuration decides, which the
+/// operator set outside this process.
 #[test]
 fn a_shim_told_no_model_does_not_invent_one() {
     let args = Args::parse_from([
@@ -1881,11 +1895,11 @@ fn a_shim_told_no_model_does_not_invent_one() {
     );
 }
 
-/// The provider reaches the harness half of the shim from argv, where the
-/// launcher writes it, and an absent one stays absent.
+/// The provider passes from argv, where the launcher writes it, into the
+/// harness start arguments, and an absent provider stays absent.
 ///
-/// Mutation: drop the provider from `start_args_for`, and the first
-/// assertion reads `None`.
+/// Mutation: drop the provider from `start_args_for`, and the first assertion
+/// reads `None`.
 #[test]
 fn the_provider_reaches_the_harness_from_argv() {
     let base = [
@@ -1917,9 +1931,9 @@ fn the_provider_reaches_the_harness_from_argv() {
     );
 }
 
-/// A provider word this build does not know stops the start, naming the
-/// word, rather than running the harness on its default provider: that
-/// would spend on an account the operator did not choose.
+/// An unrecognised provider word stops the start with an error naming the
+/// word. Running the harness on its default provider instead would spend on
+/// an account the operator did not choose.
 #[test]
 fn an_unknown_provider_stops_the_start() {
     let args = Args::parse_from([
@@ -1941,11 +1955,10 @@ fn an_unknown_provider_stops_the_start() {
 
 #[test]
 fn a_shim_launched_as_codex_becomes_a_codex_session() {
-    // The wiring, and the reason it needs a test that runs something: a
-    // match arm can be present, correct and unreachable. What proves the
-    // dispatch is a thread — only a Codex session opens one, and only the
-    // app-server handshake produces this id, so a shim that quietly ran
-    // Claude instead cannot produce this message.
+    // A match arm can be present and correct yet unreachable, so the test
+    // runs the dispatch. Only a Codex session opens a thread, and only the
+    // app-server handshake produces this id, so a shim that ran Claude
+    // instead cannot produce this message.
     let bin = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/fake-codex-app-server.sh"
@@ -1957,9 +1970,8 @@ fn a_shim_launched_as_codex_becomes_a_codex_session() {
             failure.error, failure.records
         ),
     };
-    // Bounded rather than read to the end: this fixture stays alive
-    // waiting for a turn, exactly as the real server does, so a test that
-    // read until the stream closed would never finish.
+    // The read is bounded because the fixture, like the real server, stays
+    // alive waiting for a turn, so the stream never closes.
     let announced = std::iter::from_fn(|| started.source.next_message())
         .take(5)
         .find(|msg| matches!(msg, ShimToCp::SessionStarted { .. }))
@@ -1978,11 +1990,10 @@ fn a_shim_launched_as_codex_becomes_a_codex_session() {
 
 #[test]
 fn a_codex_resident_can_put_a_question_to_the_operator() {
-    // The other half of the same wiring, and the one nothing else would
-    // catch: a session with no approvals handler installed refuses every
-    // server request with a JSON-RPC error, so the resident runs, traces
-    // and takes messages while every question it asks is answered "no" by
-    // its own shim and nothing ever reaches a phone.
+    // No other test catches a missing approvals handler. Without one, the
+    // session refuses every server request with a JSON-RPC error: the
+    // resident runs, traces and accepts messages, but its shim answers every
+    // question "no" and no card reaches the phone.
     let bin = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/fake-codex-app-server.sh"
@@ -1991,10 +2002,9 @@ fn a_codex_resident_can_put_a_question_to_the_operator() {
         Ok(started) => started,
         Err(failure) => panic!("a codex resident did not start: {:#}", failure.error),
     };
-    // Read on a thread against a deadline, because the failure this test
-    // exists to catch is a question that goes nowhere — and a resident
-    // that never asks anybody anything produces no message to wait for.
-    // Read inline, that is a test that hangs instead of failing.
+    // The source is read on a thread and awaited with a deadline. In the
+    // failure this test catches, no approval request is ever sent, and an
+    // inline read would hang instead of failing.
     let harness::Started { sink, mut source } = started;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -2018,11 +2028,10 @@ fn a_codex_resident_can_put_a_question_to_the_operator() {
             }
         }
     });
-    // The card names the question the server asked, under this process's
-    // own stamp: Codex numbers its requests from 0 in every process, so an
-    // unstamped id would collide with one already resolved in the trace
-    // after a pick-up. The epoch is minted per process and therefore
-    // cannot be named here.
+    // The request id is the server's id prefixed with this process's epoch.
+    // Codex numbers its requests from 0 in every process, so an unprefixed id
+    // would collide with one already resolved in the trace after a pick-up.
+    // The epoch is generated per process, so the test checks only the suffix.
     assert!(
         asked.request_id.ends_with(".100"),
         "the card does not name the server's question: {}",
@@ -2033,8 +2042,7 @@ fn a_codex_resident_can_put_a_question_to_the_operator() {
         !format!("{seen:?}").contains("unknown_server_request"),
         "the shim refused a question it is meant to carry: {seen:?}"
     );
-    // And the answer goes back the way it came, through the sink the link
-    // actually holds.
+    // The answer returns through the sink the link holds.
     sink.deliver(&CpToShim::ApprovalDecided {
         request_id: asked.request_id.clone(),
         decision: tunel_cp::approval::Decision::Allow { suggestion: None },
@@ -2045,9 +2053,9 @@ fn a_codex_resident_can_put_a_question_to_the_operator() {
 
 #[test]
 fn a_codex_resident_with_a_tool_allowlist_records_no_note_about_it() {
-    // The allowlist is a Claude flag. A Codex session used to write a
-    // record saying it had none, which reached the phone as a line about
-    // the backend the operator could do nothing with.
+    // The allowlist is a Claude flag. A Codex session must not write a record
+    // saying it was not applied, because the phone would show a line about
+    // the backend that the operator cannot act on.
     let bin = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/fake-codex-app-server.sh"
@@ -2070,8 +2078,8 @@ fn a_codex_resident_with_a_tool_allowlist_records_no_note_about_it() {
             }
         }
     });
-    // Read until the session falls quiet: the fixture stays alive waiting
-    // for a turn, so there is no end of stream to wait for.
+    // Reads until no message arrives within the wait bound, because the
+    // fixture stays alive waiting for a turn and the stream never ends.
     let seen: Vec<ShimToCp> = std::iter::from_fn(|| rx.recv_timeout(WAIT).ok())
         .take(1000)
         .collect();
@@ -2088,9 +2096,9 @@ fn a_codex_resident_with_a_tool_allowlist_records_no_note_about_it() {
 
 #[test]
 fn a_shim_launched_as_claude_is_still_a_claude_shim() {
-    // The pin on the other arm. `--print --output-format stream-json` is
-    // Claude's argv and nothing else's, and this fixture exits rather than
-    // speak a protocol it was not spawned for.
+    // Checks the Claude arm. The argv `--print --output-format stream-json` is
+    // Claude's argv only, and given it the fixture exits instead of running
+    // the Codex protocol.
     let bin = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/fake-codex-app-server.sh"
@@ -2099,8 +2107,8 @@ fn a_shim_launched_as_claude_is_still_a_claude_shim() {
         Ok(started) => started,
         Err(failure) => panic!("claude's arm did not run: {:#}", failure.error),
     };
-    // The initial context poll can hit the deliberately closed stdin. That
-    // adapter notice is allowed here; protocol and session events must fail.
+    // The initial context poll can fail on the closed stdin, so that one
+    // adapter notice is allowed. Any protocol or session event fails the test.
     let first = started.source.next_message();
     match first {
         None => {}
@@ -2127,10 +2135,9 @@ fn a_shim_launched_as_claude_is_still_a_claude_shim() {
 
 #[test]
 fn a_harness_word_this_build_cannot_become_is_refused_rather_than_defaulted() {
-    // A launch names a process that gets write authority over a directory.
-    // Defaulting an unknown word to whichever harness happens to be first
-    // is how a resident comes to write its session into another one's
-    // state, with nothing anywhere saying so.
+    // A launch starts a process with write authority over a directory.
+    // Defaulting an unknown word to the first harness would make a resident
+    // write its session into the other harness's state with no error.
     let err = harness_named("gpt-5-cli").expect_err("an unknown harness is refused");
     let said = format!("{err:#}");
     assert!(said.contains("gpt-5-cli"), "{said}");
@@ -2142,8 +2149,8 @@ fn a_harness_word_this_build_cannot_become_is_refused_rather_than_defaulted() {
 
 #[test]
 fn the_two_words_this_build_answers_to_are_the_ones_on_the_wire() {
-    // The launcher passes the wire word straight through, so a rename on
-    // either side without the other is a resident that will not start.
+    // The launcher passes the wire word through unchanged, so renaming it on
+    // one side only produces a resident that will not start.
     assert_eq!(
         harness_named("claude-code").expect("claude"),
         Harness::ClaudeCode

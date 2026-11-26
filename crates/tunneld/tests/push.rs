@@ -7,11 +7,8 @@ use p256::elliptic_curve::{sec1::ToSec1Point, Generate as _};
 use sha2::Sha256;
 use tunneld::push::{PushKind, PushPayload};
 
-/// Fabricates a browser push subscription: a P-256 keypair (the subscriber's
-/// encryption keys) plus a 16-byte auth secret, in the JSON shape a real
-/// browser `pushSubscription` object would serialize to. Returns the JSON,
-/// the subscriber's private key (kept only by the "receiver" side, i.e. this
-/// test), and the raw auth secret.
+/// Generate a browser-shaped subscription with a P-256 key pair and 16-byte authentication
+/// secret. Keep the private key on the test receiver for independent decryption.
 fn fake_subscription(endpoint: &str) -> (String, p256::SecretKey, [u8; 16]) {
     let sub_priv = p256::SecretKey::generate();
     let ua_public = sub_priv.public_key().to_sec1_point(false);
@@ -30,11 +27,8 @@ fn fake_subscription(endpoint: &str) -> (String, p256::SecretKey, [u8; 16]) {
     (sub_json, sub_priv, auth_secret)
 }
 
-/// Generates a fresh P-256 key and exports it as a PKCS8 PEM
-/// (`-----BEGIN PRIVATE KEY-----`). `web-push`'s `VapidSignatureBuilder`
-/// accepts either PKCS8 or SEC1; PKCS8 is used here because it always
-/// carries the curve OID inline in a way both `web-push`'s parser and this
-/// test's independent decrypt path agree on.
+/// The helper uses PKCS8 PEM because it includes the curve OID required by both the
+/// web-push parser and the independent decryption path. The builder also accepts SEC1.
 fn gen_vapid_pem() -> Vec<u8> {
     use p256::pkcs8::EncodePrivateKey;
     let key = p256::SecretKey::generate();
@@ -44,18 +38,17 @@ fn gen_vapid_pem() -> Vec<u8> {
         .to_vec()
 }
 
-/// Implements the RFC 8291 receiver side for an aes128gcm Web Push body:
-/// parse the header (salt(16) || rs(4) || idlen(1) || keyid(idlen)), derive
-/// the shared secret via ECDH(sub_priv, keyid), run it and the auth secret
-/// through the two-stage HKDF from RFC 8291 §3.3/3.4 to get a CEK + nonce,
-/// AES-128-GCM decrypt the single record, and strip the 0x02 padding
-/// delimiter (and any trailing zero padding) to recover the plaintext.
+/// Independently decrypt one RFC 8291 aes128gcm record. Parse salt (16 bytes), record size
+/// (4), key-id length (1) and key id. Derive ECDH from the subscriber private key and
+/// sender public key, then use the authentication secret and two HKDF stages from sections
+/// 3.3 and 3.4 to derive the content-encryption key and nonce. After AES-128-GCM
+/// decryption, remove trailing zeros and the final `0x02` delimiter.
 fn decrypt_aes128gcm(
     content: &[u8],
     sub_priv: &p256::SecretKey,
     auth_secret: &[u8; 16],
 ) -> Vec<u8> {
-    const HEADER_LEN: usize = 21; // salt(16) + rs(4) + idlen(1)
+    const HEADER_LEN: usize = 21; // The fixed header is 16 salt bytes, 4 record-size bytes and 1 key-id-length byte.
     assert!(
         content.len() > HEADER_LEN,
         "ciphertext too short for a header"
@@ -107,29 +100,20 @@ fn decrypt_aes128gcm(
     plain
 }
 
-// Proves tunneld emits a spec-compliant RFC 8291 push whose ciphertext the
-// subscriber (and only the subscriber) can decrypt to the intended payload.
 #[tokio::test]
 async fn push_message_encrypts_payload_for_the_subscriber() {
-    // 1. Fabricate a browser subscription (P-256 + 16-byte auth secret).
     let (sub_json, sub_priv, auth_secret) = fake_subscription("https://web.push.apple.com/push");
-    // 2. Generate a VAPID key (PEM) as install.sh would.
     let vapid_pem = gen_vapid_pem();
-    // 3. Build the message — the bytes `dispatch` builds, from the type that
-    //    declares them, rather than a hand-written literal. This test carried
-    //    an invented kind (`approval_pending`) for as long as it existed; no
-    //    such notification is sent by anything, and nothing noticed, because
-    //    neither side of this protocol named its words anywhere.
+    // Use the production payload type so the test encrypts a notification kind the daemon
+    // actually sends.
     let payload = PushPayload::of(PushKind::ApprovalRequested).to_json();
     let payload = payload.as_bytes();
     let msg = tunneld::push::build_message(&sub_json, &vapid_pem, payload).unwrap();
-    // 4. Decrypt the aes128gcm body with the subscriber's private key.
     let body = msg.payload.as_ref().expect("has body");
     assert_eq!(body.content_encoding, web_push::ContentEncoding::Aes128Gcm);
     let plain = decrypt_aes128gcm(&body.content, &sub_priv, &auth_secret);
     assert_eq!(plain, payload);
 
-    // Also confirm VAPID signed the request (Authorization header present).
     assert!(body
         .crypto_headers
         .iter()
@@ -250,12 +234,10 @@ async fn push_message_encrypts_payload_for_the_subscriber() {
     );
 }
 
-/// Builds an `App` with no live listeners — just the pieces `push::targets_for`
-/// and `push::dispatch` read: a registry file backed by a real temp directory
-/// (both live and reload from disk within a test, the way the daemon does),
-/// and a VAPID key placeholder these tests never parse, since none of them
-/// exercise `build_message`. The returned `TempDir` must be kept alive by the
-/// caller for as long as `app.registry_path` is read.
+/// The fixture uses a disk-backed registry without live listeners. Keep the returned
+/// directory alive while reading `app.registry_path`. The invalid VAPID placeholder
+/// makes dispatch fail message construction before network I/O, exposing selected
+/// targets through recorded failure counts.
 fn app_for_test() -> (tunneld::App, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let (cp_tx, _cp_rx) = tokio::sync::mpsc::channel(1024);
@@ -300,9 +282,8 @@ fn app_for_test() -> (tunneld::App, tempfile::TempDir) {
     (app, dir)
 }
 
-/// Enrols a device with a real push subscription and returns its id. The key
-/// material is derived from `name`, the same way `enrol` in `tests/registry.rs`
-/// does it, so two names are two devices.
+/// Derive distinct keys for these fixture names so enrolments are separate devices rather
+/// than re-pairing one key pair.
 fn enrol_with_push(app: &tunneld::App, name: &str) -> String {
     let seed = name
         .bytes()
@@ -319,9 +300,8 @@ fn enrol_with_push(app: &tunneld::App, name: &str) -> String {
     device.device_id
 }
 
-/// The opt-in is per session: a device that never asked about `m1` must not
-/// be a target for a notification about `m1`, even though it holds a live
-/// push subscription and would be woken for a broadcast.
+/// Per-session opt-in must restrict notification targets even when other devices have valid
+/// push subscriptions.
 #[tokio::test]
 async fn a_notification_reaches_only_the_devices_that_asked_about_that_session() {
     let (app, dir) = app_for_test();
@@ -346,9 +326,8 @@ async fn a_notification_reaches_only_the_devices_that_asked_about_that_session()
     let _ = dir;
 }
 
-/// A notification about nothing in particular — the trace path failing, say —
-/// still reaches every subscribed device. Per-session opt-in narrows the
-/// per-session alerts, not the ones about the server itself.
+/// Server-wide notifications, such as trace-store failure, must reach subscribed devices
+/// regardless of session opt-ins.
 #[tokio::test]
 async fn a_notification_with_no_model_still_reaches_everyone_subscribed() {
     let (app, _dir) = app_for_test();
@@ -359,15 +338,12 @@ async fn a_notification_with_no_model_still_reaches_everyone_subscribed() {
     let _ = (a, b);
 }
 
-/// A notification addressed to one specific device (a direct reply to that
-/// device's own action, not a session alert) is not subject to opt-in at
-/// all — the explicit `device_id` wins outright, even for a device that
-/// opted into nothing.
+/// An explicit `device_id` addresses a response to that device regardless of session
+/// opt-ins.
 #[tokio::test]
 async fn a_notification_addressed_to_one_device_ignores_the_opt_in() {
     let (app, _dir) = app_for_test();
     let a = enrol_with_push(&app, "phone-a");
-    // `a` has never called `set_notify`, so it is opted into nothing.
     let targets = tunneld::push::targets_for(
         &app,
         tunneld::push::NotifyScope {
@@ -381,25 +357,11 @@ async fn a_notification_addressed_to_one_device_ignores_the_opt_in() {
     );
 }
 
-/// `notify_from_cp` is the exact function `cplink::handle_cp`'s `Notify` arm
-/// spawns — not a hand-written duplicate of what it does — so calling it
-/// directly here proves the real wiring from a `CpToTun::Notify`'s two
-/// `Option<String>` fields onto `push::dispatch`, without needing to await a
-/// detached `tokio::spawn`.
-///
-/// `app_for_test`'s VAPID key is a placeholder, not real PEM, so `dispatch`
-/// reaches every target it selects but fails to *build* a message for each
-/// of them (never touches the network). That build failure still records a
-/// `push_failures` bump against the device it was attempted for, which is
-/// exactly the observable this test needs: "was this device a target" is
-/// visible without needing a real send to succeed or fail.
-///
-/// This is the regression a review caught once already: the two
-/// `Option<String>` arguments swapped at this exact call site, which
-/// compiled clean and passed the whole suite, because nothing about the
-/// types said which was which. `NotifyScope`'s named fields make that
-/// specific swap harder to introduce by accident; this test is what
-/// actually catches it if it happens anyway.
+/// Call the function spawned by `cplink::handle_cp`’s `Notify` arm to check mapping of
+/// device and model ids into dispatch without awaiting a detached task. The invalid VAPID
+/// placeholder records `push_failures` for selected devices without network sends. Swapping
+/// the two `Option<String>` arguments previously compiled and passed tests. Named
+/// `NotifyScope` fields reduce that risk, while these assertions detect incorrect mapping.
 #[tokio::test]
 async fn a_notification_via_cplink_is_scoped_by_the_field_it_should_be() {
     let (app, _dir) = app_for_test();
@@ -415,7 +377,7 @@ async fn a_notification_via_cplink_is_scoped_by_the_field_it_should_be() {
         app.clone(),
         None,
         Some("m1".to_string()),
-        "test".to_string(),
+        tunneld::push::NotifyKind::from_word("test"),
     )
     .await;
 
@@ -432,9 +394,8 @@ async fn a_notification_via_cplink_is_scoped_by_the_field_it_should_be() {
     );
 }
 
-/// A deploy card is about the server, so its wake-up is attempted for every
-/// subscribed device, whatever sessions each opted into. The endpoints are
-/// fake, so each attempt shows up as a recorded failure.
+/// Deploy cards are server-wide. Detect attempted notification of every subscribed device
+/// through failure counts from the invalid VAPID fixture.
 #[tokio::test]
 async fn a_deploy_card_wakes_every_subscribed_device() {
     let (app, _dir) = app_for_test();
@@ -461,16 +422,9 @@ async fn a_deploy_card_wakes_every_subscribed_device() {
     );
 }
 
-// ------------------------------------------------------- the payload itself
-
-/// The bytes, whole and literal.
-///
-/// Written out here rather than composed from `PushKind::as_wire`, because a
-/// test that builds the expectation from the same expression as the value is
-/// asserting that a function equals itself. What is on trial is that the
-/// service worker's reader — which knows only these bytes — still finds what
-/// it looks for. `pwa/test/sw.test.ts` carries the same three literals from
-/// the other side.
+/// The test uses literal expected payloads independently of `PushKind::as_wire` so
+/// changing the producer cannot also change its expectation. The service-worker tests
+/// in `pwa/test/sw.test.ts` check payload literals at the receiving side.
 #[test]
 fn a_wake_up_is_one_field_and_these_exact_bytes() {
     assert_eq!(
@@ -491,18 +445,10 @@ fn a_wake_up_is_one_field_and_these_exact_bytes() {
     );
 }
 
-/// The vocabulary is closed here and nowhere else, so `PushKind::ALL` has to
-/// be the whole list: everything that walks the kinds walks it, including the
-/// lookup a wake-up's word goes through, so a variant missing from it is a
-/// kind this daemon cannot recognise in its own protocol.
-///
-/// The match below has no catch-all on purpose. A fourth variant added to
-/// `PushKind` without being added to `ALL` makes this test fail **to
-/// compile** — the same device `lifecycle::next` uses so that a seventh
-/// resident state cannot be introduced silently. An earlier version of this
-/// test asserted `ALL.len() == 3` instead, and a mutation proved that says
-/// nothing at all: the length of a fixed-size array does not move when a
-/// variant is added beside it.
+/// The test requires every `PushKind` in `ALL`, which drives wire lookup. The
+/// exhaustive match makes a new enum variant fail compilation until it is considered
+/// here. A fixed array-length assertion was mutation-tested and did not detect an enum
+/// variant added without changing that array.
 #[test]
 fn the_kinds_are_a_closed_list_and_each_word_names_its_own() {
     fn is_listed(kind: PushKind) -> bool {
@@ -533,11 +479,8 @@ fn the_kinds_are_a_closed_list_and_each_word_names_its_own() {
     }
 }
 
-/// The kind arrives here as a free string over the internal link, minted in a
-/// different binary. A word this one does not name is a newer control plane,
-/// and the wake-up still has to go: a notification withheld is a phone silent
-/// about work it was asked to watch, which is the failure shape with no
-/// symptom.
+/// The daemon preserves unknown kind strings from a newer control plane so version skew
+/// does not suppress notification delivery.
 #[test]
 fn a_kind_this_daemon_does_not_name_is_still_sent_unchanged() {
     assert_eq!(PushKind::from_wire("resident_disappeared"), None);
@@ -547,12 +490,8 @@ fn a_kind_this_daemon_does_not_name_is_still_sent_unchanged() {
     );
 }
 
-/// Reading a payload back is the service worker's job, not this daemon's, so
-/// what this asserts is the rule the worker's own parser follows: `kind` is
-/// required and must be a string, and anything else in the object is
-/// tolerated. Leniency about fields nobody asked for is what lets this
-/// protocol grow without a version bump; strictness about the one field is
-/// because it is the entire payload.
+/// The parser matches the service worker’s contract: it requires a string `kind` and
+/// tolerates extra fields so the payload can grow without a version bump.
 #[test]
 fn a_payload_needs_a_kind_and_tolerates_anything_beside_it() {
     let round_tripped =
@@ -565,11 +504,11 @@ fn a_payload_needs_a_kind_and_tolerates_anything_beside_it() {
         "a field this reader does not know must not cost the wake-up"
     );
     for refused in [
-        r#"{}"#,                  // no kind at all
-        r#"{"kind":5}"#,          // present, wrongly typed
-        r#"{"kind":null}"#,       // a null is not an older sender
-        r#"{"kind":["a"]}"#,      // nor is a list
-        r#"["resident_exited"]"#, // nor is the word on its own
+        r#"{}"#,
+        r#"{"kind":5}"#,
+        r#"{"kind":null}"#,
+        r#"{"kind":["a"]}"#,
+        r#"["resident_exited"]"#,
     ] {
         assert!(
             PushPayload::from_json(refused).is_err(),
@@ -578,8 +517,8 @@ fn a_payload_needs_a_kind_and_tolerates_anything_beside_it() {
     }
 }
 
-/// A root card is about this computer, so its wake-up is attempted for every
-/// subscribed device, as a deploy card's is.
+/// Root requests are server-wide and must notify subscribed devices regardless of session
+/// opt-ins.
 #[tokio::test]
 async fn a_root_card_wakes_every_subscribed_device() {
     let (app, _dir) = app_for_test();

@@ -1,5 +1,4 @@
-/** Shared building blocks for the view modules. Kept in one place so four
- *  views cannot drift into four spellings of the same row. */
+/** The shared view helpers supply presentation rules so views use consistent rows and labels. */
 
 import { isLive } from '../state.js';
 
@@ -10,21 +9,50 @@ export function el(tag: string, props: Partial<HTMLElement> = {}, text?: string)
   return e;
 }
 
-/** A command or a code the operator reads off this screen and types somewhere
- *  else: grey, monospaced at the body size, never wrapped, and scrolled
- *  sideways when it is wider than the column, the way a code block reads in a
- *  Markdown document. Wrapping would put a line break inside something that
- *  has to be typed exactly. */
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/** The one drawn bracket for Back (left) and forward (right). Same size and
+ *  stroke for both, so the pair always reads as a pair. Decorative: the
+ *  button's name is its label text. */
+export function backBracket(dir: 'left' | 'right'): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 10 20');
+  svg.setAttribute('width', '10');
+  svg.setAttribute('height', '20');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.42');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('data-back-bracket', dir);
+  svg.style.flex = 'none';
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', dir === 'left' ? 'M9 1L1 10l8 9' : 'M1 1l8 9-8 9');
+  svg.appendChild(path);
+  return svg;
+}
+
+/** A left bracket, a 7px gap and the label text. */
+export function backLabel(text: string): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  const bracket = backBracket('left');
+  bracket.style.marginRight = '7px';
+  frag.appendChild(bracket);
+  frag.appendChild(document.createTextNode(text));
+  return frag;
+}
+
+/** Commands and codes must be transcribed exactly. Use body-size monospace,
+ *  horizontal scrolling and no wrapping to avoid apparent line breaks. */
 export function codeBox(text: string): HTMLElement {
   const box = el('div', { className: 'codebox' }, text);
   box.setAttribute('data-codebox', '');
   return box;
 }
 
-/** The grey line under or beside a resident's name. Each part is one piece
- *  the engine may not break inside, so the line wraps only between parts and
- *  "waiting for you" never leaves "you" alone on a line of its own. The words
- *  read exactly as the parts joined with " · ". */
+/** Wrap only between metadata parts so phrases such as "waiting for you"
+ *  stay together. Separate parts with a middle dot and space. */
 export function metaLine(parts: readonly string[]): HTMLElement {
   const line = el('div', { className: 'resident-meta' });
   parts.forEach((part, i) => {
@@ -37,12 +65,7 @@ export function metaLine(parts: readonly string[]): HTMLElement {
 
 const MINUTE = 60_000, HOUR = 3_600_000, DAY = 86_400_000;
 
-/** How long ago something happened, in the words a person would use.
- *
- *  A timestamp in the future reads as "just now" rather than a negative
- *  interval: the server's clock and the phone's disagree, and the disagreement
- *  is not worth showing.
- */
+/** Relative time displays future timestamps as "just now" to tolerate phone/server clock skew. */
 export function relativeTime(then: number, now: number): string {
   const ms = now - then;
   if (ms < 5_000) return 'just now';
@@ -55,52 +78,33 @@ export function relativeTime(then: number, now: number): string {
   return `${Math.floor(ms / DAY)} days ago`;
 }
 
-/** A working directory as a phone can read it: the last two components, with a
- *  leading ellipsis when anything was cut.
- *
- *  An absolute path is a single token with no spaces, so there is nothing for
- *  the browser to wrap at and it runs off the edge of the screen. Ellipsising
- *  in CSS is not enough on its own and cannot replace this: overflow is
- *  clipped at the *end*, which is the end that says which folder you are in.
- *  The whole path was never the useful part here — the row on the session list
- *  is where a session is identified, and this line is there to orient someone
- *  already inside it. The CSS rule still exists, for a two-component tail long
- *  enough to overflow by itself. */
+/** The short directory label preserves the directory's last two components to orient the reader inside
+ *  a session. Long unbroken paths overflow, and CSS end ellipsis alone would
+ *  hide the folder name. Keep CSS clipping for tails that still overflow. */
 export function shortDir(dir: string): string {
   const parts = dir.split('/').filter((p) => p.length > 0);
   if (parts.length <= 2) return dir.length > 1 ? dir.replace(/\/+$/, '') : dir;
   return `…/${parts.slice(-2).join('/')}`;
 }
 
-/** The last path segment, so a screen leads with a place the operator
- *  recognises rather than a generated id. Falls back to the model id — the
- *  only handle left — when the server predates the `dir` field or the resident
- *  has none.
- *
- *  Here rather than in `list.ts`, where it began, because the session banner
- *  now names a session the same way its row does and two spellings of "which
- *  folder is this" would drift. The fallback is why this is one rule worth
- *  sharing rather than a `split('/')` at each site: a resident with no
- *  directory would otherwise be given a title with nothing in it. */
+/** The basename helper shares folder naming between session rows and banners. Fall back to the
+ *  resident id when no directory is available, including with older servers,
+ *  so titles are never empty. */
 export function basename(dir: string | undefined, id: string): string {
   if (!dir) return id;
   const parts = dir.split('/').filter((p) => p.length > 0);
   return parts.at(-1) ?? id;
 }
 
-/** The resident's identity in text about actions performed on that resident.
- *
- *  A directory can be shared by several residents, so it is only a legacy
- *  fallback, never the identity when a normalized name is available. */
+/** The display-name helper prefers the normalized resident name: several residents can share a directory.
+ *  Use the folder only as a legacy fallback. */
 export function residentDisplayName(row: { id: string; name?: string; dir?: string }): string {
   const name = row.name?.trim();
   return name || basename(row.dir, row.id);
 }
 
-/** A message's time of day, local and zero-padded — "09:38", not "3 minutes
- *  ago". A trace is a log scrolled back through: a relative time goes stale as
- *  the read goes on, while a wall-clock time stays true regardless of when it
- *  is looked at. */
+/** The transcript clock label uses local wall-clock time for transcript entries so labels remain accurate
+ *  while the operator reads older messages. Relative labels would become stale. */
 export function clockTime(ts: number): string {
   const d = new Date(ts);
   const hh = String(d.getHours()).padStart(2, '0');
@@ -116,29 +120,20 @@ const LABELS: Record<string, string> = {
   'handed-off': 'Handed off',
   stopped: 'Stopped',
   unreachable: 'Unreachable',
-  // Not one of the server's six states, and deliberately spelled like them:
-  // a stop in flight is derived on the way to the wire and lives only as long
-  // as the process running the kill. See `ModelRow.stopping`.
+  // Stopping is a transient overlay, not a lifecycle state. The server derives
+  // it while executing the kill. See `ModelRow.stopping`.
   stopping: 'Stopping…',
 };
 
-/** The word a state is shown as. Unknown words pass through unchanged. */
+/** The state label preserves unknown state words for forward compatibility. */
 export function stateWord(word: string): string {
   return LABELS[word] ?? word;
 }
 
-/** A state as a pill. The dot is filled for a live state and a hollow ring
- *  otherwise, so the states differ by shape as well as by colour.
- *
- *  `stopping` is a *second* argument rather than a seventh state word,
- *  because it is not one: the row carries it beside its state, the server
- *  derives it per publish, and it can sit over any of the six. It defaults to
- *  false, so a caller that has no row to read — the session header, which is
- *  handed a word and nothing else — is unchanged.
- *
- *  A stopping pill keeps the filled dot. The resident is still up: this side
- *  has been told a kill was ordered, never that it landed, and a hollow ring
- *  would claim the death nothing here can confirm. */
+/** The state pill uses dot shape as well as color to distinguish live states. Stopping is a
+ *  separate overlay that can accompany any lifecycle state. Default it to
+ *  false for callers without row data. Keep its dot filled: a kill request
+ *  does not confirm that the resident has stopped. */
 export function statePill(state: string, stopping = false): HTMLElement {
   const live = stopping || isLive(state);
   const word = stopping ? 'stopping' : state;
@@ -149,13 +144,9 @@ export function statePill(state: string, stopping = false): HTMLElement {
   return pill;
 }
 
-/** Whether `el` sits inside an ancestor (strictly above it, up to and
- *  including `root`) that computes `display:none` — a real browser's
- *  cascade resolving a closed panel's `[hidden]` attribute, which jsdom
- *  never lays out either way so this is always `false` there. Checked from
- *  the element's own *parent* upward: `el`'s own `display:none` is a
- *  different case, left to the zero-height branch in `assertTargets`
- *  unchanged. */
+/** The ancestor check excludes controls inside collapsed panels, including ancestors hidden through
+ *  CSS. Start at the parent: a control's own `display:none` must still reach
+ *  the zero-height check in `assertTargets`. */
 function hasCollapsedAncestor(el: Element, root: HTMLElement): boolean {
   let node: HTMLElement | null = el.parentElement;
   while (node) {
@@ -166,64 +157,34 @@ function hasCollapsedAncestor(el: Element, root: HTMLElement): boolean {
   return false;
 }
 
-/** Every visible control under 44 px, described. Empty means all pass.
- *
- *  iOS treats anything smaller as an awkward target. This exists as a function
- *  rather than a note in a review because the rule has been broken by controls
- *  that looked fine — it is checked, per screen, by the Chromium harness in
- *  `pwa/scripts/check-targets.mjs` (`npm run check:targets`), which renders
- *  real layout. The unit test for this function below only exercises it
- *  against a stubbed rect and cannot enforce the rule on its own — jsdom's
- *  layout engine returns 0 for every measurement. */
+/** The target assertion requires 44px-high touch targets for iOS. The real Chromium layout in
+ *  `pwa/scripts/check-targets.mjs` measures each screen. Unit tests with stubbed
+ *  rectangles cannot establish target sizes because jsdom returns zero geometry. */
 export function assertTargets(root: HTMLElement, measured = false): string[] {
   const bad: string[] = [];
   const bounds = root.getBoundingClientRect();
-  // `summary` is a real tappable control — a tool call's disclosure toggle,
-  // the most-tapped control on the trace screen — and was missing from this
-  // list entirely, so this gate reported every screen clean while never
-  // once measuring it.
-  // `[role=button]` is here because the two most consequential controls on the
-  // session screen stopped being `<button>`s: a slide-to-confirm is built from
-  // a div, and without this line replacing a button with one would silently
-  // remove it from the only measurement that has ever caught a mis-sized
-  // control.
-  // `[data-tap]` is the general form of the same opt-in: the rule for any
-  // interactive element that is not a native control and does not carry
-  // `role="button"` either. `slideToConfirm`'s knob (`slider.ts`) is what
-  // sets it: the track carries `role="button"` for the keyboard path, but a
-  // finger presses the knob, not the track, and the two are different sizes
-  // — the track passes trivially at 52px while the knob sits at exactly the
-  // 44px minimum. Without this, every slider in the app (Send, Stop, and the
-  // deploy card) reported the track's height and never measured the control
-  // a thumb actually has to hit.
+  // Include disclosure summaries and non-native buttons so changing element
+  // types cannot silently exempt controls. The `data-tap` opt-in also measures
+  // slider knobs separately from their larger keyboard-accessible tracks:
+  // the track's passing size does not establish that the touch target passes.
+  // The 2026-08-20 measurements found 52px tracks and 44px knobs. Measuring
+  // tracks alone missed the actual Send, Stop and deploy touch targets.
+  // Omitting `summary` likewise leaves tool-call disclosure toggles unmeasured.
   for (const c of Array.from(root.querySelectorAll('button, input, a[href], summary, [role="button"], [data-tap]'))) {
     const r = (c as HTMLElement).getBoundingClientRect();
     const name = c.className || c.tagName;
-    // A control genuinely inside a collapsed ancestor — a closed panel's own
-    // `[hidden]` resolving to `display:none`, the shape the deploy-enrolment
-    // control's PIN fields and Cancel/Create buttons take while the panel is
-    // shut — is not the defect the zero-height check just below exists for.
-    // That check is about a control meant to be on screen *right now*
-    // collapsing anyway; a control inside something the operator has not
-    // opened is not on screen by design, and flagging it would make "hide
-    // real controls behind a closed panel" itself a measured failure. Walked
-    // from the element's own parent, not from the element itself: an
-    // element's *own* `display:none` still reaches the zero-height branch
-    // below, unchanged, matching the pinned "collapsed to no height" test.
+    // Closed panels intentionally hide controls, such as enrolment PIN fields.
+    // Exempt their descendants, but let a control's own zero height fail.
     if (hasCollapsedAncestor(c, root)) continue;
-    // A control with no height at all is not a small target, it is an absent
-    // one — a rule that collapses it is the worst version of this defect, not
-    // an exempt one. It can only be judged where layout is real: jsdom returns
-    // zero for every measurement, so under it this skip is the only thing
-    // keeping the check from failing every control on every screen.
+    // Zero height means no touch target. Enforce this only with real layout,
+    // because jsdom reports zero for every control.
     if (r.height === 0) {
       if (measured) bad.push(`${name}: no height at all, so nothing is there to tap`);
       continue;
     }
     if (r.height < 44) bad.push(`${name}@${Math.round(r.height)}`);
-    // Off the left edge is the other way a control goes wrong while measuring
-    // 44px: a negative margin that assumes a padded parent it does not have
-    // puts it half under the bezel. Also only answerable where layout is real.
+    // A negative margin can move a correctly sized target beyond the left edge.
+    // Check position as well as height when real layout is available.
     if (measured && r.left < bounds.left - 0.5) {
       bad.push(`${name}: starts ${Math.round(bounds.left - r.left)}px past the screen's left edge`);
     }
@@ -231,16 +192,11 @@ export function assertTargets(root: HTMLElement, measured = false): string[] {
   return bad;
 }
 
-/** Keys dismissed since this page loaded. In memory only: a reload brings a
- *  message back, which is the right answer to "is it still true?". */
+/** The dismissal set keeps dismissals in memory so reloads show messages for reassessment. */
 const dismissed = new Set<string>();
 
-/** Give a red or yellow message its dismiss control.
- *
- *  Returns null when `key` was already dismissed, so a caller that re-renders
- *  on every event simply draws nothing. The key carries the message's identity
- *  — `kind + ':' + (nonce ?? text)` — so a new message of the same kind is a
- *  different key and appears again. */
+/** Return null for a dismissed key so redraws keep the message hidden. Callers
+ *  must key distinct events separately to allow later messages of the same kind. */
 export function dismissible(banner: HTMLElement, key: string): HTMLElement | null {
   if (dismissed.has(key)) return null;
   const close = el('button');
@@ -264,15 +220,11 @@ export function dismissible(banner: HTMLElement, key: string): HTMLElement | nul
   return banner;
 }
 
-/** A switch that says what it governs in one word: the app screen's *App*
- *  (`.word-switch` in `app.css`).
- *
- *  A real checkbox with the switch role, so `check:targets` measures it and a
- *  screen reader says "on" and "off". It is laid over the whole label, so the
- *  word and the track are one 44px target; what is drawn is the track and the
- *  knob beside it. `attr` names the checkbox for its caller. The caller owns
- *  `checked` and the handler: the screen draws the state it is in, never
- *  the tap. */
+/** A native checkbox with switch semantics participates in target checks and
+ *  exposes on/off state to assistive technology. Overlay it on the whole label
+ *  so word and track share one 44px target. The caller supplies the marker
+ *  attribute, checked state and handler. Derive checked state from navigation
+ *  rather than accepting the native toggle before the screen changes. */
 export function wordSwitch(word: string, attr: string): HTMLLabelElement {
   const label = el('label', { className: 'word-switch' }, word) as HTMLLabelElement;
   const input = el('input') as HTMLInputElement;

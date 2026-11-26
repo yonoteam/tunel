@@ -1,9 +1,8 @@
-// The approved multi-resident round's WebKit evidence. State that cannot be
-// produced by a measured native/MCP adapter is appended as typed durable trace
-// and registry fixtures while the real control plane is stopped; the real
-// daemon then reopens and publishes it to real WebKit. The screenshots prove
-// presentation and navigation, not that an external harness performed the
-// synthetic native/coordinator/write-grant operations.
+// These WebKit stories check presentation and navigation using real daemons.
+// Synthetic native, coordinator and write-grant operations are seeded as typed
+// durable trace and registry fixtures while the control plane is stopped. The
+// restarted daemon publishes them. Screenshots do not establish that an
+// external harness performed those operations.
 import { test, expect, afterEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -89,8 +88,8 @@ async function seedTypedProjectionFixture(stack: Stack, ownerId: string): Promis
     writableNativeId = nativeModelId(ownerId, harnessSessionId, writableAgentId);
     const now = Date.now();
     const independent = JSON.parse(JSON.stringify(owner)) as Record<string, any>;
-    // An hour quieter than the native rows seeded beside it, so the Spawned
-    // list has a recency order to get right rather than a tie.
+    // Separate activity timestamps by an hour so Spawned ordering cannot pass
+    // through a tie-break alone.
     Object.assign(independent, {
       model_id: independentId, unit: `resident-${independentId}.service`, session_id: `fixture-${independentId}`,
       name: fileNames.independent, parent_id: ownerId, origin: 'tunel-spawned', state: 'stopped',
@@ -104,8 +103,8 @@ async function seedTypedProjectionFixture(stack: Stack, ownerId: string): Promis
     };
     independent.capabilities = { coordinator: false, can_spawn: false };
 
-    // The same shape, an hour fresher, so the Spawned list has two measured
-    // times to order and the fixture does not pass by tie-break alone.
+    // Use a second independent child with newer activity to distinguish recency
+    // sorting from tie-breaking.
     const recent = JSON.parse(JSON.stringify(independent)) as Record<string, any>;
     Object.assign(recent, {
       model_id: recentId, unit: `resident-${recentId}.service`, session_id: `fixture-${recentId}`,
@@ -126,9 +125,9 @@ async function seedTypedProjectionFixture(stack: Stack, ownerId: string): Promis
     registry[deepId] = deep;
     writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`);
 
-    // Native rows are materialized from their durable identity store at CP
-    // startup. Seeding only a registry projection creates an orphan that the
-    // production reconciliation correctly refuses to serve.
+    // Startup materializes native rows from the durable identity store. A
+    // registry-only projection lacks a binding and is refused by production
+    // reconciliation.
     const controlDir = path.join(traceDir, 'control');
     mkdirSync(controlDir, { recursive: true });
     const nativeStorePath = path.join(controlDir, 'native.json');
@@ -160,8 +159,9 @@ async function seedTypedProjectionFixture(stack: Stack, ownerId: string): Promis
       created_at: now,
       updated_at: now,
     };
-    // A native child whose adapter has measured a direct-input route and is
-    // still running: the one shape that earns the ordinary composer.
+    // Simulate a running native child with `direct_input: true`, the capability
+    // and lifecycle combination that enables its composer. This fixture does not
+    // measure an adapter route.
     records[writableNativeId] = {
       key: {
         execution_owner_id: ownerId,
@@ -205,9 +205,8 @@ async function seedTypedProjectionFixture(stack: Stack, ownerId: string): Promis
     };
     const fixtures: { channel: string; type: string; body: unknown }[] = [
       { channel: `trace/${ownerId}`, type: 'trace', body: { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Parent-only trace marker.' }] } } },
-      // Two typed delegation receipts in the owner's conversation: one bound
-      // to an immediate child, one the control plane could not bind. They
-      // used to draw as two identical `Spawned` buttons.
+      // A bound `native_delegation` links to a specific child. An unbound delegation
+      // must instead link to the Spawned list, with a distinct label.
       { channel: `trace/${ownerId}`, type: 'trace', body: {
         type: 'tunel', subtype: 'native_delegation', item_id: 'mr-delegation-bound',
         thread_ids: ['fixture-thread'], child_ids: [independentId], raw: { kind: 'bound fixture' },
@@ -235,8 +234,8 @@ async function seedTypedProjectionFixture(stack: Stack, ownerId: string): Promis
           type: 'tunel', subtype: 'write-grant-phase', operation_id: 'mr-grant', phase,
         },
       })),
-      // Keep the projection adjacent to the later real operator comparison
-      // message so both user-visible bubbles fit in one phone screenshot.
+      // Keep the coordinator projection adjacent to the later operator message so
+      // both bubbles fit in one phone screenshot.
       { channel: `trace/${ownerId}`, type: 'trace', body: coordinator(
         'mr-coordinator-message', 'coordinator-mr', 'Coordinator', ownerId, 'alpha',
         'coordinator-to-resident', 'Review the shared workspace without expanding authority.',
@@ -311,9 +310,9 @@ runIf('UI correction: compact landing and whole-card touch routes', async () => 
       else await page.locator(selector).tap();
     };
     await page.locator('[data-bell]').tap();
-    // The bell turns on only when the server's answer arrives, and that same
-    // answer draws the alerts-off banner above the cards (this engine has no
-    // PushManager), which moves the card's corner. Measure after both.
+    // The bell response also inserts an alerts-blocked banner because this engine
+    // has no `PushManager`. Wait for both changes before measuring the card corner
+    // they move.
     await page.locator('[data-bell="on"]').waitFor();
     await page.locator('[data-alerts-blocked]').waitFor();
     await page.locator('[data-workspaces-shell]').waitFor();
@@ -331,7 +330,6 @@ runIf('UI correction: compact landing and whole-card touch routes', async () => 
     await page.locator('[data-back]').tap();
     const thirdId = await launchIntoWorkspace(screen, 'Third resident', 'claude-code');
     await page.locator('[data-back]').tap();
-    // A third resident is listed on the landing beside the other two.
     await page.locator(`[data-resident-open="${thirdId}"]`).waitFor();
     for (const id of [ownerId, secondId, thirdId]) {
       expect.soft(await page.locator(`[data-resident-open="${id}"]`).count(), `${id} is listed on the landing`).toBeGreaterThan(0);
@@ -436,13 +434,13 @@ runIf('UI correction: Spawned replaces Conversation and keeps the folder anchore
     await page.locator('[data-session-pane="spawned"]').tap();
     await page.locator(`[data-spawned-pane] [data-open-spawned-child="${independentId}"]`).tap();
     await page.getByText('Independent-child-only trace marker.').waitFor();
-    expect(await page.locator('[data-back]').innerText()).toBe('‹ Spawned');
+    expect(await page.locator('[data-back]').innerText()).toBe('Spawned');
     expect(await page.getByText('Parent-only trace marker.').count()).toBe(0);
   });
 }, 180_000);
 
-// The operator's eight reports from a phone, each measured on the quantity
-// they named. Operator wording is quoted beside each assertion.
+// Check the reported phone defects through control geometry, child ordering,
+// navigation position, link destinations and composer capabilities.
 runIf('Spawned correction: landing controls, order, bottom return, diagnostics, links, composer', async () => {
   await deviceStory('spawned-correction', async (stack, screen) => {
     const ownerId = await stack.startResident('alpha');
@@ -454,9 +452,8 @@ runIf('Spawned correction: landing controls, order, bottom return, diagnostics, 
     const viewport = page.viewportSize()!;
     await page.locator(`[data-resident-open="${ownerId}"]`).waitFor();
 
-    // (1) and (2): "a smaller button in the top right corner" and "1 for all";
-    // "a '+' symbol instead of the words 'new resident'". Measured in both
-    // themes because the controls are drawn from the stylesheet's colours.
+    // Check the single top-right Edit control and glyph-only launch button in both
+    // themes because their colors come from the stylesheet.
     for (const colorScheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme });
       const geometry = await page.evaluate(() => {
@@ -520,9 +517,8 @@ runIf('Spawned correction: landing controls, order, bottom return, diagnostics, 
     }
     await page.emulateMedia({ colorScheme: 'light' });
 
-    // (7): "there were 2 'Spawned' buttons". A link to a child is named for
-    // that child and opens exactly that child; a generic one says it opens
-    // the list.
+    // A bound child link must name and open that child. The generic delegation
+    // link must name the Spawned list so the two routes are distinguishable.
     await page.locator(`[data-resident-open="${ownerId}"]`).tap();
     await page.locator('[data-tail]').waitFor();
     const boundLink = page.locator(`[data-tail] [data-open-spawned-child="${independentId}"]`);
@@ -536,14 +532,14 @@ runIf('Spawned correction: landing controls, order, bottom return, diagnostics, 
     await boundLink.tap();
     await page.locator(`[data-session="${independentId}"]`).waitFor();
     await page.getByText('Independent-child-only trace marker.').waitFor();
-    expect(await page.locator('[data-back]').innerText()).toBe('‹ Spawned');
+    expect(await page.locator('[data-back]').innerText()).toBe('Spawned');
     await page.locator('[data-back]').tap();
     await page.locator(`[data-session="${ownerId}"] [data-session-pane="spawned"][aria-selected="true"]`).waitFor();
     await page.locator('[data-finished-children] button').tap();
     await page.locator(`[data-spawned-child="${nativeId}"]`).waitFor();
 
-    // (3): "ordered by recency". Expected order comes from the registry's own
-    // `last_trace_ts`, the quantity the row's last_activity is, not from text.
+    // Use the registry’s `last_trace_ts`, projected as row `last_activity`, as the
+    // expected recency rather than inferring it from displayed text.
     const registry = jsonRecord(path.join(stack.dir, 'residents.json'));
     const direct = Object.values(registry).filter((row) => row.parent_id === ownerId);
     const byRecency = (rows: any[]) => rows
@@ -562,9 +558,9 @@ runIf('Spawned correction: landing controls, order, bottom return, diagnostics, 
       .toBeLessThan(drawnOrder.indexOf(independentId));
     expect(drawnOrder[0], 'the newest child is first').toBe(recentId);
 
-    // (5): "several 'unattributed native activity' ... Why have it unfolded
-    // there?" Records no sub-agent could be keyed for are one ordinary row,
-    // last, below the children, and open on a conversation of their own.
+    // Records without an identified sub-agent belong in one ordinary row after
+    // active children and before fetched finished children. That row opens a
+    // separate conversation instead of expanding raw diagnostics inline.
     const unidentified = page.locator('[data-spawned-unidentified]');
     await unidentified.waitFor();
     const row = await unidentified.evaluate((node, finishedId) => {
@@ -591,9 +587,8 @@ runIf('Spawned correction: landing controls, order, bottom return, diagnostics, 
     await page.locator('[data-back]').tap();
     await page.locator('[data-spawned-unidentified]').waitFor();
 
-    // (4): "going back to 'Conversation', sometimes I was moved to the top of
-    // the conversation, but I care more about the latest messages". The
-    // quantity is the tail's scroll offset after the return.
+    // Measure the tail offset after returning to Conversation to detect navigation
+    // that restores the top instead of the latest messages.
     await page.locator('[data-session-pane="conversation"]').tap();
     await page.locator('[data-tail]:not([hidden])').waitFor();
     for (let i = 0; i < 6; i += 1) {
@@ -610,20 +605,17 @@ runIf('Spawned correction: landing controls, order, bottom return, diagnostics, 
     await page.locator('[data-spawned-child]').first().waitFor();
     await page.locator('[data-session-pane="conversation"]').tap();
     await page.locator('[data-tail]:not([hidden])').waitFor();
-    // Polled, not read once: the pane is still being laid out when the tap
-    // returns, and a single read straight after it measures a layout in
-    // motion rather than where the conversation lands. The number is the
-    // distance from the bottom, so a failure says how far short it stopped.
+    // The pane can still be laying out when the tap returns. Poll the final
+    // distance from the bottom rather than measuring an intermediate layout once.
     await expect.poll(
       () => page.$eval('[data-tail]', (el) => el.scrollHeight - el.clientHeight - el.scrollTop),
       { message: 'returning to Conversation lands on the latest messages (px short of the bottom)', timeout: 2000 },
     ).toBeLessThanOrEqual(8);
     await screen.shot('conversation-return-at-bottom', { fullPage: false });
 
-    // (6): "why can't I message the spawned agents?" A native child whose
-    // adapter measured a direct-input route gets the ordinary composer; one
-    // that did not stays explicitly read-only. Nothing routes through the
-    // parent.
+    // The seeded `direct_input` capability enables the running native child’s
+    // composer. A child without it remains explicitly read-only. Child input must
+    // never route through the parent.
     await page.locator('[data-session-pane="spawned"]').tap();
     await page.locator(`[data-spawned-pane] [data-open-spawned-child="${nativeId}"]`).tap();
     await page.locator(`[data-session="${nativeId}"]`).waitFor();
@@ -643,8 +635,8 @@ runIf('Spawned correction: landing controls, order, bottom return, diagnostics, 
     expect(composer!.height, 'the composer is the compact one').toBeLessThan(140);
     await screen.shot('native-child-composer', { fullPage: false });
     await screen.slide('[data-send]');
-    // Whatever the control plane answers for this generation is drawn on the
-    // child's own screen: the echo, or an honest not-delivered mark.
+    // Render this generation’s send result on the child screen, whether it is an
+    // echo or an undelivered status.
     await page.locator(`[data-session="${writableNativeId}"] [data-tail] .tline, [data-chat-status="undelivered"]`)
       .filter({ hasText: probe }).first().waitFor({ timeout: 20_000 });
     await screen.shot('native-child-send-outcome', { fullPage: false });
@@ -709,8 +701,8 @@ runIf('WebKit workspace layouts and mixed removal', async () => {
       await screen.page.locator('[data-forget-many]').tap();
       await screen.page.locator('[data-bulk-confirmation]').waitFor();
       await screen.page.locator('[data-bulk-confirm-send]').tap();
-      // Confirming leaves edit mode at once; the refusal then arrives as one
-      // red line on the landing naming the resident the server kept.
+      // Confirmation exits Edit before the answer arrives. A partial refusal must
+      // appear on the landing as one dismissible line naming the retained resident.
       await screen.page.locator('[data-edit-residents]').waitFor();
       await expect.poll(async () => (await screen.page.locator('[data-bulk-outcome]').textContent()) ?? '',
         { timeout: 25_000 }).toContain('1 not removed: shared-claude is open in a terminal.');
@@ -748,10 +740,9 @@ runIf('typed child, grant, native fallback, and coordinator projections', async 
     expect(cardText).toContain('owner-unit');
     expect(cardText).toContain('The owner unit will restart');
     expect(cardText).not.toContain('/var/lib/tunel');
-    // The first card capture centers a tall authority summary and is expected
-    // to clip its heading and decision controls. Prove the actual decline
-    // control can be brought above the fixed composer and hit-tested, rather
-    // than interpreting one scrolled screenshot as proof it is unreachable.
+    // Centering the tall authority card clips its heading and decision controls in
+    // the first screenshot. Scroll the decline control above the fixed composer
+    // and hit-test it before concluding that it is unreachable.
     const decline = screen.page.locator('[data-approval="mr-write-request"] [data-decline]');
     await decline.scrollIntoViewIfNeeded();
     const declineBox = await decline.boundingBox();
@@ -774,8 +765,8 @@ runIf('typed child, grant, native fallback, and coordinator projections', async 
       phase.scrollIntoView({ block: 'center' }));
     await screen.shot('reconfiguration-awaiting-registration');
 
-    // A real operator message supplies the teal comparison bubble; only the
-    // typed coordinator-origin projection is synthetic.
+    // Send the operator comparison message through the real link. Only the
+    // coordinator-origin projection is synthetic.
     await screen.page.locator('[data-chat]').fill('Operator comparison message.');
     await screen.slide('[data-send]');
     await screen.page.locator('.tline.is-user').filter({ hasText: 'Operator comparison message.' }).waitFor();

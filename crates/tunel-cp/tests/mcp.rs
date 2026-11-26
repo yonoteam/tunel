@@ -469,8 +469,7 @@ fn every_resident_is_offered_app_guide() {
     );
 }
 
-/// Runs the bridge against a relay socket that records whether anything
-/// connected to it, and returns the bridge's answer to one `app_guide` call.
+/// Observe relay connections while asking the bridge for the locally answered app guide.
 fn call_app_guide(arguments: serde_json::Value) -> (serde_json::Value, bool) {
     let dir = test_dir();
     let socket = dir.path().join("relay.sock");
@@ -521,9 +520,8 @@ fn app_guide_returns_the_guide() {
     ] {
         assert!(text.contains(needle), "the guide lacks {needle:?}");
     }
-    // The reply example must be a code span the phone makes tappable: a
-    // folder directly in the working directory needs its trailing slash, or
-    // a bare name is not a path link (`pathLinkTarget` in markdown.ts).
+    // Keep a trailing slash on a direct child folder example. Without slash or extension,
+    // `pathLinkTarget` treats a bare name as text instead of a tappable path.
     assert!(
         text.contains("for example `` `yearly/` `` or `` `apps/yearly` ``"),
         "the guide's reply example is not the tappable `yearly/` form"
@@ -544,9 +542,8 @@ fn app_guide_returns_the_guide() {
     }
 }
 
-/// What the phone shows for each refusal (`APP_REFUSAL_SENTENCE` in
-/// `pwa/src/model/refusals.ts`), up to any detail it appends. No catch-all
-/// arm, so a new refusal does not compile until the guide is asked about it.
+/// The helper matches phone refusal sentences from `APP_REFUSAL_SENTENCE` in pwa/src/model/refusals.ts. Use
+/// an exhaustive match so new variants require an explicit guide expectation.
 fn refusal_sentence(refusal: proto::app::AppRefusal) -> Option<&'static str> {
     use proto::app::AppRefusal::*;
     Some(match refusal {
@@ -573,7 +570,7 @@ fn refusal_sentence(refusal: proto::app::AppRefusal) -> Option<&'static str> {
 fn app_guide_shows_one_table_per_example() {
     let (answer, _) = call_app_guide(json!({}));
     let text = answer["result"]["content"][0]["text"].as_str().unwrap();
-    // The fenced TOML blocks, each a manifest a resident may copy whole.
+    // Parse complete fenced TOML examples because residents can copy each as a manifest.
     let blocks: Vec<&str> = text
         .split("```toml\n")
         .skip(1)

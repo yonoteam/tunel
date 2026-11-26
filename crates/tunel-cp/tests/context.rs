@@ -1,11 +1,7 @@
-//! How full a resident's context is, from the shim to the activity map.
-//!
-//! The reading is the daemon's and never the registry's, and it is merged
-//! inside the one funnel both map composition sites pass through. Both of those
-//! are properties a test can lose silently — a reading held on disk looks
-//! identical until a restart, and a merge at the wrong site looks identical
-//! until an approval lands — so each has an assertion here that fails on the
-//! wrong shape rather than on the wrong value.
+//! The daemon keeps context readings in memory and merges them in the shared activity-map
+//! publication path. Persisting them would display stale values after restart and rewrite the
+//! registry every turn. Merging at only one composition site would omit readings from
+//! approval-triggered publications.
 
 use tunel_cp::adapter::ShimToCp;
 use tunel_cp::testing::CpBuilder;
@@ -62,9 +58,8 @@ fn a_reading_reaches_the_row_the_session_screen_reads() {
 
 #[test]
 fn a_harness_that_gave_no_window_reports_what_it_used_and_nothing_it_cannot_know() {
-    // The state that lets the screen give the right one of its two "no number"
-    // explanations. `context_used` alone means somebody reported and could not
-    // say against what; all four absent means nobody reported at all.
+    // The screen distinguishes a reported token count without a window from a session that has
+    // reported no context reading.
     let cp = CpBuilder::new_temp_collecting();
     let id = cp.register_running("tunel-aaaa");
     cp.deliver_shim_message(reading(&id, 40_000, None, None))
@@ -82,10 +77,6 @@ fn a_harness_that_gave_no_window_reports_what_it_used_and_nothing_it_cannot_know
 
 #[test]
 fn a_reading_never_reaches_the_registry_file() {
-    // Two reasons this must not be durable, and this asserts the shape rather
-    // than either symptom: the registry is rewritten whenever it changes and
-    // this number moves every turn, and a reading that survived a restart would
-    // be a stale number presented as current.
     let cp = CpBuilder::new_temp_collecting();
     let id = cp.register_running("tunel-aaaa");
     cp.deliver_shim_message(reading(&id, 124_000, Some(200_000), Some(62)))
@@ -100,14 +91,11 @@ fn a_reading_never_reaches_the_registry_file() {
 
 #[test]
 fn a_removed_resident_does_not_leave_its_number_behind_for_the_next_one() {
-    // Ids are derived from the folder, so a session started again in the same
-    // place takes the same id. A reading left behind would be the previous
-    // occupant's number shown against a conversation that has none.
+    // A removed resident id can be reused. Clear its reading so a new conversation cannot
+    // inherit the old token count.
     let cp = CpBuilder::new_temp_collecting();
-    // Stopped, not running: `forget` refuses a running resident and reports the
-    // refusal by returning a word rather than erroring, so a test that only
-    // unwraps would read "running" as a successful removal and pass for the
-    // wrong reason. It did, before this line said `stopped`.
+    // Use a stopped resident because `forget_resident` returns an `Ok` refusal word for a
+    // running resident. Unwrapping that refusal would not prove removal.
     let id = cp.register_stopped("tunel-aaaa");
     cp.deliver_shim_message(reading(&id, 124_000, Some(200_000), Some(62)))
         .unwrap();
@@ -127,10 +115,8 @@ fn a_removed_resident_does_not_leave_its_number_behind_for_the_next_one() {
 
 #[test]
 fn a_reading_does_not_publish_the_activity_map_by_itself() {
-    // At least one harness emits its notification several times inside a single
-    // turn. A publish apiece would put a control frame on the wire for every
-    // model request a resident makes. The heartbeat that already publishes the
-    // map picks the reading up.
+    // A harness can report usage several times per turn. Publish through the existing
+    // heartbeat instead of sending a control frame for each reading.
     let cp = CpBuilder::new_temp_collecting();
     let id = cp.register_running("tunel-aaaa");
     let link = cp.collect_link();

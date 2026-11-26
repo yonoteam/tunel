@@ -159,23 +159,17 @@ async fn dictation_final_returns_to_its_origin_when_the_same_phone_has_two_conne
     served.handle.abort();
 }
 
-// ---------------------------------------------------------------------------
-// Answers return to the connection that asked.
-//
-// operator: "Full routing too" — answers reach the connection that asked, even with Safari and the home-screen app open together.
-//
-// Every request below goes through a real WebSocket into a real
-// `tunneld::serve`, so the route is registered by the connection handler and
-// never inserted by hand. The fake control plane is a plain socket on
-// `cfg.unix_socket` that reads what `tunneld` forwards and writes answers.
-// ---------------------------------------------------------------------------
+// Answers must reach the requesting connection when Safari and the Home Screen
+// app are open together.
+// Exercise connection-specific routing with real WebSockets and `tunneld::serve`. Register
+// routes through the connection handler rather than inserting them in tests. A fake control
+// plane on `cfg.unix_socket` reads forwarded requests and sends replies, including
+// overlapping connections from one phone.
 
-/// How long a connection is watched for an answer that must not reach it.
 const QUIET: Duration = Duration::from_millis(250);
 
-/// The connection ids of the two connections one phone holds. `AnswerRoutes`
-/// mints them in the order connections register, and every test below waits
-/// for the older connection to be serving before it opens the newer one.
+/// Connection ids follow registration order. Wait for the older handler to serve before
+/// opening the newer connection.
 const OLDER: u64 = 1;
 const NEWER: u64 = 2;
 
@@ -267,9 +261,8 @@ fn control(kind: &str, body: serde_json::Value) -> Frame {
     }
 }
 
-/// Returns once this connection's handler is running its loop, which is after
-/// it has been given its id and entered the device route: a `list_devices` is
-/// answered by that loop and nowhere else.
+/// A `list_devices` response establishes that the connection loop has registered its id and
+/// device route.
 async fn until_serving(client: &mut client_core::Client) {
     client
         .send(&ClientMsg::SendFrame {
@@ -335,8 +328,6 @@ fn tail_answer(device: &str, channel: &str, ask: u64) -> CpToTun {
     }
 }
 
-/// Reads a relayed tail through to its `tail_complete` and returns the
-/// sequences it carried.
 async fn expect_tail(client: &mut client_core::Client, channel: &str, who: &str) -> Vec<u64> {
     let mut seqs = Vec::new();
     loop {
@@ -355,7 +346,6 @@ async fn expect_tail(client: &mut client_core::Client, channel: &str, who: &str)
     }
 }
 
-/// Watches a connection for [`QUIET`] and fails on anything that arrives.
 async fn hears_nothing(client: &mut client_core::Client, why: &str) {
     tokio::select! {
         got = client.recv() => panic!("{why}: it received {:?}", got.unwrap()),
@@ -367,10 +357,11 @@ async fn pending(served: &tunneld::Served, conn: u64) -> usize {
     served.app.answers.pending_for_conn(conn).await
 }
 
-/// operator: "Full routing too" — answers reach the connection that asked, even with Safari and the home-screen app open together.
+/// Answers must reach the requesting connection when Safari and the Home Screen
+/// app are open together.
 ///
-/// Quantity: which connection receives each answer, and how many routes each
-/// connection still holds once both are answered.
+/// Overlapping tail and range requests on one channel must use separate routes, deliver
+/// only to their requesters and release both routes after answers.
 #[tokio::test]
 async fn overlapping_tail_and_range_on_one_channel_each_return_to_their_asker() {
     let dir = tempfile::tempdir().unwrap();
@@ -400,7 +391,7 @@ async fn overlapping_tail_and_range_on_one_channel_each_return_to_their_asker() 
     };
     assert_ne!(tail_ask, range_ask, "two asks were given one id");
 
-    // Answered in the reverse of the order they were asked.
+    // Reverse reply order to catch routing that assumes requests and answers are FIFO.
     cp.send(&CpToTun::History {
         device_id: device.clone(),
         channel: "trace/m1".into(),
@@ -447,10 +438,11 @@ async fn overlapping_tail_and_range_on_one_channel_each_return_to_their_asker() 
     served.handle.abort();
 }
 
-/// operator: "Full routing too" — answers reach the connection that asked, even with Safari and the home-screen app open together.
+/// Answers must reach the requesting connection when Safari and the Home Screen
+/// app are open together.
 ///
-/// The newest connection is the one the device route always reached; routing
-/// by asker must not lose it. Quantity: which connection receives the tail.
+/// Connection-specific routing must also preserve delivery to the newest connection, which
+/// a device-wide route would select by default.
 #[tokio::test]
 async fn a_tail_from_the_newer_connection_still_reaches_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -484,11 +476,12 @@ async fn a_tail_from_the_newer_connection_still_reaches_it() {
     served.handle.abort();
 }
 
-/// operator: "Full routing too" — answers reach the connection that asked, even with Safari and the home-screen app open together.
-///
-/// Quantity: which connection receives the read's answer.
+/// Answers must reach the requesting connection when Safari and the Home Screen
+/// app are open together.
 #[tokio::test]
 async fn a_read_answer_returns_to_the_connection_that_sent_its_nonce() {
+    // Safari and the Home Screen app can connect as the same device concurrently.
+    // Their read answers must remain scoped to the requesting connection.
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
     let served = tunneld::serve(cfg.clone()).await.unwrap();
@@ -710,11 +703,11 @@ async fn a_finished_children_answer_goes_only_to_the_asking_connection() {
     served.handle.abort();
 }
 
-/// operator: "Full routing too" — answers reach the connection that asked, even with Safari and the home-screen app open together.
+/// Answers must reach the requesting connection when Safari and the Home Screen
+/// app are open together.
 ///
-/// The models a launch can start on are asked by the launch screen of one
-/// connection, and the answer carries that ask's nonce. Quantity: which
-/// connection receives the answer, and how many routes the asker holds after.
+/// Correlate the launch screen’s model answer by nonce and release its route after delivery
+/// to the requesting connection.
 #[tokio::test]
 async fn a_launch_models_answer_returns_to_the_connection_that_asked() {
     let dir = tempfile::tempdir().unwrap();
@@ -773,12 +766,85 @@ async fn a_launch_models_answer_returns_to_the_connection_that_asked() {
     served.handle.abort();
 }
 
-/// operator: "Full routing too" — answers reach the connection that asked, even with Safari and the home-screen app open together.
+/// Each part of a save is its own signed command with its own nonce, and
+/// each part's answer returns to the connection that sent it. A save's
+/// answers carry what happened to the operator's file, so they never reach
+/// another connection or device, and are never stored.
+#[tokio::test]
+async fn a_write_file_frame_is_forwarded_and_answered_to_the_asking_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let served = tunneld::serve(cfg.clone()).await.unwrap();
+    let mut cp = FakeCp::dial(&cfg).await;
+    let (keys, mut older) = pair_on(&cfg, &served, "phone").await;
+    until_serving(&mut older).await;
+    let mut newer = resume_on(&cfg, &served, &keys).await;
+    until_serving(&mut newer).await;
+    let (_, mut other) = pair_on(&cfg, &served, "other phone").await;
+    until_serving(&mut other).await;
+    let mut live = served.app.hub.lock().await.subscribe_live();
+
+    for (part, nonce) in [(0u32, "e1"), (1, "e2")] {
+        older
+            .send(&ClientMsg::SendFrame {
+                frame: control(
+                    proto::payload::WRITE_FILE,
+                    proto::identity::signed_body(
+                        &keys,
+                        &serde_json::json!({
+                            "action": "write_file", "model_id": "m1", "path": "a.md",
+                            "upload_id": "0a1b", "part": part, "parts": 2,
+                            "base_sha256": "e".repeat(64), "text": "half",
+                            "nonce": nonce, "issued_at": proto::frame::now_ms()
+                        }),
+                    ),
+                ),
+            })
+            .await
+            .unwrap();
+        match cp.next().await {
+            TunToCp::Inbound { device_id, frame } => {
+                assert_eq!(device_id, keys.device_id());
+                assert_eq!(frame.kind, proto::payload::WRITE_FILE);
+            }
+            other => panic!("the part did not reach the control plane: {other:?}"),
+        }
+    }
+    for (part, nonce, outcome) in [(0u32, "e1", "received"), (1, "e2", "saved")] {
+        let mut body = serde_json::json!({
+            "model_id": "m1", "path": "a.md", "upload_id": "0a1b", "part": part,
+            "outcome": outcome, "nonce": nonce
+        });
+        if outcome == "saved" {
+            body["sha256"] = serde_json::json!("f".repeat(64));
+        }
+        cp.send(&CpToTun::Direct {
+            device_id: keys.device_id(),
+            frame: control(proto::payload::FILE_WRITE, body),
+        })
+        .await;
+        match recv_frame(&mut older).await {
+            ServerMsg::Frame { frame } => {
+                assert_eq!(frame.kind, proto::payload::FILE_WRITE);
+                assert_eq!(frame.body.unwrap()["nonce"], nonce);
+            }
+            other => panic!("the asker received {other:?} in place of its answer"),
+        }
+    }
+    assert!(matches!(
+        live.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    hears_nothing(&mut newer, "another connection received a save's answer").await;
+    hears_nothing(&mut other, "another device received a save's answer").await;
+    served.handle.abort();
+}
+
+/// Answers must reach the requesting connection when Safari and the Home Screen
+/// app are open together.
 ///
-/// The control plane runs one check at a time and answers every device that
-/// asked while it ran with one message, so one answer must reach every
-/// connection that is waiting and no connection that is not. Quantity: which
-/// connections receive the one usage answer, for one asker and for two.
+/// One control-plane usage check can answer several waiting connections with one message.
+/// Deliver to all waiters, excluding connections that never requested it.
 #[tokio::test]
 async fn usage_answers_reach_every_waiting_asker_and_only_them() {
     let dir = tempfile::tempdir().unwrap();
@@ -805,7 +871,6 @@ async fn usage_answers_reach_every_waiting_asker_and_only_them() {
         }
     };
 
-    // One asker.
     older
         .send(&ClientMsg::SendFrame {
             frame: usage_frame(&keys, "u-older-1"),
@@ -821,7 +886,6 @@ async fn usage_answers_reach_every_waiting_asker_and_only_them() {
     )
     .await;
 
-    // Two askers, answered once.
     older
         .send(&ClientMsg::SendFrame {
             frame: usage_frame(&keys, "u-older-2"),
@@ -846,12 +910,12 @@ async fn usage_answers_reach_every_waiting_asker_and_only_them() {
     served.handle.abort();
 }
 
-/// operator: "Full routing too" — answers reach the connection that asked, even with Safari and the home-screen app open together.
-///
-/// Quantity: how many routes each connection holds after the older closes,
-/// and which connection receives each late answer.
+/// Answers must reach the requesting connection when Safari and the Home Screen
+/// app are open together.
 #[tokio::test]
 async fn a_closed_asker_loses_its_routes_and_its_late_answer_reaches_no_one() {
+    // Closing Safari must retire its routes without redirecting late answers to the
+    // Home Screen app connected as the same device.
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
     let served = tunneld::serve(cfg.clone()).await.unwrap();
@@ -916,21 +980,17 @@ async fn a_closed_asker_loses_its_routes_and_its_late_answer_reaches_no_one() {
     served.handle.abort();
 }
 
-/// operator: "Full routing too" — answers reach the connection that asked, even with Safari and the home-screen app open together.
+/// Answers must reach the requesting connection when Safari and the Home Screen
+/// app are open together.
 ///
-/// The control plane holds its outbox across a `tunneld` restart and drains it
-/// into the new link, so an answer to a question the old daemon routed can
-/// arrive at a daemon that has fresh routes of its own. An ask id that merely
-/// counted from one would hand that stale answer a fresh request's route.
-///
-/// Quantity: what each connection receives for the stale, the misaddressed
-/// and the fresh answer, and how many routes each still holds.
+/// The control plane can retain answers across a tunnel restart. Restarted request counters
+/// could assign a stale answer to a fresh route. Check stale, wrong-device and correct
+/// replies, including that invalid replies neither deliver nor consume fresh routes.
 #[tokio::test]
 async fn a_stale_answer_held_across_a_restart_neither_delivers_nor_consumes_a_fresh_route() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
 
-    // Phase one: the first daemon routes a tail, and its answer is held.
     let first = tunneld::serve(cfg.clone()).await.unwrap();
     let mut cp = FakeCp::dial(&cfg).await;
     let (keys, mut a) = pair_on(&cfg, &first, "phone").await;
@@ -940,7 +1000,6 @@ async fn a_stale_answer_held_across_a_restart_neither_delivers_nor_consumes_a_fr
     let device = keys.device_id();
     let held = tail_answer(&device, "trace/m1", stale_ask);
 
-    // Restart on the same configuration.
     first.shutdown.trigger();
     first.handle.await.unwrap();
     drop(a);
@@ -948,7 +1007,6 @@ async fn a_stale_answer_held_across_a_restart_neither_delivers_nor_consumes_a_fr
     let served = tunneld::serve(cfg.clone()).await.unwrap();
     let mut cp = FakeCp::dial(&cfg).await;
 
-    // Phase two: fresh routes on the new daemon, then the stale answer.
     let mut b = resume_on(&cfg, &served, &keys).await;
     until_serving(&mut b).await;
     subscribe_tail(&mut b, "trace/m1").await;
@@ -983,7 +1041,6 @@ async fn a_stale_answer_held_across_a_restart_neither_delivers_nor_consumes_a_fr
         "a stale answer consumed a fresh route"
     );
 
-    // Phase three: a fresh ask, addressed to the wrong device.
     cp.send(&tail_answer(&c_keys.device_id(), "trace/m1", b_ask))
         .await;
     hears_nothing(
@@ -1142,7 +1199,8 @@ async fn dictation_same_request_on_two_enrolled_devices_never_aliases_capabiliti
         matches!(dictation_packet(&mut cp).await.0, DictationIngress::Cancel { ingress_id } if ingress_id == ib)
     );
     assert!(store.contains(&ra.token));
-    // A stale terminal for B cannot reclaim A. A's own acknowledgement can.
+    // A stale `Terminal` for B must not reclaim A’s capability. Only A’s own
+    // acknowledgement can reclaim it.
     let mut terminal = Vec::new();
     write_packet(
         &mut terminal,
@@ -1240,7 +1298,8 @@ async fn dictation_full_relay_answers_busy_without_delaying_a_later_stop() {
         matches!(serde_json::from_str::<TunToCp>(&line).unwrap(), TunToCp::Inbound { frame, .. } if frame.kind == "stop")
     );
     served.shutdown.trigger();
-    // The phone must consume the Close before graceful drain finishes.
+    // Close the client so graceful drain can release its connection guard before awaiting
+    // shutdown.
     drop(phone);
     served.handle.await.unwrap();
     assert!(served.app.dictation.is_empty());
@@ -1736,7 +1795,7 @@ fn trace(n: u64) -> Frame {
         v: PROTO_V,
         channel: "trace/m1".into(),
         model_id: Some("m1".into()),
-        seq: n, // control plane assigns seq
+        seq: n,
         ts: 0,
         kind: "trace".into(),
         content_type: "application/json".into(),
@@ -1747,9 +1806,7 @@ fn trace(n: u64) -> Frame {
     }
 }
 
-/// A `Config` with everything a test needs bound to ephemeral ports and a
-/// temporary directory. The material the daemon refuses to start without —
-/// TLS, a VAPID key, a CA — is written here rather than left to each caller.
+/// Provide startup-required TLS, VAPID and CA files in one fixture using ephemeral ports.
 fn test_config(dir: &std::path::Path) -> Config {
     let (tls_cert_path, tls_key_path) = provision_tls(dir);
     let pwa_dir = dir.join("pwa");
@@ -1790,15 +1847,9 @@ fn test_config(dir: &std::path::Path) -> Config {
     }
 }
 
-/// A taken HTTPS port stops the daemon at once, and the error names the
-/// address.
-///
-/// A daemon that stays up with no HTTPS listener is a unit its manager reads as
-/// running while no phone can reach the app, so the start has to fail where the
-/// operator's log and systemd can both see it. The serve is a task of its own
-/// so that a start which hangs fails this wait instead of hanging the test, and
-/// it runs on several threads because the hang this guards against was a race
-/// between the server task and the caller.
+/// Fail startup with the bound address if HTTPS cannot listen, rather than leaving an
+/// active unit no phone can reach. Spawn startup separately to bound hangs, and use
+/// multiple runtime threads to exercise the race between caller and server task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_taken_https_port_fails_the_start_with_the_address() {
     let dir = tempfile::tempdir().unwrap();
@@ -1826,16 +1877,9 @@ async fn a_taken_https_port_fails_the_start_with_the_address() {
     drop(held);
 }
 
-/// The handoff listener is wired into `serve`, not merely written.
-///
-/// Every other test of it binds the listener itself, which says nothing about
-/// whether the daemon ever does — and a listener nothing spawns is a preview
-/// socket that is not there, a control plane whose `connect` fails, and a phone
-/// that taps a file and is answered by silence. So this one goes through
-/// `tunneld::serve` and hands a descriptor to the socket the *daemon* bound.
-///
-/// It asserts on the store reached through `Served::app`, which is the same
-/// store the route that serves a preview will redeem from.
+/// The test exercises the listener through `tunneld::serve` to establish daemon wiring.
+/// Tests that bind a listener themselves cannot detect a missing spawn. Redeem from
+/// `Served::app`, the same store the HTTP route uses.
 #[tokio::test]
 async fn a_configured_preview_socket_is_bound_by_the_daemon_and_fills_its_store() {
     let dir = tempfile::tempdir().unwrap();
@@ -1868,15 +1912,9 @@ async fn a_configured_preview_socket_is_bound_by_the_daemon_and_fills_its_store(
     served.handle.abort();
 }
 
-/// The whole store-served path, end to end: a subscribe carrying a tail leaves
-/// as a `TailRequest`, and the store's answer reaches the phone as the marker
-/// for what is being held back followed by the records themselves.
-///
-/// The records must arrive as `frame` messages. A `history` message is the
-/// answer to a range request, and the app advances its gap marker by the
-/// highest sequence one carries — a tail's sequences are the newest in the
-/// channel, so the app would read them as proof the older span had been filled
-/// and close the marker over records it has never seen.
+/// Forward tail subscriptions to the store and send its gap marker followed by `Frame`
+/// messages. Sending `History` instead would make the app advance its older-gap cursor to
+/// the newest tail sequence and conceal records never loaded.
 #[tokio::test]
 async fn a_tail_reaches_the_phone_as_a_marker_then_frames() {
     let dir = tempfile::tempdir().unwrap();
@@ -1908,8 +1946,8 @@ async fn a_tail_reaches_the_phone_as_a_marker_then_frames() {
         .await
         .unwrap();
 
-    // The subscribe leaves for the control plane rather than being answered
-    // from the ring, which holds nothing for this channel.
+    // An empty channel ring cannot answer the subscription. Require forwarding to the
+    // control-plane store.
     let asked: TunToCp =
         serde_json::from_str(&cp_lines.next_line().await.unwrap().unwrap()).unwrap();
     match asked {
@@ -1968,17 +2006,9 @@ async fn a_tail_reaches_the_phone_as_a_marker_then_frames() {
     served.handle.abort();
 }
 
-/// A store-served tail ends with `tail_complete`, so the app can tell a tail
-/// that has been relayed whole from one still arriving, or one that never
-/// came. Without it the only evidence of an answer is a frame, and an empty
-/// channel's answer carries none: the screen cannot know it was answered.
-///
-/// "I cannot load the previous conversations from any of the residents that
-/// were there before the deploy" … "It seems they were all taking some time to
-/// load"
-///
-/// Quantity: the last message the phone receives for the channel, for a tail
-/// carrying a gap and frames and for one carrying neither.
+/// End every relayed tail with `TailComplete`, including an empty tail. Without an explicit
+/// terminator, an empty answer is indistinguishable from one that has not arrived, leaving
+/// conversation loading unresolved.
 #[tokio::test]
 async fn a_relayed_tail_ends_with_tail_complete_even_when_empty() {
     let dir = tempfile::tempdir().unwrap();
@@ -2017,8 +2047,8 @@ async fn a_relayed_tail_ends_with_tail_complete_even_when_empty() {
         missing_to: 0,
         ask: 0,
     };
-    // One at a time: each relay runs on its own task, so two in flight
-    // together could interleave and neither ordering would be a defect.
+    // Send relays sequentially because separate relay tasks can legally interleave when run
+    // concurrently.
     for (label, reply, expected) in [("full", full, 3usize), ("empty", empty, 0usize)] {
         let line = serde_json::to_string(&reply).unwrap();
         cp_write
@@ -2051,9 +2081,8 @@ async fn a_relayed_tail_ends_with_tail_complete_even_when_empty() {
     served.handle.abort();
 }
 
-/// A tail longer than the direct channel's 64-message queue. `try_send`, which
-/// answers a one-message `History` reply, would discard most of this and leave
-/// the phone a transcript full of holes that nothing marks.
+/// Exceed the direct channel’s 64-message capacity. Using `try_send` as for a single
+/// `History` reply would discard tail frames without gap markers.
 #[tokio::test]
 async fn a_tail_longer_than_the_direct_queue_arrives_whole() {
     let dir = tempfile::tempdir().unwrap();
@@ -2407,10 +2436,9 @@ async fn no_duplicate_frames_when_subscribing_after_live_ingest() {
         .await
         .unwrap();
 
-    // Give the server a moment to create its live broadcast receiver (which
-    // happens right after handshake, before any Subscribe is processed) so
-    // the delivery below reproduces the race: the frame lands in the live
-    // broadcast queue before the client's Subscribe is handled.
+    // Allow the live receiver to register after handshake, then ingest before Subscribe is
+    // processed. This reproduces one frame queued for live delivery and also available for
+    // replay.
     window_async(Duration::from_millis(100), "the live receiver is created").await;
     let line = serde_json::to_string(&CpToTun::Deliver {
         channel: "trace/m1".into(),
@@ -2436,8 +2464,6 @@ async fn no_duplicate_frames_when_subscribing_after_live_ingest() {
         .await
         .unwrap();
 
-    // seq 1 arrives once, via replay (not a second time via the queued live
-    // broadcast).
     match recv_frame(&mut client).await {
         ServerMsg::Frame { frame } => assert_eq!(frame.seq, 1),
         other => panic!("unexpected {other:?}"),
@@ -2453,7 +2479,6 @@ async fn no_duplicate_frames_when_subscribing_after_live_ingest() {
         .await
         .unwrap();
 
-    // the next frame the client sees must be seq 2, not a repeat of seq 1.
     match recv_frame(&mut client).await {
         ServerMsg::Frame { frame } => assert_eq!(frame.seq, 2),
         other => panic!("unexpected {other:?}"),
@@ -2461,9 +2486,6 @@ async fn no_duplicate_frames_when_subscribing_after_live_ingest() {
     served.handle.abort();
 }
 
-/// Minimal plain-HTTP GET over a raw TCP socket (no client dep needed): sends
-/// a `Connection: close` request and reads the response body after the blank
-/// line that ends the headers.
 async fn http_get_body(addr: std::net::SocketAddr, path: &str) -> Vec<u8> {
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     stream
@@ -2523,16 +2545,14 @@ async fn ca_endpoint_serves_cert_matching_pairing_fingerprint() {
 
     let body = http_get_body(served.http_addr, "/ca.crt").await;
     assert_eq!(body, ca_pem);
-    // This is exactly what `tunneld pair` would embed in the QR bundle: the
-    // phone must be able to recompute the same fingerprint over what it
-    // downloads from /ca.crt.
+    // The fingerprint utility must produce the same value from the downloaded certificate
+    // bytes.
     assert_eq!(sha256_fingerprint(&body), sha256_fingerprint(ca_pem));
     served.handle.abort();
 }
 
-/// HTTPS serving of the static PWA dir: a client that trusts the provisioned
-/// CA (the exact cert `tunneld provision` would generate) fetches the index
-/// over TLS terminated by `axum-server`'s openssl acceptor.
+/// Trust the provisioned CA to exercise the PWA index over the real `axum-server` OpenSSL
+/// TLS acceptor.
 #[tokio::test]
 async fn https_serves_pwa_index_to_ca_trusting_client() {
     let dir = tempfile::tempdir().unwrap();
@@ -2543,8 +2563,6 @@ async fn https_serves_pwa_index_to_ca_trusting_client() {
     )
     .unwrap();
 
-    // Provision a real CA + server cert for 127.0.0.1, the same way
-    // `tunneld provision` does.
     let ca = tunneld::provision::generate_ca("127.0.0.1").unwrap();
     let (tls_cert_pem, tls_key_pem) =
         tunneld::provision::generate_server_cert(&ca, "127.0.0.1").unwrap();
@@ -2641,11 +2659,9 @@ async fn https_serves_pwa_index_to_ca_trusting_client() {
     served.handle.abort();
 }
 
-/// A client that opens the WebSocket and then never sends its `Hello` must be
-/// dropped once the handshake budget elapses — otherwise a slow-loris flood of
-/// idle half-open handshakes could pin file descriptors/tasks and starve the
-/// live watch/kill channel. Uses a short
-/// `TUNNELD_HANDSHAKE_TIMEOUT_MS` so the test doesn't wait the 10s default.
+/// The daemon bounds connections that send no `Hello`, or idle handshakes can retain
+/// tasks and descriptors needed for watch and stop traffic. Shorten
+/// `TUNNELD_HANDSHAKE_TIMEOUT_MS` for this test.
 #[tokio::test]
 async fn stalled_handshake_is_dropped_after_the_deadline() {
     std::env::set_var("TUNNELD_HANDSHAKE_TIMEOUT_MS", "300");
@@ -2692,7 +2708,6 @@ async fn stalled_handshake_is_dropped_after_the_deadline() {
 
     let url = format!("ws://{}/ws", served.addr);
     let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    // Send no Hello; the server must close us out shortly after the 300ms budget.
     use futures_util::StreamExt;
     let dropped = tokio::time::timeout(WAIT, async {
         loop {
@@ -2711,20 +2726,11 @@ async fn stalled_handshake_is_dropped_after_the_deadline() {
     served.handle.abort();
 }
 
-// ---------------------------------------------------------------------------
-// The preview route.
-//
-// Every assertion below reads the header **off a served response**. A constant
-// can be right while the response is wrong, and that is the whole failure mode
-// this route exists to avoid: `security_headers` *inserts* — overwrites —
-// `content-security-policy`, `x-content-type-options` and `cache-control` on
-// every response of the layered router, so a `/preview/:token` registered
-// inside that layer is served with the app's `frame-ancestors 'none'` stamped
-// over its own and never frames at all. Reading `PREVIEW_CSP` instead of a
-// response would go on passing through exactly that.
-// ---------------------------------------------------------------------------
+// Check headers on served responses. The `security_headers` layer overwrites CSP,
+// content-type options and cache policy. Registering preview inside that layer would
+// replace its own policy with the app’s `frame-ancestors 'none'`. Checking constants alone
+// cannot detect route-layer placement.
 
-/// One served response, read whole.
 struct Got {
     status: u16,
     headers: reqwest::header::HeaderMap,
@@ -2740,8 +2746,8 @@ impl Got {
         &self.body
     }
 
-    /// The named header, or a panic naming it. A missing header and an empty
-    /// one are different answers and neither should be silently read as `""`.
+    /// The helper requires the header to exist. A missing header and an empty value are
+    /// different results.
     fn header(&self, name: &str) -> &str {
         self.headers
             .get(name)
@@ -2755,11 +2761,8 @@ impl Got {
     }
 }
 
-/// A running daemon holding one preview, plus a client that trusts its CA.
-///
-/// The tempdir and the join handle are held here so the daemon outlives the
-/// story and is stopped by `Drop` — a test that forgot the abort would leak a
-/// listener into every test after it.
+/// The fixture keeps the temporary files alive and aborts the serving task on drop to
+/// avoid leaking listeners after the test.
 struct PreviewStack {
     _dir: tempfile::TempDir,
     served: tunneld::Served,
@@ -2775,12 +2778,28 @@ impl PreviewStack {
         self.request(path, Some(range)).await
     }
 
+    async fn get_with(&self, path: &str, name: &str, value: &str) -> Got {
+        self.request_with(path, None, Some((name, value))).await
+    }
+
     async fn request(&self, path: &str, range: Option<&str>) -> Got {
+        self.request_with(path, range, None).await
+    }
+
+    async fn request_with(
+        &self,
+        path: &str,
+        range: Option<&str>,
+        extra: Option<(&str, &str)>,
+    ) -> Got {
         let mut req = self
             .client
             .get(format!("https://{}{path}", self.served.https_addr));
         if let Some(range) = range {
             req = req.header("range", range);
+        }
+        if let Some((name, value)) = extra {
+            req = req.header(name, value);
         }
         let resp = req.send().await.expect("the daemon answered nothing");
         let status = resp.status().as_u16();
@@ -2800,22 +2819,13 @@ impl Drop for PreviewStack {
     }
 }
 
-/// A daemon serving the PWA and holding `bytes` under `token`.
-///
-/// The preview is put on the desk through `TokenStore::put`, the same store
-/// the handoff listener writes to and the route redeems from — there is no
-/// second store and no stub in the way of one.
-///
-/// `kind` is a parameter although the handoff socket lets only `pdf` into the
-/// store: the route reads the word a second time, and a test has to be able to
-/// put another one in front of it.
+/// Insert into the same `TokenStore` used by handoff and HTTP redemption. Parameterize
+/// `kind` to exercise route validation even though socket admission permits only `pdf`.
 async fn serve_with_token(token: &str, bytes: &[u8], kind: &str) -> PreviewStack {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
-    // A CA this test keeps, so the client below can trust it. `test_config`
-    // provisions its own and throws the CA away; these bytes overwrite that
-    // cert *after* it has been written, or the daemon binds a cert signed by a
-    // CA nothing here holds and every request fails on a bad signature.
+    // Replace the fixture certificate after `test_config` writes it, using a CA retained by
+    // this test. Otherwise the client cannot trust the daemon’s certificate.
     let ca = tunneld::provision::generate_ca("127.0.0.1").unwrap();
     let (cert_pem, key_pem) = tunneld::provision::generate_server_cert(&ca, "127.0.0.1").unwrap();
     std::fs::write(&cfg.tls_cert_path, cert_pem).unwrap();
@@ -2853,13 +2863,13 @@ async fn serve_with_token(token: &str, bytes: &[u8], kind: &str) -> PreviewStack
 
 #[tokio::test]
 async fn a_served_preview_carries_its_own_policy_and_not_the_app_s() {
-    // Read off the response, never off the constant: a constant can be right
-    // while the response is wrong, which is the whole failure mode here.
+    // Inspect the response because a correct constant does not prove that the HTTP
+    // handler applied it.
     let s = serve_with_token("t1", b"%PDF-1.7 a document", "pdf").await;
     let r = s.get("/preview/t1").await;
     assert_eq!(r.status(), 200);
-    // Spelled whole, so that a directive added or lost is a failure here and
-    // not something a check of `frame-ancestors` alone would pass.
+    // Compare the entire CSP so added or missing directives cannot pass a partial
+    // `frame-ancestors` assertion.
     let csp = r.header("content-security-policy");
     assert_eq!(
         csp,
@@ -2881,12 +2891,9 @@ async fn a_served_preview_carries_its_own_policy_and_not_the_app_s() {
     assert_eq!(r.body(), b"%PDF-1.7 a document");
 }
 
-/// A directive of a policy, by name, split the way a parser reads one: on `;`,
-/// then on whitespace.
-///
-/// A substring check cannot do this job: `'self'` is legitimately in
-/// `frame-ancestors`, and `frame-src 'self'` is a prefix of a policy that also
-/// admits every origin on the internet.
+/// Parse directives independently. A substring such as `frame-src 'self'` also matches a
+/// policy permitting arbitrary additional origins, and `'self'` can appear in other
+/// directives.
 fn directive<'a>(csp: &'a str, name: &str) -> Option<Vec<&'a str>> {
     csp.split(';').map(str::trim).find_map(|d| {
         let mut words = d.split_whitespace();
@@ -2894,12 +2901,10 @@ fn directive<'a>(csp: &'a str, name: &str) -> Option<Vec<&'a str>> {
     })
 }
 
-/// A PDF is delivered as a **top-level** document — `window.location.assign`,
-/// no iframe and no attribute standing beside it — and a CSP `sandbox` on a
-/// top-level document disables the plugin that draws it. There is no fallback
-/// there and no engine in this test suite that renders PDFs at all, so the
-/// only place the loss would ever be seen is the operator's phone. This test
-/// is the whole of what holds that line.
+/// PDF navigation uses top-level `window.location.assign`. A response CSP `sandbox`
+/// disables the native PDF viewer there, with no fallback. The browser engines used by this
+/// suite do not render PDFs, so check the response policy explicitly to prevent a
+/// phone-only failure.
 #[tokio::test]
 async fn a_pdf_preview_is_never_sandboxed_by_the_response() {
     let s = serve_with_token("t1", b"%PDF-1.4\n", "pdf").await;
@@ -2927,10 +2932,9 @@ async fn the_app_s_own_pages_still_carry_the_app_s_policy() {
     assert!(csp.contains("frame-src 'self'"), "got {csp}");
 }
 
-/// The app may frame itself and its apps, and nothing else: an app is served
-/// from this daemon's own host on a port of its own, so that host with any
-/// port is the whole widening. Read per directive, because `frame-src 'self'`
-/// is a prefix of a policy that also admits every origin on the internet.
+/// Permit frames only from this origin and HTTPS on the daemon’s host with app ports.
+/// Compare complete directives because a prefix assertion also accepts additional
+/// unrestricted origins.
 #[tokio::test]
 async fn the_app_s_policy_frames_only_itself_and_its_apps() {
     let s = serve_with_token("t1", b"x", "pdf").await;
@@ -2957,17 +2961,16 @@ async fn a_preview_answers_a_byte_range() {
     assert_eq!(r.body(), b"2345");
     assert_eq!(r.header("content-range"), "bytes 2-5/10");
     assert_eq!(r.header("content-type"), "application/pdf");
-    // The policy is the same on a range as on the whole: a viewer that pages
-    // by range would otherwise get a first response that frames and later
-    // ones that do not.
+    // Range responses need the same document policy as full responses so PDF paging does
+    // not change permissions between requests.
     assert_eq!(
         r.header("content-security-policy"),
         "default-src 'none'; style-src 'unsafe-inline'; img-src data:; \
          frame-ancestors 'self'; form-action 'none'; base-uri 'none'"
     );
 
-    // …and on the third response this route can produce, the refusal of a
-    // range that named nothing inside the file.
+    // Require the same policy on an unsatisfiable-range response as on successful preview
+    // responses.
     let past = s.get_range("/preview/t1", "bytes=999-1000").await;
     assert_eq!(past.status(), 416);
     assert_eq!(
@@ -2976,9 +2979,8 @@ async fn a_preview_answers_a_byte_range() {
     );
 }
 
-/// A range whose end runs past the file is clamped to it, and a range whose
-/// start does is refused as unsatisfiable — neither may read past the length
-/// the sender verified, which is the only ceiling this daemon has.
+/// Clamp range ends to the verified length and refuse starts outside it. File growth after
+/// verification must not widen the readable range.
 #[tokio::test]
 async fn a_range_cannot_read_past_the_verified_length() {
     let s = serve_with_token("t1", b"0123456789", "pdf").await;
@@ -3004,8 +3006,7 @@ async fn a_range_cannot_read_past_the_verified_length() {
     assert!(past.body().is_empty());
 }
 
-/// A reload is a second GET and a PDF viewer pages by byte range, so the token
-/// must still answer after it has been redeemed.
+/// Reloads and PDF byte-range paging require repeated requests to succeed with one token.
 #[tokio::test]
 async fn a_token_answers_a_second_request() {
     let s = serve_with_token("t1", b"0123456789", "pdf").await;
@@ -3026,18 +3027,13 @@ async fn an_unknown_or_expired_token_is_refused_and_says_nothing_else() {
         "the refusal answered as if it were a preview"
     );
 
-    // The token that *is* held still answers, so the refusal above measured
-    // the lookup and not a route that refuses everything.
+    // A valid token must still succeed, ruling out a route that refuses every lookup.
     assert_eq!(s.get("/preview/t1").await.status(), 200);
 }
 
-/// Two directives that do **not** fall back to `default-src`, asserted by name
-/// rather than left to the equality above.
-///
-/// `form-action` and `base-uri` are why `SECURITY_CSP` spells both out, and a
-/// preview omitting them would let a document a *model* wrote submit a form
-/// anywhere, or re-root every relative URL in itself with a `<base>` — under a
-/// policy that says `default-src 'none'` and looks airtight.
+/// The directives `form-action` and `base-uri` do not inherit `default-src`. Require both
+/// explicit restrictions to prevent document form submission and base-URL changes despite
+/// `default-src 'none'`.
 #[tokio::test]
 async fn a_preview_forbids_forms_and_a_base_element() {
     let s = serve_with_token("t1", b"%PDF-1.7", "pdf").await;
@@ -3047,13 +3043,8 @@ async fn a_preview_forbids_forms_and_a_base_element() {
     assert!(csp.contains("base-uri 'none'"), "got {csp}");
 }
 
-/// The two headers beyond the five the policy names, both measured on the
-/// served response.
-///
-/// `referrer-policy` is the one that matters: the URL *is* the capability, so a
-/// link in a resident's document, followed, would otherwise carry the whole
-/// `/preview/<token>` to wherever it went as a `Referer`. `accept-ranges` is
-/// what a PDF viewer asks for before it pages.
+/// The preview URL contains the capability. Require `no-referrer` so navigation cannot
+/// disclose `/preview/<token>` in a Referer header. Advertise byte ranges for PDF paging.
 #[tokio::test]
 async fn a_preview_says_no_referrer_and_advertises_ranges() {
     let s = serve_with_token("t1", b"0123456789", "pdf").await;
@@ -3063,12 +3054,9 @@ async fn a_preview_says_no_referrer_and_advertises_ranges() {
     assert_eq!(r.header("content-length"), "10");
 }
 
-/// A kind this daemon has no media type for is refused, not served as
-/// `application/octet-stream` under `content-disposition: inline` — which
-/// would be this daemon telling a browser to display bytes it has no
-/// description for. The handoff socket already refuses every kind but `pdf`;
-/// this is the route reading the word a second time, and a page is among what
-/// it refuses.
+/// The daemon rejects unsupported kinds at the HTTP route too. Socket admission
+/// already restricts kinds to `pdf`, but the route must never fall back to inline
+/// `application/octet-stream` for arbitrary bytes or HTML.
 #[tokio::test]
 async fn a_kind_this_daemon_cannot_serve_is_refused() {
     for (bytes, kind) in [
@@ -3083,11 +3071,9 @@ async fn a_kind_this_daemon_cannot_serve_is_refused() {
     }
 }
 
-/// A `Range` this daemon does not interpret is ignored, and the whole document
-/// is served — which is always a valid answer to a request carrying one.
-/// `bytes=-0` is different: it is well formed and names nothing, so it is the
-/// 416 case rather than the ignored one, and a client that got the whole file
-/// back from it would splice it in at the wrong offset.
+/// The HTTP route ignores unsupported or malformed ranges and serves the full document.
+/// A valid empty suffix `bytes=-0` instead requires HTTP 416, or a client could place a
+/// full response at an incorrect offset.
 #[tokio::test]
 async fn a_range_that_is_malformed_is_ignored_and_an_empty_one_is_refused() {
     let s = serve_with_token("t1", b"0123456789", "pdf").await;
@@ -3105,14 +3091,9 @@ async fn a_range_that_is_malformed_is_ignored_and_an_empty_one_is_refused() {
     assert!(empty.body().is_empty());
 }
 
-/// A preview larger than one chunk arrives whole, and a range that spans a
-/// chunk boundary is exact at both ends.
-///
-/// The body is streamed a chunk at a time, so every boundary is a place two
-/// reads are stitched together; a file smaller than one chunk exercises none
-/// of them. The size is derived from the daemon's own constant rather than
-/// copied, or a chunk that moved would leave this reading a single chunk and
-/// asserting nothing.
+/// Derive the fixture size from `PREVIEW_CHUNK_BYTES` so it always exercises multiple
+/// streamed chunks. Check the full body and a range spanning a boundary for missing or
+/// duplicated bytes.
 #[tokio::test]
 async fn a_preview_spanning_several_chunks_is_stitched_back_exactly() {
     let chunk = tunneld::app::PREVIEW_CHUNK_BYTES;
@@ -3137,33 +3118,19 @@ async fn a_preview_spanning_several_chunks_is_stitched_back_exactly() {
     );
 }
 
-/// A read that fails part-way reaches the client as a failure, not as a short
-/// document that looks whole.
-///
-/// The body is streamed, so by the time a read can fail the status and headers
-/// are already on the wire and there is no refusal left to give. What must not
-/// happen is the bytes simply stopping and the client rendering half a PDF.
-///
-/// A **write-only** descriptor is the cheapest real read failure available: it
-/// is `S_ISREG`, so it passes every check the handoff makes, and every `pread`
-/// on it returns `EBADF`.
-///
-/// **What this pins, measured rather than assumed, is the explicit
-/// `content-length`.** Deleting that header makes this test fail — the client
-/// then reads `Ok(b"")` and has no way to know it was short. It does *not*
-/// discriminate the stream's error arm: returning `Ok(None)` instead of the
-/// error truncates the body just the same, and hyper aborts on the declared
-/// length either way, so the client sees one thing for both. The difference
-/// between them is only the `warn!` in `preview_body`, and an integration test
-/// has no subscriber to read it from — that log is exercised here and asserted
-/// nowhere. Named so nobody later reads this test as covering it.
+/// A streamed read can fail after HTTP status and headers have been sent, so the client
+/// must detect an incomplete body. Use a write-only regular file: it passes the file-type
+/// check but `pread` returns `EBADF`. Removing `content-length` was measured to return
+/// `Ok(b"")` instead of a client error. This checks the length header, not the stream’s
+/// error arm: returning `Ok(None)` truncates identically and hyper aborts on the declared
+/// length either way. Only the `preview_body` warning differs, and no test asserts that
+/// log.
 #[tokio::test]
 async fn a_read_that_fails_aborts_the_response_rather_than_truncating_it() {
     let s = serve_with_token("t1", b"0123456789", "pdf").await;
 
-    // A second token over a descriptor opened for writing only. The store is
-    // the same one the route redeems from; nothing about the path differs
-    // except that the bytes cannot be read.
+    // Insert a write-only descriptor into the route’s real store to force read failure
+    // without changing routing.
     let unreadable = s._dir.path().join("write-only.pdf");
     std::fs::write(&unreadable, b"0123456789").unwrap();
     let file = std::fs::OpenOptions::new()
@@ -3182,7 +3149,6 @@ async fn a_read_that_fails_aborts_the_response_rather_than_truncating_it() {
         .send()
         .await
         .expect("the headers are sent before any byte is read");
-    // The headers went out, because nothing had failed yet.
     assert_eq!(resp.status().as_u16(), 200);
     assert_eq!(
         resp.headers()
@@ -3190,14 +3156,138 @@ async fn a_read_that_fails_aborts_the_response_rather_than_truncating_it() {
             .and_then(|v| v.to_str().ok()),
         Some("10")
     );
-    // And the body does not arrive. A truncation the client could not detect
-    // would show up here as `Ok(b"")`.
+    // An undetected truncation would return an empty successful body here.
     assert!(
         resp.bytes().await.is_err(),
         "a failed read was served as a complete, empty document"
     );
 
-    // The daemon is still serving: the aborted response took its own
-    // connection with it and nothing else.
+    // The failed response must affect only its own connection. The daemon must still serve
+    // a valid preview.
     assert_eq!(s.get("/preview/t1").await.body(), b"0123456789");
+}
+
+/// A stack whose `pwa_dir` holds stand-ins for the four viewer files, an app
+/// script and a file under `pdfjs/` that is not on the allowlist.
+async fn serve_with_viewer_files() -> PreviewStack {
+    let s = serve_with_token("t1", b"x", "pdf").await;
+    let pwa = s._dir.path().join("pwa");
+    std::fs::create_dir_all(pwa.join("pdfjs")).unwrap();
+    for (name, body) in [
+        ("pdf-viewer.html", "<html>viewer</html>"),
+        ("pdf-viewer.js", "export const viewer = 1;"),
+        ("pdfjs/pdf.min.mjs", "export const pdfjs = 1;"),
+        ("pdfjs/pdf.worker.min.mjs", "export const worker = 1;"),
+        ("pdfjs/other.js", "export const other = 1;"),
+        ("app.js", "export const app = 1;"),
+    ] {
+        std::fs::write(pwa.join(name), body).unwrap();
+    }
+    s
+}
+
+const VIEWER_SCRIPTS: [&str; 3] = [
+    "/pdf-viewer.js",
+    "/pdfjs/pdf.min.mjs",
+    "/pdfjs/pdf.worker.min.mjs",
+];
+
+#[tokio::test]
+async fn the_pdf_viewer_page_is_framable_by_the_app_and_nothing_else() {
+    let s = serve_with_viewer_files().await;
+    let r = s.get("/pdf-viewer.html").await;
+    assert_eq!(r.status(), 200);
+    let csp = r.header("content-security-policy");
+    assert_eq!(
+        csp,
+        "sandbox allow-scripts; default-src 'none'; script-src 'self'; \
+         style-src 'unsafe-inline'; img-src blob: data:; frame-ancestors 'self'; \
+         form-action 'none'; base-uri 'none'"
+    );
+    assert!(
+        directive(csp, "sandbox").is_some_and(|d| d == ["allow-scripts"]),
+        "the page must be an opaque origin by its own response: {csp}"
+    );
+    assert!(
+        !csp.contains("frame-ancestors 'none'") && !csp.contains("connect-src"),
+        "the app's policy was stamped over it: {csp}"
+    );
+    assert_eq!(r.header("content-type"), "text/html; charset=utf-8");
+    assert_eq!(r.header("cache-control"), "no-cache");
+    assert_eq!(r.header("x-content-type-options"), "nosniff");
+    assert_eq!(r.header("referrer-policy"), "no-referrer");
+    assert!(r.has_header("last-modified"));
+    assert!(!r.has_header("access-control-allow-origin"));
+    assert_eq!(r.body(), b"<html>viewer</html>");
+}
+
+#[tokio::test]
+async fn the_viewer_scripts_carry_cors_for_an_opaque_origin() {
+    let s = serve_with_viewer_files().await;
+    for path in VIEWER_SCRIPTS {
+        let r = s.get(path).await;
+        assert_eq!(r.status(), 200, "{path}");
+        assert_eq!(r.header("content-type"), "text/javascript", "{path}");
+        assert_eq!(r.header("access-control-allow-origin"), "*", "{path}");
+        assert_eq!(r.header("x-content-type-options"), "nosniff", "{path}");
+        assert_eq!(r.header("cache-control"), "no-cache", "{path}");
+        assert!(r.has_header("last-modified"), "{path}");
+        assert!(!r.body().is_empty(), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_path_outside_the_viewer_allowlist_keeps_the_app_headers() {
+    let s = serve_with_viewer_files().await;
+    for path in [
+        "/pdfjs/../app.js",
+        "/pdfjs/%2e%2e/app.js",
+        "/pdfjs/other.js",
+        "/pdfjs/",
+        "/app.js",
+    ] {
+        let r = s.get(path).await;
+        assert!(
+            !r.has_header("access-control-allow-origin"),
+            "{path} was served with viewer CORS"
+        );
+        if r.status() == 200 {
+            let csp = r.header("content-security-policy");
+            assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
+        }
+    }
+    let r = s.get("/pdfjs/other.js").await;
+    assert_eq!(r.status(), 200, "the stand-in is served by the app's route");
+    assert!(r
+        .header("content-security-policy")
+        .contains("frame-ancestors 'none'"));
+}
+
+#[tokio::test]
+async fn a_revalidated_viewer_script_is_answered_304_without_a_body() {
+    let s = serve_with_viewer_files().await;
+    for path in ["/pdf-viewer.html"].into_iter().chain(VIEWER_SCRIPTS) {
+        let first = s.get(path).await;
+        let modified = first.header("last-modified").to_string();
+        let again = s.get_with(path, "if-modified-since", &modified).await;
+        assert_eq!(again.status(), 304, "{path}");
+        assert!(again.body().is_empty(), "{path}");
+        assert_eq!(again.header("cache-control"), "no-cache", "{path}");
+        // The 304 carries the viewer's own headers, not the app's.
+        if path == "/pdf-viewer.html" {
+            assert!(again
+                .header("content-security-policy")
+                .starts_with("sandbox"));
+        } else {
+            assert_eq!(again.header("access-control-allow-origin"), "*", "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_missing_viewer_file_is_not_found_not_a_listing() {
+    let s = serve_with_token("t1", b"x", "pdf").await;
+    let r = s.get("/pdf-viewer.js").await;
+    assert_eq!(r.status(), 404);
+    assert!(!r.has_header("access-control-allow-origin"));
 }

@@ -1,11 +1,9 @@
 /**
- * Frames the app tests build alike. A frame belongs here only when every
- * caller wants the same signature. One that numbers or times its frames
- * differently stays beside the tests that need it.
+ * Share frames only when callers require the same sequence and timestamp.
+ * Keep frames with different numbering or timing beside their tests.
  */
 import type { Frame } from '../../src/wire.js';
 
-/** An activity map, as the control plane publishes it. */
 export function modelsFrame(models: readonly object[]): Frame {
   return {
     v: 1, channel: 'control', seq: 1, ts: 1_700_000_000_000, type: 'models',

@@ -1,13 +1,8 @@
 // @vitest-environment jsdom
-/**
- * The context gauge and its sheet.
- *
- * jsdom reports zero for every geometric measurement, so nothing here asserts
- * what anything *looks* like — the folder-against-ring ratio is arithmetic over
- * the declared numbers, and the real measurement belongs to the device layer.
- * What is tested here is what the drawing *says*: a dash is not a zero, the two
- * dash causes get two sentences, and `busy` is not a failure.
- */
+/** jsdom reports zero geometry, so test content and declared-size arithmetic
+ * here. The device layer measures rendered geometry. Distinguish missing
+ * readings from zero, explain each missing-reading cause, and present busy
+ * as pending rather than failure. */
 import { test, expect, describe } from 'vitest';
 import { contextGauge, folderBoxPx, noNumberReason, ringGlyph, ringOuterPx, FOLDER_STROKE } from '../src/views/gauge.js';
 import { renderCompactSheet, compactStatusText } from '../src/views/compact-sheet.js';
@@ -22,8 +17,7 @@ const handlers = { onCompact: noop, onCloseCompact: noop };
 
 describe('the gauge', () => {
   test('a resident that has not reported draws a dash and never a zero', () => {
-    // Nought is a confident claim about an almost-empty context. "I have not
-    // been told" is a different fact and has to look different.
+    // Zero claims a nearly empty context. Missing readings establish no usage.
     const g = contextGauge('m1', row(), noop);
     expect(g.getAttribute('data-context-pct')).toBe('none');
     expect(g.querySelector('text')?.textContent).toBe('–');
@@ -47,9 +41,8 @@ describe('the gauge', () => {
   });
 
   test('a session past its window still says the true number, with the ring full', () => {
-    // The harness documents its own figure as "0-100+", and a session over its
-    // limit is exactly when the operator most needs the real figure. Only the
-    // drawing is clamped: a ring cannot show more than a full turn.
+    // The harness reports 0–100+ percent. Preserve over-limit readings and
+    // clamp only the ring, which cannot exceed one full turn.
     const g = contextGauge('m1', row({ context_pct: 140 }), noop);
     expect(g.querySelector('text')?.textContent).toBe('140');
     const arcs = [...g.querySelectorAll('circle')].filter((c) => c.getAttribute('stroke-dasharray'));
@@ -59,9 +52,8 @@ describe('the gauge', () => {
   });
 
   test('it is a real button, so the touch-target gate can see it', () => {
-    // `assertTargets` selects native controls and `[role=button]`/`[data-tap]`
-    // and silently measures nothing else. A div with a listener here would be
-    // a control whose target nothing checks.
+    // The target gate selects native controls, `[role=button]` and
+    // `[data-tap]`. A div with only a listener would escape measurement.
     expect(contextGauge('m1', row(), noop).tagName).toBe('BUTTON');
   });
 
@@ -73,15 +65,13 @@ describe('the gauge', () => {
   });
 
   test('the folder stands 95% as tall as the ring, and matches its stroke', () => {
-    // The operator's own ask, and the reason it is arithmetic here rather than
-    // a pixel written down: the ratio is what was asked for and the sizes are
-    // an implementation of it.
+    // Assert the requested ratio rather than hardcoded pixel sizes so
+    // independent changes to either glyph cannot alter their relative scale.
     const { height } = folderBoxPx();
     const inkPx = (height * (13.5 + FOLDER_STROKE)) / 15.5;
     expect(inkPx / ringOuterPx()).toBeCloseTo(0.95, 2);
-    // And the stroke: scaling a viewBox scales its stroke with it, so a folder
-    // that matched on height alone drew visibly bolder and read as *larger*
-    // than the ring rather than equal to it.
+    // ViewBox scaling also scales stroke. Matching height alone made the
+    // folder look bolder and larger than the ring.
     const folderStrokePx = (height * FOLDER_STROKE) / 15.5;
     const ringStrokePx = (34 * 3) / 36;
     expect(folderStrokePx).toBeCloseTo(ringStrokePx, 1);
@@ -107,9 +97,8 @@ describe('the two reasons there is no number', () => {
     const noWindow = renderCompactSheet({ modelId: 'm1', row: row({ context_used: 40_000 }) }, handlers);
     const text = (n: HTMLElement) => n.querySelector('[data-context-unknown-why]')!.textContent ?? '';
     expect(text(stale)).toBe('Unknown. Restart the session to see it.');
-    // Telling somebody to restart a session would be useless advice here: the
-    // harness reported perfectly well and simply cannot say how large its
-    // window is, so restarting changes nothing.
+    // A reported reading without a window size cannot become a percentage
+    // by restarting. Do not offer restart as the remedy for this case.
     expect(text(noWindow)).not.toMatch(/restart/i);
     expect(text(noWindow)).toBe('No percentage — the harness didn’t say how large its context is.');
   });
@@ -132,8 +121,8 @@ describe('the sheet', () => {
   });
 
   test('the threshold line is drawn only where the harness reports one', () => {
-    // Codex says how full it is and not what it does about it. A sheet that
-    // invented a threshold would put a false sentence on the screen.
+    // A Codex usage reading does not report an automatic compaction threshold.
+    // Do not invent one in the sheet.
     const claude = renderCompactSheet(
       { modelId: 'm1', row: row({ context_pct: 4, context_threshold_pct: 97 }) }, handlers,
     );
@@ -158,8 +147,8 @@ describe('the sheet', () => {
   });
 
   test('an outcome word this build has never heard of still says something', () => {
-    // A server newer than this app can answer with a word this build does not
-    // know. A sheet that drew nothing for it would never close.
+    // New server outcomes still need display text. A blank would leave no
+    // explanation of the completed request.
     expect(compactStatusText({ state: 'acknowledged', result: 'quantized' })).toContain('quantized');
   });
 
@@ -183,8 +172,8 @@ describe('the sheet', () => {
   });
 });
 
-// The operator's (a): a red outcome on this sheet carries the 44px ×, keyed by
-// the compact it belongs to; a grey busy and a green compacted carry none.
+// Red compact outcomes have a 44px dismissal keyed by request. Busy and
+// compacted outcomes have no dismissal control.
 describe('putting a red compact outcome away', () => {
   const sheet = (status: Parameters<typeof compactStatusText>[0], modelId = 'mx1') =>
     renderCompactSheet({ modelId, row: row(), status }, handlers);
@@ -210,10 +199,9 @@ describe('putting a red compact outcome away', () => {
   });
 });
 
-// The ring is shared with Settings' Weekly limits ("With a similar circle that
-// we use for compaction?" — the operator). Pinned as the exact markup the
-// gauge drew before the drawing was lifted out, so lifting it changed nothing
-// anybody can see.
+// Weekly limits must use a ring like the compaction gauge.
+// Settings weekly limits share this ring. Compare literal markup to keep
+// extracting or reusing the glyph from changing its rendered form.
 describe('the ring, drawn on its own', () => {
   const BEFORE = {
     62: '<svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="15" fill="none" stroke="var(--line-2)" stroke-width="3"></circle><circle cx="18" cy="18" r="15" fill="none" stroke="var(--accent)" stroke-width="3" stroke-dasharray="58.4 35.8" stroke-linecap="round" transform="rotate(-90 18 18)"></circle><text x="18" y="18" text-anchor="middle" dominant-baseline="central" font-size="11.5" font-weight="700" fill="var(--ink)">62</text></svg>',

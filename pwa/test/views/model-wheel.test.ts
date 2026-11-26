@@ -1,15 +1,8 @@
 // @vitest-environment jsdom
-//
-// The model wheel at launch: a snapping scroller whose middle band is the
-// choice. jsdom has no layout, so these tests drive `scrollTop` directly; the
-// geometry and the snap are the device layer's to measure.
-//
-// The operator's words, verbatim:
-//   "shouldn't it be a spinning wheel (like the one shown when choosing a
-//    time in a phone)"
-//   "let's simplify it to just the wheel without the alphabet on the right
-//    but with the models most recently used at the top"
-//   "“this computer” could be replaced with “local” for simplicity"
+// The model in the center band is selected. jsdom cannot measure layout,
+// so drive `scrollTop` directly and leave geometry and snapping to device
+// tests. Put recent models first, omit the alphabet index, and use local
+// for the computer-side place label.
 import { test, expect, vi } from 'vitest';
 import {
   mountWheel, WHEEL_ROW_PX, WHEEL_SETTLE_QUIET_FRAMES, PLACE_TAG, type WheelView,
@@ -41,7 +34,7 @@ test('a wheel opens with its opening row centred', () => {
 test('centredId reads the scroll position at the moment it is asked', () => {
   const { wheel, scroller } = mount({ rows: rowsOf('a', 'b', 'c', 'd', 'e'), recentCount: 0, opening: 'a' });
   scroller.scrollTop = 2.6 * WHEEL_ROW_PX;
-  // No scroll event, no animation frame: the answer is the position now.
+  // Read current position without waiting for a scroll event or animation frame.
   expect(wheel.centredId()).toBe('d');
   scroller.scrollTop = 99 * WHEEL_ROW_PX;
   expect(wheel.centredId()).toBe('e');
@@ -69,13 +62,12 @@ test('an update with the same rows replaces no node and keeps the scroll positio
 test('an update with new rows keeps the centred model when it is still offered', () => {
   const { wheel, scroller, slot } = mount({ rows: rowsOf('a', 'b', 'c'), recentCount: 0, opening: 'a' });
   const el = wheel.el;
-  scroller.scrollTop = 2 * WHEEL_ROW_PX; // 'c'
+  scroller.scrollTop = 2 * WHEEL_ROW_PX;
   wheel.update({ rows: rowsOf('x', 'a', 'b', 'c'), recentCount: 1, opening: 'x' });
   expect(wheel.el).toBe(el);
   expect(slot.querySelector('[data-model-wheel]')).toBe(scroller);
   expect(wheel.centredId()).toBe('c');
   expect(scroller.scrollTop).toBe(3 * WHEEL_ROW_PX);
-  // When it is gone, the wheel goes to the opening row.
   wheel.update({ rows: rowsOf('x', 'y'), recentCount: 0, opening: 'y' });
   expect(wheel.centredId()).toBe('y');
   expect(centredRows(slot)).toEqual(['y']);
@@ -86,7 +78,6 @@ test('the first row after the recent ones carries the separator, and none does w
     [...slot.querySelectorAll<HTMLElement>('[data-wheel-first-other]')].map((r) => r.dataset.wheelRow);
   expect(marked(mount({ rows: rowsOf('r1', 'r2', 'a', 'b'), recentCount: 2 }).slot)).toEqual(['a']);
   expect(marked(mount({ rows: rowsOf('a', 'b'), recentCount: 0 }).slot)).toEqual([]);
-  // All recent: there is nothing below to separate.
   expect(marked(mount({ rows: rowsOf('a', 'b'), recentCount: 2 }).slot)).toEqual([]);
 });
 
@@ -107,8 +98,8 @@ test('an Ollama row carries its place, a Claude row none', () => {
 });
 
 test('the scale is on the face, never on the row button', () => {
-  // A row is a 44px touch target and `assertTargets` measures transformed
-  // boxes, so the shrink may only ever reach the content inside it.
+  // The target checker measures transformed boxes. Scale only row content
+  // so each button retains its 44px touch target.
   const { row } = mount({ rows: rowsOf('a', 'b', 'c', 'd', 'e', 'f'), recentCount: 0, opening: 'b' });
   for (const id of ['a', 'b', 'c', 'd', 'e', 'f']) {
     const r = row(id);
@@ -120,12 +111,12 @@ test('the scale is on the face, never on the row button', () => {
   expect(face('b')).toBe('scale(1)');
   expect(face('a')).toBe('scale(0.94)');
   expect(face('d')).toBe('scale(0.88)');
-  expect(face('f')).toBe('scale(0.82)'); // capped at three rows away
+  expect(face('f')).toBe('scale(0.82)'); // Limit shrinking to the scale for three rows from center.
 });
 
-/* A turn that ends off a row. Measured in WebKit at iPhone metrics: a keyboard
- * scroll of the wheel rested 5 to 7 px short of a row, under CSS scroll-snap
- * alone, until focus left it. A phone's time picker never rests between rows. */
+// WebKit at iPhone metrics was measured resting 5 to 7px short of a row
+// after keyboard scrolling with CSS scroll-snap alone, until focus left
+// the wheel. Explicit settling must align the center band with a row.
 
 test('a turn that ends off a row is put on the nearest row, the one the band already marks', () => {
   const { wheel, scroller, slot } = mount({ rows: rowsOf('a', 'b', 'c', 'd', 'e'), recentCount: 0, opening: 'a' });
@@ -136,7 +127,6 @@ test('a turn that ends off a row is put on the nearest row, the one the band alr
   expect(scroller.scrollTop).toBe(2 * WHEEL_ROW_PX);
   expect(wheel.centredId()).toBe('c');
   expect(centredRows(slot)).toEqual(['c']);
-  // Past the middle of a row it goes on to the next, as `centredId` says.
   scroller.scrollTop = 3 * WHEEL_ROW_PX - 20;
   expect(wheel.centredId()).toBe('d');
   scroller.dispatchEvent(new Event('scrollend'));
@@ -144,8 +134,8 @@ test('a turn that ends off a row is put on the nearest row, the one the band alr
   expect(centredRows(slot)).toEqual(['d']);
 });
 
-/** Mounts with the engine's `scrollend` taken away and animation frames run
- *  by hand, as an engine without the event would run them. */
+// Remove native `scrollend` and drive animation frames manually to
+// exercise the fallback for engines without that event.
 function withoutScrollEnd(f: (frames: (n: number) => void) => void): void {
   let owner: object | null = document.createElement('div');
   while (owner !== null && !Object.prototype.hasOwnProperty.call(owner, 'onscrollend')) {
@@ -184,7 +174,7 @@ test('without scrollend, the wheel settles on a row once it has been still for i
     expect(wheel.centredId()).toBe('c');
     expect(centredRows(slot)).toEqual(['c']);
 
-    // A finger held still on the wheel is not a turn that has ended.
+    // A stationary held finger is not the end of a scroll gesture.
     scroller.dispatchEvent(touch('touchstart', 1));
     scroller.scrollTop = 3 * WHEEL_ROW_PX - 10;
     scroller.dispatchEvent(new Event('scroll'));

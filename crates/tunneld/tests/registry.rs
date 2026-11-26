@@ -1,15 +1,9 @@
 use tunneld::registry::{owner_to_restore, Registry, RegistryError, MAX_NOTIFY_MODELS};
 
-/// The registry is mode 600 and owned by the daemon's own account, so the
-/// operator commands that read it — `pair`, `issue-token` — have to be run as
-/// root. Saving replaces the file by renaming a fresh one over it, and a fresh
-/// file created by root is owned by root. The daemon then cannot write its own
-/// registry again, and pairing fails from that point on with no hint as to why.
-///
-/// The first live deployment lost a pairing to exactly this, and the checklist
-/// had told the operator to use `sudo`.
-///
-/// So a root writer hands the file back to whoever owned it.
+/// The daemon-owned registry is mode `0600`, so desk `pair` and `issue-token` commands
+/// require root. Saving replaces its inode by rename. A root writer must restore the
+/// original owner or the daemon cannot write afterward. This ownership failure caused a
+/// pairing failure on the first live deployment.
 #[test]
 fn a_root_write_gives_the_registry_back_to_the_daemon() {
     assert_eq!(
@@ -19,23 +13,20 @@ fn a_root_write_gives_the_registry_back_to_the_daemon() {
     );
 }
 
-/// The daemon writing its own registry has nothing to hand back, and must not
-/// try: a non-root process cannot chown, so attempting it would turn every
-/// ordinary save into an error.
+/// The registry does not attempt ownership restoration during ordinary daemon saves. An
+/// unprivileged chown could fail every save.
 #[test]
 fn the_daemon_writing_its_own_registry_restores_nothing() {
     assert_eq!(owner_to_restore(Some((998, 998)), 998), None);
 }
 
-/// A registry that is already root's own stays root's own — restoring it would
-/// be a no-op, and asking for no-ops invites failures on hosts where they are
-/// not free.
+/// The registry skips redundant ownership restoration on a root-owned registry to avoid
+/// unnecessary chown failures.
 #[test]
 fn a_root_owned_registry_needs_no_restoring() {
     assert_eq!(owner_to_restore(Some((0, 0)), 0), None);
 }
 
-/// Nothing to preserve when the file is being created for the first time.
 #[test]
 fn a_registry_that_does_not_exist_yet_has_no_owner_to_restore() {
     assert_eq!(owner_to_restore(None, 0), None);
@@ -106,7 +97,7 @@ fn re_enrolling_same_keys_replaces_not_duplicates() {
     reg.enroll("phone", &noise_pub, &sign_pub).unwrap();
     reg.enroll("phone-renamed", &noise_pub, &sign_pub).unwrap();
     let found = reg.by_noise_pub(&noise_pub).expect("device present");
-    assert_eq!(found.name, "phone-renamed"); // old entry replaced, not shadowing
+    assert_eq!(found.name, "phone-renamed");
 }
 
 #[test]
@@ -116,13 +107,12 @@ fn enroll_rejects_partial_key_collision() {
     let sign_pub = "aa".repeat(32);
     reg.enroll("phone", &noise_pub, &sign_pub).unwrap();
 
-    // attacker presents a different noise_pub but the victim's sign_pub:
-    // a partial collision that must be rejected, not treated as a takeover.
+    // A different Noise key must not take over a device id whose signing key already
+    // exists.
     let attacker_noise_pub = vec![9u8; 32];
     let result = reg.enroll("attacker", &attacker_noise_pub, &sign_pub);
     assert!(result.is_err());
 
-    // original device is unchanged
     let found = reg
         .by_noise_pub(&noise_pub)
         .expect("original device present");
@@ -130,7 +120,6 @@ fn enroll_rejects_partial_key_collision() {
     assert_eq!(found.sign_pub, sign_pub);
     assert!(reg.by_noise_pub(&attacker_noise_pub).is_none());
 
-    // full match (same noise_pub AND same device_id) is a legitimate re-pair
     let result = reg.enroll("phone", &noise_pub, &sign_pub);
     assert!(result.is_ok());
     let found = reg.by_noise_pub(&noise_pub).expect("device present");
@@ -141,9 +130,8 @@ fn enroll_rejects_partial_key_collision() {
 fn set_push_subscription_persists() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("r.json");
-    // Scoped: a `Registry` holds a cross-process lock on the file for its
-    // whole life, so the first has to be dropped before the reload — two live
-    // at once would wait on each other for ever.
+    // Drop the first registry before reopening. Its cross-process file lock is held for its
+    // entire lifetime, so two live instances would deadlock.
     let dev = {
         let mut reg = tunneld::registry::Registry::load_or_create(&path).unwrap();
         let noise = [2u8; 32];
@@ -162,9 +150,8 @@ fn set_push_subscription_persists() {
     );
 }
 
-/// Enrols one device and hands back its id. The key material is derived from
-/// the name so two names are two devices: the registry keys on the key pair,
-/// and enrolling twice with the same keys is a re-pair, not a second phone.
+/// Derive distinct key pairs for the fixture names. Reusing both keys would re-pair one
+/// device rather than create another enrolment.
 fn enrol(reg: &mut Registry, name: &str) -> String {
     let seed = name
         .bytes()
@@ -181,14 +168,11 @@ fn notification_opt_ins_are_per_device_and_default_to_off() {
     let mut reg = Registry::load_or_create(&path).unwrap();
     let (a, b) = (enrol(&mut reg, "phone-a"), enrol(&mut reg, "phone-b"));
 
-    // Nothing is on until somebody asks. A session nobody asked about does
-    // not notify.
     assert!(reg.notify_models(&a).is_empty());
     assert!(reg.notify_targets("m1").is_empty());
 
     reg.set_notify(&a, "m1", true).unwrap();
-    // Still nothing to send to: an opt-in without a subscription is a
-    // preference, not an endpoint.
+    // An opt-in without a push subscription cannot identify a delivery endpoint.
     assert!(reg.notify_targets("m1").is_empty());
     reg.set_push_subscription(&a, r#"{"endpoint":"x"}"#)
         .unwrap();
@@ -209,9 +193,8 @@ fn notification_opt_ins_are_per_device_and_default_to_off() {
     assert!(reg.notify_targets("m1").is_empty());
 }
 
-/// The set must survive a reload, or a restart quietly reverts every device to
-/// the default and the user is notified about sessions they never asked about
-/// — or, worse, silently stops being notified about the one they did.
+/// Persist notification choices so daemon restarts preserve the sessions each device opted
+/// into.
 #[test]
 fn notification_opt_ins_survive_a_reload() {
     let dir = tempfile::tempdir().unwrap();
@@ -226,10 +209,8 @@ fn notification_opt_ins_survive_a_reload() {
     assert!(reloaded.notify_models(&id).contains("m1"));
 }
 
-/// A registry written before this field existed must still load, and its
-/// devices must come back opted out rather than failing the parse — which is
-/// what makes an opt-in outlive an upgrade instead of taking every enrolment
-/// with it.
+/// Default missing `notify_models` to an empty set so legacy registries retain their
+/// enrolments without enabling notifications on upgrade.
 #[test]
 fn a_registry_written_without_the_field_still_loads() {
     let dir = tempfile::tempdir().unwrap();
@@ -250,12 +231,9 @@ fn a_registry_written_without_the_field_still_loads() {
     assert!(reloaded.notify_models(&id).is_empty());
 }
 
-/// A phone that re-pairs is the same phone: the app keeps its keypair in
-/// IndexedDB, so re-pairing an installed app presents the keys it already had
-/// and the registry takes its exact-both-keys branch. Its choices have to come
-/// with it — the app re-sends its push subscription on the next launch, so
-/// without this the phone comes back fully connected and push-enabled and then
-/// says nothing about the one session its owner was waiting on.
+/// The app keeps its key pair in IndexedDB and presents it again when re-pairing. Preserve
+/// opt-ins in the exact-both-keys branch, or push subscription renewal on next launch would
+/// leave previously selected session alerts disabled.
 #[test]
 fn re_pairing_the_same_device_keeps_its_notification_choices() {
     let dir = tempfile::tempdir().unwrap();
@@ -271,18 +249,16 @@ fn re_pairing_the_same_device_keeps_its_notification_choices() {
         "re-pairing silenced a session the owner had asked about"
     );
     assert!(reg.notify_models(&id).contains("m1"));
-    // The endpoint does not come with it, and should not: a stale one answers
-    // 410 and the app re-sends its own on the next launch.
+    // Clear the old endpoint, which may return HTTP 410. The app sends its current
+    // subscription on next launch.
     assert!(repaired.push_subscription.is_none());
 
-    // A different phone starts from silence, not from this one's choices.
     let other = reg.enroll("other", &[9u8; 32], &"bb".repeat(32)).unwrap();
     assert!(other.notify_models.is_empty());
 }
 
-/// Every distinct id stored is a key kept for the life of the enrolment and one
-/// atomic rewrite of the whole registry under a lock others wait on, so an
-/// enrolled device must not be able to name anything it likes.
+/// Validate model ids before storing them. Each retained id occupies registry space and
+/// requires an atomic whole-file rewrite under the shared lock.
 #[test]
 fn the_registry_refuses_a_model_id_that_is_not_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -295,13 +271,12 @@ fn the_registry_refuses_a_model_id_that_is_not_one() {
         );
     }
     assert!(reg.notify_models(&a).is_empty());
-    // The shape a real resident id has — a sanitised directory stem and a hex
-    // suffix — is still accepted.
+    // Accept the resident-id syntax: a sanitized directory stem followed by a hex suffix.
     assert!(reg.set_notify(&a, "my.proj_2-ab12", true).is_ok());
 }
 
-/// A no-op setter that rewrites the registry burns an atomic write under a
-/// lock other connections are waiting on, for nothing.
+/// The registry avoids redundant atomic rewrites while other connections wait for the
+/// registry lock.
 #[test]
 fn setting_what_is_already_set_does_not_rewrite_the_registry() {
     let dir = tempfile::tempdir().unwrap();
@@ -311,9 +286,8 @@ fn setting_what_is_already_set_does_not_rewrite_the_registry() {
     reg.set_notify(&a, "m1", true).unwrap();
 
     let stamp = |p: &std::path::Path| std::fs::metadata(p).unwrap().modified().unwrap();
-    // The registry's own writes are what this is watching; a coarse clock
-    // would report the same instant for two real writes, so compare inode
-    // identity as well — save() renames a fresh file over the old one.
+    // Compare inode identity as well as timestamps. Atomic save replaces the inode, while
+    // coarse timestamp resolution could conceal a rewrite.
     #[cfg(unix)]
     let ino = |p: &std::path::Path| {
         use std::os::unix::fs::MetadataExt as _;
@@ -335,21 +309,14 @@ fn setting_what_is_already_set_does_not_rewrite_the_registry() {
     );
     assert_eq!(stamp(&path), was);
 
-    // And a real change still lands.
     reg.set_notify(&a, "m2", true).unwrap();
     assert_ne!(ino(&path), was_ino, "a real change did not reach the disk");
 }
 
-/// The shape check bounds each id a device may store; this bounds how many of
-/// them there can be, and that is the half that decides how large the file can
-/// get. Without it an enrolled phone grows `registry.json` one well-formed
-/// id at a time, forever, each one an atomic rewrite under a lock other
-/// connections wait on.
-///
-/// The assertion is the aggregate, not the element: what a bound has to do is
-/// leave the file exactly as it was. A refusal that still wrote is the defect
-/// this exists to stop, and it is invisible to any assertion about the
-/// returned error alone.
+/// The registry bounds the number of stored ids as well as each id’s shape. Otherwise a
+/// device can grow the registry indefinitely through valid ids, with every addition
+/// rewriting it under lock. Check file size and set membership after refusal because an
+/// error alone does not establish unchanged storage.
 #[test]
 fn the_sixty_fifth_notify_is_refused_and_the_registry_does_not_grow() {
     let dir = tempfile::tempdir().unwrap();
@@ -374,11 +341,8 @@ fn the_sixty_fifth_notify_is_refused_and_the_registry_does_not_grow() {
     );
     assert!(!reg.notify_models(&a).contains("m9999"));
 
-    // The bound is on how many are held, never on how many have been asked
-    // for. Re-asserting one already stored is not a new key, and turning one
-    // off at the ceiling has to work — a device that could not switch an alert
-    // off once it was full would be stuck with the sixty-four it happened to
-    // pick first.
+    // Bound currently stored ids. Reasserting an existing opt-in and disabling one must
+    // work at capacity, so a device can always release and reuse a slot.
     assert!(reg.set_notify(&a, "m0000", true).is_ok());
     assert!(reg.set_notify(&a, "m0000", false).is_ok());
     assert!(
@@ -387,10 +351,8 @@ fn the_sixty_fifth_notify_is_refused_and_the_registry_does_not_grow() {
     );
 }
 
-/// A resident that no longer exists cannot notify anybody, so the opt-in
-/// naming it is a key kept for the life of the enrolment against nothing at
-/// all. The activity map is the list of what exists; this is what keeps the
-/// stored sets to it.
+/// Prune opt-ins absent from the activity map so deleted residents do not retain registry
+/// entries for the enrolment’s lifetime.
 #[test]
 fn prune_removes_ids_the_activity_map_no_longer_names() {
     let dir = tempfile::tempdir().unwrap();
@@ -409,9 +371,8 @@ fn prune_removes_ids_the_activity_map_no_longer_names() {
     );
     assert_eq!(reg.notify_models(&a), live);
 
-    // A prune with nothing to remove must not rewrite the registry: this runs
-    // on every published activity map, and the map is published whenever it
-    // changes for any reason at all.
+    // Activity maps publish on every change. A prune with no obsolete ids must avoid
+    // another atomic registry rewrite.
     #[cfg(unix)]
     let ino = |p: &std::path::Path| {
         use std::os::unix::fs::MetadataExt as _;
@@ -432,19 +393,14 @@ fn enroll_rejects_non_normalized_sign_pub() {
     let mut reg = Registry::load_or_create(&dir.path().join("r.json")).unwrap();
     let noise = [1u8; 32];
     assert!(reg.enroll("x", &noise, "SHORT").is_err());
-    // uppercase 64-hex is accepted and stored lowercased
     let up = "AB".repeat(32);
     let dev = reg.enroll("x", &noise, &up).unwrap();
     assert_eq!(dev.device_id, "ab".repeat(32));
 }
 
-/// The registry holds every enrolled device record, every push subscription,
-/// and every unexpired enrollment token — a token read out of it can be
-/// redeemed to enroll a device with full watch and stop rights. Its name is
-/// fixed and published in `deploy/tunneld.toml.example`, so a state directory
-/// that cannot be listed protects nothing: any account can open the file by
-/// name. It must therefore be unreadable to anyone but the daemon, from the
-/// moment it is created and after every rewrite.
+/// The registry contains device records, push subscriptions and redeemable enrolment tokens
+/// granting watch and stop access. Its published pathname can be opened without directory
+/// listing permission, so enforce mode `0600` on creation and every atomic rewrite.
 #[cfg(unix)]
 #[test]
 fn the_registry_is_never_readable_by_other_accounts() {
@@ -454,43 +410,34 @@ fn the_registry_is_never_readable_by_other_accounts() {
     let path = dir.path().join("registry.json");
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
 
-    // Scoped: the reload below takes the same cross-process lock this one
-    // holds, and a shadowed binding is not a dropped one.
+    // End this registry’s scope before reopening the same file lock. Shadowing a binding
+    // would not drop its lock.
     {
         let mut reg = Registry::load_or_create(&path).unwrap();
         reg.issue_token(60_000).unwrap();
         assert_eq!(mode(&path), 0o600, "a freshly written registry");
 
-        // A rewrite goes through a temp file and a rename, so the mode has to
-        // be carried by the new file rather than inherited from the old one.
+        // The replacement inode must carry the restricted mode. Rename does not inherit
+        // permissions from the old inode.
         reg.enroll("phone", &[3u8; 32], &"cd".repeat(32)).unwrap();
         assert_eq!(mode(&path), 0o600, "after a rewrite");
     }
 
-    // A registry left world-readable by an older build does not stay that way:
-    // the rename replaces the file wholesale, so the next write must carry the
-    // mode rather than the old inode's.
+    // Rewrite a world-readable legacy inode to confirm the replacement restores mode
+    // `0600`.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     let mut reg = Registry::load_or_create(&path).unwrap();
     reg.issue_token(60_000).unwrap();
     assert_eq!(mode(&path), 0o600, "after inheriting a loose mode");
 }
 
-// ---------------------------------------------------------------------------
-// Which tunnel a device connects from.
-//
-// A phone's enrolment is an identity; its WireGuard peer is a separate thing
-// with a separate lifetime, and nothing on the record used to connect the two.
-// Removing a device fully means removing both, so the record has to learn the
-// tunnel address it arrives on — there is no other place that knows.
+// Device enrolment and WireGuard peers have independent lifetimes. Record the connection’s
+// tunnel address so full revocation can remove both.
 
-/// Property: a connection is remembered as an address and a time.
-///
-/// Both halves are needed and neither is decoration. The address is what the
-/// removal helper resolves to a peer key. The time is what stops a stale
-/// record removing a stranger: an address freed by one revoke and reissued by
-/// `wg-enroll` belongs to someone else, and the only way to tell is that the
-/// new peer was enrolled after this record last connected.
+/// The registry records the address used to resolve a peer key and the connection time
+/// used by the address-reuse guard. A peer enrolled after the record last connected may
+/// be another device reusing its address and must not be revoked through that stale
+/// record.
 #[test]
 fn a_connection_records_the_tunnel_address_and_when() {
     let dir = tempfile::tempdir().unwrap();
@@ -503,14 +450,10 @@ fn a_connection_records_the_tunnel_address_and_when() {
     assert_eq!(d.last_seen_at, 1_000);
 }
 
-/// Property: the server's own tunnel address and loopback are never recorded.
-///
-/// Both would be catastrophic in the same way and for different reasons.
-/// `<base>.1` is the address the operator reaches the machine on, and a record
-/// carrying it turns a revoke into cutting the only route in. Loopback is what
-/// every test stack and every local tool connects from, so recording it would
-/// make a dozen unrelated records claim the same "tunnel" and make the
-/// two-devices-on-one-address guard fire on nothing.
+/// The registry never records the server address `<base>.1`, which could direct
+/// revocation at the operator’s route to this host. Do not record loopback either:
+/// unrelated local connections would claim one tunnel address and falsely trigger the
+/// shared-address refusal.
 #[test]
 fn the_servers_own_address_and_loopback_are_never_recorded() {
     let dir = tempfile::tempdir().unwrap();
@@ -525,8 +468,8 @@ fn the_servers_own_address_and_loopback_are_never_recorded() {
             "{refused} was recorded"
         );
     }
-    // …and a real tunnel address still is, so the refusals above are not a
-    // `note_seen` that simply never writes anything.
+    // Also record a valid tunnel address to rule out an implementation that never writes
+    // any address.
     r.note_seen(&d.device_id, "10.7.0.9".parse().unwrap(), 2_000, "10.7.0")
         .unwrap();
     assert_eq!(
@@ -535,12 +478,10 @@ fn the_servers_own_address_and_loopback_are_never_recorded() {
     );
 }
 
-/// Property: `remove` takes the record out and says what it took, and a
-/// second call reports nothing rather than failing.
-///
-/// The caller shows the operator what went, and has to be able to tell "I
-/// removed this" from "there was nothing to remove" — the second is what a
-/// retry after a half-finished revoke looks like, and it is not an error.
+/// Return the removed record for operator feedback, and return none on a repeated removal.
+/// Retrying a partially completed revoke must not fail merely because its identity was
+/// already removed.
+/// The caller has to distinguish "I removed this" from "there was nothing to remove".
 #[test]
 fn remove_takes_the_record_out_and_reports_what_it_took() {
     let dir = tempfile::tempdir().unwrap();
@@ -551,19 +492,14 @@ fn remove_takes_the_record_out_and_reports_what_it_took() {
     assert_eq!(taken.map(|t| t.device_id), Some(d.device_id.clone()));
     assert!(r.device(&d.device_id).is_none());
     assert!(r.remove(&d.device_id).unwrap().is_none());
-    // And it is gone from disk, not just from this copy.
     drop(r);
     let reloaded = Registry::load_or_create(&path).unwrap();
     assert!(reloaded.device(&d.device_id).is_none());
 }
 
-/// Property: two records on one tunnel address are findable, and a record
-/// never finds itself.
-///
-/// One address held by two enrolments is ambiguous, and a revoke that guessed
-/// would disconnect whichever device it picked. The caller refuses instead —
-/// but only if it can see the ambiguity, and only if the record being revoked
-/// does not count as its own collision.
+/// The registry reports other enrolments sharing an address, excluding the target
+/// itself. Ambiguity must be detectable so revocation can refuse instead of selecting a
+/// device by guesswork.
 #[test]
 fn sharing_ip_names_the_other_records_on_one_tunnel() {
     let dir = tempfile::tempdir().unwrap();
@@ -585,12 +521,8 @@ fn sharing_ip_names_the_other_records_on_one_tunnel() {
     assert!(r.sharing_ip("10.7.0.6", &a.device_id).is_empty());
 }
 
-/// Property: a registry written before these fields existed still loads, with
-/// the device intact and the new fields at their defaults.
-///
-/// This is the upgrade every real server does. A record that failed to parse
-/// would un-pair a phone that is sitting in someone's pocket, and the failure
-/// would arrive at the moment the new binary starts.
+/// Default missing connection fields when loading a legacy registry so an upgrade preserves
+/// enrolled devices.
 #[test]
 fn a_registry_written_before_these_fields_still_loads() {
     let dir = tempfile::tempdir().unwrap();
@@ -617,20 +549,10 @@ fn a_registry_written_before_these_fields_still_loads() {
     assert_eq!(d.last_seen_at, 0);
 }
 
-/// Property: the code path a real connection runs writes the address.
-///
-/// This is a unit test of `ws::note_connection` rather than an end-to-end
-/// one, and the reason is worth stating: every test stack connects over
-/// loopback, which `note_seen` refuses on purpose, so the positive path
-/// cannot be reached through a socket here. A test asserting that nothing was
-/// written would pass identically with the whole call deleted, which is no
-/// test at all. A configurable listen address is what makes the end-to-end version
-/// possible.
-///
-/// Mutation: delete the `note_connection` call from `ws::connection` — this
-/// test still passes, which is exactly why the walkthrough story exists too.
-/// Mutation: make `note_connection` return `Ok(())` without writing — this
-/// fails.
+/// Call `ws::note_connection` directly with a real tunnel address because local socket
+/// fixtures use loopback, which `note_seen` rejects. Returning without writing fails this
+/// test. Removing the call from `ws::connection` does not, so the walkthrough separately
+/// covers that wiring through its configured test address.
 #[test]
 fn the_connection_path_records_a_real_tunnel_address() {
     let dir = tempfile::tempdir().unwrap();

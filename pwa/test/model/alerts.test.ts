@@ -20,9 +20,6 @@ test('enabling a bell when push is already established does not ask again', () =
   expect(setNotify(s, 'm1', true).effects).toEqual([{ kind: 'send-notify', modelId: 'm1', on: true }]);
 });
 
-// Every exported function gets at least one test of its own, beyond the
-// three above — including ones that look like pass-throughs.
-
 test('a fresh app is opted into nothing and has no push subscription', () => {
   expect([...initialAlerts.notify]).toEqual([]);
   expect(initialAlerts.pushed).toBe(false);
@@ -39,7 +36,7 @@ test('an invalid snapshot preserves the previous set by reference and reports wh
   const seeded = applyNotifyState(initialAlerts, { models: ['m1'] }).state;
   const r = applyNotifyState(seeded, { models: [1, 2] });
   expect(r.ok).toBe(false);
-  expect(r.state).toBe(seeded); // same reference, not a copy
+  expect(r.state).toBe(seeded);
   expect(r.effects).toEqual([
     { kind: 'report-error', message: "this device's alerts could not be read: models must be a list of session ids" },
   ]);

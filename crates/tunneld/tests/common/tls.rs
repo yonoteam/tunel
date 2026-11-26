@@ -1,5 +1,4 @@
-//! Shared by cardlink, cp_fence, e2e, pairing, serve, shutdown, and version;
-//! each target declares only the helper files it uses.
+//! Each integration target declares only the shared helpers it uses.
 
 pub(crate) fn provision_tls(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let ca = tunneld::provision::generate_ca("127.0.0.1").unwrap();

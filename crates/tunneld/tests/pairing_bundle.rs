@@ -19,15 +19,10 @@ fn bundle_roundtrips_through_qr_payload() {
     assert_eq!(back, b);
 }
 
-/// Property: the QR does not carry a CA fingerprint.
-///
-/// Nothing ever verified it. The app never recomputed it, and what
-/// authenticates a pairing is the pinned server Noise static key checked
-/// against `server_pub_hex` before msg3. A value in the payload that no code
-/// compares against anything reads as a verification step to whoever audits
-/// the flow, and it is more bytes for a phone camera to resolve.
-///
-/// Mutation: drop `skip_serializing_if` — this fails.
+/// Pairing authenticates the pinned Noise static key against `server_pub_hex` before msg3.
+/// The app does not verify a CA fingerprint from the QR. Omitting that field avoids
+/// implying a verification step and reduces QR density. Removing `skip_serializing_if`
+/// makes this test fail.
 #[test]
 fn the_qr_payload_carries_no_ca_fingerprint() {
     let payload = bundle().to_qr_payload();
@@ -35,17 +30,14 @@ fn the_qr_payload_carries_no_ca_fingerprint() {
         !payload.contains("ca_fingerprint"),
         "the QR still carries a fingerprint nothing checks: {payload}"
     );
-    // Even when something put one there. The field is ignored, not merely
-    // defaulted, so a value that arrived from somewhere is not re-emitted.
+    // An explicitly populated fingerprint must also be omitted on serialization.
     let mut carried = bundle();
     carried.ca_fingerprint = Some("cd".repeat(32));
     assert!(!carried.to_qr_payload().contains("ca_fingerprint"));
 }
 
-/// Property: a QR printed before this change still pairs.
-///
-/// The operator has printed QRs, and a paper one does not get redeployed. A
-/// bundle carrying the old field must parse, with every other field intact.
+/// Printed QRs cannot be updated with the app. Accept the legacy CA field while preserving
+/// the remaining bundle fields.
 ///
 /// Mutation: remove `#[serde(default)]` — this fails, and the failure is an
 /// operator holding a QR the app refuses to read.
@@ -72,7 +64,7 @@ fn fingerprint_is_stable_lowercase_hex() {
     let fp = sha256_fingerprint(pem);
     assert_eq!(fp.len(), 64);
     assert_eq!(fp, fp.to_lowercase());
-    assert_eq!(fp, sha256_fingerprint(pem)); // deterministic
+    assert_eq!(fp, sha256_fingerprint(pem));
 }
 
 #[test]
@@ -86,7 +78,7 @@ fn fingerprint_falls_back_to_raw_bytes_for_non_pem_not_empty_hash() {
         tunneld::pairing_bundle::sha256_fingerprint(garbage),
         expected
     );
-    // Must NOT be the SHA-256 of the empty string (the pre-fix bug).
+    // Invalid PEM must hash its raw bytes rather than the empty decoded buffer.
     assert_ne!(
         tunneld::pairing_bundle::sha256_fingerprint(garbage),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

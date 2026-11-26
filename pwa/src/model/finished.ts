@@ -19,21 +19,21 @@ export interface FinishedWalk {
   readonly next?: string;
 }
 
-/** Authoritatively fetched rows and the correlation needed to replace them.
- * Time, nonces, transport and timers are deliberately absent: callers pass
- * their outcomes into these pure transitions. */
+/** Pure transitions maintain the fetched rows and request correlation.
+ * Callers supply outcomes without performing transport or timer work here. */
 export interface FinishedState {
   readonly rows: ReadonlyMap<string, ActivityRow>;
   readonly topById: ReadonlyMap<string, string>;
   readonly generations: ReadonlyMap<string, string>;
   readonly walks: ReadonlyMap<string, FinishedWalk>;
   readonly requests: ReadonlyMap<string, FinishedRequest>;
-  /** Rows retained only to keep an open route honest while an ids read runs. */
+  /** The set retains route ancestry while a by-id request runs, using
+   * unknown lifecycle states. */
   readonly uncertain: ReadonlySet<string>;
-  /** Retained route rows the server then answered `absent`, still saying
-   * unknown. Kept outside `rows`, so no union, removal or eligibility reads
-   * them; only an open conversation's presentation falls back to one, so a
-   * child removed elsewhere is never drawn as a newly launched resident. */
+  /** The map holds rows answered `absent` outside `rows`, still marked unknown.
+   * Only the open conversation may use them as a display fallback. Row union,
+   * removal and eligibility must exclude them so a removed child cannot
+   * appear as a newly launched resident. */
   readonly gone: ReadonlyMap<string, ActivityRow>;
 }
 
@@ -47,9 +47,8 @@ export interface FinishedChange {
   readonly asks: readonly FinishedAsk[];
 }
 
-/** The one row collection every projection consumes. Current map rows keep
- * their order and always replace same-id fetched copies; fetched-only rows
- * follow in their stable insertion order. */
+/** Activity-map rows override fetched copies with the same id and keep
+ * map order. Append fetched-only rows in stable insertion order. */
 export function rowsUnion(
   mapRows: readonly ActivityRow[], fetched: FinishedState | ReadonlyMap<string, ActivityRow>,
 ): ActivityRow[] {
@@ -228,8 +227,7 @@ export function rowsById(
       uncertain.delete(entry.id);
       gone.delete(entry.id);
     } else if ('absent' in entry) {
-      // Read from before any generation discard: that is the copy the open
-      // route was showing.
+      // Use the copy displayed by the open route before generation discard.
       const last = s.rows.get(entry.id);
       if (last) gone.set(entry.id, asUnknown(last));
       rows.delete(entry.id);
@@ -303,9 +301,9 @@ function asUnknown(row: ActivityRow): ActivityRow {
   };
 }
 
-/** Keeps the last known route rows while their authoritative ids answer is in
- * flight. Their lifecycle is deliberately unknown; retained data is enough to
- * navigate and label the row, never enough to claim it is still running. */
+/** The transition preserves route labels and ancestry during a by-id read, with
+ * lifecycle explicitly unknown. Retention must not assert that the row
+ * is still running. */
 export function retainUncertain(
   s: FinishedState, source: readonly ActivityRow[], ids: readonly string[], topId: string,
 ): FinishedState {

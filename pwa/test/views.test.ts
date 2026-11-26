@@ -31,14 +31,12 @@ test('one persistent disk warning names the path, free GiB and percent while cle
   expect(root.querySelector('[data-disk-warning]')).toBeNull();
 });
 
-// The session screen's own tests live in test/views/session.test.ts,
-// including the shell-reuse, stop-outcome, and trace-rendering coverage that
-// used to be here. The folder button below is here because it is the way into
-// the *file explorer*, which is what this file covers on the browse side.
+// Session shell reuse, stop outcomes and trace rendering are tested in
+// `views/session.test.ts`. Keep the folder button here with explorer entry
+// and browse interactions.
 
-/** Handlers with the explorer wired, as the app has them once a session can
- *  open one. `noop` above deliberately does not carry `onOpenFiles`, which is
- *  the state the last test in this group describes. */
+/** Omit `onOpenFiles` from `noop` to exercise the no-handler case separately
+ *  from the app's wired explorer entry. */
 const explorer = { ...noop, onOpenFiles: vi.fn() };
 
 const session = (over: Partial<SessionState> = {}): SessionState => ({
@@ -53,22 +51,18 @@ test('an open session offers a way into the files it is working on', () => {
 
   const btn = root.querySelector('[data-open-files]') as HTMLButtonElement;
   expect(btn).toBeTruthy();
-  // A real <button>, because `assertTargets` measures nothing else: a div
-  // here is a control the 44px rule silently never sees.
+  // A native button participates in the target gate. An unmarked div
+  // control would escape the 44px check.
   expect(btn.tagName).toBe('BUTTON');
-  // In the top bar, after the session's name — the corner the design puts it
-  // in. jsdom reports no geometry, so *where on screen* it lands is measured
-  // in the device layer; this is the structural half of the same claim.
+  // Check top-bar structure here. jsdom has no geometry, so the device layer
+  // measures the button's actual screen position.
   const top = root.querySelector('[data-session-top]') as HTMLElement;
   const actions = top.querySelector('[data-session-trailing-actions]') as HTMLElement;
   expect(top.lastElementChild).toBe(actions);
   expect(actions.lastElementChild).toBe(btn);
 
-  // What this layer can honestly assert about a tap. The explorer view does
-  // not exist yet, so the outcome available here is that the app was asked to
-  // open it *for this session* — the id the button carries and the id it asks
-  // with are the same one, which is what a button built in the wrong session's
-  // header would fail.
+  // This unit test checks the requested session id, not explorer opening.
+  // A button retaining the previous session's handler must fail the call check.
   expect(btn.getAttribute('data-open-files')).toBe('m1');
   btn.click();
   expect(explorer.onOpenFiles).toHaveBeenCalledWith('m1');
@@ -80,9 +74,8 @@ test('the folder button asks for the session on screen, not the one before it', 
   renderSession(root, 'alpha', session(), explorer);
   renderSession(root, 'beta', session(), explorer);
 
-  // One session, one way in: the shell is rebuilt for a different model, and a
-  // second button left behind by the first would be a second answer to "which
-  // directory does this open".
+  // Rebuilding for another model must not retain a second folder button
+  // whose target belongs to the previous session.
   expect(root.querySelectorAll('[data-open-files]').length).toBe(1);
   const btn = root.querySelector('[data-open-files]') as HTMLButtonElement;
   expect(btn.getAttribute('data-open-files')).toBe('beta');
@@ -93,9 +86,7 @@ test('the folder button asks for the session on screen, not the one before it', 
 
 test('no folder button where there is nothing to open one with', () => {
   const root = document.createElement('div');
-  // `noop` carries no `onOpenFiles`: a build whose app has not wired the
-  // explorer. A button drawn anyway would be present, tappable and inert,
-  // which is the defect this codebase has paid for more than once.
+  // Without `onOpenFiles`, a rendered button would be tappable but inert.
   renderSession(root, 'm1', session(), noop);
   expect(root.querySelector('[data-open-files]')).toBeNull();
 });
@@ -131,8 +122,8 @@ test('the browser lists directories and descends on a tap', () => {
     entries: [{ name: 'alpha', sessions: 0, modified: 0 }, { name: 'beta', sessions: 1, modified: 0 }],
   }, noop);
   expect((root.querySelector('[data-browse-path]') as HTMLElement).textContent).toContain('/p');
-  // The row itself is a div carrying data-dir; the click target is the
-  // .rowhit button inside it, so a button never nests inside a button.
+  // Target the inner rowhit button: a data-dir row is a div so row actions
+  // do not nest buttons.
   const alpha = root.querySelector('[data-dir="alpha"] .rowhit') as HTMLElement;
   alpha.click();
   expect(noop.onBrowse).toHaveBeenCalledWith('/p/alpha');
@@ -145,10 +136,7 @@ test('a directory a resident already owns is marked', () => {
   expect(beta.hasAttribute('data-occupied')).toBe(true);
 });
 
-// The single-step "up" button is gone in favour of a breadcrumb trail where
-// every crumb is a direct jump — see test/views/browse.test.ts, which covers
-// crumbsFor and the click behaviour of both the current-directory crumb and
-// the ones above it.
+// Breadcrumb navigation and clicks are tested in `views/browse.test.ts`.
 
 test('launch here asks to launch the current path without creating it', () => {
   const root = document.createElement('div');
@@ -210,11 +198,9 @@ test('a refusal is shown verbatim and the browser stays where it was', () => {
 });
 
 test('before the first listing arrives, the browser offers no launch control', () => {
-  // '' is the placeholder app.ts sets in onOpenBrowser before the server's
-  // first 'listing' has come back. Tapping "Launch here" against it used to
-  // ask to launch an empty path, which every caller down to the wire refuses
-  // with the confusing "a launch must name a directory" — confusing because
-  // the user tapped a button that looked like it named somewhere.
+  // An empty path is the pre-listing placeholder. Showing launch controls
+  // would invite an empty-path request, then reject it as missing a directory
+  // even though the operator selected Launch here.
   const root = document.createElement('div');
   renderBrowser(root, { path: '', parent: null, entries: [] }, noop);
   expect(root.querySelector('[data-launch-here]')).toBeNull();
@@ -235,24 +221,23 @@ test('a re-render keeps the new-directory input and what was half-typed into it'
   const input = root.querySelector('[data-new-dir]') as HTMLInputElement;
   input.value = 'half-typed';
 
-  // A heartbeat arrives every few seconds and re-renders the whole app. The
-  // browser has to survive that: destroying a focused input is what closes the
-  // keyboard under the user mid-word.
+  // Activity updates can redraw the app during typing. Replacing a focused
+  // input dismisses the iOS keyboard mid-word, so preserve the input node.
   renderBrowser(root, {
     path: '/p', parent: null,
     entries: [{ name: 'a', sessions: 0, modified: 0 }, { name: 'b', sessions: 0, modified: 0 }],
   }, noop);
 
   const after = root.querySelector('[data-new-dir]') as HTMLInputElement;
-  expect(after).toBe(input);            // the same element, not a fresh one
+  expect(after).toBe(input);
   expect(after.value).toBe('half-typed');
-  expect(root.querySelectorAll('[data-dir]').length).toBe(2);  // and the listing did refresh
+  expect(root.querySelectorAll('[data-dir]').length).toBe(2);
 });
 
 test('after navigating, launch here uses the directory now shown', () => {
   const root = document.createElement('div');
   renderBrowser(root, { path: '/p', parent: null, entries: [] }, noop);
-  // Reusing the shell must not leave the launch control pointing at the old path.
+  // Shell reuse must update the launch handler's path after navigation.
   renderBrowser(root, { path: '/p/a', parent: '/p', entries: [] }, noop);
   const residentName = root.querySelector('[data-resident-name]') as HTMLInputElement;
   residentName.value = 'Tester';
@@ -266,9 +251,8 @@ test('after navigating, launch here uses the directory now shown', () => {
 });
 
 test('the session list no longer carries the build id or the deploy key', () => {
-  // Both moved to the settings screen. They were the two permanently-present,
-  // permanently-not-urgent things sitting between the app bar and New session,
-  // and neither is something anybody acts on while reading a list of sessions.
+  // Keep build and deploy-key controls in Settings so routine session-list
+  // use does not require navigating past permanently visible setup details.
   const root = document.createElement('div');
   renderModelList(root, [], 'live', noop, undefined, 'tunel-shell-d6edf88c7f04');
   expect(root.querySelector('[data-build-id]')).toBeNull();
@@ -277,10 +261,8 @@ test('the session list no longer carries the build id or the deploy key', () => 
 });
 
 test('the gear is drawn even on an empty server, unlike Edit', () => {
-  // Edit is withheld where there is nothing to edit, because entering a mode
-  // that shows nothing is a control that does nothing. The gear is the
-  // opposite case: an empty list is exactly when somebody goes looking for the
-  // build id to work out why.
+  // Empty Edit has no actions, but Settings remains useful for checking
+  // build identity when the list is unexpectedly empty.
   const root = document.createElement('div');
   renderModelList(root, [], 'live', { ...noop, onOpenSettings: () => {} } as never);
   expect(root.querySelector('[data-open-settings]')).toBeTruthy();
@@ -311,8 +293,8 @@ test('a refusal notice is allowed to wrap', () => {
   }, noop);
   const notice = root.querySelector('[data-browse-notice]') as HTMLElement;
   expect(notice).toBeTruthy();
-  // jsdom reports no geometry, so the rule itself is the assertion: an
-  // unbreakable path token must be permitted to break, or it overflows.
+  // jsdom cannot prove wrapping. Check the class that selects the
+  // overflow rule. The real browser measures rendered overflow.
   expect(notice.className).toContain('browse-notice');
 });
 
@@ -322,12 +304,10 @@ test('the refusal notice may break a long path', () => {
   expect(rule).toContain('overflow-wrap:anywhere');
 });
 
-// iOS enlarges text in landscape on its own (text autosizing), and recomputes
-// the enlargement only for what it lays out again — so after turning back to
-// portrait, text on a screen that was not rebuilt stayed large until the
-// operator left it. Opting out on the root is the whole fix; only a phone
-// shows the effect (WebKit on Linux does not autosize), so the rule is the
-// assertion here.
+// iOS text autosizing enlarges landscape text and recomputes it only on
+// relayout. Returning to portrait can therefore leave unchanged screens
+// enlarged until navigation. Opt out at the root. Linux WebKit does not
+// reproduce autosizing, so this test checks the rule rather than its effect.
 test('the root opts out of the engine enlarging text in landscape', () => {
   const css = readFileSync('./public/app.css', 'utf8');
   const html = /(?:^|\n)html\{([^}]*)\}/.exec(css)?.[1] ?? '';
@@ -336,8 +316,6 @@ test('the root opts out of the engine enlarging text in landscape', () => {
 });
 
 
-// ---------------------------------------------------------------------------
-// The devices group on the settings screen.
 
 import { renderSettings, lastConnected, enrolledLine, renameProblem } from '../src/views/settings.js';
 import {
@@ -346,9 +324,8 @@ import {
 } from '../src/model/devices.js';
 import { SLIDE_THRESHOLD } from '../src/views/slider.js';
 
-/** The rows as the server composes them: `this_one` and `revocable` are its
- *  judgements and are never recomputed here, so the fixture states them the
- *  way `device_list` does rather than deriving them. */
+/** Supply `this_one` and `revocable` exactly as server decisions in
+ *  `device_list`. The app must not derive those authority fields. */
 const deviceListBody = {
   devices: [
     {
@@ -368,10 +345,8 @@ const deviceListBody = {
   ],
 };
 
-/** Handlers with the revoke wired, as the app has them. `noop` above
- *  deliberately does not carry `onRevoke`, which is the state the last test in
- *  this group describes: no handler, no control — never a slider that slides
- *  and does nothing. */
+/** Omit `onRevoke` from `noop` to test absence of a control when no handler
+ *  can send the request. A slider that moves but sends nothing is misleading. */
 const revoker = { ...noop, onRevoke: vi.fn() };
 
 function devicesState(over: { pending?: string; nonce?: string } = {}) {
@@ -393,7 +368,7 @@ const settingsView = (over: Record<string, unknown> = {}) => ({
 test('Settings Back names the workspace landing destination', () => {
   const root = document.createElement('div');
   renderSettings(root, settingsView(), revoker);
-  expect(root.querySelector('[data-settings-back]')?.textContent).toBe('‹ Workspaces');
+  expect(root.querySelector('[data-settings-back]')?.textContent).toBe('Workspaces');
 });
 
 test('the deploy key help says what it is for in plain words', () => {
@@ -410,39 +385,33 @@ test('the devices group lists every device and marks the one in your hand', () =
   const rows = Array.from(root.querySelectorAll('[data-device]')) as HTMLElement[];
   expect(rows.map((r) => r.getAttribute('data-device'))).toEqual(['a', 'b', 'c']);
   expect(rows[0]!.querySelector('.name')?.textContent).toBe('iPhone');
-  // D4: the quieter second line, the UTC enrolment day and the fingerprint.
   expect(rows[0]!.querySelector('[data-enrolled]')?.textContent).toBe('Enrolled 1 August 2026 · aaaabbbbccccdddd');
-  // D2: the device in hand says so, and is the one row with Rename, drawn as
-  // the landing's Edit button.
+  // Only this device offers Rename, using the landing Edit button style.
   expect(rows[0]!.querySelector('[data-this-one]')?.textContent).toBe('This device');
   const rename = rows[0]!.querySelector('[data-rename]') as HTMLButtonElement;
   expect(rename.textContent).toBe('Rename');
   expect(rename.className).toBe('home-edit-button');
   expect(root.querySelectorAll('[data-rename]').length).toBe(1);
-  // D3: every other row says when it last connected.
   expect((rows[0]!.querySelector('[data-last-connected]') as HTMLElement).hidden).toBe(true);
   expect(rows[1]!.querySelector('[data-last-connected]')?.textContent).toBe('Last connected today');
   expect(rows[2]!.querySelector('[data-last-connected]')?.textContent).toBe('Last connection unknown');
 
-  // The phone in the operator's hand is marked, and is offered no control at
-  // all — absent, not disabled.
+  // Omit self-revocation entirely rather than show a disabled slider.
   expect(rows[0]!.querySelector('[data-this-one]')).not.toBeNull();
   expect(rows[0]!.querySelector('[data-revoke]')).toBeNull();
 
-  // Exactly one row can be revoked from here, and it is the one the server
-  // said so about.
+  // Respect server-provided `revocable` rather than inferring eligibility.
   const sliders = Array.from(root.querySelectorAll('[data-revoke]')) as HTMLElement[];
   expect(sliders.map((s) => s.getAttribute('data-revoke'))).toEqual(['b']);
-  // D8, and no caption under it.
   expect(sliders[0]!.querySelector('.slider-label')?.textContent).toBe('Slide to remove this device');
   expect(sliders[0]!.textContent).not.toContain('tunnel peer');
-  // The knob is what a finger presses, and `assertTargets` measures it only
-  // through the `data-tap` opt-in the slider puts there.
+  // The knob is the touch target. Its `data-tap` opts it into target
+  // measurement independently of the full-width slider track.
   expect(sliders[0]!.querySelector('[data-slider-knob][data-tap]')).not.toBeNull();
 });
 
-// D7: the desk note is not drawn, by the operator's ruling. Mutation: draw
-// `row.note` in the 'none' tail; the text assertion fails.
+// Deliberate choice: the device screen omits desk-command notes.
+// Mutation: draw `row.note` in the 'none' tail; the text assertion fails.
 test('a device with no tunnel address shows no desk note and no slider', () => {
   const root = document.createElement('div');
   renderSettings(root, settingsView(), revoker);
@@ -455,8 +424,8 @@ test('a device with no tunnel address shows no desk note and no slider', () => {
 });
 
 test('a slide on a device asks for that device and no other', () => {
-  // Present and wired, not merely present: a control that renders and fires
-  // nothing passes every assertion above this one.
+  // Presence assertions cannot detect an unwired handler. Check the target
+  // id and actual call when activating the control.
   const root = document.createElement('div');
   const onRevoke = vi.fn();
   renderSettings(root, settingsView(), { ...noop, onRevoke });
@@ -468,21 +437,20 @@ test('a slide on a device asks for that device and no other', () => {
 });
 
 test('re-rendering with the same devices patches the rows rather than rebuilding them', () => {
-  // The carry-forward rule this screen is built on: a row holding a gesture
-  // mid-slide must survive the redraw that every activity map triggers.
+  // Activity-map redraws can occur mid-slide. Preserve row and slider nodes
+  // so an active gesture continues.
   const root = document.createElement('div');
   const v = settingsView();
   renderSettings(root, v, revoker);
   const before = root.querySelector('[data-device="b"]');
   const beforeSlider = root.querySelector('[data-revoke="b"]');
-  // A null-to-null comparison passes with the slot never rendered at all.
+  // Null identity on both renders would pass even if the slot never existed.
   expect(before).not.toBeNull();
   expect(beforeSlider).not.toBeNull();
 
   renderSettings(root, { ...v }, revoker);
   expect(root.querySelector('[data-device="b"]')).toBe(before);
-  // The control itself, not only its row: a rebuilt slider is one taken out
-  // from under a finger halfway along it.
+  // Row identity alone cannot detect a rebuilt slider cancelling a drag.
   expect(root.querySelector('[data-revoke="b"]')).toBe(beforeSlider);
 });
 
@@ -527,7 +495,6 @@ test('a refused revoke is a sentence on the screen, not a silence', () => {
   expect(err.textContent).toBe('Revoking isn’t available here. Nothing was taken away.');
 });
 
-// The j table's two settings rows, verbatim.
 test('the settings screen says what the devices and the build are, in a line each', () => {
   const root = document.createElement('div');
   renderSettings(root, settingsView(), noop);
@@ -537,7 +504,7 @@ test('the settings screen says what the devices and the build are, in a line eac
   expect(root.textContent).not.toMatch(/tunnel peer|enrolled on this server|does not seem to have landed/);
 });
 
-// D3 at fixed clocks, against the phone's own calendar.
+// Use fixed phone-local clocks to check relative connection dates.
 test('the last connection is today, yesterday, a day and month, or unknown', () => {
   const now = new Date(2026, 10, 9, 0, 30).getTime();
   expect(lastConnected(new Date(2026, 10, 9, 0, 1).getTime(), now)).toBe('Last connected today');
@@ -545,10 +512,9 @@ test('the last connection is today, yesterday, a day and month, or unknown', () 
   expect(lastConnected(new Date(2026, 10, 8, 0, 0).getTime(), now)).toBe('Last connected yesterday');
   expect(lastConnected(new Date(2026, 10, 7, 23, 59).getTime(), now)).toBe('Last connected 7 November');
   expect(lastConnected(new Date(2026, 7, 23, 12).getTime(), now)).toBe('Last connected 23 August');
-  // Across a month boundary, yesterday is still yesterday.
   expect(lastConnected(new Date(2026, 9, 31, 20).getTime(), new Date(2026, 10, 1, 9).getTime()))
     .toBe('Last connected yesterday');
-  // A server clock ahead of the phone's is still today, not a future date.
+  // Clock skew ahead of the phone should display today, not a future date.
   expect(lastConnected(now + 3_600_000, now)).toBe('Last connected today');
   expect(lastConnected(0, now)).toBe('Last connection unknown');
 });
@@ -558,12 +524,11 @@ test('the enrolment line is the UTC day, spelled out, and the fingerprint', () =
     .toBe('Enrolled 16 August 2026 · 3f3dc58b5cfe4e06');
 });
 
-// D5: what a name may be, counted as the server counts it.
 test('a name is refused blank or past 32 characters, counted by code point', () => {
   expect(renameProblem('')).toBe('Enter a name.');
   expect(renameProblem('x'.repeat(32))).toBeNull();
   expect(renameProblem('x'.repeat(33))).toBe('Use at most 32 characters.');
-  // 32 emoji are 64 UTF-16 units but 32 characters, as the server counts.
+  // Count Unicode code points like the server: 32 emoji occupy 64 UTF-16 units.
   expect(renameProblem('\u{1F600}'.repeat(32))).toBeNull();
 });
 
@@ -572,8 +537,7 @@ function openRename(root: HTMLElement): HTMLInputElement {
   return root.querySelector('[data-rename-input]') as HTMLInputElement;
 }
 
-// Rename opens a name field with Save, starting from the stored name, and
-// sends the trimmed name. Mutation: send `input.value` untrimmed; the call
+// Mutation: send `input.value` untrimmed; the call
 // assertion fails.
 test('Rename opens the name field and Save sends the trimmed name', () => {
   const root = document.createElement('div');
@@ -591,8 +555,8 @@ test('Rename opens the name field and Save sends the trimmed name', () => {
   expect(root.querySelector('[data-rename]')!.textContent).toBe('Rename');
 });
 
-// With no link the rename went nowhere: the field stays open with the typed
-// name and the row keeps its old one. Mutation: close the editor before
+// If the handler reports no connection, retain the typed name and editor.
+// Mutation: close the editor before
 // asking the handler, as it did; the editor reads hidden.
 test('a rename with no link to carry it keeps the field open with the typed name', () => {
   const root = document.createElement('div');
@@ -609,7 +573,8 @@ test('a rename with no link to carry it keeps the field open with the typed name
   expect((root.querySelector('[data-rename-error]') as HTMLElement).hidden).toBe(true);
 });
 
-// D5 caught on the phone: nothing is sent. Mutation: drop the `why !== null`
+// Reject invalid names locally.
+// Mutation: drop the `why !== null`
 // return; the handler is called with a blank name.
 test('a blank or long name says D5 and sends nothing', () => {
   const root = document.createElement('div');
@@ -627,8 +592,7 @@ test('a blank or long name says D5 and sends nothing', () => {
   expect(onRenameDevice).not.toHaveBeenCalled();
 });
 
-// The server's refusal opens the field again with its sentence, once. A
-// redraw with the same refusal leaves a field the operator closed closed.
+// Apply each refusal once.
 // Mutation: drop the `data-rename-refusals` count check; the field reopens
 // on the second redraw.
 test('a rename_refused opens the field again with its sentence, once', () => {
@@ -652,7 +616,7 @@ test('a rename_refused opens the field again with its sentence, once', () => {
   expect(root.querySelector('[data-rename-error]')!.textContent).toBe('Enter a name.');
 });
 
-// A half-typed name survives the redraws every activity map triggers.
+// Activity-map redraws must preserve the rename input and focus.
 test('a redraw leaves a half-typed name and its focus alone', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -667,8 +631,7 @@ test('a redraw leaves a half-typed name and its focus alone', () => {
   root.remove();
 });
 
-// Every refusal the revoke can meet, in the operator's words: no "server",
-// and the ones that need the desk say so.
+// Every revoke refusal must omit server terminology and say when desk action is needed.
 test('a revoke refusal says what happened and what to do, without the server in it', () => {
   for (const word of ['self', 'unknown-device', 'registry', 'peer-shared', 'helper-unavailable', 'identity-not-removed']) {
     expect(revokeRefusalSentence(word)).not.toMatch(/server|enrolment|peer/i);
@@ -680,11 +643,9 @@ test('a revoke refusal says what happened and what to do, without the server in 
   expect(silent.lastError).toBe('No answer. Open Settings again to see whether the phone is gone.');
 });
 
-// The operator's (a): the red line carries the ×, keyed by the revoke it
-// answers. Putting it away survives the redraw every activity map brings, and
-// the next revoke's answer shows again.
-// A live region rebuilt is a live region re-announced: the same refusal on the
-// next activity map keeps its node.
+// Key dismissal by revoke request so it persists through redraws without
+// hiding the next request's refusal. Preserve the live-region node for the
+// same refusal to avoid repeated screen-reader announcements.
 test('a revoke refusal keeps its line across redraws', () => {
   const root = document.createElement('div');
   const devices = revokeAcked(devicesState({ pending: 'b', nonce: 'rv5' }), { nonce: 'rv5', ok: false, reason: 'registry' }).state;
@@ -711,8 +672,8 @@ test('a revoke refusal can be put away, and the next one shows again', () => {
 });
 
 test('a build with no revoke handler draws no slider at all', () => {
-  // Present, slidable and inert is the defect this codebase has paid for more
-  // than once. A build that has not wired the handler has no control instead.
+  // Omit a revoke control without its handler rather than display an inert
+  // slider that appears to accept the action.
   const root = document.createElement('div');
   renderSettings(root, settingsView(), noop);
   expect(root.querySelectorAll('[data-device]').length).toBe(3);
@@ -720,11 +681,9 @@ test('a build with no revoke handler draws no slider at all', () => {
 });
 
 test('a redraw does not take focus off the control the operator is holding', () => {
-  // The rule this whole screen is built on, stated where it can fail: every
-  // engine blurs a focused descendant the instant its node leaves the
-  // document, even for one synchronous instant, even when the very next line
-  // puts the identical node straight back. So a row is moved only when it is
-  // not already where it belongs.
+  // Removing a focused descendant from the document blurs it, even when
+  // immediately reinserting the same node. Do not move rows already in place
+  // during redraws, or a held control loses focus.
   const root = document.createElement('div');
   document.body.appendChild(root);
   try {
@@ -741,9 +700,6 @@ test('a redraw does not take focus off the control the operator is holding', () 
   }
 });
 
-/* ---------------------------------------------------------------------------
- * Codex on Ollama: the launch row, its model list, the badge and the banner
- * ------------------------------------------------------------------------- */
 
 const withOllama = { ...noop, onAskLaunchModels: vi.fn() };
 const OLLAMA_ROW = { harness: 'codex', provider: 'ollama' } as const;
@@ -760,8 +716,7 @@ function chooseOllama(root: HTMLElement): void {
   row.dispatchEvent(new Event('change'));
 }
 
-// The operator: "when launching Ollama, the “Codex through Ollama” could be
-// simplified to “Ollama”"
+// Label the Ollama launch row Ollama rather than Codex through Ollama.
 test('the Ollama row is drawn only where the app can ask for models', () => {
   const root = document.createElement('div');
   renderBrowser(root, { path: '/p', parent: null, entries: [] }, noop);

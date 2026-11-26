@@ -21,26 +21,21 @@ test('a lost link disarms the mode and closes the confirmation', () => {
 });
 
 test('a repeated not-found closes the confirmation; a first one does not', () => {
-  // The confirmation has to be opened first: `requestForget` corresponds to
-  // `onForget` (app.ts:318-329), which never sets `confirming` — only
-  // `onConfirmForget` does (app.ts:311-315). Starting from `initialRemoval`
-  // this assertion would fail against a faithful implementation, and the only
-  // way to "fix" it would be to make forget open its own confirmation, which
-  // is a behaviour change.
+  // Open confirmation first: `requestForget` sends a request but does not
+  // open a sheet. Starting from `initialRemoval` would test a different
+  // interaction and incorrectly require sending to open confirmation.
   const armed = confirm(toggleEdit(initialRemoval).state, 'm1').state;
 
   const first = forgetEvent(requestForget(armed, 'm1', { alreadyPending: false }).state,
     { kind: 'forget', modelId: 'm1', nonce: 'n1', state: 'acknowledged', result: 'not-found' } as never);
-  expect(first.confirming).toBe('m1');   // a first not-found does not close it
+  expect(first.confirming).toBe('m1');
 
   const asked = requestForget(first, 'm1', { alreadyPending: false }).state;
   const second = forgetEvent(asked,
     { kind: 'forget', modelId: 'm1', nonce: 'n2', state: 'acknowledged', result: 'not-found' } as never);
-  expect(second.confirming).toBeNull();  // a repeat proves current absence
+  expect(second.confirming).toBeNull();  // Repetition confirms current absence.
 });
 
-// Every exported function gets at least one test of its own, beyond the
-// three above — including ones that look like pass-throughs.
 
 test('toggling edit mode on from a clean state arms it with nothing open', () => {
   const r = toggleEdit(initialRemoval);
@@ -77,8 +72,7 @@ test('closing a confirmation passes null through unchanged', () => {
 test('a fresh ask emits the send-forget effect and records the attempt', () => {
   const r = requestForget(initialRemoval, 'm1', { alreadyPending: false });
   expect(r.effects).toEqual([{ kind: 'send-forget', modelId: 'm1' }]);
-  // The count is not exposed directly, but it is what a second not-found
-  // reads as a repeat — see the "repeated not-found" test above and this one.
+  // Check the internal attempt count through the observable repeat outcome.
   const second = requestForget(r.state, 'm1', { alreadyPending: false });
   const outcome = forgetEvent(second.state,
     { kind: 'forget', modelId: 'm1', nonce: 'n2', state: 'acknowledged', result: 'not-found' } as never);
@@ -91,7 +85,7 @@ test('a first-ask not-found is carried with repeat false', () => {
   const outcome = forgetEvent(asked,
     { kind: 'forget', modelId: 'm1', nonce: 'n1', state: 'acknowledged', result: 'not-found' } as never);
   expect(outcome.forget?.repeat).toBe(false);
-  expect(outcome.confirming).toBe('m1'); // a first refusal leaves the sheet open
+  expect(outcome.confirming).toBe('m1');
 });
 
 test('a completed removal closes the confirmation and puts the armed mode away', () => {
@@ -145,9 +139,6 @@ test('retireFeedback is a no-op when there is nothing to clear', () => {
   expect(retireFeedback(initialRemoval).forget).toBeUndefined();
 });
 
-// The tests below are moved verbatim from the deleted `forget-retire.test.ts`
-// — `forgetOutcomeStillStands` absorbed into this owner without a behaviour
-// change, so its own test suite moves with it rather than being rewritten.
 
 test('an outcome stands while the session it is about is still listed', () => {
   const models = [row('m1', 'stopped')];
@@ -157,8 +148,8 @@ test('an outcome stands while the session it is about is still listed', () => {
 });
 
 test('the list catching up is what retires a removal that succeeded', () => {
-  // The line exists to cover the gap between the server answering and the
-  // activity map arriving. This is the map arriving.
+  // Keep feedback between the removal answer and the activity-map refresh.
+  // Once the refreshed map confirms absence, the feedback is redundant.
   expect(forgetOutcomeStillStands(
     { modelId: 'm1', state: 'acknowledged', result: 'forgotten' }, [row('m2', 'running')],
   )).toBe(false);
@@ -171,27 +162,22 @@ test('a silence that turns out to have worked stops insisting it is unknown', ()
 });
 
 test('a stop-it-first refusal is retired once the session has stopped', () => {
-  // Still up, in one of the four ways a "stop it first" refusal can name —
-  // including `unreachable`, whose row `isLive` (state.ts) counts as live
-  // too: the instruction stands in every one of them.
+  // These results require a stop first. `isLive` also classifies
+  // `unreachable` as live, so retain that instruction until the row stops.
   for (const result of ['running', 'starting', 'handing-off', 'unreachable']) {
     const refusal = { modelId: 'm1', state: 'acknowledged' as const, result };
     expect(forgetOutcomeStillStands(refusal, [row('m1', 'running')]), result).toBe(true);
     expect(forgetOutcomeStillStands(refusal, [row('m1', 'starting')]), result).toBe(true);
-    // Stopped: telling someone who has just done what was asked of them that
-    // they have not is worse than saying nothing.
+    // Do not keep instructing the operator to stop a resident already stopped.
     expect(forgetOutcomeStillStands(refusal, [row('m1', 'stopped')]), result).toBe(false);
   }
 });
 
 test('a refusal naming a terminal persists, since that row is never live', () => {
-  // Neither `in-use` nor its hedged sibling `maybe-in-use` is about the
-  // session coming up or down — the server answers both only while a terminal
-  // may hold the transcript, so the row behind them is `handed-off` or
-  // `stopped` and was never live to begin with. Nothing here retires either:
-  // retiring on liveness would erase the message a moment after it appeared,
-  // and the hedge is about *which* session the terminal holds, not about
-  // whether this row is up.
+  // Terminal occupancy differs from resident liveness. Both `in-use` and
+  // `maybe-in-use` apply to stopped or handed-off rows. Retiring on liveness
+  // would erase these messages immediately. The uncertainty in `maybe-in-use`
+  // concerns which transcript a terminal holds, not whether the resident runs.
   for (const result of ['in-use', 'maybe-in-use']) {
     const refusal = { modelId: 'm1', state: 'acknowledged' as const, result };
     expect(forgetOutcomeStillStands(refusal, [row('m1', 'handed-off')]), result).toBe(true);
@@ -201,8 +187,8 @@ test('a refusal naming a terminal persists, since that row is never live', () =>
 });
 
 test('a refusal with something still to act on is not retired by an unrelated update', () => {
-  // `failed` and `busy` are about the server, not about the row's state —
-  // nothing in a fresh map answers them, so they stay until the user moves on.
+  // Activity state cannot resolve server failure, busy or not-found outcomes.
+  // Keep their feedback until the operator leaves it.
   for (const result of ['failed', 'busy', 'not-found']) {
     expect(forgetOutcomeStillStands(
       { modelId: 'm1', state: 'acknowledged', result }, [row('m1', 'stopped')],

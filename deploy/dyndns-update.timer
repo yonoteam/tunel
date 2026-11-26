@@ -1,8 +1,7 @@
-# Runs deploy/dyndns-update.service every 5 minutes. Installed by
-# install.sh (skipped under DRY_RUN). Enable manually with:
-#   systemctl enable --now tunneld-dyndns.timer
+# The installer enables this timer except in DRY_RUN mode. To enable it
+# manually, run `systemctl enable --now dyndns-update.timer`.
 #
-# Cron equivalent, if you'd rather not use systemd timers:
+# For cron instead of systemd timers:
 #   */5 * * * * /etc/tunel/dyndns-update.sh >>/var/log/tunel-dyndns.log 2>&1
 
 [Unit]

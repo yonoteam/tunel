@@ -1,11 +1,6 @@
-//! The bounds on the stale-schema refusal cool-off.
-//!
-//! `tests/version.rs` proves the cool-off engages on the wire — the first
-//! refusal carries the sentence, the one straight after it is closed before
-//! msg2. What it cannot prove without sleeping is that the note ever stops
-//! being true, or that the set holding the notes has a ceiling. Both are
-//! properties of `RecentRefusals` alone, and it takes `now` as an argument so
-//! they can be measured rather than waited for.
+//! Wire tests in `tests/version.rs` check the first stale-schema refusal and early closure
+//! on the next attempt. Inject `now` into `RecentRefusals` here to test expiry and storage
+//! bounds without elapsed-time waits.
 
 use std::time::{Duration, Instant};
 use tunneld::app::RecentRefusals;
@@ -16,10 +11,8 @@ fn key(n: u8) -> Vec<u8> {
     vec![n; 32]
 }
 
-/// A note is not permanent. Without an expiry a device that upgrades in a way
-/// the server never sees — a reinstall keeping its keys, say — would be stuck
-/// behind a note nothing ever clears, and the sentence would never be offered
-/// again to an app that came back still stale.
+/// Expire refusal notes so a device retaining its keys after reinstall can receive the
+/// explanatory message again if it still has a stale schema.
 #[test]
 fn a_note_stops_being_recent_once_the_window_has_passed() {
     let refusals = RecentRefusals::new(WINDOW, 32);
@@ -36,8 +29,7 @@ fn a_note_stops_being_recent_once_the_window_has_passed() {
     );
 }
 
-/// A key nobody noted is not recent, whatever else is in the set — the cheap
-/// close must never be reachable for a device that has not already had the
+/// Early closure before msg2 is allowed only after that device has received a refusal
 /// message.
 #[test]
 fn a_key_that_was_never_noted_is_not_recent() {
@@ -52,15 +44,13 @@ fn a_key_that_was_never_noted_is_not_recent() {
     );
 }
 
-/// The set has a ceiling, and it sheds the oldest to keep it. The primary
-/// bound is that only an enrolled key is ever noted; this is the backstop
-/// under it, and a backstop nothing counts is a backstop nothing checks.
+/// Only enrolled keys are recorded, and a separate cap evicts the oldest notes. Check that
+/// cap independently of enrolment admission.
 #[test]
 fn the_set_is_capped_and_evicts_the_oldest() {
     let refusals = RecentRefusals::new(WINDOW, 4);
     let t0 = Instant::now();
-    // Ten distinct keys, all inside one window so nothing expires: the cap is
-    // the only thing that can hold the size down.
+    // Keep every inserted note inside one window to isolate capacity eviction from expiry.
     for n in 0..10u8 {
         refusals.note(&key(n), t0 + Duration::from_millis(u64::from(n)));
     }
@@ -81,8 +71,7 @@ fn the_set_is_capped_and_evicts_the_oldest() {
     }
 }
 
-/// Re-noting a key already held is not a new entry — a device refused again
-/// after its window expires must not consume another slot each time.
+/// Repeated refusals for one key must reuse its slot rather than grow storage.
 #[test]
 fn re_noting_a_held_key_does_not_grow_the_set() {
     let refusals = RecentRefusals::new(WINDOW, 4);
@@ -94,8 +83,7 @@ fn re_noting_a_held_key_does_not_grow_the_set() {
     assert_eq!(refusals.len(), 1, "one device took more than one slot");
 }
 
-/// Expiry sweeps on write, so a set nobody reads does not sit on entries that
-/// stopped meaning anything hours ago.
+/// Sweep expired entries on write even when no lookup occurs.
 #[test]
 fn noting_expires_what_has_aged_out() {
     let refusals = RecentRefusals::new(WINDOW, 32);

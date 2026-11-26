@@ -1,16 +1,8 @@
 // @vitest-environment jsdom
-//
-// The other half of the card: that the app actually sends what the operator
-// tapped, and puts what the server answered back onto the card that asked.
-// `test/views/approval.test.ts` checks the card calls its handler; nothing
-// there can tell whether the handler is connected to anything, which is the
-// exact shape of the inert controls this repository has already shipped.
-//
-// `Conn` is mocked so the ack can be driven directly with no transport or
-// crypto in the way, and the views are mocked so the state the app hands the
-// session screen can be read off the call. The mock's `sendApproval` mints a
-// nonce and records the decision, the same as the real `Conn` does, because
-// an ack that cannot be correlated proves nothing.
+// Verify the app sends the selected approval and applies the correlated reply to its
+// card. View tests alone cannot detect a disconnected handler. Mock `Conn` to deliver
+// acknowledgements directly and inspect the session renderer's state. Each mock send
+// returns a distinct nonce so correlation is exercised.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
@@ -70,7 +62,6 @@ beforeEach(() => {
 
 afterEach(() => { vi.useRealTimers(); });
 
-// Every app a test opens is stopped after it (see the helper).
 const opened = stopsAppsAfterEach();
 
 function deliver(cache: TraceCache, frame: Frame): void {
@@ -113,17 +104,17 @@ test('a tap on a card sends that decision for that request', async () => {
   h.onApproval('m1', 'r1', { decision: 'allow', suggestion: offer });
   expect(mocks.sent).toHaveLength(1);
   expect(mocks.sent[0]).toMatchObject({ modelId: 'm1', requestId: 'r1' });
-  // By identity, not by shape: the control plane forwards only an offer equal
-  // to one the harness itself made, so a copy made anywhere along this path
-  // silently becomes an allow with no rule.
+  // Preserve the offered suggestion object through the app handler. The server accepts
+  // only a suggestion equal to a harness offer, so reconstructing it incorrectly could
+  // allow once without adding the rule.
   expect(mocks.sent[0]!.decision.suggestion).toBe(offer);
 });
 
 test('the card shows a decision in flight, and then what the server answered', async () => {
   const { h } = await openOnModel('m1');
   h.onApproval('m1', 'r1', { decision: 'allow' });
-  // Nothing is recorded optimistically: the state on the card is whatever the
-  // connection has reported, and it reports `pending` itself.
+  // The card takes pending state from the connection event rather than predicting it in
+  // the handler.
   mocks.onCb!({ kind: 'approval', modelId: 'm1', requestId: 'r1', nonce: 'n1', state: 'pending' });
   expect(sessionState().approvals?.get('r1')).toEqual({ requestId: 'r1', nonce: 'n1', state: 'pending' });
 
@@ -136,9 +127,8 @@ test('the card shows a decision in flight, and then what the server answered', a
   });
 });
 
-// One session can be blocked on several requests at once, and each answer
-// belongs to the card that asked. An outcome landing on the wrong card would
-// take the buttons off a request nobody has answered.
+// Several requests can block one session. Applying an outcome to another card would
+// remove buttons from an unanswered request.
 test('two cards on one session keep their own outcomes', async () => {
   const { h } = await openOnModel('m1');
   h.onApproval('m1', 'r1', { decision: 'allow' });
@@ -154,9 +144,8 @@ test('two cards on one session keep their own outcomes', async () => {
   expect(held.get('r2')?.result).toBe('stale');
 });
 
-// The trace tail is rebuilt on every incoming frame, so an outcome held on the
-// card's own DOM would be gone by the next heartbeat-adjacent frame. This is
-// the property that keeps it on the screen.
+// Incoming activity updates rerender the session. Keeping outcomes only in card DOM
+// would lose them on that redraw.
 test('an outcome survives the frames that arrive after it', async () => {
   const { h, cache } = await openOnModel('m1');
   h.onApproval('m1', 'r1', { decision: 'allow' });

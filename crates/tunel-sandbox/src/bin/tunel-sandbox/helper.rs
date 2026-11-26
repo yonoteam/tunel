@@ -1,13 +1,13 @@
-//! The app shape's readiness: a helper that acknowledges the launch only once
-//! the target's `execve` has happened.
+//! A helper acknowledges an app launch only after the target's `execve`.
 //!
 //! Before the namespace is created, the sandbox double-forks a helper holding
 //! the read end of a close-on-exec pipe and a pidfd for the sandbox. A refusal
-//! writes its record into the pipe before exit 70; a successful `execve`
+//! writes its record into the pipe before exit 70. A successful `execve`
 //! closes the write end with nothing written. The helper reads to EOF and
 //! sends `READY=1`, `MAINPID=<sandbox pid>` and `NOTIFYACCESS=none` only after
 //! confirming that pid is alive and its image is no longer this binary. The
-//! unit runs with `NotifyAccess=all` until that message locks it.
+//! message disables further notifications to the unit, which starts with
+//! `NotifyAccess=all`.
 
 use std::io::Read;
 use std::os::unix::io::{FromRawFd, RawFd};
@@ -31,8 +31,8 @@ fn helper_main(rfd: RawFd, pidfd: RawFd, pid: i32, own_exe: &Path) -> ! {
             String::from_utf8_lossy(&buf).trim()
         ));
     }
-    // EOF with nothing written: either execve succeeded, or the sandbox died
-    // before writing (a signal). Tell them apart before notifying.
+    // An empty pipe at EOF can also mean a signal killed the sandbox before
+    // it wrote a refusal. Check liveness and the image before notifying.
     let exited = || {
         let mut pfd = libc::pollfd {
             fd: pidfd,
@@ -54,8 +54,9 @@ fn helper_main(rfd: RawFd, pidfd: RawFd, pid: i32, own_exe: &Path) -> ! {
             errname(e.raw_os_error().unwrap_or(0))
         )),
     };
-    // This binary's own image, or that image after its file was replaced on
-    // disk; any other link is a different program.
+    // Replacing the binary on disk appends ` (deleted)` to its exe link.
+    // Treat that link, like the plain path, as a sandbox that has not yet
+    // called `execve`, and send no READY.
     let mut deleted = own_exe.as_os_str().to_os_string();
     deleted.push(" (deleted)");
     if exe.as_os_str() == own_exe.as_os_str() || exe.as_os_str() == deleted.as_os_str() {
@@ -63,8 +64,7 @@ fn helper_main(rfd: RawFd, pidfd: RawFd, pid: i32, own_exe: &Path) -> ! {
             "pid {pid} is still the sandbox image; it died before execve; no READY"
         ));
     }
-    // Still alive after the readlink, so the link read was this process's
-    // (a pid is only reused after the process has exited).
+    // Check liveness again after readlink to rule out pid reuse during the read.
     if exited() {
         say(&format!("pid {pid} exited during confirmation; no READY"));
     }
@@ -77,8 +77,9 @@ fn helper_main(rfd: RawFd, pidfd: RawFd, pid: i32, own_exe: &Path) -> ! {
     unsafe { libc::_exit(0) };
 }
 
-/// Before unshare: a close-on-exec pipe and a double-forked helper holding
-/// only its read end. Returns the write end.
+/// Call before unshare so the double-forked helper remains outside the new
+/// namespaces. The helper holds the pipe's read end. The returned write end
+/// closes on exec.
 pub fn spawn(cx: &Ctx, own_exe: &Path) -> RawFd {
     let step = "helper";
     if std::env::var_os("NOTIFY_SOCKET").is_none() {

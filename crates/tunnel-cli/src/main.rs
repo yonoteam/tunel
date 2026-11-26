@@ -83,9 +83,8 @@ async fn main() -> anyhow::Result<()> {
             std::fs::create_dir_all(&state)?;
             let keys = Keys::generate();
             let server_pub_bytes = hex::decode(&server_pub)?;
-            // Held until the pairing state is persisted, then dropped: the
-            // pair session carries nothing further now that the tunnel is
-            // provisioned out-of-band by `tunneld wg-enroll`.
+            // Keep the pairing connection until state is persisted. No further data
+            // is needed on it because `tunneld wg-enroll` provisions the tunnel separately.
             let _client = client_core::pair(&url, &token, &name, &keys, &server_pub_bytes).await?;
             keys.save(&state.join("keys.json"))?;
             let info = ServerInfo {
@@ -106,8 +105,7 @@ async fn main() -> anyhow::Result<()> {
                 .send(&ClientMsg::Subscribe {
                     channel,
                     after_seq: after,
-                    // A diagnostic client wants the whole channel; the phone
-                    // is the one that asks for the end of it.
+                    // Diagnostics request the full channel rather than the phone's trailing window.
                     tail: 0,
                 })
                 .await?;
@@ -118,7 +116,7 @@ async fn main() -> anyhow::Result<()> {
         Cli::Stop { state, model } => {
             let (keys, _) = load_state(&state)?;
             let mut client = resume(&state).await?;
-            // live-only subscription to control: u64::MAX replays nothing
+            // Subscribe to live control frames only. The `u64::MAX` offset excludes replay.
             client
                 .send(&ClientMsg::Subscribe {
                     channel: "control".into(),
@@ -179,16 +177,9 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The signed body a `stop` from this tool carries.
-///
-/// Its own function so the bytes this tool signs can be read back by the same
-/// reader the boundary uses; the `Stop` arm above has no other reason to be
-/// split up.
-///
-/// `issued_at` is stamped here, as the app stamps every command it signs. A
-/// payload that says nothing about when it was signed is refused as stale by
-/// both daemons, so an unstamped stop from this tool would reach no resident at
-/// all.
+/// Signing is separate so tests can parse the result with the boundary's
+/// reader. Both daemons refuse an unstamped command as stale, so the stop must
+/// include `issued_at`, as app commands do.
 fn stop_body(keys: &Keys, model: &str, nonce: &str) -> serde_json::Value {
     signed_body(
         keys,
@@ -209,10 +200,9 @@ mod tests {
         super::Cli::command().debug_assert();
     }
 
-    /// Read exactly as the boundary reads it — parsed out of the signed body by
-    /// `SignedAction::from_signed_body` and judged by the same freshness check —
-    /// rather than by looking for a field in the JSON, which would pass while
-    /// the value was one no server would accept.
+    /// Parse with `SignedAction::from_signed_body` and apply the boundary's
+    /// freshness check. Checking only for a JSON field would accept values the
+    /// server refuses.
     #[test]
     fn the_stop_this_tool_signs_is_fresh_where_the_boundary_judges_it() {
         let keys = Keys::generate();

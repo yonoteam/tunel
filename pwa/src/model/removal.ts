@@ -10,9 +10,9 @@ import { nativeRemovalTerminal, nativeTerminal } from './lifecycle-facts.js';
 
 type Forget = NonNullable<ListView['forget']>;
 
-/** Whether the authoritative row is a terminal record the control plane can
- *  retire without asserting liveness. Native rows use their own lifecycle and
- *  never inherit the independent owner's liveness or process semantics. */
+/** Retirement requires terminal lifecycle evidence without probing process
+ * liveness. Native retirement uses the child's lifecycle, never the independent
+ * owner's liveness or process semantics. */
 export function canRetireResident(row: ActivityRow, hasExtantDescendants: boolean): boolean {
   if (hasExtantDescendants) return false;
   if (row.execution_kind === 'independent') return row.state === 'stopped';
@@ -21,16 +21,15 @@ export function canRetireResident(row: ActivityRow, hasExtantDescendants: boolea
   return nativeTerminal(state);
 }
 
-/** Whether the conversation header may offer the existing single-resident
- *  forget flow. This deliberately differs from `canRetireResident`, which is
- *  the stricter stopped-only rule for bulk retirement: an independent,
- *  top-level leaf handed to a terminal remains individually askable, and the
- *  signed server outcome (`attached`/`maybe-in-use`) stays authoritative. */
+/** Unlike bulk retirement's stopped-only rule for independent residents, the
+ * header can request removal of a top-level `handed-off` conversation whose
+ * descendants are terminal. The server's `attached` or `maybe-in-use` result
+ * remains authoritative. */
 export function canRemoveConversation(row: ActivityRow, rows: readonly ActivityRow[]): boolean {
   if (!descendants(rows, row.id).every(terminalDescendant)) return false;
   if (row.execution_kind === 'independent') {
-    // A direct child can be removed only after positively stopping it. The
-    // top-level conversation keeps its established stopped/handed-off path.
+    // Independent children require a confirmed stop before removal. Top-level
+    // conversations also allow `handed-off`, subject to the server's checks.
     return row.parent_id !== undefined
       ? row.state === 'stopped'
       : row.state === 'stopped' || row.state === 'handed-off';
@@ -48,40 +47,29 @@ export const initialRemoval: RemovalState = {
   tree: initialBulkRemoval,
 };
 
-/** Arms or disarms the one destructive control in the list. Closes whatever
- *  confirmation is open and drops the last outcome shown — both belong to
- *  the mode being left, not the one being entered. */
+/** The transition clears confirmations and previous outcomes when changing edit mode so
+ * feedback from the mode being left cannot appear in the new mode. */
 export function toggleEdit(s: RemovalState): Transition<RemovalState> {
   return { state: { ...s, editing: !s.editing, confirming: null, forget: undefined,
     tree: initialBulkRemoval }, effects: [] };
 }
 
-/** Opens the sheet for `modelId`, or closes whatever is open when passed
- *  `null`. Drops the last outcome shown: a second session asked about while
- *  the first one's refusal is still on screen must not inherit it — it
- *  would read as this one's answer. */
+/** The transition clears the previous outcome when changing confirmation targets so one
+ * session's refusal cannot appear to answer another session's request. */
 export function confirm(s: RemovalState, modelId: string | null): Transition<RemovalState> {
-  // A signed tree removal still out keeps its walked root: that root is how
-  // its answer is read as this header's outcome when the sheet is reopened.
+  // Retain a pending signed request's root to correlate its outcome with
+  // this header if the confirmation sheet reopens.
   const keepTree = modelId !== null || s.tree.request?.state === 'pending';
   return { state: { ...s, confirming: modelId, forget: undefined,
     ...(keepTree ? {} : { tree: cancelTreeRemoval(s.tree).state }) }, effects: [] };
 }
 
-/** Commits a forget, or reports the one already out.
- *
- *  `conn.hasPendingForget(modelId)` cannot be called from here — it reads
- *  authority `Conn` alone owns — so the composition point makes that call
- *  and hands back the answer as `alreadyPending`. With it true this returns
- *  a pending status and **no effect**: reopening a closed confirmation must
- *  not issue a second irreversible request, since a duplicate ask is not
- *  silently dropped by the daemon, it comes back `not-found` for a session
- *  that is actually being removed.
- *
- *  Otherwise it records this device having asked — `asks` is what lets
- *  `forgetEvent` tell a first `not-found` (there was never anything here)
- *  from a repeat (it is already gone, the earlier ask took) — and emits the
- *  effect that puts the request on the wire. */
+/** The shell supplies `alreadyPending` from `Conn.hasPendingForget` to keep
+ * transport reads outside the pure model. Reopening a pending confirmation
+ * must not send a duplicate irreversible request: the daemon can answer it
+ * with `not-found` while the original removal succeeds.
+ * Count requests from this device so `forgetEvent` can distinguish a first
+ * `not-found` from a repeated request for an already removed session. */
 export function requestForget(
   s: RemovalState, modelId: string, opts: { alreadyPending: boolean },
 ): Transition<RemovalState> {
@@ -93,16 +81,10 @@ export function requestForget(
   return { state: { ...s, asks }, effects: [{ kind: 'send-forget', modelId }] };
 }
 
-/** What a `forget` event means: the outcome recorded for the sheet that
- *  asked, and — only on an authoritative success — the mode put away.
- *
- *  `repeat` says whether this device had already asked before the ask this
- *  outcome answers. It changes what one word means: a `not-found` on a
- *  first ask is "there was never anything here", while on a second it is
- *  "it is already gone" — the earlier ask took, and the daemon is refusing
- *  the duplicate rather than the removal. Only a *repeated* `not-found`
- *  therefore closes the confirmation the same way `forgotten` does; a first
- *  one is a refusal like any other and leaves the sheet up. */
+/** Close the confirmation only on acknowledged success. A repeated
+ * `not-found` is treated as an already completed removal: the earlier request
+ * succeeded and the daemon is refusing the duplicate. A first `not-found`
+ * is a refusal and leaves the sheet open. */
 export function forgetEvent(s: RemovalState, e: Extract<ConnEvent, { kind: 'forget' }>): RemovalState {
   const repeat = (s.asks.get(e.modelId) ?? 0) > 1;
   const forget: Forget = { modelId: e.modelId, state: e.state, result: e.result, repeat };
@@ -113,70 +95,41 @@ export function forgetEvent(s: RemovalState, e: Extract<ConnEvent, { kind: 'forg
   return { ...s, forget };
 }
 
-/** Whether a removal outcome still says something true about the list it is
- *  sitting over.
- *
- *  It has to be retired by something, or it is pinned there: "Removed. iota is
- *  gone from the server" survives navigating into a session and back out, and
- *  an app simply left open keeps it forever. A line that reads as news about
- *  something that just happened, over a list where it happened ten minutes
- *  ago, is the same defect as a notice that never arrives — the user cannot
- *  tell which of the two they are looking at.
- *
- *  Retired by the list catching up rather than by a timer, so the rule is
- *  causal and can be tested without waiting: the outcome exists to cover the
- *  gap between the server answering and the next activity map arriving, and it
- *  is precisely that map's arrival that closes the gap.
- */
+/** Removal feedback remains until the activity map reflects the outcome.
+ * Map updates, rather than a timer, prevent completed removals from remaining
+ * as stale notices across navigation or while the app stays open. */
 export function forgetOutcomeStillStands(f: Forget, models: ModelRow[]): boolean {
   const row = models.find((m) => m.id === f.modelId);
-  // The session is not on the list any more, so the list itself is now saying
-  // what this line was saying. That covers the success it was written for and
-  // an `unacknowledged` that turns out to have worked after all — which would
-  // otherwise sit there insisting the outcome is unknown next to the evidence
-  // that it is not.
+  // An absent row makes both success feedback and an earlier
+  // `unacknowledged` outcome obsolete.
   if (!row) return false;
-  // A refusal about the session being up retires once it is not: the operator
-  // went and stopped it, and the message has done its job. `unreachable`
-  // belongs in this group too — `isLive` in state.ts counts it live, because
-  // the server refuses a removal with that word precisely while the row is
-  // still unreachable, so the same "the operator stopped it, and the row left
-  // that state" logic applies. `attached`, `in-use` and `maybe-in-use` are the
-  // three left out, for one reason that covers all of them: the server only
-  // answers any of them under its needs-evidence arm, so the row behind them
-  // is `handed-off` or `stopped` and was never live to begin with — retiring
-  // them on liveness would erase the message a moment after it appeared. The
-  // hedged word is no different here from the definite one; what it hedges is
-  // which session a terminal holds, not whether this row is up.
+  // Clear liveness refusals after the resident stops. This includes
+  // `unreachable`, which `isLive` treats as possibly running.
+  // Keep `attached`, `in-use`, and `maybe-in-use`: the server returns these
+  // for `handed-off` or `stopped` rows requiring transcript-use evidence.
+  // Clearing them on liveness would erase them immediately. The uncertainty
+  // in `maybe-in-use` concerns the terminal's session identity, not liveness.
   const aboutBeingUp = f.result === 'running' || f.result === 'starting'
     || f.result === 'handing-off' || f.result === 'unreachable';
   if (aboutBeingUp && !isLive(row.state)) return false;
   return true;
 }
 
-/** Retires the removal outcome once the authoritative activity map no
- *  longer supports it — see `forgetOutcomeStillStands`. A no-op when there
- *  is nothing shown, or when what is shown still stands. */
 export function retireIfGone(s: RemovalState, models: ModelRow[]): RemovalState {
   if (s.forget && !forgetOutcomeStillStands(s.forget, models)) return { ...s, forget: undefined };
   return s;
 }
 
-/** A lost live link disarms irreversible controls so reconnecting cannot
- *  restore a confirmation without a new user action. Two triggers fan out to
- *  this in `app.ts`: a live-to-non-live status change, and `heartbeat-lost`
- *  — the same protection, applied from both places it can happen.
- *
- *  Leaves `forget` alone: a link drop does not retract what the server has
- *  already said about the last ask. */
+/** Disarm irreversible controls on a live-to-non-live status change or
+ * `heartbeat-lost`, so reconnecting requires a new confirmation. Preserve
+ * `forget`: disconnecting does not invalidate the server's previous outcome. */
 export function onLinkLost(s: RemovalState): Transition<RemovalState> {
   return { state: { ...s, editing: false, confirming: null,
     tree: cancelTreeRemoval(s.tree).state }, effects: [] };
 }
 
-/** Clears the removal outcome shown over the list. Called on leaving the
- *  list for a session or the folder browser: that feedback belongs to the
- *  list visit that displayed it, not to whatever screen is opened next. */
+/** Feedback belongs to one list visit. Clear it when opening a session or
+ * the folder browser. */
 export function retireFeedback(s: RemovalState): RemovalState {
   return { ...s, forget: undefined };
 }

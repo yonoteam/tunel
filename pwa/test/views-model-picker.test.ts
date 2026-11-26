@@ -1,14 +1,7 @@
 // @vitest-environment jsdom
-/**
- * Choosing which model a resident's harness runs.
- *
- * jsdom reports zero for every geometric measurement, so nothing here asserts
- * what anything *looks* like — the 44px box on the banner's title and the
- * sheet's rows belong to the device layer. What is tested here is what the
- * drawing says and what a tap does: the `now` line prints the harness's own
- * string, a tick appears only where two strings are genuinely equal, the arrow
- * clears on change rather than on equality, and `busy` is not a failure.
- */
+/** jsdom cannot measure the title's 44px target or sheet-row geometry. The
+ * device layer measures those. Test reported model text, exact-match ticks,
+ * change-based pending indicators, tap behaviour and busy presentation here. */
 import { test, expect, describe, vi, beforeEach } from 'vitest';
 import { renderModelSheet, switchStatusText, switchStatusClass } from '../src/views/model-sheet.js';
 import { renderSession } from '../src/views/session.js';
@@ -22,16 +15,15 @@ function row(over: Partial<ModelRow> = {}): ModelRow {
   return { id: 'm1', state: 'running', last_activity: 0, harness: 'claude-code', ...over };
 }
 
-/** What a Claude resident's row looks like: aliases offered, a full id
- *  reported. The two vocabularies never meet, which is the whole reason the
- *  tick rule and the arrow rule are written the way they are. */
+/** Claude offers aliases but reports full ids. Exact-match ticks cannot
+ *  identify an alias, and switch completion must compare reported-id changes. */
 const CLAUDE = row({
   harness_model: 'claude-opus-5',
   harness_models: ['opus', 'sonnet', 'haiku', 'fable'],
 });
 
-/** And a Codex one, where the offered ids and the reported id are the same
- *  vocabulary, so one row genuinely matches. */
+/** Codex offers and reports ids in the same vocabulary, allowing a tick
+ *  when one offered id equals the reported id. */
 const CODEX = row({
   harness: 'codex',
   harness_model: 'gpt-5.6-sol',
@@ -46,15 +38,14 @@ describe('the sheet', () => {
     const s = renderModelSheet({ modelId: 'm1', row: CLAUDE, reported: 'claude-opus-5' }, sheetHandlers);
     const offered = [...s.querySelectorAll('[data-harness-model]')].map((b) => b.getAttribute('data-harness-model'));
     expect(offered).toEqual(['opus', 'sonnet', 'haiku', 'fable']);
-    // Real `<button>`s: `assertTargets` selects native controls and measures
-    // nothing else, so a sheet of divs would be exempt from the 44px rule.
+    // Native buttons participate in `assertTargets`; unmarked div controls
+    // could escape the 44px target check.
     for (const b of s.querySelectorAll('[data-harness-model]')) expect(b.tagName).toBe('BUTTON');
   });
 
   test('a resident that offered no list gets no rows, and still has a way out', () => {
-    // An absent list refuses everything at the control plane, the way an empty
-    // set of pinned signers refuses every deploy. Guessing a list for it would
-    // send a string to a harness nothing has checked.
+    // The control plane refuses models when no offered list exists. Inventing
+    // a list would send unvalidated model names to the harness.
     const s = renderModelSheet({ modelId: 'm1', row: row({ harness_model: 'claude-opus-5' }) }, sheetHandlers);
     expect(s.querySelectorAll('[data-harness-model]').length).toBe(0);
     expect(s.querySelector('[data-model-sheet-no]')).not.toBeNull();
@@ -68,8 +59,8 @@ describe('the sheet', () => {
   });
 
   test('a resident that has never named its model says so, and shows no now line', () => {
-    // "Not reported" is a different fact from any value, and it is answered by
-    // restarting the session — so it is a sentence, not a blank.
+    // Missing model reports need an explicit explanation and restart remedy,
+    // rather than a blank that could be mistaken for a model value.
     const s = renderModelSheet({ modelId: 'm1', row: row({ harness_models: ['opus'] }) }, sheetHandlers);
     expect(s.querySelector('[data-model-now]')).toBeNull();
     expect(s.querySelector('[data-model-none]')?.textContent)
@@ -81,15 +72,14 @@ describe('the sheet', () => {
     const ticked = [...s.querySelectorAll('[data-model-current]')]
       .map((b) => b.getAttribute('data-harness-model'));
     expect(ticked).toEqual(['gpt-5.6-sol']);
-    // Visible as well as readable: a `data-` attribute is only ever seen by a
-    // test, and the operator is the one being told which row is current.
+    // A data attribute alone does not tell the operator which model is current.
+    // Require a rendered tick as well.
     expect(s.querySelector('[data-model-current] .model-tick')).not.toBeNull();
   });
 
   test('no Claude row is ever ticked, because an alias is not the id it reports', () => {
-    // `opus` and `claude-opus-5` are different strings. Matching them by prefix
-    // would be a guess rendered as a confident claim about what the operator is
-    // paying for — the `now` line above is what carries this on that harness.
+    // Prefix matching an alias such as `opus` to a full id would infer the
+    // active model. Show the reported id without claiming a matching offer.
     const s = renderModelSheet({ modelId: 'm1', row: CLAUDE, reported: 'claude-opus-5' }, sheetHandlers);
     expect(s.querySelectorAll('[data-model-current]').length).toBe(0);
     expect(s.querySelector('[data-model-now]')?.textContent).toBe('claude-opus-5');
@@ -125,8 +115,8 @@ describe('what the sheet says about an outcome', () => {
   });
 
   test('busy is drawn in the pending tone and never the halt one', () => {
-    // Nothing was attempted and asking again in a moment works. A failure tone
-    // would tell the operator something went wrong when nothing did.
+    // Busy means no switch was attempted. Use a retryable pending tone
+    // rather than imply a failed operation.
     const s = status({ result: 'busy' });
     expect(switchStatusText(s)).toBe('Busy mid-turn — try again in a moment.');
     expect(switchStatusClass(s)).toBe('is-pending');
@@ -140,8 +130,8 @@ describe('what the sheet says about an outcome', () => {
   });
 
   test('a refusal prints the server’s own sentence, and does not compose one', () => {
-    // The control plane knows which of the two refusals this is, and they are
-    // answered differently — one by restarting the session and one not.
+    // Refusal remedies differ: only the control plane can distinguish cases
+    // requiring restart, so preserve its detail sentence.
     const detail = 'That model is not one this session offers.';
     const s = renderModelSheet(
       { modelId: 'm1', row: CLAUDE, reported: 'claude-opus-5', status: status({ result: 'refused', detail }) },
@@ -162,15 +152,15 @@ describe('the one source, and the rule the arrow follows', () => {
   });
 
   test('the arrow clears when the reported model changes, not when it equals what was tapped', () => {
-    // The tapped string is an alias and the reported one an id, so an equality
-    // check against `asked` never fires on this harness at all.
+    // The requested alias cannot equal the full reported id. Confirm change
+    // against the captured reported id instead of `asked`.
     const sw: HarnessModelSwitch = {
       state: 'acknowledged', result: 'accepted', asked: 'sonnet', wasReported: 'claude-opus-5',
     };
     expect(pendingHarnessModel(sw, 'claude-opus-5')).toBe('sonnet');
     expect(pendingHarnessModel(sw, 'claude-sonnet-5')).toBeNull();
-    // And the harness never reports the alias, so a rule written that way would
-    // leave the arrow up for the life of the session.
+    // The harness does not report aliases. Waiting for alias equality would
+    // leave the pending arrow indefinitely.
     expect(pendingHarnessModel(sw, 'sonnet')).toBeNull();
   });
 
@@ -181,9 +171,8 @@ describe('the one source, and the rule the arrow follows', () => {
   });
 
   test('nothing is owed for a switch that is not coming', () => {
-    // A refusal moved nothing, `busy` attempted nothing, and a silence has its
-    // own sentence. Drawing any of them as an arrow would say the model is
-    // about to change when it is not.
+    // Refused, busy, failed and unacknowledged outcomes provide no evidence
+    // that a model change is pending. Show their status without a switch arrow.
     const base = { asked: 'sonnet', wasReported: 'claude-opus-5' } as const;
     for (const s of [
       { state: 'acknowledged', result: 'refused', ...base },
@@ -223,8 +212,8 @@ describe('the banner', () => {
   });
 
   test('the folder name arrives after the shell is built and the title follows it', () => {
-    // The activity row lands later than the first paint, so a title written
-    // once at creation would stay the id for the life of the session.
+    // The activity row can arrive after first paint. A creation-only title
+    // would keep displaying the id instead of the folder name.
     const root = document.createElement('div');
     renderSession(root, 'tunel-f0dc', session(), h);
     const shell = root.firstElementChild;
@@ -234,19 +223,17 @@ describe('the banner', () => {
   });
 
   test('the control is nested inside the heading rather than replacing it', () => {
-    // An `h2` inside a `button` is invalid, and swapping the tag would drop
-    // `.session-top h2` in app.css — the ellipsis and the shrink with it — and
-    // take the heading out of the accessibility tree.
+    // Keep a semantic heading and `.session-top h2` sizing/ellipsis styles.
+    // Putting `h2` inside a button is invalid, while replacing it loses those
+    // styles and its accessibility heading.
     const root = document.createElement('div');
     renderSession(root, 'm1', session({ dir: '/w/tunel' }), h);
     const heading = root.querySelector('[data-session-top] h2');
     expect(heading).not.toBeNull();
     expect(heading?.querySelector('[data-model-picker]')?.tagName).toBe('BUTTON');
     expect(root.querySelector('button h2')).toBeNull();
-    // The glyph never absorbs the squeeze a long folder name puts on the bar:
-    // truncation eats the text, and the chevron stays whole. `flex:none`
-    // serializes as its three longhands, and the one that carries this is the
-    // shrink factor.
+    // Long names must truncate without shrinking the chevron. `flex:none`
+    // serializes to longhands, so assert its zero shrink factor.
     expect((root.querySelector('[data-title-chevron]') as unknown as HTMLElement).style.flexShrink)
       .toBe('0');
   });
@@ -274,9 +261,9 @@ describe('the banner', () => {
   });
 
   test('the sheet is gone from the tree when it is shut, not merely hidden', () => {
-    // `assertTargets` skips a control inside a collapsed ancestor, so a sheet
-    // left standing with no height takes its buttons out of the one
-    // measurement that catches a mis-sized one.
+    // The target gate skips controls under collapsed ancestors. A closed
+    // sheet left at zero height could conceal undersized buttons from the gate.
+    // Remove the closed sheet instead.
     const root = document.createElement('div');
     renderSession(root, 'm1', session({ row: CLAUDE, modelPickerOpen: true }), h);
     expect(root.querySelector('[data-model-sheet-wrap]')).not.toBeNull();
@@ -292,8 +279,8 @@ describe('the banner', () => {
     const line = root.querySelector('[data-session-context]');
     expect(line?.textContent).toContain('claude-opus-5 → sonnet');
     expect(line?.getAttribute('data-harness-model-pending')).toBe('sonnet');
-    // No spinner and no banner: the switch takes effect on the next turn and
-    // there is nothing in flight to watch.
+    // The switch applies on the next turn. Use the pending arrow without a
+    // spinner or separate in-flight status banner.
     expect(root.querySelector('[data-model-status]')).toBeNull();
   });
 
@@ -322,22 +309,20 @@ describe('the session list', () => {
     const tag = root.querySelector('[data-row-harness-model]');
     expect(tag?.getAttribute('data-row-harness-model')).toBe('gpt-5.6-sol');
     expect(tag?.textContent).toBe('gpt-5.6-sol');
-    // After the badge, so the folder name is still the only thing on the line
-    // that gives way.
+    // Only the folder name should shrink, so place the model after the badge.
     expect(tag?.previousElementSibling?.getAttribute('data-harness')).toBe('codex');
   });
 
   test('a row that reported no model shows nothing extra', () => {
-    // Absent is "not reported", which is what a shim older than the field looks
-    // like — not a blank where a name goes.
+    // Older shims omit model reports. Omit the extra element instead of
+    // reserving an empty name slot.
     const root = document.createElement('div');
     renderModelList(root, [row()], 'live', h);
     expect(root.querySelector('[data-row-harness-model]')).toBeNull();
   });
 });
 
-// The operator's (a): a red outcome on this sheet carries the 44px ×, keyed by
-// the switch it belongs to; a grey busy carries none.
+// Red switch outcomes have a 44px dismissal keyed by request. Busy has none.
 describe('putting a red switch outcome away', () => {
   const sheet = (status: HarnessModelSwitch, modelId = 'mx1') =>
     renderModelSheet({ modelId, row: CLAUDE, reported: 'claude-opus-5', status }, sheetHandlers);

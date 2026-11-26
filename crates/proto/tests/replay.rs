@@ -80,9 +80,9 @@ fn replay_truncated_after_eviction() {
 fn adopts_prestamped_seq_from_control_plane() {
     let mut log = ChannelLog::new(10);
     let mut pre = f(1);
-    pre.seq = 41; // the control plane owns numbering (companion spec §3.2)
+    pre.seq = 41; // the control plane assigns sequence numbers
     assert_eq!(log.append(pre).seq, 41);
-    assert_eq!(log.append(f(2)).seq, 42); // unstamped frames continue the sequence
+    assert_eq!(log.append(f(2)).seq, 42);
     assert_eq!(log.last_seq(), 42);
 }
 
@@ -104,14 +104,14 @@ fn ignores_duplicate_and_lower_prestamped_seq() {
     log.append(pre);
 
     let mut dup = f(2);
-    dup.seq = 41; // exact duplicate redelivery
+    dup.seq = 41;
     assert_eq!(log.append(dup).seq, 41);
 
     let mut older = f(3);
-    older.seq = 5; // out-of-order redelivery
+    older.seq = 5;
     assert_eq!(log.append(older).seq, 5);
 
-    // neither was inserted; the sequence never went backward
+    // Neither redelivery was inserted, so the sequence did not go backward.
     assert_eq!(log.last_seq(), 41);
     match log.replay_from(0) {
         Replay::Truncated {
@@ -139,9 +139,9 @@ fn every_piece_of_a_split_record_is_held() {
         fr.parts = Some(4);
         log.append(fr);
     }
-    // A split record repeats its sequence on purpose. Dedup that keys on the
-    // sequence alone reads pieces 1..3 as duplicates of piece 0 and drops
-    // them, leaving a record nothing can rejoin.
+    // Every piece of a split record carries the same sequence number.
+    // Deduplication keyed on the sequence alone drops pieces 1 to 3 as
+    // duplicates of piece 0, and the record can no longer be rejoined.
     let held = match log.replay_from(6) {
         Replay::Complete(fs) => fs,
         Replay::Truncated { available, .. } => available,
@@ -155,8 +155,7 @@ fn every_piece_of_a_split_record_is_held() {
 
 #[test]
 fn a_genuine_replay_of_a_whole_record_is_still_dropped() {
-    // The behaviour the sequence check exists for must survive: the same
-    // whole record arriving twice is still one record.
+    // The sequence check still drops a whole record delivered twice.
     let mut log = ChannelLog::new(64);
     let mut fr = f(7);
     fr.seq = 7;
@@ -181,11 +180,11 @@ fn a_record_missing_its_earliest_piece_is_reported_truncated_not_complete() {
     }
     let mut next = f(2);
     next.seq = 2;
-    log.append(next); // ring is full; this evicts seq 1's part 0
+    log.append(next); // the ring is full, so this evicts part 0 of seq 1
 
-    // Parts 1 and 2 of seq 1 are still physically in the ring, but part 0 is
-    // gone: the record can never be rejoined, so `oldest_held` must not
-    // treat it as available the way a genuinely complete record would be.
+    // Parts 1 and 2 of seq 1 are still in the ring, but without part 0 the
+    // record cannot be rejoined, so `oldest_held` must not count it as
+    // available.
     match log.replay_from(0) {
         Replay::Truncated {
             missing_from,
@@ -201,15 +200,15 @@ fn a_record_missing_its_earliest_piece_is_reported_truncated_not_complete() {
 #[test]
 fn a_record_that_never_finished_arriving_is_reported_missing_even_mid_buffer() {
     let mut log = ChannelLog::new(64);
-    // A whole record arrives and completes normally: it sits at the front of
-    // the ring and would satisfy the old front-only check on its own.
+    // A complete unsplit record at the front of the ring. A check of the
+    // front record alone would pass on it.
     let mut whole = f(1);
     whole.seq = 1;
     log.append(whole);
-    // A 3-part record's middle piece never reaches this log at all -- lost
-    // upstream (the control plane's own outbox can evict a queued piece
-    // under overflow) rather than evicted from this ring. From in here that
-    // looks identical to eviction: the seq is present, the piece isn't.
+    // The middle piece of a 3-part record never reaches this log. The
+    // control plane's outbox can evict a queued piece when it overflows. The
+    // log cannot tell that from eviction out of its own ring: the sequence
+    // number is present and the piece is not.
     let mut part0 = f(2);
     part0.seq = 2;
     part0.part = Some(0);
@@ -220,16 +219,15 @@ fn a_record_that_never_finished_arriving_is_reported_missing_even_mid_buffer() {
     part2.part = Some(2);
     part2.parts = Some(3);
     log.append(part2);
-    // A later record closes seq 2's delivery window, so its incompleteness
-    // is now permanent rather than possibly still in flight.
+    // A later record means no further piece of seq 2 will arrive, so the
+    // record is permanently incomplete rather than still in flight.
     let mut next = f(3);
     next.seq = 3;
     log.append(next);
 
-    // The broken record does not sit at the front of the ring -- a
-    // front-only check would see the complete whole record at seq 1 and
-    // stop looking, reporting Complete and handing over seq 2's orphaned
-    // pieces as if they were fine.
+    // The incomplete record is not at the front of the ring. A check of the
+    // front record alone would find seq 1 complete, report `Complete`, and
+    // return the two pieces of seq 2 as if the record were whole.
     match log.replay_from(0) {
         Replay::Truncated {
             available,
@@ -254,7 +252,7 @@ fn a_duplicate_piece_is_not_held_twice() {
     fr.part = Some(1);
     fr.parts = Some(3);
     log.append(fr.clone());
-    log.append(fr); // exact redelivery of the same piece
+    log.append(fr);
     let held = match log.replay_from(6) {
         Replay::Complete(fs) => fs,
         Replay::Truncated { available, .. } => available,
@@ -285,9 +283,9 @@ fn a_redelivered_piece_whose_record_was_fully_evicted_is_not_re_admitted_out_of_
     w3.seq = 3;
     log.append(w3);
 
-    // A stale redelivery of the now fully-evicted piece must be rejected,
-    // not re-admitted at the back of the ring: appending it there out of
-    // order would break the ascending sequence replay_from depends on.
+    // A redelivery of a piece whose record was fully evicted must be
+    // dropped. Appending it at the back of the ring would break the
+    // ascending sequence order that `replay_from` depends on.
     log.append(part0);
 
     let seqs: Vec<u64> = match log.replay_from(0) {

@@ -12,68 +12,67 @@
 //! ro-cgroup
 //! ```
 //!
-//! The first line that is not blank and not a `#` comment is the version
-//! line. After it, one directive per line, its words separated by single
+//! The first nonempty line that does not start with `#` is the version line.
+//! After it, one directive per line, with words separated by single
 //! spaces. Every path is absolute and percent-encoded: each byte outside
 //! `A-Z a-z 0-9 / . _ ~ -` is written `%XX` in uppercase hex, and nothing
 //! else is escaped. A path therefore never contains a space, a newline or a
-//! `#`, so one path can never become a second directive or a comment.
+//! `#`, so a path cannot inject a second directive or a comment.
 //!
-//! Parsing refuses anything [`render`] would not have written: an unknown
-//! directive or version, a missing or extra word, a malformed or needless
-//! escape, an escaped NUL, a relative or unnormalised path. It also refuses a
-//! policy whose meaning would be weaker than it reads: see [`validate`].
+//! Parsing requires the directive syntax produced by [`render`]: no unknown
+//! directive or version, missing or extra word, malformed or needless escape,
+//! escaped NUL, or relative or unnormalised path. It also refuses a
+//! policy whose mounts would override its restrictions: see [`validate`].
 
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-/// The version `tunel-sandbox --interface-version` prints, and the version
-/// line of every policy it reads. `tunel-cp` refuses to launch through a
-/// sandbox that prints anything else.
+/// Shared by `--interface-version` and the policy header. The control plane
+/// refuses to launch through a sandbox that prints a different version.
 pub const INTERFACE_VERSION: u32 = 1;
 
 /// The first word of the version line.
 pub const HEADER: &str = "tunel-sandbox-policy";
 
-/// How the launch is acknowledged to systemd.
+/// Select which process acknowledges the launch to systemd.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ready {
-    /// `Type=notify`, `NotifyAccess=main`: the target itself (the shim)
-    /// sends `READY=1`. The sandbox forks nothing and sends nothing.
+    /// With `Type=notify`, `NotifyAccess=main`, the shim target sends
+    /// `READY=1`. The sandbox neither forks nor sends a notification.
     Resident,
-    /// `Type=notify`, `NotifyAccess=all`: a helper the sandbox forks before
-    /// building the view sends `READY=1` once the target's `execve` has
-    /// happened, then `NOTIFYACCESS=none`.
+    /// With `Type=notify`, `NotifyAccess=all`, a helper forked before mount
+    /// setup sends `READY=1` and `NOTIFYACCESS=none` after the target's
+    /// `execve`.
     App,
 }
 
-/// One line of a policy. A path marked `optional` is skipped when absent;
-/// any other absent path refuses the launch.
+/// Each directive occupies one policy line. Skip absent optional paths and
+/// refuse the launch for absent mandatory paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Directive {
-    /// Writable (`rw`, `rw?`).
+    /// Policy keywords: `rw`, `rw?`.
     Rw { path: PathBuf, optional: bool },
-    /// Read-only, also inside a writable path (`ro`, `ro?`).
+    /// Read-only even inside a writable path. Policy keywords: `ro`, `ro?`.
     Ro { path: PathBuf, optional: bool },
-    /// Covered by an empty mode-000 inode of its type (`hide`, `hide?`).
+    /// Cover with an empty mode-000 inode of matching type (`hide`, `hide?`).
     Hide { path: PathBuf, optional: bool },
-    /// Host directories (mode 1777) bound at `/tmp` and `/var/tmp`.
+    /// Bind host directories of mode 1777 at `/tmp` and `/var/tmp`.
     PrivateTmp { tmp: PathBuf, var_tmp: PathBuf },
-    /// `/sys/fs/cgroup` read-only.
+    /// The cgroup tree at `/sys/fs/cgroup` is read-only.
     RoCgroup,
-    /// Which readiness shape the unit uses. Exactly one.
+    /// Each policy requires exactly one readiness directive.
     Ready(Ready),
-    /// The user manager's credential tree, covered by an empty directory of
-    /// its own. Exactly one; the tree must exist.
+    /// Cover the user manager's credential tree with a separate empty
+    /// directory. Require exactly one directive and an existing tree.
     CredentialsHide(PathBuf),
-    /// The unit's own credential directory, a direct child of the hidden
-    /// tree, bound back read-only inside the cover. At most one.
+    /// Bind the unit's credential directory read-only inside the cover.
+    /// Allow at most one, and only a direct child of the hidden tree.
     CredentialsOwn(PathBuf),
 }
 
-/// Why a policy was refused. `line` is 1-based; 0 means the policy as a whole.
-/// A path in `reason` is written encoded, so the reason is always one line.
+/// The line number is 1-based, or 0 for the policy as a whole.
+/// Paths in `reason` are encoded so the reason stays on one line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyError {
     pub line: usize,
@@ -103,7 +102,7 @@ fn safe(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'~' | b'-')
 }
 
-/// A path as one policy word.
+/// Encode as one policy word so path bytes cannot inject directives.
 pub fn encode_path(path: &Path) -> String {
     let mut out = String::new();
     for &b in path.as_os_str().as_bytes() {
@@ -124,8 +123,8 @@ fn hex(b: u8) -> Option<u8> {
     }
 }
 
-/// One policy word back to a path: only the exact form [`encode_path`]
-/// writes, and only an absolute, normalised path.
+/// The decoder accepts only the encoding produced by [`encode_path`] and
+/// requires an absolute, normalised path.
 pub fn decode_path(word: &str) -> Result<PathBuf, String> {
     let b = word.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -162,7 +161,8 @@ pub fn decode_path(word: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Absolute, with no empty, `.` or `..` component and no trailing slash.
+/// The path must be absolute with no empty, `.` or `..` component or trailing
+/// slash, except for `/` itself.
 fn check_normal(path: &Path) -> Result<(), String> {
     let b = path.as_os_str().as_bytes();
     if b.first() != Some(&b'/') {
@@ -195,7 +195,7 @@ fn word_of(d: &Directive) -> (&'static str, Vec<&Path>) {
     }
 }
 
-/// The policy text for `directives`, in their order, version line first.
+/// The rendered policy preserves directive order with the version line first.
 pub fn render(directives: &[Directive]) -> String {
     let mut out = format!("{HEADER} {INTERFACE_VERSION}\n");
     for d in directives {
@@ -210,8 +210,9 @@ pub fn render(directives: &[Directive]) -> String {
     out
 }
 
-/// Reads a policy, refusing anything [`render`] would not write and anything
-/// [`validate`] refuses.
+/// The parser requires the directive syntax produced by [`render`] and the
+/// restrictions checked by [`validate`]. Empty lines and lines starting with
+/// `#` are allowed.
 pub fn parse(text: &str) -> Result<Vec<Directive>, PolicyError> {
     let mut seen_header = false;
     let mut out: Vec<(usize, Directive)> = Vec::new();
@@ -301,14 +302,12 @@ pub fn parse(text: &str) -> Result<Vec<Directive>, PolicyError> {
     Ok(out.into_iter().map(|(_, d)| d).collect())
 }
 
-/// The rules beyond syntax, for a policy built in memory: exactly one
-/// `ready` and one `credentials-hide`; at most one `credentials-own`
-/// (a direct child of the hidden tree), `private-tmp` and `ro-cgroup`; no
-/// hiding `/` or `/tmp` (the hide step stages its placeholders on `/tmp`);
-/// and, beside `private-tmp`, no restriction at or under `/tmp` or
-/// `/var/tmp`, because the private directories would cover it and the
-/// restriction would silently not apply, nor at or under a `private-tmp`
-/// source, because the source is bound writable with everything inside it.
+/// Validation requires exactly one `ready` and `credentials-hide`, and at
+/// most one each of `credentials-own` (a direct child of the hidden tree),
+/// `private-tmp` and `ro-cgroup`. Refuse hiding `/` or `/tmp`, where hide placeholders
+/// are staged. With `private-tmp`, refuse restrictions at or under `/tmp` or
+/// `/var/tmp`, where private mounts would cover them, or at or under a tmp
+/// source, whose contents are recursively bound writable.
 pub fn validate(directives: &[Directive]) -> Result<(), PolicyError> {
     let numbered: Vec<(usize, Directive)> = directives.iter().cloned().map(|d| (0, d)).collect();
     check(&numbered)

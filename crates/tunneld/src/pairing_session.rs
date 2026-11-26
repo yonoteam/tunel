@@ -1,31 +1,21 @@
-//! Pairing by a code the phone shows and the operator types at the computer.
+//! Desk root opens a pairing session over `admin.sock` with the new device's
+//! tunnel address and name. The phone submits keys and a random code over
+//! `/ws`. The operator types the displayed code to enrol the matching request.
 //!
-//! A root terminal (`tunneld add-device`, over `admin.sock`) opens a session
-//! naming the one tunnel address the new device was given. While it is open, a
-//! phone on that address may submit its keys and a random code over `/ws`; the
-//! operator reads the code off the phone and types it, and the request whose
-//! code matches is enrolled under the session's name.
+//! Permit one session and one pending request. Accept requests only from the
+//! session's peer while that session is open, and bind them to the generation
+//! captured when the connection began. Count only that peer's submissions
+//! against `PAIR_REQUEST_LIMIT` so another peer cannot exhaust the budget.
+//! Close after `APPROVAL_TRIES` incorrect codes. Compare codes exactly and
+//! consume approvals once. Dropping a [`Ticket`] withdraws its pending request.
 //!
-//! What this module holds is the whole of the state, and every guard on it:
+//! The random code provides a probabilistic check, not proof of operator
+//! observation. The peer restriction, submission limit and root-controlled
+//! session lifetime bound attempts.
 //!
-//! - one session at a time, and one pending request in it;
-//! - a request is accepted only from the session's peer address, only while
-//!   the session is open, and only in the session it arrived in;
-//! - at most [`PAIR_REQUEST_LIMIT`] submissions per session, counted only for
-//!   requests from the session's peer, so another peer cannot spend them;
-//! - [`APPROVAL_TRIES`] codes typed at the terminal, after which the session
-//!   closes and the code is void;
-//! - the code is compared exactly, and an approval is used once;
-//! - a pending request is dropped when its connection closes, which is a
-//!   [`Ticket`] being dropped.
-//!
-//! The code is a probabilistic check, not proof that the operator saw the
-//! phone: what makes it sufficient is that only the session's peer can submit,
-//! only a few times, and only while root is typing.
-//!
-//! Approval and close take the same lock and each reports the outcome that
-//! won, so a close racing an approval can never report "cancelled" over a
-//! device that has just been enrolled.
+//! Serialize approval and close with the same lock. A close racing successful
+//! enrolment must report that pairing rather than cancellation, preventing
+//! the desk caller from removing the newly enrolled device's tunnel.
 
 use crate::registry::Device;
 use proto::wire::PairRefusal;
@@ -35,22 +25,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
-/// How many requests one session accepts from its peer, in total.
 pub const PAIR_REQUEST_LIMIT: u32 = 5;
 
-/// How many codes the operator may type for one session before it closes.
 pub const APPROVAL_TRIES: u32 = 3;
 
-/// The longest a session may be opened for. A bound on how long a typed code
-/// can stay meaningful, not a figure anything waits out.
+/// The maximum lifetime of a pairing code. This limit is not a wait duration.
 pub const MAX_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
 
-/// How many finished pairings are remembered so a late close still learns that
-/// its session paired. Only the newest few are useful: a close follows its own
-/// approval by moments.
+/// The number of recent pairing results retained so a late close still reports
+/// successful enrolment. Close normally follows approval immediately.
 const PAIRED_MEMORY: usize = 16;
 
-/// What the waiting connection is told.
 #[derive(Debug)]
 pub enum Decision {
     /// Enrolled. The connection goes on as that device.
@@ -68,7 +53,6 @@ pub struct Request {
     pub code: String,
 }
 
-/// Why `open_pairing` was turned away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenRefusal {
     /// Another session is open and has neither paired nor expired.
@@ -92,7 +76,6 @@ impl OpenRefusal {
     }
 }
 
-/// What `approve_pairing` answers.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ApproveOutcome {
     Paired {
@@ -112,14 +95,12 @@ pub enum ApproveOutcome {
     EnrolFailed(String),
 }
 
-/// What `close_pairing` answers.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CloseOutcome {
     Cancelled,
     AlreadyPaired { device_id: String },
 }
 
-/// What a test or a log line may read about the open session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub generation: u64,
@@ -146,9 +127,8 @@ struct Open {
     tries_left: u32,
     pending: Option<Pending>,
     paired: Option<String>,
-    /// The device this session enrolled and the keys it was enrolled with,
-    /// so a phone that missed its `Paired` and asks again with the same keys
-    /// is told it paired rather than refused.
+    /// The enrolled keys retained so a retry after a lost `Paired` response can
+    /// return the enrolled device for the same key pair.
     paired_device: Option<(Device, Vec<u8>, String)>,
 }
 
@@ -157,7 +137,6 @@ impl Open {
         now >= self.deadline
     }
 
-    /// Tells a waiting connection why it will never be paired, and forgets it.
     fn release(&mut self, reason: PairRefusal) {
         if let Some(p) = self.pending.take() {
             let _ = p.reply.send(Decision::Refused(reason));
@@ -174,8 +153,8 @@ struct Inner {
 }
 
 impl Inner {
-    /// Ends a session whose time has run out, unless it paired: a paired
-    /// session stays until it is closed, so the close reports the pairing.
+    /// The expiry check keeps a paired session until close so close reports
+    /// enrolment even after the original deadline.
     fn expire(&mut self, now: Instant) {
         let gone = self
             .open
@@ -196,19 +175,15 @@ impl Inner {
     }
 }
 
-/// The daemon's pairing sessions. Cheap to clone; every clone is the same state.
+/// All clones share the same pairing state.
 #[derive(Clone, Default)]
 pub struct PairingSessions {
     inner: Arc<Mutex<Inner>>,
 }
 
-/// A submitted request's place in its session.
-///
-/// **Dropping it withdraws the request**, which is how a closed connection
-/// stops holding the session: a reloaded phone, with the same keys and a new
-/// code, can then submit again. The withdrawal names the generation and the
-/// request number, so a ticket from an older session or an older request never
-/// touches a newer one.
+/// Dropping a ticket withdraws the pending request so a reloaded phone
+/// can submit its keys with a new code. Match generation and request
+/// number so an old ticket cannot withdraw a newer request or session.
 pub struct Ticket {
     sessions: Arc<Mutex<Inner>>,
     generation: u64,
@@ -218,22 +193,20 @@ pub struct Ticket {
 }
 
 impl Ticket {
-    /// When the session this request belongs to runs out.
     pub fn deadline(&self) -> Instant {
         self.deadline
     }
 
-    /// Withdraws the request, as dropping the ticket does, and answers any
-    /// decision that was already sent. Under the session lock an approval
-    /// either took the request (and its decision is waiting here) or never
-    /// will, so a `Paired` that raced a timeout or a stop is never lost.
+    /// Withdrawal and approval use the session lock. Either approval has
+    /// already consumed the request and sent its decision, or it cannot
+    /// approve it. Return any sent decision so a timeout or stop racing
+    /// `Paired` cannot discard successful enrolment.
     pub fn withdraw(&mut self) -> Option<Decision> {
         withdraw(&self.sessions, self.generation, self.request_no);
         self.reply.try_recv().ok()
     }
 
-    /// Waits for the operator's decision. A session that ended without one
-    /// (closed, replaced) reads as `expired`.
+    /// A session closed or replaced without a decision returns `Expired`.
     pub async fn decision(&mut self) -> Decision {
         (&mut self.reply)
             .await
@@ -247,8 +220,6 @@ impl Drop for Ticket {
     }
 }
 
-/// Removes request `request_no` of session `generation` if it is still the
-/// pending one, and touches nothing else.
 fn withdraw(sessions: &Mutex<Inner>, generation: u64, request_no: u64) {
     let mut inner = lock(sessions);
     if let Some(open) = inner.open.as_mut() {
@@ -263,13 +234,11 @@ fn withdraw(sessions: &Mutex<Inner>, generation: u64, request_no: u64) {
     }
 }
 
-/// What a submission became.
 #[derive(Debug)]
 pub enum Submitted {
-    /// Waiting for the operator.
     Waiting(Ticket),
-    /// The session already enrolled exactly these keys from this peer: the
-    /// phone missed its `Paired` and is told now.
+    /// Return the enrolled device after a lost `Paired` response when the
+    /// peer and keys match.
     AlreadyPaired(Device),
 }
 
@@ -282,19 +251,20 @@ impl std::fmt::Debug for Ticket {
     }
 }
 
-/// A poisoned lock is still the state: every mutation here completes before
-/// anything can panic, so the data is never half-written.
+/// Recover the stored state after poisoning. Mutations complete before
+/// operations that can panic, so recovery assumes no partial mutation.
 fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// IPv4 written as IPv6 (`::ffff:10.7.0.5`) is the same peer.
+/// The function treats an IPv4-mapped IPv6 address as the same peer as its IPv4
+/// form.
 fn canonical(ip: IpAddr) -> IpAddr {
     ip.to_canonical()
 }
 
-/// Whether `ip` is a device's address under `<subnet_base>.0/24`: not the
-/// network, not the server's own `.1`, not broadcast.
+/// Only hosts 2 through 254 in the configured `/24` are device addresses.
+/// Exclude the network, server and broadcast addresses.
 pub fn is_device_address(ip: IpAddr, subnet_base: &str) -> bool {
     let text = canonical(ip).to_string();
     let Some(host) = text
@@ -307,8 +277,8 @@ pub fn is_device_address(ip: IpAddr, subnet_base: &str) -> bool {
 }
 
 impl PairingSessions {
-    /// Opens a session for one peer. Refused while another session is open
-    /// and has neither paired nor expired; one that has is replaced.
+    /// Refuse while an unpaired, unexpired session is open. Replace a paired
+    /// or expired session.
     pub fn open(
         &self,
         peer: IpAddr,
@@ -357,30 +327,28 @@ impl PairingSessions {
         Ok(id)
     }
 
-    /// The generation of the session a request arriving now belongs to, or
-    /// `None` when no session would take one. Read when the request's
-    /// connection says hello, and handed back to [`Self::submit`].
+    /// Capture the session generation when a connection begins and pass it
+    /// back to [`Self::submit`], preventing admission into a later session.
+    /// Return `None` when no session is open.
     pub fn generation(&self, now: Instant) -> Option<u64> {
         let mut inner = lock(&self.inner);
         inner.expire(now);
-        // A paired session still answers, so the phone that paired and missed
-        // the answer can reach the backstop in `submit`.
+        // Include paired sessions so `submit` can answer a retry after a lost
+        // `Paired` response.
         inner.open.as_ref().map(|o| o.generation)
     }
 
-    /// Submits a request from `from`.
+    /// Check the peer before generation or paired state, returning
+    /// `WrongPeer` for other addresses when a session exists. Pass the
+    /// connection's captured generation as `arrived_in` to prevent an old
+    /// connection entering a new session.
     ///
-    /// The peer is checked first, so an address other than the session's
-    /// reads `wrong_peer` whatever state the session is in. `arrived_in` is
-    /// what [`Self::generation`] answered when the connection began; a
-    /// request that began under another session, or under none, does not
-    /// enter this one. `loopback_is_peer` is the test seam: set only when the
-    /// daemon was configured with `test_tunnel_address_base`, where every
-    /// phone connects from loopback. Everywhere else a loopback source is a
-    /// host process and is refused like any other wrong peer.
+    /// Enable `loopback_is_peer` only with `test_tunnel_address_base`, where
+    /// local test phones all connect from loopback. Otherwise refuse
+    /// loopback host processes as wrong peers.
     ///
-    /// `AlreadyPaired` carries the device as it was enrolled. The caller must
-    /// confirm it against the registry before treating it as a session.
+    /// An `AlreadyPaired` device is the enrolment snapshot. The caller must
+    /// recheck the registry before establishing an authenticated session.
     pub fn submit(
         &self,
         arrived_in: Option<u64>,
@@ -410,8 +378,8 @@ impl PairingSessions {
             return Err(PairRefusal::Expired);
         }
         if open.paired.is_some() {
-            // Only within the session's original lifetime: a paired session
-            // lingers until the desk closes it, and the backstop must not.
+            // Limit retry responses to the original lifetime even though the
+            // paired session remains stored until desk closure.
             return match &open.paired_device {
                 Some((device, noise_pub, sign_pub))
                     if !open.expired(now)
@@ -431,8 +399,8 @@ impl PairingSessions {
             if waiting.request != request {
                 return Err(PairRefusal::Busy);
             }
-            // The same request again, from a second connection: the newer one
-            // waits, and the older is told the slot is taken.
+            // On an identical request from another connection, retain the newer
+            // connection and refuse the older one with `Busy`.
             open.release(PairRefusal::Busy);
         }
         let (tx, rx) = oneshot::channel();
@@ -453,12 +421,9 @@ impl PairingSessions {
         Ok(Submitted::Waiting(ticket))
     }
 
-    /// The operator typed `code` for `session`.
-    ///
-    /// `enrol` runs inside this session's lock with the session's name, the
-    /// request's keys and the address the request came from, so a close cannot slip
-    /// between the match and the enrolment. The caller holds the registry
-    /// lock around this call.
+    /// Run `enrol` under the session lock so close cannot occur between code
+    /// comparison and enrolment. Pass the session name, request keys and
+    /// source address. The caller must hold the registry lock around this call.
     pub fn approve(
         &self,
         session: &str,
@@ -512,8 +477,9 @@ impl PairingSessions {
         }
     }
 
-    /// The terminal is done with `session`, whatever happened. Reports a
-    /// pairing that won the race, so the caller keeps that device's tunnel.
+    /// Closing reports an approval that completed before close so the desk
+    /// caller retains that device's tunnel rather than cleaning it up as
+    /// cancelled.
     pub fn close(&self, session: &str) -> CloseOutcome {
         let mut inner = lock(&self.inner);
         if inner.open.as_ref().is_some_and(|o| o.id == session) {
@@ -534,7 +500,6 @@ impl PairingSessions {
         }
     }
 
-    /// The open session, if any, as plain values.
     pub fn snapshot(&self) -> Option<Snapshot> {
         let inner = lock(&self.inner);
         inner.open.as_ref().map(|o| Snapshot {

@@ -1,18 +1,13 @@
 #!/usr/bin/env bash
 #
-# test-run.sh — tests for the scripts that run builds and tests: capped.sh,
-# and the runner and preflight that build on it. Run by scripts/test-check.sh.
+# Run by scripts/test-check.sh to check capped.sh, run.sh and preflight.sh.
 #
-# Isolation: a test that exercises an owning run starts it with
-# `env -u TUNEL_RUN_HOLDER -u TUNEL_RUN_MANIFEST`, in a fixture repository made
-# by make_repo, so it takes that fixture's lock and its own small scope and
-# cannot write into the enclosing run's log, even when this file itself runs
-# inside the full gate. A test of nested behaviour sets TUNEL_RUN_HOLDER
-# explicitly. A test that asserts on scopes calls t_skip when there is no
-# user manager to create them in.
+# Start independent runs in make_repo fixtures with TUNEL_RUN_HOLDER and
+# TUNEL_RUN_MANIFEST unset. Each run then gets its fixture's lock and a small
+# scope without writing into the enclosing gate's log. Nested-run tests set
+# TUNEL_RUN_HOLDER explicitly. Skip scope assertions without a user manager.
 #
-# Scratch lives under tmp/run-test/ and is overwritten by the next run, never
-# removed.
+# Reuse scratch under tmp/run-test/ on subsequent runs without removing it.
 
 set -uo pipefail
 
@@ -57,8 +52,6 @@ have_user_manager() {
     systemctl --user show-environment >/dev/null 2>&1
 }
 
-# A git repository on main whose HEAD commit holds copies of the runner scripts that
-# exist and a stub check.sh that answers no arguments as the real one does.
 make_repo() {
     local repo=$1 script
     mkdir -p "$repo/scripts"
@@ -77,8 +70,7 @@ fi
 EOF
     chmod +x "$repo/scripts/"*.sh
     printf 'tmp/\n' >"$repo/.gitignore"
-    # Scratch is reused, never removed: a fixture left by an earlier run gains
-    # a commit holding the current copies instead of being made again.
+    # Reuse existing fixtures with a new commit containing current scripts.
     [[ -d $repo/.git ]] || git -C "$repo" init -q -b main
     git -C "$repo" add -A
     git -C "$repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m fixture
@@ -103,23 +95,20 @@ else
     t_skip "$current" 'no user manager'
 fi
 
-# --- run.sh ---------------------------------------------------------------
-
-# Writable homes for every fixture run, so a read-only ~/.cargo or ~/.npm is
-# not copied into each fixture and no substitution line precedes the ones the
-# tests read. The test that wants a read-only home sets its own.
+# Use writable homes so fixture runs neither copy read-only host caches nor
+# print substitution notices before the output under test. Read-only-home
+# scenarios override these paths.
 export CARGO_HOME="$scratch/cargo-home" npm_config_cache="$scratch/npm-cache"
 mkdir -p "$CARGO_HOME" "$npm_config_cache"
 
-# The lock tests need a run to start at all. Without a user manager they run
-# uncapped; the tests that assert on scopes skip.
+# Allow uncapped lock tests without a user manager. Scope tests skip there.
 if ! have_user_manager; then
     export TUNEL_RUN_ALLOW_UNCAPPED=1
 fi
 
-# An owning run in a fixture: no enclosing run's holder or manifest. A run
-# started in the background uses owned_env directly, so that $! is the runner
-# itself and not a subshell running a function.
+# Unset the enclosing holder and manifest for independent fixture runs.
+# Use owned_env directly for background runs so $! names the runner rather
+# than a function's subshell.
 owned_env=(env -u TUNEL_RUN_HOLDER -u TUNEL_RUN_MANIFEST)
 owned() {
     "${owned_env[@]}" bash "$@"
@@ -133,14 +122,13 @@ fifo() {
     [[ -p $1 ]] || mkfifo "$1"
 }
 
-# A command that holds its run open: it opens the release FIFO first, so a
-# release written later is never lost, then says it started, then blocks.
+# Open the release FIFO before announcing startup so an early release is retained.
 hold_cmd() {
     printf 'exec 3<>%q; echo started >%q; read -r _ <&3' "$2" "$1"
 }
 
-# Prints the next line from FIFO, or `exited` when PID ends first, so a run
-# that dies early fails the test instead of blocking it.
+# Report `exited` if the runner ends before writing to the FIFO so early
+# failures cannot hang the test.
 await() {
     local fifo=$1 pid=$2 line ready="$scratch/watcher-ready-$BASHPID"
     fifo "$ready"
@@ -155,7 +143,7 @@ await() {
         printf 'exited\n' 1<>"$fifo"
     } >/dev/null 2>&1 &
     local watcher=$!
-    # Cancellation starts only after the watcher owns its tail and EXIT trap.
+    # Wait for the tail PID and EXIT trap before cancellation can occur.
     read -r _ <"$ready"
     read -r line <"$fifo"
     kill "$watcher" 2>/dev/null || true
@@ -163,9 +151,8 @@ await() {
     printf '%s' "$line"
 }
 
-# Prints the first line from FIFO that contains NEEDLE, or `exited` when PID
-# ends first. Lines before it are skipped: on a host without a user manager
-# the run says `running uncapped` before anything else.
+# Skip earlier output such as `running uncapped` on hosts without a user
+# manager. Report `exited` if the runner ends before writing the target line.
 await_line() {
     local fifo=$1 pid=$2 needle=$3 line ready="$scratch/watcher-ready-$BASHPID"
     fifo "$ready"
@@ -180,7 +167,7 @@ await_line() {
         printf 'exited\n' 1<>"$fifo"
     } >/dev/null 2>&1 &
     local watcher=$!
-    # Cancellation starts only after the watcher owns its tail and EXIT trap.
+    # Wait for the tail PID and EXIT trap before cancellation can occur.
     read -r _ <"$ready"
     while read -r line <"$fifo"; do
         [[ $line == *"$needle"* || $line == exited ]] && break
@@ -190,12 +177,11 @@ await_line() {
     printf '%s' "$line"
 }
 
-# Never blocks: a holder has the FIFO open already, or has gone.
+# Open the FIFO read-write so releasing an exited holder cannot block.
 release() {
     printf 'go\n' 1<>"$1"
 }
 
-# Starts a holding run A in fixture $1 with label `first`; sets $a.
 start_holder() {
     local repo=$1 tag=$2
     fifo "$scratch/$tag.started"
@@ -271,7 +257,7 @@ make_repo "$repo"
 start_holder "$repo" cancel
 fifo "$scratch/cancel.b.err"
 exec 4<>"$scratch/cancel.b.err"
-# setsid: B leads its own process group, so the group shows what B left.
+# Give B its own process group to detect children remaining after cancellation.
 TUNEL_RUN_WAIT_ANNOUNCE=1 setsid "${owned_env[@]}" bash "$repo/scripts/run.sh" --label second -- true \
     >"$scratch/cancel.b.out" 2>"$scratch/cancel.b.err" &
 b=$!
@@ -292,10 +278,10 @@ t_equal 'a run after the cancel' 0 "$?" || cat "$scratch/cancel.c.out" >&2
 t_begin 'children do not inherit the lock descriptor'
 repo="$scratch/fd"
 make_repo "$repo"
-# readlink fails on the descriptor of the directory the glob read, gone by then.
+# Ignore readlink's failure on the directory descriptor closed after glob expansion.
 owned "$repo/scripts/run.sh" -- bash -c 'readlink /proc/self/fd/*; exit 0' >"$scratch/fd.out" 2>/dev/null
 t_equal 'exit' 0 "$?"
-# The command's stdout is its run's output.log, so the listing names it.
+# The output.log descriptor proves the listing ran even when no lock fd leaked.
 t_contains 'the listing ran' '/output.log' "$scratch/fd.out"
 if grep -Fxq -- "$(run_dir_of "$repo")/lock" "$scratch/fd.out"; then
     t_fail "the command holds $(run_dir_of "$repo")/lock"
@@ -327,8 +313,7 @@ if have_user_manager; then
     make_repo "$repo"
     start_holder "$repo" interrupt
     kill -TERM "$a"
-    # With the release FIFO never written, only the runner's own handling of
-    # TERM can end it.
+    # Leave the release FIFO unwritten so only TERM handling can end the run.
     wait "$a"
     status=$?
     [[ $status -ne 0 ]] || t_fail 'an interrupted run exited 0'
@@ -373,15 +358,14 @@ x="$scratch/nested-x"
 y="$scratch/nested-y"
 make_repo "$x"
 make_repo "$y"
-# Inside X's run, Y's run takes Y's own lock (its holder names it) and, where
-# there is a user manager, its own scope rather than X's.
+# Nesting across repositories must use Y's own lock and scope instead of X's.
 owned "$x/scripts/run.sh" -- bash -c '
     cut -d: -f3 /proc/self/cgroup
     bash "$1" --label inner-y -- bash -c "cut -d: -f3 /proc/self/cgroup; head -n 1 \"\$0\"" "$2"
     echo "inner exit $?"' _ "$y/scripts/run.sh" "$(run_dir_of "$y")/holder" \
     >"$scratch/nested-xy.out" 2>"$scratch/nested-xy.err"
 t_equal 'outer exit' 0 "$?" || cat "$scratch/nested-xy.err" >&2
-# The inner run's own lines reach the outer log through its stderr.
+# Filter inner-run diagnostics relayed from stderr into the outer log.
 grep -v '^log: \|^run.sh: ' "$scratch/nested-xy.out" >"$scratch/nested-xy.lines"
 t_equal "Y's holder during the run" inner-y "$(sed -n 3p "$scratch/nested-xy.lines")"
 t_equal 'inner' 'inner exit 0' "$(sed -n 4p "$scratch/nested-xy.lines")"
@@ -407,8 +391,8 @@ t_equal 'exit uncapped' 0 "$?" || cat "$scratch/nomanager.out" >&2
 t_contains 'announced' 'running uncapped' "$scratch/nomanager.out"
 
 t_begin 'a read-only cargo home is replaced'
-# A fresh fixture per test run: the substitute is made once per repository,
-# so a fixture reused from an earlier run would already have one.
+# Use a fresh fixture because cache substitution occurs once per repository.
+# A reused fixture would already contain the replacement cache.
 repo=$(mktemp -d "$scratch/rocargo.XXXXXX")
 make_repo "$repo"
 mkdir -p "$scratch/ro-cargo"
@@ -437,7 +421,7 @@ t_equal 'npm_config_cache' "$substitute" "$(cat "$scratch/ronpm.out")"
 t_equal 'announcement' "run.sh: $scratch/ro-npm is not writable; npm_config_cache=$substitute" \
     "$(grep -F 'npm_config_cache=' "$scratch/ronpm.err")"
 [[ -d $substitute ]] || t_fail "$substitute was not made"
-# Missing, in a writable directory: the tool makes it on first use.
+# A missing cache with a writable parent needs no substitution.
 missing="$scratch/npm-missing/cache"
 mkdir -p "$scratch/npm-missing"
 npm_config_cache="$missing" owned "$repo/scripts/run.sh" -- bash -c 'printf "%s\n" "$npm_config_cache"' \
@@ -456,19 +440,14 @@ t_equal 'exit' 2 "$?"
 t_contains 'usage' 'make check-everything' "$scratch/noargs.out"
 [[ ! -e $(run_dir_of "$repo")/holder ]] || t_fail 'no-argument run wrote a holder'
 
-# --- run logs -------------------------------------------------------------
-
-# The directory a run's `log:` line (its last on stderr) names.
 log_of() {
     sed -n 's/^log: //p' "$1" | tail -n 1
 }
 
-# The newest log directory of runner PID in fixture REPO.
 log_by_pid() {
     find "$(run_dir_of "$1")/logs" -mindepth 1 -maxdepth 1 -name "*-$2" 2>/dev/null | sort | tail -n 1
 }
 
-# The value of KEY in DIR/run.txt.
 field() {
     sed -n "s/^$2: \{0,1\}//p" "$1/run.txt" 2>/dev/null | head -n 1
 }
@@ -531,7 +510,7 @@ exec 4<&-
 a_dir=$(log_by_pid "$repo" "$a")
 b_dir=$(log_by_pid "$repo" "$b")
 wait_s=$(field "$b_dir" lock_wait_s)
-# B announced once, so it had waited at least a second.
+# The announcement interval is one second, so B must record at least that wait.
 [[ $wait_s =~ ^[0-9]+$ && $wait_s -ge 1 ]] || t_fail "B's lock_wait_s is '$wait_s' in '$b_dir'"
 a_started=$(field "$a_dir" started)
 b_started=$(field "$b_dir" started)
@@ -614,8 +593,8 @@ t_equal 'base:, typed main' "$short" "$(field "$(log_of "$scratch/log-base.err")
 owned "$repo/scripts/run.sh" --affected "$(git -C "$repo" rev-parse main)" >"$scratch/log-base.out" 2>"$scratch/log-base.err"
 t_equal 'exit, typed a full SHA' 0 "$?" || cat "$scratch/log-base.err" >&2
 t_equal 'base:, typed a full SHA' "$short" "$(field "$(log_of "$scratch/log-base.err")" base)"
-# An annotated tag names a tag object; the base is the commit it points at.
-# Made once and kept, so expected is read through it rather than assumed.
+# Resolve annotated tags to their commit rather than the tag object. The tag
+# persists across fixture reuse, so read its target for the expected value.
 if ! git -C "$repo" show-ref --verify --quiet refs/tags/base-tag; then
     git -C "$repo" -c user.name=t -c user.email=t@t tag -a -m base base-tag main ||
         t_fail 'could not create the annotated tag fixture'
@@ -634,8 +613,8 @@ if have_user_manager; then
     owned "$repo/scripts/run.sh" -m 64M -- python3 -c "b = b'x' * (256 << 20)" >"$scratch/ceiling.out" 2>&1
     t_equal 'exit' 137 "$?" || cat "$scratch/ceiling.out" >&2
     t_contains 'the kill is named' 'capped.sh: killed at the 64M ceiling (or by SIGKILL): python3 -c' "$scratch/ceiling.out"
-    # bash's own report of the killed job names the wrapper as its $0; the
-    # ceiling's line must not.
+    # Bash's killed-job report names the wrapper as `$0`. The ceiling diagnostic
+    # must identify the command instead.
     if grep -F capped.sh: "$scratch/ceiling.out" | grep -Fq tunel-run-wrapper; then
         t_fail "the kill names the wrapper: $(grep -F capped.sh: "$scratch/ceiling.out")"
     fi
@@ -643,14 +622,11 @@ else
     t_skip "$current" 'no user manager'
 fi
 
-# --- run.sh --load ---------------------------------------------------------
-
 t_begin 'tallies passes and failures'
 repo="$scratch/load-tally"
 make_repo "$repo"
 counter="$scratch/load-tally.count"
 : >"$counter"
-# Fails on the odd-numbered runs.
 owned "$repo/scripts/run.sh" --load 4 --cpu 0 --io 0 -- \
     bash -c 'n=$(($(wc -l <"$1") + 1)); echo "$n" >>"$1"; ((n % 2 == 0))' _ "$counter" \
     >"$scratch/load-tally.out" 2>"$scratch/load-tally.err"
@@ -662,7 +638,7 @@ dir=$(log_of "$scratch/load-tally.err")
 t_equal 'mode:' load "$(field "$dir" mode)"
 t_equal 'load_passed:' 2 "$(field "$dir" load_passed)"
 t_equal 'load_failed:' 2 "$(field "$dir" load_failed)"
-# The command recorded is the one typed, not the runner's load driver.
+# Log the requested command so the load-driver wrapper cannot hide what ran.
 [[ $(field "$dir" command) == "bash -c "*" _ $(printf %q "$counter")" ]] ||
     t_fail "command: $(field "$dir" command)"
 owned "$repo/scripts/run.sh" --load 2 --cpu 0 --io 0 -- true >"$scratch/load-tally.out" 2>"$scratch/load-tally.err"
@@ -676,9 +652,8 @@ t_contains 'usage, --load 08' 'Usage:' "$scratch/load-tally.out"
 owned "$repo/scripts/run.sh" --cpu 2 -- true >"$scratch/load-tally.out" 2>&1
 t_equal 'exit, --cpu without --load' 2 "$?"
 
-# Every process in the command's own scope, one per line: its argv[0], its
-# pid, its parent's pid, then its whole command line with NULs and newlines
-# as spaces.
+# Census columns: argv[0], PID, parent PID, then the command line with NULs
+# and newlines replaced by spaces.
 load_census='IFS=: read -r _ _ cg </proc/self/cgroup
 while read -r pid; do
     IFS= read -r -d "" name <"/proc/$pid/cmdline" 2>/dev/null &&
@@ -687,17 +662,15 @@ while read -r pid; do
             "$(tr "\0\n" "  " 2>/dev/null <"/proc/$pid/cmdline")"
 done <"/sys/fs/cgroup$cg/cgroup.procs" >"$1"'
 
-# The census lines for workers named NAME. A writer forks each dd, and until
-# the child execs it still carries the writer's name; a process whose parent
-# is itself a load worker is such a child, not a worker.
+# Between fork and exec, dd still has its writer parent's name. Exclude
+# children of load workers to avoid counting those children as extra workers.
 load_workers() {
     awk -v name="$1" 'NR == FNR { if ($1 ~ /^tunel-run-load-/) worker[$2] = 1; next }
         $1 == name && !($3 in worker)' "$2" "$2"
 }
 
 t_begin "a writer's dd before its exec is not counted as a worker"
-# The window between the writer's fork and dd's exec cannot be hit on
-# demand, so the census it would produce is written out.
+# Use a constructed census because the fork-to-exec interval is nondeterministic.
 cat >"$scratch/load-constructed.census" <<'EOF'
 bash 100 99 bash -c load_driver
 tunel-run-load-cpu 101 100 tunel-run-load-cpu -c echo
@@ -747,10 +720,8 @@ else
     t_skip "$current" 'no user manager'
 fi
 
-# --- preflight -------------------------------------------------------------
-
-# Fakes for the tools preflight asks. Each fails the one check PREFLIGHT_BREAK
-# names, and node fails any -e check not made from pwa/.
+# Fail only the prerequisite named by PREFLIGHT_BREAK. Node also rejects -e
+# checks outside pwa/ to verify dependency resolution uses that directory.
 pf_bin="$scratch/preflight-bin"
 mkdir -p "$pf_bin"
 cat >"$pf_bin/cargo" <<'EOF'
@@ -778,15 +749,14 @@ cat >"$pf_bin/micromamba" <<'EOF'
 #!/usr/bin/env bash
 [[ ${PREFLIGHT_BREAK:-} != micromamba ]]
 EOF
-# These are presence-only prerequisites; fixture gates never invoke them.
+# These prerequisites are checked for presence but never invoked by fixture gates.
 for tool in socat python3; do
     printf '#!/bin/bash\nexit 0\n' >"$pf_bin/$tool"
 done
 chmod +x "$pf_bin/"*
 
-# A stand-in for a test stack: a process named NAME that says it is up only
-# after it has taken the name, then blocks in a builtin, so ending it leaves
-# no child behind. start_stack NAME TAG sets $stack.
+# Announce readiness after setting the stack process's name. Block in a shell
+# builtin so stopping the fixture leaves no child. The start_stack call sets $stack.
 cat >"$scratch/stack.sh" <<'EOF2'
 echo up >"$1"
 read -r _ <>"$1.hold"
@@ -803,8 +773,6 @@ pf_repo="$scratch/preflight"
 make_repo "$pf_repo"
 mkdir -p "$pf_repo/pwa/node_modules"
 
-# preflight.sh in fixture $1 with the fakes first on PATH; output in
-# $scratch/pf.err, exit status in $pf_status.
 pf() {
     local repo=$1
     shift
@@ -814,7 +782,6 @@ pf() {
     pf_status=$?
 }
 
-# Breaks one prerequisite: exit 3, and the line names the gate.
 pf_expect() {
     local gate=$1 what=$2
     t_equal "exit, $what" 3 "$pf_status" || cat "$scratch/pf.err" >&2
@@ -840,7 +807,7 @@ mkdir -p "$pf_repo/.github/workflows"
 cp "$repo_root/.github/workflows/quality.yml" "$pf_repo/.github/workflows/quality.yml"
 PREFLIGHT_BREAK=audit pf "$pf_repo" cargo-audit
 pf_expect cargo-audit 'cargo audit'
-# The fix is CI's own pinned install.
+# Repair advice must use CI's pinned version.
 pinned=$(grep -o 'cargo install cargo-audit --version [^ ]* --locked$' "$repo_root/.github/workflows/quality.yml")
 [[ -n $pinned ]] || t_fail 'no pinned cargo-audit install in .github/workflows/quality.yml'
 t_contains 'the pinned install' " — $pinned" "$scratch/pf.err"
@@ -877,7 +844,7 @@ pf_expect pwa-targets browser
 t_begin 'preflight: the asr environment'
 PREFLIGHT_BREAK=micromamba pf "$pf_repo" asr-unit
 pf_expect asr-unit micromamba
-# The fix is the installer's own pinned create; any other Python is refused.
+# Repair advice must use the installer's pins because it rejects other Python versions.
 pinned=$(grep -o 'create -y -n tunel python=[^ ]* pip=[^ ]*$' "$repo_root/scripts/install-asr.sh")
 [[ -n $pinned ]] || t_fail 'no pinned create in scripts/install-asr.sh'
 t_contains 'the pinned create' " — micromamba $pinned" "$scratch/pf.err"
@@ -929,7 +896,7 @@ make_repo "$repo"
 wt="$scratch/leftover-wt"
 [[ -d $wt ]] || git -C "$repo" worktree add -q --detach "$wt" main
 git -C "$wt" checkout -q --detach main
-# The worktree's run puts its stack under the common repository's tmp/.
+# Shared scratch must let either checkout detect a worktree's leftover stack.
 start_stack "$repo/tmp/device-y/tunneld" leftover-wt
 pf "$repo" --leftovers
 t_equal 'exit, from the main checkout' 3 "$pf_status"
@@ -940,8 +907,6 @@ t_contains 'named from the worktree' "preflight: leftover: $stack " "$scratch/pf
 kill "$stack"
 wait "$stack" 2>/dev/null
 
-# A fixture gate whose --list-selected names cargo-test, records its
-# arguments, and otherwise says it ran.
 list_selected_check() {
     cat >"$1/scripts/check.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -979,8 +944,8 @@ esac
 echo "gate ran $*"
 EOF
 start_holder "$repo" selection-fails
-# Without --no-wait, so a run that queued for the lock would still be waiting:
-# the end FIFO hears only that B has exited, and B's waiting line otherwise.
+# Omit --no-wait so mistakenly acquiring the lock produces a waiting line.
+# The FIFO watcher reports `exited` when B rejects the selection before waiting.
 fifo "$scratch/selection-fails.end"
 exec 4<>"$scratch/selection-fails.end"
 TUNEL_RUN_WAIT_ANNOUNCE=1 "${owned_env[@]}" bash "$repo/scripts/run.sh" --affected \
@@ -991,8 +956,8 @@ t_equal 'B ended without waiting' exited "$(await_line "$scratch/selection-fails
 wait "$s"
 t_equal 'exit' 4 "$?"
 exec 4<&-
-# Its stderr went through the FIFO; what B said is what await_line skipped,
-# so the message is checked by a second, unqueued run.
+# The FIFO reader discarded earlier stderr. Check the selection diagnostic
+# in another run without waiting for the lock.
 owned "$repo/scripts/run.sh" --no-wait --affected >"$scratch/selection-fails.out" 2>&1
 t_equal 'exit, again' 4 "$?" || cat "$scratch/selection-fails.out" >&2
 t_contains 'the gate'"'"'s message' 'nothing changed against x; run make check-everything' "$scratch/selection-fails.out"
@@ -1005,8 +970,7 @@ t_begin 'a signal after the lock is taken is not reported as one during the wait
 repo="$scratch/locked-signal"
 make_repo "$repo"
 list_selected_check "$repo"
-# A preflight whose under-the-lock check says it started, then blocks until
-# released: the runner is then holding the lock and has not started the gate.
+# Block preflight after lock acquisition to signal the runner before the gate starts.
 cat >"$repo/scripts/preflight.sh" <<'EOF'
 #!/usr/bin/env bash
 [[ ${1:-} == --leftovers ]] || exit 0
@@ -1020,8 +984,8 @@ TEST_STARTED="$scratch/locked-signal.started" TEST_RELEASE="$scratch/locked-sign
     "${owned_env[@]}" bash "$repo/scripts/run.sh" --everything >"$scratch/locked-signal.out" 2>&1 &
 r=$!
 t_equal 'preflight started' started "$(await "$scratch/locked-signal.started" "$r")" || cat "$scratch/locked-signal.out" >&2
-# bash runs the trap once its foreground child returns: the TERM is pending
-# before the release, so the runner meets it with the lock held.
+# Bash defers the trap until its foreground child returns. Send TERM before
+# releasing preflight so the trap executes with the lock held.
 kill -TERM "$r"
 release "$scratch/locked-signal.release"
 wait "$r"
@@ -1074,9 +1038,9 @@ if have_user_manager; then
     fifo "$scratch/$tag.release"
     fifo "$scratch/$tag.up"
     fifo "$scratch/$tag.up.hold"
-    # A's stack names itself only after its exec, then says so; A says it
-    # started only once its stack is up. The name travels in the environment,
-    # so A's own command line never holds it.
+    # Announce A's startup only after the stack execs with its assigned name.
+    # Pass that name in the environment so A's command line cannot match the
+    # leftover-stack scan.
     cat >"$scratch/$tag.cmd" <<'EOF'
 exec 3<>"$RELEASE"
 bash -c 'exec -a "$STACK_NAME" bash "$STACK_SH" "$STACK_UP"' &

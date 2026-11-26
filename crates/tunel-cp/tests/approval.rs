@@ -278,7 +278,8 @@ fn a_resident_that_dies_takes_its_pending_requests_with_it() {
     cp.on_approval_requested("tunel-abcd".into(), request_fixture())
         .expect("recorded");
     // Another resident's request must survive: the set is keyed by model and
-    // request id, and one death cannot answer for every session at once.
+    // request id, and one resident going down must not answer the requests
+    // of every session.
     let mut other = request_fixture();
     other.request_id = "r2".into();
     cp.on_approval_requested("tunel-efgh".into(), other)
@@ -535,7 +536,7 @@ fn a_card_carries_exactly_the_fields_the_phone_draws_it_from() {
     assert_eq!(published[0]["subtype"], "approval_request");
     assert_eq!(published[0]["description"], serde_json::Value::Null);
     assert_eq!(published[0]["reason"], serde_json::Value::Null);
-    // The card's own discriminant rides inside it, so the view stays a pure
+    // The card carries its own discriminant, so the view stays a pure
     // function of a typed value and no renderer sniffs tool names.
     assert_eq!(published[0]["card"]["card"], "permission");
     assert_eq!(published[0]["card"]["input"]["command"], "echo hi");
@@ -771,7 +772,7 @@ fn a_decision_for_an_action_it_was_not_signed_for_is_refused() {
     );
 }
 
-/// The whole point of the frame: a tap on the phone unblocks the process.
+/// A signed tap on the phone unblocks the waiting harness process.
 #[test]
 fn a_signed_decline_reaches_the_resident_and_is_acked() {
     let cp = test_cp();
@@ -853,7 +854,7 @@ fn an_answer_carries_the_operators_words_to_the_resident() {
 /// The note travels beside the answer, in its own field, all the way to the
 /// shim.
 ///
-/// The whole reason it has a field: `reply` is one joined string and the
+/// It has its own field because `reply` is one joined string and the
 /// harness adapters take it apart at `", "` to work out which tapped label
 /// answered which question. A note folded into `reply` here is cut at its
 /// commas on the other side, and any fragment equal to an option's label is
@@ -939,12 +940,10 @@ fn a_note_travels_on_its_own_when_nothing_was_tapped() {
 
 /// The record such an answer leaves: the note, and no reply at all.
 ///
-/// An empty reply is not words the operator wrote, so writing `""` into the
-/// field the row draws the answer from would put an empty answer in their
-/// transcript. It matters beyond tidiness on a secret card, where the presence
-/// of words is what decides whether anything was withheld — reporting a
-/// withheld answer where none was given tells the operator something they
-/// never said is being kept from them.
+/// An empty reply contains no typed answer, so storing an empty string in the field used
+/// to render answers would add an empty answer to the transcript. On a secret card, the
+/// presence of answer text also controls whether withholding is reported. The record must
+/// omit the reply so it does not report a withheld answer when none was given.
 #[test]
 fn a_note_sent_alone_records_the_note_and_no_answer() {
     let cp = test_cp();
@@ -1249,8 +1248,8 @@ fn a_suggestion_the_request_did_not_offer_is_not_sent_to_the_harness() {
 ///
 /// The shape here is deliberately awkward: nested arrays, a float, a null, a
 /// bool, non-ASCII text, and a field no version of this server has ever heard
-/// of. None of it is validated, and that hole is deliberate; the equality is
-/// what stands in for validating it.
+/// of. None of it is validated, deliberately: the whole-value equality check
+/// replaces validation.
 #[test]
 fn an_offer_of_any_shape_matches_and_reaches_the_harness_unchanged() {
     let cp = test_cp();
@@ -1537,8 +1536,8 @@ fn a_write_grant_response_never_resolves_or_reaches_a_harness_permission() {
 
 // --- Visibility on the activity map ------------------------------------
 
-/// A resident blocked for fifteen minutes on a person must not read the same
-/// as one that is only thinking. The map carries the count, and does not wait
+/// A resident blocked on a person must not read the same as one that is only
+/// thinking. The map carries the count, and does not wait
 /// out a whole heartbeat to say so in either direction.
 #[test]
 fn a_pending_request_marks_the_row_and_leaves_it_the_moment_it_resolves() {
@@ -1658,7 +1657,7 @@ fn a_question_a_resident_is_blocked_on_survives_a_restart_of_the_control_plane()
     }
 }
 
-/// The other half of the clock: the fifteen minutes are counted from when the
+/// The other half of the clock: `APPROVAL_EXPIRY` is counted from when the
 /// resident asked, on a wall clock, so a restart neither restarts the window
 /// nor loses it.
 #[test]
@@ -1672,9 +1671,9 @@ fn a_restored_question_keeps_the_clock_it_was_asked_on() {
         tunel_cp::testing::age_pending_approvals(&first, APPROVAL_EXPIRY + Duration::from_secs(1));
     }
     let cp = daemon_cp(tmp.path());
-    // `daemon_cp` builds a bare `Arc<Cp>` through `Cp::new`, for the real
-    // adapter socket a restart test needs — which `CpBuilder` does not give —
-    // so the collector is wired up here rather than through `test_cp()`.
+    // `daemon_cp` returns a bare `Arc<Cp>` from `CpBuilder::bind`, for the
+    // real adapter socket a restart test needs, not a `TestCp`, so the
+    // collector is wired up here rather than through `test_cp()`.
     let link = tunel_cp::testing::collect(
         cp.clone(),
         std::os::unix::net::UnixListener::bind(tmp.path().join("cp.sock")).unwrap(),
@@ -1689,8 +1688,8 @@ fn a_restored_question_keeps_the_clock_it_was_asked_on() {
     assert_eq!(resolved[0]["outcome"], "expired");
 }
 
-/// Restoring is not resurrecting. A question whose resident is confirmed down
-/// has nothing left to answer it, and carrying it forward would have the sweep
+/// A restart does not restore a question whose resident is confirmed down.
+/// Nothing is left to answer it, and carrying it forward would have the sweep
 /// write `expired` into the transcript for a harness that was killed — the
 /// model told nobody was there, when in fact it was never told anything.
 #[test]
@@ -1758,8 +1757,8 @@ fn a_question_whose_record_is_gone_is_not_restored() {
 // --- A shim that is not registered ------------------------------------------
 
 /// A shim that is not in the map is not a harness that is gone: it redials, and
-/// the daemon's own connection-close handling refuses to write a resident off
-/// from a dropped connection for exactly that reason. Answered as though it
+/// the daemon's own connection-close handling does not mark a resident down
+/// on a dropped connection for exactly that reason. Answered as though it
 /// were, the request leaves the pending set — so no sweep can ever expire it —
 /// while a live harness goes on waiting on a control response nothing wrote.
 ///
@@ -1817,10 +1816,10 @@ fn a_decision_that_finds_no_shim_stays_pending_rather_than_resolving() {
     }
 }
 
-/// The sweep is the sharp edge, because no operator is involved: if the
-/// fifteen-minute mark falls while no shim is registered, an entry that is put
+/// The sweep is the risky case, because no operator is involved: if
+/// `APPROVAL_EXPIRY` passes while no shim is registered, an entry that is put
 /// back is one every later sweep finds again and puts back again, forever.
-/// Nothing is owed to a request that old, so it goes whatever the write did.
+/// A request that old is removed whatever the result of the write.
 ///
 /// `daemon_cp` rather than `test_cp()`, for the same reason as the test above:
 /// the assertion reads the disk mirror, which only a singleton-holding control
@@ -1863,9 +1862,8 @@ fn an_expiry_releases_a_request_even_with_no_shim_to_tell() {
 /// Pins the invariant `daemon/approvals.rs`'s own struct doc states: the
 /// in-memory pending map is never held while waiting on the mirror's
 /// cross-process file lock. `save_pending` is written to take that file
-/// lock first and `pending` only long enough to copy — reversing the two is
-/// exactly the mutation a prior round's review applied by hand, and nothing
-/// in this suite caught it until this test existed.
+/// lock first and `pending` only long enough to copy. Reversing the two is the
+/// mutation this test was written to catch.
 ///
 /// The mechanism: `flock` is held per open file description, not per
 /// process — `tests/registry.rs`'s
@@ -2179,7 +2177,7 @@ fn declining_a_secret_question_claims_nothing_was_withheld() {
 /// The card and the request input both describe the same question, and only
 /// one of them decides whether the answer may be written down.
 ///
-/// The card is a projection, built for the screen, and it now carries a
+/// The card is a projection, built for the screen, and it carries a
 /// secrecy flag of its own so the app can draw a field that does not echo.
 /// That makes it the half a later change is likeliest to reach for, and
 /// reaching for it would be wrong: the card is what a device is *shown*, and
@@ -2347,7 +2345,7 @@ fn a_tap_that_arrives_after_a_withdrawal_is_answered_as_stale() {
     );
 }
 
-/// The withdrawal is the harness speaking, so there is nothing to write back to
+/// The withdrawal comes from the harness, so there is nothing to write back to
 /// it: a control response to a request it has already abandoned is a second
 /// answer to a question that is gone.
 #[test]

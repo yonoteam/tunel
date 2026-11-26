@@ -1,20 +1,17 @@
-// Draws a model's reply from markdown.
-//
-// The input is untrusted — a model writes it, and this origin holds the
-// device's enrolment key — so the whole module rests on three rules:
+// Treat model-authored Markdown as untrusted because this origin holds the
+// device's enrolment key. Preserve these constraints:
 //
 // - Elements are made with `createElement` and filled with `textContent`,
 //   `append` and `setAttribute`. No markup string is ever parsed, so raw HTML
 //   in a reply is drawn as its literal characters.
-// - Only an address that `new URL` parses as `http:` or `https:` becomes an
-//   external anchor, and it carries exactly `href`, `target` and `rel`. An
-//   accepted local path can become a path button through `onPath`; rejected
-//   destinations stay visible as words.
-// - Nothing recurses on the input's structure and no regular expression can
-//   backtrack. Blocks are read one line at a time with explicit stacks;
-//   quote, list and inline nesting stop deepening at `MAX_NESTING`. Inline
-//   marks are found in one scan, and paired with stacks whose every entry is
-//   pushed and popped at most once, so the work grows with the input's length.
+// - External anchors require an address parsed by `new URL` as `http:` or
+//   `https:` and carry only `href`, `target` and `rel`. Resolved local paths
+//   use `onPath` buttons. Rejected destinations retain their visible labels.
+// - Parse without recursion on input structure or backtracking searches for
+//   delimiter pairs. Scan blocks line by line with explicit stacks and cap
+//   quote, list and inline element nesting at `MAX_NESTING`. Scan inline marks
+//   once and pair with stacks whose entries are pushed and popped at most
+//   once, keeping work proportional to input length.
 //
 // The subset: ATX headings (`#` and `##` draw as `h3`, deeper levels one step
 // smaller, capped at `h6`), fenced code, GFM tables, block quotes, bulleted and
@@ -23,18 +20,15 @@
 
 import { el } from './parts.js';
 
-/** How deep quotes, lists, and inline marks may each nest. Deeper markers
- *  stop adding levels; their words stay, at the deepest level. */
+/** The nesting cap bounds rendered nesting without discarding text beyond the limit. */
 export const MAX_NESTING = 8;
 
-/** The widest header drawn as a table. A wider one is drawn as the paragraph
- *  its lines would otherwise be, so every word stays on the screen. */
+/** Render wider table headers as paragraphs to preserve text without unbounded columns. */
 export const MAX_TABLE_COLUMNS = 32;
 
 export interface MarkdownOptions {
-  /** Makes resolved inline-code paths and local Markdown links
-   *  buttons that call this with the path relative to the file root. Absent: local
-   *  Markdown links stay inert and code spans stay plain code. */
+  /** Resolved buttons call this with file-root-relative paths. Without a
+   *  handler, local links remain inert and code spans remain plain code. */
   onPath?: (path: string) => void;
   /** Candidate text to paths confirmed relative to the resident's file root.
    *  Absent or empty: no local path buttons. */
@@ -57,8 +51,8 @@ function linkCandidate(raw: string): string | null {
   return candidate !== null && !hasUriScheme(candidate) ? candidate : null;
 }
 
-/** Reads only inline code and scheme-less destinations, in document order.
- *  The detached draw shares fences, escapes, tables and labels with the view. */
+/** Candidate extraction uses the drawing parser so fences, escapes, tables
+ *  and labels are interpreted consistently, in document order. */
 export function pathCandidates(md: string): { text: string; candidate: string }[] {
   const root = el('div');
   const candidates = new Map<Element, string>();
@@ -89,8 +83,8 @@ function pathButton(path: string, onPath: (path: string) => void): HTMLButtonEle
   return button;
 }
 
-/** Move only a resolved placeholder's existing label into its button. Tables,
- *  code blocks and earlier buttons retain their nodes and local scroll state. */
+/** Upgrade only resolved placeholders to preserve table, code-block and existing
+ *  button nodes and their local scroll state. */
 export function upgradeMarkdownPaths(root: HTMLElement, resolved: ReadonlyMap<string, string>, onPath: (path: string) => void): void {
   for (const slot of root.querySelectorAll<HTMLElement>('.path-link-placeholder[data-path-candidate]')) {
     const target = resolved.get(slot.getAttribute('data-path-candidate')!);
@@ -107,7 +101,6 @@ export function upgradeMarkdownPaths(root: HTMLElement, resolved: ReadonlyMap<st
   }
 }
 
-// ---------- blocks ----------
 
 interface ListLevel {
   indent: number;
@@ -122,7 +115,7 @@ interface Fence {
   ch: string;
   len: number;
   indent: number;
-  /** The quote depth the fence opened at; its lines shed that many markers. */
+  /** Strip this many quote markers from fenced lines. */
   depth: number;
   lines: string[];
   into: HTMLElement;
@@ -138,7 +131,7 @@ const isSpace = (c: string | undefined): boolean =>
   c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f' || c === '\v';
 const isDigit = (c: string | undefined): boolean => c !== undefined && c >= '0' && c <= '9';
 
-/** Leading indentation, a tab counting as four columns, and where text starts. */
+/** The indentation count treats tabs as four columns rather than advancing to tab stops. */
 function indentOf(s: string): { cols: number; at: number } {
   let cols = 0;
   let at = 0;
@@ -149,8 +142,8 @@ function indentOf(s: string): { cols: number; at: number } {
   return { cols, at };
 }
 
-/** Peels quote markers (`>` with up to three spaces before and one after) off
- *  the front of a line, at most `max` of them. Linear in the line. */
+/** Strip up to `max` quote markers in one scan, allowing three spaces before
+ *  each marker and one after it. Work is linear in the line's length. */
 function peelQuotes(line: string, max: number): { depth: number; rest: string } {
   let i = 0;
   let depth = 0;
@@ -167,8 +160,7 @@ function peelQuotes(line: string, max: number): { depth: number; rest: string } 
   return { depth, rest: line.slice(i) };
 }
 
-/** Splits a table row into cells on unescaped pipes, dropping one leading and
- *  one trailing pipe. A `\|` stays in the cell for the inline reader to unescape. */
+/** The cell parser leaves escaped pipes in cells for the inline parser to unescape. */
 function cellsOf(row: string): string[] {
   let s = row.trim();
   if (s.startsWith('|')) s = s.slice(1);
@@ -183,7 +175,6 @@ function cellsOf(row: string): string[] {
   return cells;
 }
 
-/** A GFM delimiter row: cells of `-`, optionally with a `:` at either end. */
 function separatorCells(line: string): number {
   if (!line.includes('|')) return 0;
   const cells = cellsOf(line);
@@ -198,7 +189,6 @@ function separatorCells(line: string): number {
   return cells.length;
 }
 
-/** Three or more of one of `-`, `*`, `_`, with nothing else but spaces. */
 function isRule(s: string): boolean {
   const ch = s[0];
   if (ch !== '-' && ch !== '*' && ch !== '_') return false;
@@ -233,7 +223,7 @@ function fenceOpen(s: string): { ch: string; len: number } | null {
   let n = 0;
   while (s[n] === ch) n++;
   if (n < 3) return null;
-  // A backtick fence's info string may not hold a backtick (it is inline code).
+  // A backtick in the info string makes this inline code rather than a fence.
   if (ch === '`' && s.indexOf('`', n) !== -1) return null;
   return { ch, len: n };
 }
@@ -245,7 +235,6 @@ function fenceCloses(s: string, f: Fence): boolean {
   return true;
 }
 
-/** Strips at most `cols` columns of leading spaces from a code line. */
 function dedent(line: string, cols: number): string {
   let i = 0;
   while (i < cols && line[i] === ' ') i++;
@@ -253,13 +242,13 @@ function dedent(line: string, cols: number): string {
 }
 
 class BlockParser {
-  /** quotes[d] is the container at quote depth d; quotes[0] is the root. */
+  /** The container at index d has quote depth d. Index zero is the root. */
   private quotes: HTMLElement[];
   private para: string[] = [];
   private table: Table | null = null;
   private fence: Fence | null = null;
   private lists: ListLevel[] = [];
-  /** The newest list item, and the lines of text it has not drawn yet. */
+  /** Buffer lines for the current item until its inline text can be rendered. */
   private item: { li: HTMLElement; lines: string[] } | null = null;
   private blankInList = false;
 
@@ -288,8 +277,8 @@ class BlockParser {
     this.closeBlocks();
   }
 
-  /** Feeds a line to an open fence. False when the line has left the fence's
-   *  quote, which ends the fence and leaves the line to be read again. */
+  /** Leaving the opening quote depth closes the fence. Return false so the
+   *  caller parses that line again as a block. */
   private fenceLine(line: string): boolean {
     const f = this.fence!;
     const { depth, rest } = peelQuotes(line, f.depth);
@@ -414,7 +403,6 @@ class BlockParser {
     if (n === 0 || n > 6) return null;
     if (body.length > n && !isSpace(body[n])) return null;
     let text = body.slice(n).trim();
-    // An optional closing run of `#`, if a space sets it apart.
     let end = text.length;
     while (end > 0 && text[end - 1] === '#') end--;
     if (end === 0) text = '';
@@ -449,8 +437,8 @@ class BlockParser {
     }
     const cells = cellsOf(line);
     const tr = document.createElement('tr');
-    // Only the row's own cells, never padded out to the header: a wide header
-    // over many one-character rows would otherwise multiply into the screen.
+    // Do not pad rows to header width: a wide header and many short rows
+    // would otherwise multiply DOM cells without corresponding input content.
     const n = Math.min(cells.length, t.cols);
     for (let k = 0; k < n; k++) {
       const td = document.createElement('td');
@@ -522,7 +510,6 @@ class BlockParser {
   }
 }
 
-// ---------- inline ----------
 
 type Tag = 'strong' | 'em';
 
@@ -548,7 +535,6 @@ const ASCII_PUNCT = '!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~';
 const isAlnum = (c: string | undefined): boolean =>
   c !== undefined && ((c >= '0' && c <= '9') || c.toLowerCase() !== c.toUpperCase());
 
-/** The address a link may open, or null when it is drawn as its words. */
 function safeHref(raw: string): string | null {
   let u: URL;
   try {
@@ -702,7 +688,7 @@ function tokenize(s: string): Tok[] {
   return toks;
 }
 
-/** Drops every entry above `index` — marks that would cross a pair just made. */
+/** Remove openers that would cross the pair just formed. */
 function cut(stack: number[], index: number): void {
   while (stack.length && stack[stack.length - 1]! > index) stack.pop();
 }
@@ -739,7 +725,7 @@ function pair(toks: Tok[]): void {
 
   const stars: number[] = [];
   const unders: number[] = [];
-  // The index of the link this token is inside, or -1 outside every link.
+  // Use the containing link's opener index as the pairing boundary, or -1 outside.
   let floor = -1;
   for (let idx = 0; idx < toks.length; idx++) {
     const tok = toks[idx]!;
@@ -771,7 +757,6 @@ function pair(toks: Tok[]): void {
   }
 }
 
-/** Appends text, drawing each line break as a `br`. */
 function appendText(into: HTMLElement, s: string): void {
   let from = 0;
   for (let nl = s.indexOf('\n'); nl !== -1; nl = s.indexOf('\n', from)) {
@@ -782,7 +767,7 @@ function appendText(into: HTMLElement, s: string): void {
   if (from < s.length) into.append(s.slice(from));
 }
 
-/** Draws inline markdown into `into`, with an explicit stack of open elements. */
+/** The inline renderer uses an explicit element stack to avoid recursion on input nesting. */
 function appendInline(src: string, into: HTMLElement, opts: MarkdownReaderOptions): void {
   const toks = tokenize(src);
   pair(toks);
@@ -819,13 +804,12 @@ function appendInline(src: string, into: HTMLElement, opts: MarkdownReaderOption
         break;
       }
       case 'delim': {
-        // A run's leftmost characters close, its rightmost open, and what was
-        // never paired sits between them as literal text.
+        // Render closers before literal unpaired characters, then openers.
         for (let k = 0; k < tok.closes.length; k++) open.pop();
         if (tok.rem > 0) appendText(top(), tok.ch.repeat(tok.rem));
         for (let k = tok.opens.length - 1; k >= 0; k--) {
-          // Past the cap a mark still balances its closer, but draws nothing:
-          // its words flow into the deepest element instead.
+          // Repeat the deepest element beyond the cap to balance closers
+          // without creating more elements or discarding text.
           if (open.length > MAX_NESTING) {
             open.push(top());
             continue;
@@ -873,7 +857,7 @@ function appendInline(src: string, into: HTMLElement, opts: MarkdownReaderOption
           }
           inLink = true;
         } else {
-          // Drawn as its words: the label flows into the enclosing element.
+          // Preserve a rejected link's label without a clickable element.
           open.push(top());
           inLink = true;
         }

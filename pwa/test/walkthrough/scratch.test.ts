@@ -14,8 +14,8 @@ describe('walkthrough scratch roots', () => {
     expect(path.basename(walkthroughRoot)).toMatch(/^walkthrough-[a-f0-9]{8}$/);
     expect(path.basename(deviceRoot)).toMatch(/^device-[a-f0-9]{8}$/);
 
-    // startStack hashes long labels to 17 characters; an 18-character
-    // un-hashed label is the longest possible story directory.
+    // With a configured evidence root, `startStack` hashes labels longer than
+    // 18 characters to 17. Eighteen is the longest unhashed label in that mode.
     expect(path.join(walkthroughRoot, 'x'.repeat(18), 'preview.sock').length).toBeLessThanOrEqual(107);
     expect(path.join(deviceRoot, 'x'.repeat(18), 'preview.sock').length).toBeLessThanOrEqual(107);
   });

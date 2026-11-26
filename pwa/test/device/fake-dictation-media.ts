@@ -1,11 +1,12 @@
-/** Serialized into WebKit before app load. It replaces only the physical
- * media source; production capture, worklet handshake and network stay real.
+/** Install simulated media, AudioContext and worklet objects before WebKit
+ * loads the app. Production dictation control, ready/PCM/flush message
+ * handling and network requests still run.
  *
- * `holdPermission` stands in for the iOS permission sheet: `getUserMedia`
- * stays pending until the story answers it, with `__dictationMedia.grant()`
- * or `__dictationMedia.deny()` (a `NotAllowedError`, which is what a refusal
- * is). Without it a request is granted at once, as before. Passed as the init
- * script's argument, because a serialized function closes over nothing. */
+ * The `holdPermission` option keeps `getUserMedia` pending until the story
+ * calls `__dictationMedia.grant()` or `.deny()`, which rejects with
+ * `NotAllowedError`. Without it, permission resolves immediately. Pass options
+ * as the init-script argument because the serialized function cannot capture
+ * Node variables. */
 export function installDeviceDictationMedia(options?: { holdPermission?: boolean }): void {
   const state: { release?: () => void; grant?: () => void; deny?: () => void } = {};
   (window as unknown as { __dictationMedia: typeof state }).__dictationMedia = state;

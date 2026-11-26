@@ -16,12 +16,12 @@ libc = { workspace = true }
 base64 = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
-# Only for `proto::testing`, which only test builds enable.
+# Keep tokio optional so production builds do not depend on the test helpers.
 tokio = { workspace = true, optional = true }
 
 [features]
-# The wait helpers every crate's tests share. Off in every production build;
-# the self dev-dependency below turns it on for this crate's own tests.
+# Share wait helpers across crate tests without enabling them in production.
+# The self dev-dependency enables them for this crate's tests.
 testing = ["dep:tokio"]
 
 [dev-dependencies]

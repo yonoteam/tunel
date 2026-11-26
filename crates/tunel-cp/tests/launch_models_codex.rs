@@ -1,14 +1,6 @@
-//! Asking Codex which models it offers, for the launch picker's wheel: what
-//! its `model/list` reply is read as, how the harness is started and stopped,
-//! and how often it is asked.
-//!
-//! The harnesses here are shell fakes written into each test's own directory,
-//! the idiom of `tests/usage.rs`: every spawn is counted and records its
-//! working directory and argv, so a test can read back exactly how Codex was
-//! started. The check runs on the weekly-limits check's machinery
-//! (`harness_probe`), so its properties are the same ones: a lean start, a
-//! fresh empty folder, a deadline read off an injected clock, the whole group
-//! killed, one start in flight and a cache.
+//! These tests use per-test shell harnesses to record each start's cwd and argv while checking model/list
+//! parsing. The shared harness probe must start lean in a fresh empty folder, enforce a
+//! deadline, kill the whole group, share concurrent reads and cache results.
 
 use std::path::{Path, PathBuf};
 
@@ -20,22 +12,18 @@ use tunel_cp::launch_models::codex::{
 };
 use tunel_cp::usage::{UsageProbeConfig, CACHE_MS};
 
-/// How a fake waits for a file. Bounded by the fake itself, never by the
-/// check under test: five hundred ticks of 20 ms is ten seconds.
+/// Fixture polling is bounded independently of the feature under test: 500 ticks of 20 ms permit at
+/// most ten seconds.
 const BOUNDED_UNTIL: &str =
     "n=0; tick() { n=$((n+1)); [ $n -lt 500 ] || exit 3; sleep 0.02; }; until";
 
-/// How long a silent fake, or a child one forks, lives at most when nothing
-/// kills it.
+/// The lifetime limit bounds silent fixtures and their forked children even if probe cleanup fails.
 const SILENT_SECS: u32 = 60;
 
-/// A `model/list` reply in the shape the installed app-server answered with
-/// (a capture of 31 August 2026),
-/// cut down to the fields that decide the offer. One row is hidden, and the
-/// order is deliberately not alphabetical: the wheel keeps Codex's order.
+/// The reply matches the app-server response shape captured on 31 August 2026. Include a hidden row and
+/// nonalphabetical order because the wheel preserves Codex ordering.
 const MODEL_LIST_REPLY: &str = r#"{"id":2,"result":{"data":[{"id":"gpt-5.6-terra","model":"gpt-5.6-terra","displayName":"GPT-5.6-Terra","hidden":false,"isDefault":false},{"id":"gpt-5.6-sol","model":"gpt-5.6-sol","displayName":"GPT-5.6-Sol","hidden":false,"isDefault":true},{"id":"gpt-internal-preview","model":"gpt-internal-preview","displayName":"Internal","hidden":true,"isDefault":false},{"id":"codex-mini","model":"codex-mini","displayName":"Codex Mini","isDefault":false}],"nextCursor":null}}"#;
 
-/// One test's directory of fake harnesses.
 struct Fakes {
     dir: tempfile::TempDir,
 }
@@ -51,8 +39,8 @@ impl Fakes {
         self.dir.path().join(name)
     }
 
-    /// Writes an executable fake that first records its spawn — pid, working
-    /// directory, how many entries it held, its mode, then its argv.
+    /// The generated script records pid, cwd, entry count, directory mode and each argv element before executing the
+    /// fixture body.
     fn write(&self, name: &str, body: &str) -> String {
         let path = self.path(name);
         let script = format!(
@@ -77,7 +65,6 @@ impl Fakes {
             .unwrap_or(0)
     }
 
-    /// What the one spawn of `name` recorded: cwd, argv, entries held, mode.
     fn recorded(&self, name: &str) -> (String, Vec<String>, String, String) {
         let entry = std::fs::read_dir(self.dir.path())
             .unwrap()
@@ -107,9 +94,8 @@ impl Fakes {
         (cwd, argv, held, mode)
     }
 
-    /// A Codex app-server that answers `initialize`, reads `initialized` and
-    /// the `model/list` request (copied to `codex.asked`), then prints the
-    /// reply — after `before` has run — and keeps its stdin open.
+    /// Complete initialize/initialized, record model/list, run the injected pre-response
+    /// action and keep stdin open after answering.
     fn codex(&self, before: &str) -> String {
         let reply = self.path("model-list.json");
         std::fs::write(&reply, format!("{MODEL_LIST_REPLY}\n")).unwrap();
@@ -145,7 +131,7 @@ fn real_clock() -> i64 {
     now_ms() as i64
 }
 
-/// Whether a process is gone: no `/proc` entry, or a zombie.
+/// The helper treats an unreaped zombie as gone.
 fn gone(pid: i32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Err(_) => true,
@@ -163,10 +149,8 @@ fn pid_in(path: &Path) -> i32 {
         .unwrap()
 }
 
-// ------------------------------------------------------------------ parsing
-
-/// Visible models only, by `id` (the string `turn/start` takes), in the order
-/// Codex listed them. A row with no `hidden` field is visible.
+/// Model discovery uses ids accepted by turn/start, retaining harness order. A missing hidden flag means
+/// visible.
 #[test]
 fn codex_model_list_offers_visible_ids_in_codex_order() {
     let reply: serde_json::Value = serde_json::from_str(MODEL_LIST_REPLY).unwrap();
@@ -180,8 +164,8 @@ fn codex_model_list_offers_visible_ids_in_codex_order() {
     );
 }
 
-/// A reply this side cannot read is unread, never an empty offer: an error,
-/// a result with no `data`, or a `data` that is not a list.
+/// Distinguish unreadable replies from successfully read empty arrays so failures cannot
+/// become empty offers.
 #[test]
 fn a_reply_without_a_data_array_is_unread() {
     for reply in [
@@ -192,20 +176,15 @@ fn a_reply_without_a_data_array_is_unread() {
     ] {
         assert_eq!(parse_model_list(&reply), None, "{reply}");
     }
-    // An empty list is a list: read, and offering nothing.
     assert_eq!(
         parse_model_list(&serde_json::json!({"id": 2, "result": {"data": []}})),
         Some(Vec::new())
     );
 }
 
-// ------------------------------------------------------------ the check
-
-/// Codex is started with the weekly-limits check's lean argv (every
-/// configured MCP server off by name), in a folder of its own under
-/// `usage-probe/` tagged `codex-models`, owner-only and empty when it starts
-/// and gone afterwards; it is asked `model/list` as request 2; and its whole
-/// process group, a child it forked included, is killed once it has answered.
+/// Model discovery uses the weekly-limits lean start, disabling each configured MCP server by name. Verify a
+/// fresh owner-only empty codex-models folder under usage-probe, model/list request 2 and
+/// termination of the complete process group, including descendants.
 #[test]
 fn the_model_list_is_asked_lean_in_a_fresh_folder_and_the_group_is_killed() {
     let f = Fakes::new();
@@ -272,8 +251,8 @@ fn the_model_list_is_asked_lean_in_a_fresh_folder_and_the_group_is_killed() {
     });
 }
 
-/// A config that cannot be read means Codex is not started at all — never a
-/// full start — and the answer is unread.
+/// Model discovery rejects unreadable config without starting Codex, since a fallback full start could execute
+/// hooks or MCP servers.
 #[test]
 fn an_unreadable_config_starts_no_codex_and_reads_as_unread() {
     let f = Fakes::new();
@@ -301,13 +280,11 @@ fn two_asks_inside_the_cache_start_one_codex() {
     assert_eq!(first, second);
     assert!(first.read);
     assert_eq!(f.spawns("codex"), 1);
-    // And past the window it asks again.
     list_models(&cfg, &flight, || t0 + CACHE_MS + 1);
     assert_eq!(f.spawns("codex"), 2);
 }
 
-/// Two callers at once share one start: the second joins the first's
-/// waiters rather than starting another Codex.
+/// Model discovery shares one probe result among concurrent callers rather than starting multiple app-servers.
 #[test]
 fn concurrent_asks_share_one_start() {
     let f = Fakes::new();
@@ -331,9 +308,8 @@ fn concurrent_asks_share_one_start() {
     assert_eq!(f.spawns("codex"), 1);
 }
 
-/// A Codex that never answers is given up on at the deadline — read off an
-/// injected clock that jumps past it once the fake has forked its child, so
-/// nothing here sleeps — the answer is unread, and the whole group is gone.
+/// Advance the injected clock past the deadline only after the fixture forks. Return unread
+/// and kill the whole process group without waiting for its natural timeout.
 #[test]
 fn a_codex_that_never_answers_is_abandoned_at_the_deadline() {
     let f = Fakes::new();
@@ -363,8 +339,8 @@ fn a_codex_that_never_answers_is_abandoned_at_the_deadline() {
             read: false
         }
     );
-    // Given up on, not waited out: a check that ignored the deadline would
-    // return only once the fake had finished its sleep and said so.
+    // The fixture touches `outlived` only if its own sleep completes. An absent file proves
+    // the probe stopped at its deadline instead of waiting for the fixture to finish.
     assert!(
         !f.path("outlived").exists(),
         "the check outlasted the silent Codex"
@@ -376,12 +352,8 @@ fn a_codex_that_never_answers_is_abandoned_at_the_deadline() {
     );
 }
 
-// ------------------------------------------------------------ the default
-
-/// The model a Codex launch with no choice runs: the `model` of the profile
-/// the top-level `profile` key selects, when that profile names one;
-/// otherwise the top-level `model`; otherwise none. A file that is absent or
-/// cannot be read names none.
+/// Resolve the default from the selected profile's model, then the top-level model. An absent
+/// or unreadable config supplies no model.
 #[test]
 fn the_configured_model_follows_the_selected_profile_then_the_top_level_key() {
     let home = tempfile::tempdir().unwrap();
@@ -402,7 +374,7 @@ fn the_configured_model_follows_the_selected_profile_then_the_top_level_key() {
     );
     assert_eq!(configured_model(home.path()).as_deref(), Some("codex-mini"));
 
-    // The selected profile names no model: the top-level key stands.
+    // Fall back to the top-level model when the selected profile omits it.
     write(
         "model = \"gpt-5.6-sol\"\nprofile = \"fast\"\n\
          [profiles.fast]\nmodel_reasoning_effort = \"low\"\n\
@@ -413,11 +385,11 @@ fn the_configured_model_follows_the_selected_profile_then_the_top_level_key() {
         Some("gpt-5.6-sol")
     );
 
-    // A profile is chosen only by the top-level key, never by being present.
+    // A profile affects selection only when the top-level profile key selects it.
     write("[profiles.deep]\nmodel = \"gpt-5.6-terra\"\n");
     assert_eq!(configured_model(home.path()), None);
 
-    // A selected profile that does not exist: the top-level key stands.
+    // Fall back to the top-level model when the selected profile does not exist.
     write("model = \"gpt-5.6-sol\"\nprofile = \"gone\"\n");
     assert_eq!(
         configured_model(home.path()).as_deref(),

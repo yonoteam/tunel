@@ -1,12 +1,7 @@
-// The conversation of a Claude Code process a resident started with a shell
-// command, drawn like a session and read-only. Operator, 2026-10-27: opening a
-// found row shows "A conversation, drawn like a session (messages, tool calls),
-// read-only", and it updates while open.
-//
-// Two halves in one module, because they share one state and nothing else
-// reads it: `FoundFollow`, which decides what to ask for and folds each answer
-// in, and `renderFoundConversation`, which patches a kept shell from it.
-import { el, dismissible, clockTime } from './parts.js';
+// Show a shell-started Claude Code conversation read-only, with session-style
+// messages and tool calls, updating while open as requested by the operator.
+// Keep page following and shell rendering together because they share state.
+import { backLabel, el, dismissible, clockTime } from './parts.js';
 import { traceRow, type TraceContext } from './session-parts.js';
 import { drawnItems } from './session-tail.js';
 import { toTraceItems, type TraceItem } from '../trace.js';
@@ -19,17 +14,14 @@ import type { Handlers, ModelRow } from './types.js';
 import type { FoundCursor, FoundCursorKind } from '../conn.js';
 import type { FoundAnswer, FoundAskState } from '../model/found-follow.js';
 
-/** How often an open found conversation asks for what was written since its
- *  last page. No existing polling constant in the app fits: the heartbeat is
- *  the link's own and the limits tick is a minute. Five seconds keeps a reply
- *  visible soon after it is written while one small read per tick costs the
- *  control plane one worker slot for a moment. */
+/** Poll often enough to show replies promptly, using one brief worker read per
+ *  tick. Five seconds keeps replies visible soon after they are written.
+ *  The heartbeat belongs to the link and usage limits refresh once a minute,
+ *  so neither interval serves transcript polling. Units: ms. */
 export const FOUND_REFRESH_MS = 5000;
 
-/** How many pages the screen keeps. A page is cut to fit one frame, so this
- *  bounds what one open conversation holds in memory and in the DOM. Past it
- *  the page farthest from the one just fetched is dropped, and scrolling
- *  fetches it again. */
+/** Each page fits one frame. Bound retained pages to limit memory and DOM size,
+ *  evicting from the opposite end and refetching when the reader returns. */
 export const FOUND_MAX_PAGES = 8;
 
 export interface FoundConversationState {
@@ -38,86 +30,68 @@ export interface FoundConversationState {
   row?: ModelRow;
   /** Retained pages, oldest first, each contiguous with the next. */
   pages: FoundTranscript[];
-  /** The last refusal, already narrowed to a word with a sentence. */
+  /** Narrow refusals to reasons with display sentences. */
   refused?: FoundTranscriptRefusal;
-  /** What a dismissal of that refusal is keyed by: the row and the word,
-   *  so a refusal that arrives again under the next ask stays dismissed. */
+  /** Key by row and reason so repeated refusals stay dismissed across requests. */
   refusalKey?: string;
   inFlight?: FoundCursorKind;
-  /** The last ask went unanswered. */
   unanswered: boolean;
-  /** Where the next live ask starts: the `end` of the newest answer, kept
-   *  apart from the pages so an append that kept no page still moves it. */
+  /** The follow cursor tracks the newest answer's `end` even when its page is not retained. */
   followEnd: number;
-  /** Whether the newest end is on screen. False once history pushed it out,
-   *  and the timer asks for nothing while it is. */
+  /** Pause live polling when history pagination evicts the newest end. */
   live: boolean;
-  /** Lines stepped over because one alone would not fit a frame. */
+  /** The too-large count records transcript lines skipped for exceeding one frame. */
   tooLarge: number;
-  /** How this phone draws a conversation. Absent reads as the defaults. */
+  /** Omission uses default display preferences. */
   display?: DisplayPrefs;
 }
 
 export type { FoundAnswer } from '../model/found-follow.js';
 
-/** Refusals that describe the process rather than a moment: a session with
- *  no id, or one saved where tunel cannot read it, stays so for as long as the
- *  process runs, so the screen stops asking. Every other refusal, and a
- *  silence, may clear, and the screen keeps asking. */
+/** Missing session ids and inaccessible saved transcripts persist for the
+ *  process lifetime, so stop polling. Other refusals or unanswered requests
+ *  can recover, except `gone`, which stops following separately. */
 const PERMANENT_REFUSALS: ReadonlySet<FoundTranscriptRefusal> = new Set(['no_session_id', 'not_saved']);
 
-/** The narrowing the refusal table needs: a word this build has no sentence
- *  for draws the `unreadable` one. */
+/** The refusal-word mapping uses the unreadable sentence for unknown refusal reasons. */
 export function foundRefusalWord(word: string): FoundTranscriptRefusal {
   return (FOUND_TRANSCRIPT_REFUSALS as readonly string[]).includes(word)
     ? word as FoundTranscriptRefusal : 'unreadable';
 }
 
-/** The model events the screen sends of its own. */
 export type FoundFollowEvent =
   | { kind: 'ui-found-earlier'; foundId: string }
   | { kind: 'ui-found-latest'; foundId: string }
   | { kind: 'found-opened'; foundId: string };
 
 export interface FoundFollowDeps {
-  /** Sends one ask under `kind` and returns its nonce, or `null` when nothing
-   *  went out. The shell records it in the model (`found-asked`). */
+  /** Return the sent nonce or null. The shell records it with `found-asked`. */
   ask(foundId: string, kind: FoundCursorKind, cursor: FoundCursor): string | null;
   /** The model's ask state (`AppState.foundAsk`). */
   askState(): FoundAskState | null;
-  /** Hands the model one of the screen's own events. */
   dispatch(e: FoundFollowEvent): void;
-  /** Called after every change a tick or a reader's ask made. */
+  /** Notify after changes initiated by a tick or reader request. */
   changed?(): void;
-  /** The refresh timer. Defaults to `setInterval`; returns its cancel. */
+  /** Return a cancellation callback. Omission uses `setInterval`. */
   every?(ms: number, fn: () => void): () => void;
 }
 
-/** What the follow keeps itself: everything but the ask, whose kind is the
- *  model's (`FoundAskState.inFlight`). */
+/** Request kind belongs to `FoundAskState.inFlight`, not the page-follow state. */
 type FollowState = Omit<FoundConversationState, 'inFlight'>;
 
-/** One open found conversation's live follow.
- *
- *  Which ask is out, and which answer may land, is the model's
- *  (`model/found-follow.ts`): one ask at a time, and an answer is accepted only
- *  under the nonce of that ask, so an answer to an ask since forgotten (a
- *  reset, a close, a reopen) is dropped rather than applied beside the fresh
- *  state. The follow holds the pages, the timer and the row's presence, and
- *  changes its pages only when the shell hands it an accepted answer. */
+/** The model owns request correlation: allow one outstanding nonce and reject
+ *  answers invalidated by reset, close or reopen. This class owns pages, the
+ *  timer and row presence, applying only answers the shell accepted. */
 export class FoundFollow {
   readonly foundId: string;
   readonly ownerId: string;
   private own: FollowState;
   private stopped = false;
-  /** The timer is cancelled because the answer cannot change, but the
-   *  screen still notices the row leaving. */
+  /** A permanent refusal cancels polling without disabling row-presence updates. */
   private parked = false;
   private closed = false;
-  /** A render saw the row absent from the activity map. Only then can the
-   *  row come *back*: a `gone` answer arrives while the row is still listed,
-   *  because the server checks the process live and the map drops the row
-   *  only at its next scan. */
+  /** The left-map flag requires observed map absence before treating presence as a return.
+   *  A live process check can answer `gone` before the next map scan removes it. */
   private leftMap = false;
   private cancelTimer: () => void;
   private readonly every: (ms: number, fn: () => void) => () => void;
@@ -136,17 +110,15 @@ export class FoundFollow {
     this.cancelTimer = this.every(FOUND_REFRESH_MS, () => this.tick());
   }
 
-  /** What the screen draws: the follow's own state and the kind of the ask
-   *  out. A stopped screen has none it waits for. */
+  /** The state getter omits an outstanding request once following stops. */
   get state(): FoundConversationState {
     const inFlight = this.stopped ? undefined : this.ask()?.inFlight;
     return inFlight === undefined ? { ...this.own } : { ...this.own, inFlight };
   }
 
-  /** Whether the timer has stopped for good: closed, gone, or the row left. */
+  /** Following has stopped. A returned row may restart it unless explicitly closed. */
   get ended(): boolean { return this.stopped; }
 
-  /** The model's ask state, when it is this screen's. */
   private ask(): FoundAskState | null {
     const a = this.deps.askState();
     return a !== null && a.foundId === this.foundId ? a : null;
@@ -162,9 +134,8 @@ export class FoundFollow {
 
   private notify(): void { this.deps.changed?.(); }
 
-  /** One refresh tick. Skipped while any ask is pending. Until a first page
-   *  has landed it asks for the end again, so a conversation that had
-   *  nothing written yet, or whose first answer was lost, still appears. */
+  /** Retry the tail until a first page arrives, including for initially empty
+   *  transcripts or lost answers. Never overlap requests. */
   tick(): void {
     if (this.stopped || this.parked || this.pending()) return;
     if (!this.tailLanded()) { if (this.send('tail', undefined)) this.notify(); return; }
@@ -172,9 +143,8 @@ export class FoundFollow {
     this.send('after', { after: this.own.followEnd });
   }
 
-  /** The reader reached the top: ask for the page before the first one. A
-   *  history ask made while another is pending waits for that answer; the
-   *  model keeps that wish and asks for it with `found-history-wanted`. */
+  /** The model queues history intent behind an outstanding request and releases
+   *  it through `found-history-wanted` after the answer arrives. */
   earlier(): void {
     if (this.stopped || !this.tailLanded()) return;
     const first = this.own.pages[0];
@@ -182,7 +152,6 @@ export class FoundFollow {
     this.deps.dispatch({ kind: 'ui-found-earlier', foundId: this.foundId });
   }
 
-  /** The model says a history ask is to be sent now. */
   historyNow(): void {
     if (this.stopped || !this.tailLanded() || this.pending()) return;
     const first = this.own.pages[0];
@@ -190,9 +159,8 @@ export class FoundFollow {
     if (this.send('before', { before: first.from })) this.notify();
   }
 
-  /** The reader reached the bottom. While the newest end has been evicted
-   *  this resets: every retained page goes, the end is asked for again, and
-   *  the model forgets any ask pending so its answer cannot land beside it. */
+  /** Returning to an evicted newest end resets pages and invalidates pending
+   *  answers through `ui-found-latest` before requesting a fresh tail. */
   latest(): void {
     if (this.stopped || this.own.live || !this.tailLanded()) return;
     this.deps.dispatch({ kind: 'ui-found-latest', foundId: this.foundId });
@@ -201,8 +169,7 @@ export class FoundFollow {
     this.notify();
   }
 
-  /** An answer the model accepted as this screen's ask's. Does not notify:
-   *  the shell redraws after every accepted answer. */
+  /** The page method applies an accepted answer without notification: the shell redraws afterward. */
   page(a: FoundAnswer): void {
     if (this.stopped || a.foundId !== this.foundId) return;
     let s: FollowState = { ...this.own, unanswered: false };
@@ -217,27 +184,23 @@ export class FoundFollow {
     s = { ...s, refused: undefined, refusalKey: undefined };
     const tooLarge = page.too_large ?? 0;
     if (a.cursor === 'tail') {
-      // The tail is kept even when empty: its `from` is where history
-      // starts, and its `end` where the live follow does.
+      // Keep empty tails for their history and live-follow cursors.
       s = { ...s, pages: [page], followEnd: page.end, tooLarge, live: true };
     } else if (a.cursor === 'after') {
-      // The cursor moves and the count grows even with no records, so an
-      // append that was only oversized lines is warned once and not read
-      // again on every tick; a page with nothing in it is not kept.
+      // Advance and count skipped oversized lines even without records, so the
+      // next tick does not reread them. Empty append pages need not be retained.
       let pages = page.records.length > 0 ? [...s.pages, page] : s.pages;
       if (pages.length > FOUND_MAX_PAGES) pages = pages.slice(pages.length - FOUND_MAX_PAGES);
       s = { ...s, pages, followEnd: page.end, tooLarge: s.tooLarge + tooLarge };
     } else {
       const first = s.pages[0];
-      // Kept when it moves the start back, even with no records, so the
-      // next scroll to the top asks for what lies before it.
+      // Keep empty history pages if their cursor advances toward earlier text.
       const moves = first === undefined || page.from < first.from;
       let pages = moves ? [page, ...s.pages] : s.pages;
       let live = s.live;
       if (pages.length > FOUND_MAX_PAGES) {
         pages = pages.slice(0, FOUND_MAX_PAGES);
-        // The newest end has left the screen: nothing more is appended
-        // until the reader returns to the bottom and the screen resets.
+        // Pause appends after newest-page eviction until a return to the bottom.
         live = false;
       }
       s = { ...s, pages, live, tooLarge: s.tooLarge + tooLarge };
@@ -245,16 +208,14 @@ export class FoundFollow {
     this.own = s;
   }
 
-  /** The model accepted a silence for this screen's ask. Does not notify,
-   *  for `page`'s reason. */
+  /** The silence method records a request timeout without notification. The shell redraws afterward. */
   silence(): void {
     if (this.stopped) return;
     this.own = { ...this.own, unanswered: true };
   }
 
-  /** The row has left the activity map: the process exited. What is drawn
-   *  stays, the screen says so, and nothing more is asked. Does not notify:
-   *  it is called from the render that noticed. */
+  /** The row-gone method retains displayed text after the row leaves the map and stops polling.
+   *  No notification is needed because this runs during rendering. */
   rowGone(): void {
     this.leftMap = true;
     if (this.stopped) return;
@@ -262,13 +223,9 @@ export class FoundFollow {
     this.stop();
   }
 
-  /** The row is in the activity map again while the screen is open, after a
-   *  render saw it leave: the process is still there. The gone line goes,
-   *  and the screen resets to the end and follows again, its ask state
-   *  started over. A row that never left — still listed after a `gone`
-   *  answer, until the next scan drops it — has not come back, and the
-   *  screen keeps what it drew. Nothing once closed resumes. Does not
-   *  notify, for `rowGone`'s reason. */
+  /** Resume from a fresh tail only after observed map absence followed by
+   *  presence. A stale map row after a `gone` answer is not a return. Never
+   *  resume an explicitly closed screen. Rendering already supplies notification. */
   rowBack(): void {
     if (!this.leftMap) return;
     this.leftMap = false;
@@ -296,20 +253,16 @@ export class FoundFollow {
   }
 }
 
-// ---------- the screen ----------
 
-/** Refusals that describe a state rather than a failure: grey, and not
- *  dismissed, because nothing went wrong and "No longer running." has to stay
- *  on screen for as long as the conversation does. */
+/** These informational states are not dismissible. In particular, the ended
+ *  process notice must remain visible with its retained conversation. */
 const STATE_REFUSALS: ReadonlySet<FoundTranscriptRefusal> = new Set(['gone', 'busy', 'no_transcript_yet']);
 
-/** The reader is within this many pixels of an edge. `refreshTail`'s own
- *  tolerance. */
+/** The edge tolerance in pixels matches the session tail's. */
 const EDGE_PX = 8;
 
-/** The one page container per retained page, keyed by the byte range it
- *  covers, so a page that is still retained keeps its nodes across a patch
- *  and a page re-read over the same start with more in it is drawn afresh. */
+/** Key pages by both byte bounds. Retain unchanged nodes but redraw a page
+ *  when rereading its start produces more content. */
 const PAGE_ATTR = 'data-found-page';
 
 const pageKey = (page: FoundTranscript): string => `${page.from}-${page.end}`;
@@ -317,17 +270,11 @@ const pageKey = (page: FoundTranscript): string => `${page.from}-${page.end}`;
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
 
-/** A record's items as the session conversation draws them, each saying
- *  whether it is a prompt typed into the found session.
- *
- *  Prompts typed into a found session are drawn as prompts, without the
- *  operator's own styling: they are not the operator's messages. The live
- *  reader draws a `user` text record without the operator's marker as
- *  collapsed harness context, which is right for everything the harness fed
- *  itself (a finished task's notification, a slash command's echo) and wrong
- *  for a prompt. So only a record the server marks `typed: true` is read as a
- *  prompt here, with the operator's styling taken off it when it is drawn
- *  (`drawPage`); every other record folds exactly as the live view folds it. */
+/** The item parser shows server-marked `typed: true` records as prompts without claiming they
+ *  came from the operator. The live reader collapses unmarked user records as
+ *  harness context, appropriate for task notifications and command echoes but
+ *  not typed prompts. Temporarily apply the operator marker for parsing, then
+ *  remove operator styling in `drawPage`. Keep ordinary folding for other records. */
 function foundItems(record: unknown, display: DisplayPrefs): { item: TraceItem; prompt: boolean }[] {
   const typed = isRecord(record) && record.type === 'user' && record.typed === true
     && record.tunel_origin === undefined;
@@ -336,7 +283,7 @@ function foundItems(record: unknown, display: DisplayPrefs): { item: TraceItem; 
     .map((item) => ({ item, prompt: typed && item.kind === 'text' && item.role === 'user' }));
 }
 
-/** When a record was written, from the transcript's own ISO 8601 stamp. */
+/** Parse the transcript's ISO 8601 timestamp. Missing or invalid stamps stay unknown. */
 function recordTime(record: unknown): number | undefined {
   if (!isRecord(record) || typeof record.timestamp !== 'string') return undefined;
   const at = Date.parse(record.timestamp);
@@ -352,15 +299,14 @@ function drawPage(page: FoundTranscript, ctx: TraceContext, display: DisplayPref
       const row = traceRow(item, at ?? 0, ctx);
       const label = row.querySelector<HTMLElement>(':scope > .tlabel');
       if (prompt) {
-        // A prompt, but not the operator's: no "You", and not their bubble.
+        // Distinguish found prompts from the operator's messages.
         row.classList.replace('is-user', 'is-found-prompt');
         if (label) {
           if (at !== undefined) label.textContent = clockTime(at);
           else label.remove();
         }
       } else if (at === undefined && label) {
-        // A record with no stamp has no time to show; the one the renderer
-        // drew from a placeholder is taken off, and only that suffix.
+        // Remove only the placeholder timestamp suffix for unstamped records.
         const placeholder = ` · ${clockTime(0)}`;
         const text = label.textContent ?? '';
         if (text.endsWith(placeholder)) label.textContent = text.slice(0, -placeholder.length);
@@ -383,7 +329,6 @@ function refreshStatus(shell: HTMLElement, s: FoundConversationState): void {
   const slot = shell.querySelector('[data-found-status]') as HTMLElement;
   slot.replaceChildren();
   if (s.inFlight === 'tail' && s.pages.length === 0 && s.refused === undefined) {
-    // The app's own word for a screen waiting on its first answer.
     slot.appendChild(statusLine('Loading…', 'pending', 'data-found-pending'));
   }
   if (s.refused !== undefined) {
@@ -400,8 +345,8 @@ function refreshStatus(shell: HTMLElement, s: FoundConversationState): void {
       if (kept) slot.appendChild(kept);
     }
   } else if (s.unanswered && s.pages.length === 0) {
-    // Silence on the first ask leaves nothing else to read; on a later tick
-    // the next one tries again and the screen keeps what it has.
+    // Explain an unanswered first request. Later timeouts retain readable text
+    // while polling retries.
     const line = statusLine(FOUND_REFUSAL.unreadable, 'halt', 'data-found-unanswered');
     const kept = dismissible(line, `found-unanswered:${s.foundId}`);
     if (kept) slot.appendChild(kept);
@@ -419,7 +364,7 @@ function refreshPages(shell: HTMLElement, s: FoundConversationState, h: Handlers
   const firstBefore = tail.firstElementChild?.getAttribute(PAGE_ATTR);
   const ctx: TraceContext = {
     modelId: s.foundId,
-    // Read-only: no row drawn here may reach a control.
+    // Disable approval and spawned-navigation actions in this read-only view.
     h: { ...h, onApproval: () => {}, onOpenSpawnedChild: undefined, onOpenSpawnedPane: undefined },
     stateWord: 'running', settled: new Map(), offeredRule: new Set(), chosen: new Map(), display,
   };
@@ -445,22 +390,20 @@ function refreshPages(shell: HTMLElement, s: FoundConversationState, h: Handlers
   const firstAfter = tail.firstElementChild?.getAttribute(PAGE_ATTR);
   if (atBottom && s.live) tail.scrollTop = tail.scrollHeight;
   else if (firstBefore !== undefined && firstBefore !== null && firstAfter !== firstBefore) {
-    // History landed above the reader: keep what they were reading still.
+    // Compensate for prepended history to preserve the reading position.
     tail.scrollTop += tail.scrollHeight - heightBefore;
   }
 }
 
 function refreshTitle(shell: HTMLElement, s: FoundConversationState): void {
   const nick = shell.querySelector('[data-found-nickname]') as HTMLElement;
-  // The row's name is the folder the process works in; absent on the wire it
-  // reads as the id, which says nothing here.
+  // Suppress the id fallback when no descriptive row name was supplied.
   const name = s.row?.name !== undefined && s.row.name !== s.row.id ? s.row.name : '';
   if (nick.textContent !== name) nick.textContent = name;
   nick.hidden = name === '';
 }
 
-/** Draws the found conversation into `root`, building the shell once and
- *  patching it thereafter. */
+/** The conversation renderer reuses the shell to preserve conversation scroll and node state. */
 export function renderFoundConversation(root: HTMLElement, s: FoundConversationState, h: Handlers): void {
   let shell = root.firstElementChild as HTMLElement | null;
   if (!shell || shell.getAttribute('data-found') !== s.foundId) {
@@ -469,7 +412,8 @@ export function renderFoundConversation(root: HTMLElement, s: FoundConversationS
     shell.setAttribute('data-found', s.foundId);
     const top = el('div', { className: 'session-top' });
     top.setAttribute('data-session-top', '');
-    const back = el('button', { className: 'back-btn' }, '‹ Spawned');
+    const back = el('button', { className: 'back-btn' });
+    back.replaceChildren(backLabel('Spawned'));
     back.setAttribute('data-back', '');
     back.addEventListener('click', () => h.onBack());
     top.appendChild(back);

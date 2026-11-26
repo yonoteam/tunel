@@ -23,14 +23,14 @@ vi.mock('../src/conn.js', () => ({
     dispose(): void {}
   },
 }));
-// Capture navigation handlers only; the session renderer remains real.
 vi.mock('../src/views/workspaces.js', () => ({ renderWorkspaces: mocks.landing }));
 
 let stop: (() => void) | undefined;
 afterEach(() => { stop?.(); stop = undefined; vi.useRealTimers(); mocks.landing.mockClear(); });
 
-// Outer native words are deliberately projected to stopped even for active
-// native work. Replacing the app mode with native liveness must fail here.
+// Keep app mode based on outer state even when native work is active. Native-only outer
+// states project to stopped. Replacing mode with native liveness would fail the
+// `data-mode` and settled-tail assertions for those rows.
 test.each([
   ['independent', 'reconfiguring', undefined, 'running', 'reconfiguring', true, false, false],
   ['native', 'running', 'discovered', 'running', 'discovered', false, true, false],

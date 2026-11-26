@@ -73,8 +73,8 @@ it('an open child the server answers absent is presented as unknown, never as ru
     parent_id: 'root', execution_kind: 'native', state: 'stopped', native_state: 'completed',
     native_capabilities: allNativeCapabilities, native_generation: 3, native_task_label: 'Survey',
   });
-  // Removed by another device while open here: the retained route copy is
-  // asked for by id, and the authoritative answer is that it is gone.
+  // Another device can remove the open row. Query its retained route copy
+  // by id and apply the authoritative absent answer.
   let finished = retainUncertain(initialState.finished, [child], ['child'], 'root');
   finished = startIds(finished, 'root', ['child'], 'ids-1');
   const asked = projectSession({ ...withRows(root), modelId: 'child',
@@ -87,6 +87,6 @@ it('an open child the server answers absent is presented as unknown, never as ru
     .toEqual([asked.mode, 'unknown', 'unknown', 'Survey']);
   expect(result.native?.controls).toEqual(asked.native?.controls);
   expect(result.canRemove).toBe(false);
-  // Never a row any removal or eligibility reads.
+  // Retained route state must not enter removal or eligibility calculations.
   expect(rowsUnion(state.activity.models, state.finished).map((row) => row.id)).toEqual(['root']);
 });

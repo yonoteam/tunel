@@ -1,24 +1,15 @@
-/** Driving a slide-to-confirm by hand.
+/** jsdom has no `PointerEvent` constructor or pointer capture. These
+ *  `MouseEvent`s use pointer event names to invoke the listeners, but cannot
+ *  test capture. The guard in `slider.ts` permits this test environment.
  *
- *  jsdom implements no `PointerEvent` constructor at all and no pointer
- *  capture, so a gesture here is a sequence of `MouseEvent`s carrying the
- *  pointer type names. They reach the same listeners a real pointer stream
- *  does — what they cannot exercise is the capture, which is why the guard
- *  around it in `slider.ts` says so out loud.
- *
- *  It has no layout either: every measurement reads zero, so the track is
- *  given a width to be slid across. `TRACK_WIDTH` is the number the pointer
- *  distances below are computed from; the knob's usable span is a little less
- *  (see `KNOB_INSET`), which only means the fractions here are, if anything,
- *  slightly generous — a drag asked for at 0.55 lands near 0.57 and a drag
- *  asked for at 1 lands past the end and clamps. Both stay well clear of the
- *  0.75 threshold they are on either side of. */
+ *  jsdom also reports zero layout dimensions, so the tests supply a track
+ *  width. Pointer distances use `TRACK_WIDTH`, while `KNOB_INSET` reduces the
+ *  usable span. A fraction of 0.55 therefore reaches about 0.57, and 1 clamps
+ *  at the end. Both remain clear of the 0.75 confirmation threshold. */
 export const TRACK_WIDTH = 200;
 
-/** The id every synthetic pointer in these tests carries. A real pointer
- *  stream has one, and the code under test reads it before it asks for the
- *  capture — an event without one would take an early return and the capture
- *  would never be attempted at all. */
+/** Without a pointer id, the handler returns before attempting capture,
+ *  so every synthetic pointer event must include one. */
 export const POINTER_ID = 1;
 
 function pointer(type: string, clientX: number): MouseEvent {
@@ -27,7 +18,6 @@ function pointer(type: string, clientX: number): MouseEvent {
   return e;
 }
 
-/** Gives a track a width, since nothing in jsdom has one. */
 function measurable(track: HTMLElement, width = TRACK_WIDTH): HTMLElement {
   Object.defineProperty(track, 'clientWidth', { value: width, configurable: true });
   return track;
@@ -39,8 +29,6 @@ export function knobOf(track: HTMLElement): HTMLElement {
   return knob as HTMLElement;
 }
 
-/** Carries the knob `toFraction` of the way along and, unless told otherwise,
- *  lets go there. */
 export function slide(track: HTMLElement, toFraction = 1, release = true): void {
   if (track.clientWidth === 0) measurable(track);
   const knob = knobOf(track);
@@ -50,14 +38,10 @@ export function slide(track: HTMLElement, toFraction = 1, release = true): void 
   if (release) knob.dispatchEvent(pointer('pointerup', to));
 }
 
-/** A tap: pressed and released without going anywhere — the mis-touch the
- *  whole control exists to refuse.
- *
- *  The trailing `click` is not decoration. A browser synthesises one after a
- *  tap, so a stray `click` listener anywhere on the control would fire on a
- *  brushed screen — and a gesture built only from pointer events cannot see
- *  one. Dispatched on the knob and left to bubble, so a listener on either the
- *  knob or the track around it is caught. */
+/** A tap must not confirm the action. Browsers synthesise a `click` after
+ *  a tap, so dispatch it too: pointer events alone would miss an accidental
+ *  click listener. Bubbling from the knob tests listeners on both knob and
+ *  track. */
 export function tapKnob(track: HTMLElement): void {
   if (track.clientWidth === 0) measurable(track);
   const knob = knobOf(track);
@@ -66,18 +50,15 @@ export function tapKnob(track: HTMLElement): void {
   knob.dispatchEvent(pointer('click', 0));
 }
 
-/** Ends a gesture that was left held, the way iOS does when a system gesture
- *  takes the pointer away. Tests that assert on a knob mid-travel use it to
- *  put the control down afterwards. */
+/** iOS cancels the pointer when a system gesture interrupts a drag. Use
+ *  cancellation to clean up tests that inspect a partially dragged knob. */
 export function cancel(track: HTMLElement): void {
   knobOf(track).dispatchEvent(pointer('pointercancel', 0));
 }
 
-/** Drives a gesture whose move and release land somewhere else entirely —
- *  which is what dragging does the moment the finger leaves the 44px knob.
- *  Only the press is on the knob; everything after it goes to `elsewhere`,
- *  and can only reach the control through the pointer capture or through the
- *  document-level fallback that stands in when capture is refused. */
+/** After a finger leaves the 44px knob, move and release events target
+ *  another element. The control receives them only through pointer capture
+ *  or the document-level fallback used when capture fails. */
 export function slideOffTheKnob(track: HTMLElement, elsewhere: HTMLElement, toFraction = 1): void {
   if (track.clientWidth === 0) measurable(track);
   const to = TRACK_WIDTH * toFraction;
@@ -86,9 +67,8 @@ export function slideOffTheKnob(track: HTMLElement, elsewhere: HTMLElement, toFr
   elsewhere.dispatchEvent(pointer('pointerup', to));
 }
 
-/** A second release with no press in front of it, the shape an overlapping
- *  event path (a late capture release, a synthesised compatibility event)
- *  arrives in. */
+/** A late capture release or synthesised compatibility event can deliver
+ *  a second release without another press. */
 export function strayRelease(track: HTMLElement, atFraction = 1): void {
   knobOf(track).dispatchEvent(pointer('pointerup', TRACK_WIDTH * atFraction));
 }

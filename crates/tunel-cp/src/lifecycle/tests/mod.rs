@@ -6,8 +6,8 @@ use ResidentState as S;
 fn to(step: Step) -> Option<ResidentState> {
     match step {
         Step::To(s, _) => Some(s),
-        // Neither of these moves a record, which is the only question the
-        // property tests below ask this helper.
+        // Neither step changes a record's state, and the property tests use
+        // this helper only to ask whether the state changed.
         Step::Explain(_) | Step::Stay => None,
     }
 }

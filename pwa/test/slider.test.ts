@@ -1,9 +1,7 @@
 // @vitest-environment jsdom
-//
-// The slide-to-confirm control, on its own. Both of the actions it guards are
-// unretractable — a stop ends a resident mid-work, a send puts a half-typed
-// line into a working harness's stdin — so what has to be shown here is not
-// that a slider exists but that it *refuses a tap and accepts a slide*.
+// Stop ends a resident mid-work and Send writes a possibly half-typed line
+// into a working harness's stdin. Neither can be retracted, so test that a
+// tap cannot trigger them and a deliberate slide can.
 import { describe, it, expect, vi } from 'vitest';
 import { slideToConfirm, setSlideLabel, SLIDE_THRESHOLD, KNOB_INSET } from '../src/views/slider.js';
 import { slide, tapKnob, strayRelease, cancel, slideOffTheKnob, knobOf, TRACK_WIDTH } from './gesture.js';
@@ -19,8 +17,8 @@ const key = (t: HTMLElement, type: 'keydown' | 'keyup', k: string): void => {
 };
 
 describe('slide to confirm', () => {
-  // A tap is a press, a release, and the `click` a browser synthesises behind
-  // them — all three, or this would not see a stray click listener.
+  // Include the browser's synthetic click after press and release to detect
+  // accidental click listeners, not only pointer listeners.
   it('does not fire on a tap', () => {
     const fired = vi.fn();
     tapKnob(track(fired));
@@ -41,9 +39,8 @@ describe('slide to confirm', () => {
     expect(fired).toHaveBeenCalledTimes(1);
   });
 
-  // Held past the threshold, the control has to say so before the finger comes
-  // off it — otherwise the only way to learn whether the swipe was far enough
-  // is to let go and find out.
+  // Show armed state before release so the operator can tell whether the
+  // drag reached the confirmation threshold.
   it('says it is armed while the knob is held past the threshold', () => {
     const t = track(() => {});
     slide(t, 1, false);
@@ -51,12 +48,10 @@ describe('slide to confirm', () => {
     cancel(t);
   });
 
-  // The failure this control ships with if nothing catches it: dragging *is*
-  // moving the finger off the 44px knob, so once the pointer stream stops
-  // being delivered to the knob the gesture dies halfway down the track. The
-  // capture is what normally keeps it, and this is what happens when the
-  // browser refuses the capture — a real `NotFoundError` from
-  // `setPointerCapture`, forced here so the fallback is the only thing left.
+  // Dragging moves the finger off the 44px knob. Without capture or its
+  // fallback, knob listeners lose move/release events and cannot confirm.
+  // Force a real `NotFoundError` from `setPointerCapture` to exercise only
+  // the document-level fallback.
   it('still confirms when the capture is refused and the drag leaves the knob', () => {
     const fired = vi.fn();
     const t = track(fired);
@@ -72,14 +67,14 @@ describe('slide to confirm', () => {
 
     slideOffTheKnob(t, elsewhere, 1);
 
-    expect(refusals).toBe(1);              // the refusal really happened
+    expect(refusals).toBe(1);
     expect(fired).toHaveBeenCalledTimes(1);
     t.remove();
     elsewhere.remove();
   });
 
-  // And it does not answer to the whole screen afterwards: the fallback is
-  // bound for the length of one gesture and taken off when it ends.
+  // Remove document listeners when the gesture ends so later page gestures
+  // cannot trigger this control.
   it('stops listening to the document once the gesture is over', () => {
     const fired = vi.fn();
     const t = track(fired);
@@ -89,8 +84,7 @@ describe('slide to confirm', () => {
     slideOffTheKnob(t, elsewhere, 1);
     expect(fired).toHaveBeenCalledTimes(1);
 
-    // A whole second gesture performed nowhere near the control. Nothing was
-    // pressed on the knob, so nothing may be confirmed by it.
+    // Document-level move/release without a knob press must not confirm.
     elsewhere.dispatchEvent(new MouseEvent('pointermove', { clientX: 400, bubbles: true }));
     elsewhere.dispatchEvent(new MouseEvent('pointerup', { clientX: 400, bubbles: true }));
     expect(fired).toHaveBeenCalledTimes(1);
@@ -106,9 +100,8 @@ describe('slide to confirm', () => {
     expect(fired).toHaveBeenCalledTimes(2);
   });
 
-  // The property the test above is named after but does not check: one press,
-  // one release, one send — even when a second release arrives behind it, the
-  // way an overlapping event path or a late capture release produces one.
+  // An overlapping event path or late capture release can duplicate release.
+  // One press must still confirm only once.
   it('cannot be fired twice by one gesture', () => {
     const fired = vi.fn();
     const t = track(fired);
@@ -117,25 +110,22 @@ describe('slide to confirm', () => {
     expect(fired).toHaveBeenCalledTimes(1);
   });
 
-  // The knob has to arrive where the fill does. A percentage inside
-  // `translateX()` resolves against the knob's own width, so the obvious
-  // spelling moves a 44px knob 44px and leaves it stranded a fifth of the way
-  // along a phone-width track while the fill swept past it.
+  // A percentage in `translateX()` uses the knob's width, not the track's.
+  // Using it would move a 44px knob only 44px while the fill spans the track.
   it('carries the knob the whole span of the track, not its own width', () => {
     const t = track(() => {});
     const knob = knobOf(t);
     Object.defineProperty(knob, 'offsetWidth', { value: 44, configurable: true });
     const span = TRACK_WIDTH - 44 - KNOB_INSET * 2;
-    // Read at the far end, with the knob still held: a release snaps it home.
+    // Inspect while held because release resets the knob position.
     slide(t, 1, false);
     expect(knob.style.transform).toBe(`translateX(${span}px)`);
     expect(knob.style.transform).not.toContain('%');
     cancel(t);
   });
 
-  // The resting look is one look. Set at construction rather than left for the
-  // first gesture to establish, or the control has one appearance until it is
-  // first touched and a different one for the rest of its life.
+  // Initialise resting styles at construction so the first interaction
+  // does not change the control's subsequent idle appearance.
   it('rests the same way before it is ever touched as after', () => {
     const t = track(() => {});
     const knob = knobOf(t);
@@ -163,9 +153,8 @@ describe('slide to confirm', () => {
     expect(fired).not.toHaveBeenCalled();
   });
 
-  // A gesture nobody can perform is a wall, so there is a keyboard path — but
-  // it is a second door into the same room, not a way around the lock. A
-  // control that refuses a finger and accepts a Return key is not disabled.
+  // Provide a keyboard activation path for accessibility, but apply the same
+  // disabled state as pointer activation.
   it('will not fire from the keyboard while it is disabled either', () => {
     const fired = vi.fn();
     const t = track(fired);
@@ -179,22 +168,21 @@ describe('slide to confirm', () => {
     expect(fired).toHaveBeenCalledTimes(1);
   });
 
-  // What a native button does, and the reason it does it: Space acts on the
-  // way up, so a key held down by mistake can still be escaped by moving focus
-  // away before it is released.
+  // Match native buttons: Space activates on release so moving focus away
+  // while the key is held can cancel activation.
   it('acts on Enter down and on Space up, the way a button does', () => {
     const fired = vi.fn();
     const t = track(fired);
 
     key(t, 'keydown', ' ');
-    expect(fired).not.toHaveBeenCalled();   // still holding it down
+    expect(fired).not.toHaveBeenCalled();
     key(t, 'keyup', ' ');
     expect(fired).toHaveBeenCalledTimes(1);
 
     key(t, 'keydown', 'Enter');
     expect(fired).toHaveBeenCalledTimes(2);
     key(t, 'keyup', 'Enter');
-    expect(fired).toHaveBeenCalledTimes(2); // and not twice for the one press
+    expect(fired).toHaveBeenCalledTimes(2);
   });
 
   it('says what it does, for anyone listening rather than looking', () => {
@@ -203,9 +191,8 @@ describe('slide to confirm', () => {
     expect(t.getAttribute('aria-label')).toContain('Send');
   });
 
-  // An aria-label masks the text inside the element it is on, so the caption
-  // under the label — the one thing that says a stop can be undone — reaches a
-  // screen reader only by being pointed at.
+  // An aria-label overrides descendant text. Reference the caption with
+  // `aria-describedby` so a screen reader also announces that pick-up is possible.
   it('has its caption announced rather than swallowed by its own label', () => {
     const t = slideToConfirm({
       label: 'Stop', caption: 'you can pick it up again',
@@ -217,7 +204,6 @@ describe('slide to confirm', () => {
     expect(cap.textContent).toBe('you can pick it up again');
   });
 
-  // Two of these on one screen must not describe the same node.
   it('gives each caption an id of its own', () => {
     const one = slideToConfirm({ label: 'Stop', caption: 'a', className: 'x', onConfirm: () => {} });
     const two = slideToConfirm({ label: 'Stop', caption: 'b', className: 'x', onConfirm: () => {} });
@@ -232,12 +218,11 @@ describe('slide to confirm', () => {
     expect(t.getAttribute('aria-label')).not.toContain('Send');
   });
 
-  // A finger on the knob must never become a scroll of whatever container
-  // holds the slider: on the landing that is `#app`, which can scroll under a
-  // deploy or root card, and a pan it takes ends the pointer and snaps the
-  // knob back. The operator, on device: "I slide towards the right, and
-  // sometimes, the slider returns to the left without moving to the next
-  // step." The label is left alone, so the page still scrolls from there.
+  // On a phone, sliding right sometimes returned the slider to the left without
+  // advancing. A completed slide must advance to the next step.
+  // Scrolling `#app` during a knob drag cancels the pointer and resets the
+  // slider. This caused slides to return left without advancing on device.
+  // Prevent touch scrolling on the knob while allowing it from the label.
   it('keeps a touch on the knob from scrolling, and leaves the track alone', () => {
     const t = track(() => {});
     for (const type of ['touchstart', 'touchmove']) {

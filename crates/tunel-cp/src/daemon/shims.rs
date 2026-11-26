@@ -1,30 +1,29 @@
 //! Live connections to residents' adapter sockets, kept apart from the rest
 //! of `Cp`.
 //!
-//! Every registered connection is tagged with an epoch, minted fresh each
-//! time a model id is (re)registered. The rule this type exists to carry is
-//! that **a stale connection must not retract the replacement that
-//! superseded it**: a resident that is interrupted and relaunched, or whose
-//! shim merely redials, can have its old connection report an exit or close
-//! after the new one has already registered. Before this type, that rule was
-//! a comparison repeated at each of `serve_shim`'s several touch points and
-//! the registration/liveness reads scattered through the rest of the daemon;
-//! here it is one method, [`Shims::drop_if_current`], and every other read
-//! goes through [`Shims::is_connected`] or [`Shims::send`]. The invariant
-//! that used to depend on every call site remembering the same comparison is
-//! now a property `Shims` itself upholds.
+//! Every registered connection is tagged with an epoch, a new number assigned
+//! each time a model id is registered or registered again. The rule this type
+//! enforces is that **a stale connection must not remove the replacement that
+//! superseded it**. When a resident is interrupted and relaunched, or its
+//! shim only redials, the old connection can report an exit or close after
+//! the new one has registered. The rule is implemented once, in
+//! [`Shims::drop_if_current`], and every other read goes through
+//! [`Shims::is_connected`] or [`Shims::send`], so no call site has to repeat
+//! the epoch comparison.
 //!
-//! `accept` and `serve_shim` are free functions taking `&Arc<Cp>`/`&Cp` rather
-//! than methods on `Shims`, for the same reason `link.rs`'s `dial_loop` and
-//! `serve` are free functions: serving a connection dispatches into the
-//! command layer (registry, launcher, pending approvals, trace) that a
-//! connection-table type must not hold — see the lock-order note below.
+//! `accept` and `serve_shim` are free functions taking `&Arc<Cp>` or `&Cp`
+//! rather than methods on `Shims`, for the same reason `link.rs`'s
+//! `dial_loop` and `serve` are free functions: serving a connection
+//! dispatches into the command layer (registry, launcher, pending approvals,
+//! trace), which a connection-table type must not hold (see the lock-order
+//! paragraph below).
 //!
-//! When owner lifecycle state changes, callers first take the per-resident
-//! local gate and cross-process lifecycle flock, then perform short Registry
-//! transactions. The Registry lock is never held while waiting on launcher or
-//! socket I/O. The connection table itself is only read or changed in short
-//! operations; `Shims` holds neither a Registry nor lifecycle lock.
+//! When an owner's lifecycle state changes, callers first take the
+//! per-resident local gate and cross-process lifecycle flock, then run short
+//! registry transactions. The registry lock is never held while waiting on
+//! launcher or socket I/O. The connection table is only read or changed in
+//! short operations, and `Shims` holds neither a registry lock nor a
+//! lifecycle lock.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -42,13 +41,15 @@ use crate::launcher::Liveness;
 use crate::lifecycle;
 use crate::registry::ResidentState;
 
-use super::{Cp, OwnerHardStopIntentResolution};
+use super::{Cp, OwnerHardStopIntentResolution, LIVENESS_POLL, LOST_RESIDENT_DEADLINE};
 
-/// Bounds shim writes so a wedged harness cannot hold a worker forever.
+/// The write timeout on a shim socket, so a harness that stops reading cannot
+/// hold a worker forever.
 const SHIM_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Includes the configured default ordinary-trace channel ceiling plus one
-/// complete protocol frame of adapter-envelope overhead. Fixed across configs
-/// so an operator cannot turn an untrusted line into an unbounded allocation.
+/// The longest adapter line read: the default ceiling of an ordinary trace
+/// channel plus one complete protocol frame for the adapter envelope. It does
+/// not follow the configuration, so no configuration can turn an untrusted
+/// line into an unbounded allocation.
 pub(crate) const MAX_ADAPTER_LINE_BYTES: usize =
     crate::store::DEFAULT_TRACE_CAP_BYTES as usize + proto::frame::MAX_FRAME_BYTES;
 
@@ -88,21 +89,21 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Opt
     }
 }
 
-/// What became of one write to a resident's shim.
+/// The result of one write to a resident's shim.
 ///
-/// `NotConnected` and `Failed` are different facts, not two spellings of
-/// failure: the first says no socket is registered for this resident, the
-/// second that one was and the bytes did not get through it. A caller holding
-/// something the harness is blocked on has to tell them apart.
+/// `NotConnected` and `Failed` are different facts, not two names for one
+/// failure. `NotConnected` means no socket is registered for this resident.
+/// `Failed` means one was, and the bytes were not written to it. A caller
+/// holding a request the harness is blocked on must distinguish them.
 pub(crate) enum ShimWrite {
     Sent,
     NotConnected,
     Failed(anyhow::Error),
 }
 
-/// One registered connection. Writers for this socket serialize against one
-/// another, while its active bit lets replacement/drop invalidate leases
-/// without waiting for a possibly blocked write.
+/// One registered connection. Writers to this socket serialise on its writer
+/// mutex, and its `active` flag lets a replacement or drop invalidate leases
+/// without waiting for a write that may be blocked.
 struct ShimConnection {
     epoch: u64,
     registered_at_ms: u64,
@@ -110,10 +111,10 @@ struct ShimConnection {
     writer: Mutex<UnixStream>,
 }
 
-/// A reference to exactly one authenticated owner connection, captured under
-/// the short registration-table lock. Its final active check is the send's
-/// linearization point relative to replacement/drop; an invalidated lease
-/// cannot be reused as the current route.
+/// A reference to exactly one authenticated owner connection, taken under the
+/// short connection-table lock. The `active` check made under the writer
+/// mutex orders the send against a replacement or drop. A lease whose
+/// connection was invalidated can never send again.
 #[derive(Clone)]
 pub(crate) struct ShimLease(Arc<ShimConnection>);
 
@@ -154,6 +155,15 @@ impl ShimLease {
             Ok(line) => line,
             Err(err) => return ShimWrite::Failed(err),
         };
+        // The writer mutex is held while `authorize` and `before_write` run,
+        // and those open registry transactions, so the writer ranks above the
+        // registry.
+        #[cfg(debug_assertions)]
+        let _order = super::lock_order::Held::enter(
+            super::lock_order::Rank::ShimWriter,
+            &self.0.writer,
+            None,
+        );
         let mut writer = self.0.writer.lock().expect("shim writer");
         if !self.is_active() {
             return ShimWrite::NotConnected;
@@ -161,10 +171,10 @@ impl ShimLease {
         if let Err(err) = authorize() {
             return ShimWrite::Failed(err);
         }
-        // This point is after per-connection serialization and after the
-        // final authorization/invalidation check, but no global lock is held.
-        // That check is the send's linearization point: a replacement/drop
-        // after it orders after this admitted send; one before it fails closed.
+        // At this point the writer mutex is held and the final `active` and
+        // authorization checks have passed, but no global lock is held. Those
+        // checks order the send: a replacement or drop after them takes effect
+        // after this send, and one before them makes the send fail.
         if let Err(error) = before_write() {
             return ShimWrite::Failed(error);
         }
@@ -192,15 +202,16 @@ fn serialize_message(msg: &CpToShim) -> anyhow::Result<Vec<u8>> {
     Ok(line)
 }
 
-/// Live shim sockets, tagged so a stale connection cannot retract a
-/// replacement, plus the listener new ones arrive on.
+/// Live shim sockets, tagged so a stale connection cannot remove its
+/// replacement, and the listener that accepts new ones.
 pub(crate) struct Shims {
-    /// Current connection per owner. The stamp is when it registered, which
-    /// is the half of the stop-that-stays-stopped rule the lifecycle table
-    /// cannot see — see `Cp::promote_if_fresh`.
+    /// The current connection per owner. Its registration time is the half of
+    /// the rule "a stopped resident stays stopped" that the lifecycle table
+    /// does not record (see `Cp::promote_if_fresh`).
     conns: Mutex<HashMap<String, Arc<ShimConnection>>>,
     epoch: AtomicU64,
-    /// Bound by daemon construction; absent for one-shot operator commands.
+    /// Set when the daemon is constructed, and absent for one-shot operator
+    /// commands.
     listener: Mutex<Option<UnixListener>>,
 }
 
@@ -225,7 +236,7 @@ impl Shims {
         self.listener.lock().expect("shim listener").is_some()
     }
 
-    /// A fresh epoch, unique for the lifetime of this `Shims`.
+    /// Returns a new epoch, unique for the lifetime of this `Shims`.
     fn next_epoch(&self) -> u64 {
         self.epoch.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -233,13 +244,14 @@ impl Shims {
     /// Registers a connection for `model_id` under a fresh epoch, returning
     /// it so the caller can tag messages it reads from the same connection.
     ///
-    /// Stamps the moment it registered, from the same clock the registry
-    /// stamps `state_since` with — the two are only comparable because they
-    /// are the same clock.
+    /// Records the registration time from the clock the registry uses for
+    /// `state_since`. The two times are comparable only because they come
+    /// from the same clock.
     pub(crate) fn register(&self, model_id: &str, sock: UnixStream) -> u64 {
         let mut conns = self.conns.lock().expect("shims");
-        // Mint while holding the table lock so two racing registrations cannot
-        // insert an older epoch after a newer one and make a stale route current.
+        // The epoch is assigned while the table lock is held, so two
+        // concurrent registrations cannot insert an older epoch after a newer
+        // one and make a stale connection current.
         let epoch = self.next_epoch();
         let connection = Arc::new(ShimConnection {
             epoch,
@@ -247,9 +259,9 @@ impl Shims {
             active: AtomicBool::new(true),
             writer: Mutex::new(sock),
         });
-        // Invalidation is the replacement linearization point for any sender
-        // already holding the old lease. Only after it is inactive does this
-        // new connection become the table's current route.
+        // Clearing the old connection's `active` flag orders the replacement
+        // against any sender already holding the old lease. Only after that
+        // does the new connection become the table's current entry.
         if let Some(previous) = conns.get(model_id) {
             previous.active.store(false, Ordering::Release);
         }
@@ -257,12 +269,13 @@ impl Shims {
         epoch
     }
 
-    /// When the connection registered under `epoch` for `model_id` registered,
-    /// or `None` if that is no longer the registered connection.
+    /// Returns the registration time of the connection registered under
+    /// `epoch` for `model_id`, or `None` if that is no longer the registered
+    /// connection.
     ///
-    /// Non-destructive, unlike [`Shims::drop_if_current`], because the caller
-    /// asking this is deciding whether to believe a message and the connection
-    /// goes on living either way.
+    /// It removes nothing, unlike [`Shims::drop_if_current`], because the
+    /// caller is deciding whether to act on a message, and the connection
+    /// stays registered either way.
     pub(crate) fn registered_at(&self, model_id: &str, epoch: u64) -> Option<u64> {
         self.conns
             .lock()
@@ -283,10 +296,11 @@ impl Shims {
             .map(|connection| connection.epoch)
     }
 
-    /// Whether a shim is currently registered for `model_id`. Read wherever a
-    /// connected shim is stronger evidence than a record or a launcher probe
-    /// — a forget refusal, a reconciliation pass, a lost-connection handler
-    /// re-checking after a registry write it did not hold the lock through.
+    /// Whether a shim is currently registered for `model_id`. Callers read it
+    /// wherever a connected shim is stronger evidence than a record or a
+    /// launcher probe: a forget refusal, a reconciliation pass, or a
+    /// lost-connection handler checking again after a registry write during
+    /// which it did not hold the lock.
     pub(crate) fn is_connected(&self, model_id: &str) -> bool {
         self.conns
             .lock()
@@ -297,11 +311,11 @@ impl Shims {
 
     /// Removes `model_id`'s registered connection only if `epoch` is `None`
     /// (the caller was never tracking one) or matches the epoch currently
-    /// registered, and reports whether it did. This is the epoch rule in
-    /// full: a connection whose epoch no longer matches — because a
-    /// replacement has already registered under the same model id — must not
-    /// retract that replacement, whether the stale connection is reporting
-    /// its own exit or merely closing.
+    /// registered, and returns whether it removed it. This is the whole epoch
+    /// rule: a connection whose epoch no longer matches, because a
+    /// replacement has registered under the same model id, must not remove
+    /// that replacement, whether the stale connection is reporting its own
+    /// exit or only closing.
     pub(crate) fn drop_if_current(&self, model_id: &str, epoch: Option<u64>) -> bool {
         let mut conns = self.conns.lock().expect("shims");
         let current =
@@ -315,9 +329,10 @@ impl Shims {
         current
     }
 
-    /// Writes one message to a resident's shim. Clones the socket before its
-    /// bounded blocking write so one wedged harness cannot hold the
-    /// connection table and block registration or cleanup.
+    /// Writes one message to a resident's shim. It takes a lease on the
+    /// connection before the blocking write, which has a timeout, so a
+    /// harness that stops reading cannot hold the connection table and block
+    /// registration or cleanup.
     pub(crate) fn send(&self, model_id: &str, msg: &CpToShim) -> ShimWrite {
         let Some(lease) = self.lease_current(model_id) else {
             return ShimWrite::NotConnected;
@@ -335,9 +350,10 @@ impl Shims {
             .map(ShimLease)
     }
 
-    /// Captures the exact currently registered connection under the short
-    /// table lock. The lease's per-connection active check orders its later
-    /// write against replacement/drop without keeping this global table locked.
+    /// Takes a lease on the currently registered connection, if its epoch is
+    /// `expected_epoch`, under the short table lock. The lease's own `active`
+    /// check orders its later write against a replacement or drop without
+    /// keeping the table locked.
     pub(crate) fn lease_if_epoch(&self, owner_id: &str, expected_epoch: u64) -> Option<ShimLease> {
         self.conns
             .lock()
@@ -351,9 +367,9 @@ impl Shims {
     }
 
     /// Sets a write timeout on the socket currently registered for
-    /// `model_id`, for a test standing in for a harness that has stopped
-    /// reading its socket. Test-only: production binds the same kind of
-    /// bound in `serve_shim`, on connect, and never touches it again.
+    /// `model_id`, for a test that stands in for a harness that has stopped
+    /// reading its socket. Production sets its timeout once, in `serve_shim`
+    /// on connect, and never changes it.
     #[cfg(feature = "testing")]
     pub(crate) fn set_write_timeout_for_test(&self, model_id: &str, timeout: Duration) {
         let connection = self.conns.lock().expect("shims").get(model_id).cloned();
@@ -368,8 +384,9 @@ impl Shims {
     }
 }
 
-/// Runs the adapter accept loop until shutdown. A no-op on a `Cp` with no
-/// bound listener — a one-shot command opened through `Cp::open`.
+/// Runs the adapter accept loop until shutdown. It does nothing on a `Cp`
+/// with no bound listener, which is a one-shot command opened through
+/// `Cp::open`.
 pub(crate) fn accept(cp: &Arc<Cp>) {
     let listener = {
         let listener = cp.shims.listener.lock().expect("shim listener");
@@ -385,7 +402,7 @@ pub(crate) fn accept(cp: &Arc<Cp>) {
         }
     };
     for stream in listener.incoming() {
-        if cp.stopping() {
+        if cp.shutdown.stopping() {
             return;
         }
         let Ok(stream) = stream else { continue };
@@ -394,28 +411,28 @@ pub(crate) fn accept(cp: &Arc<Cp>) {
     }
 }
 
-/// The most a native event's metadata may serialize to: everything in the
-/// envelope except a record's body. The identifiers and a child's `label` and
-/// `name` reach `native.json` and the activity map, so they stay fenced. A
-/// record body is not fenced here: the line it came on is already bounded by
-/// `MAX_ADAPTER_LINE_BYTES`, and the outbox stores it whole, sends it in parts
-/// and replaces it with a marker past `MAX_CHUNKED_BYTES`, as it does for the
-/// owner's own records.
+/// The maximum serialized size of a native event's metadata, which is
+/// everything in the envelope except a record's body. The identifiers and a
+/// child's `label` and `name` are written to `native.json` and the activity
+/// map, so they are limited here. A record body is not limited here: the line
+/// it arrived on is already limited by `MAX_ADAPTER_LINE_BYTES`, and the
+/// outbox stores it whole, sends it in parts, and replaces it with a marker
+/// above `MAX_CHUNKED_BYTES`, as for the owner's own records.
 const MAX_NATIVE_METADATA_BYTES: usize = 2 * proto::frame::MAX_FRAME_BYTES;
 
-/// Which bound a native event broke, by how much, and what the event was.
+/// The limit a native event exceeded, its size, and the kind of event.
 struct NativeExcess {
     bound: &'static str,
     limit: usize,
     size: usize,
-    /// `child`, or the record's kind as the outbox names it in its own logs,
-    /// so a refusal is found by the same journal query as a split record.
+    /// `child`, or the record's kind as the outbox writes it in its own log
+    /// lines, so one journal query finds both a refusal and a split record.
     event: String,
 }
 
-/// `None` when the event's metadata fits its bound. A record is measured with
-/// its body replaced by `null`; any other event is measured whole. A size that
-/// cannot be measured is reported as exceeding, as before.
+/// Returns `None` when the event's metadata fits its limit. A record is
+/// measured with its body replaced by `null`, and any other event is measured
+/// whole. A size that cannot be measured counts as exceeding the limit.
 fn native_event_excess(envelope: &crate::native::NativeEventEnvelope) -> Option<NativeExcess> {
     use crate::native::{NativeEventEnvelope, NativeEventKind};
     let (event, size) = match &envelope.event {
@@ -442,14 +459,16 @@ fn native_event_excess(envelope: &crate::native::NativeEventEnvelope) -> Option<
     })
 }
 
-/// How much of a refused event's `native_agent_id` the journal line keeps.
-/// The id is untrusted and is often the very field that broke the bound, so
-/// printed whole it could be most of a line `MAX_ADAPTER_LINE_BYTES` allows.
+/// The number of characters of a refused event's `native_agent_id` that the
+/// journal line keeps. The id is untrusted and is often the field that
+/// exceeded the limit, so printed whole it could fill most of a line of
+/// `MAX_ADAPTER_LINE_BYTES`.
 const MAX_LOGGED_AGENT_ID_CHARS: usize = 64;
 
-/// The journal line for a refused native event: the event type and size on
-/// both, the owner and bound only once the peer is bound to it. The child's
-/// id is cut to a prefix, with its full length beside it.
+/// Writes the journal line for a refused native event. The line always
+/// carries the event type and size, and carries the owner and limit only
+/// once the peer is bound to that owner. The child's id is cut to a prefix,
+/// with its full length beside it.
 fn log_native_refusal(
     owner: Option<&str>,
     envelope: &crate::native::NativeEventEnvelope,
@@ -478,11 +497,13 @@ fn log_native_refusal(
     }
 }
 
-/// Serves one shim to EOF. Kernel peer identity plus launcher verification
-/// binds its first claimed model; otherwise same-UID residents could forge
-/// another resident's trace or exit.
+/// Serves one shim connection until EOF. The kernel's peer identity, checked
+/// by the launcher, binds the connection to the first model id it claims.
+/// Without that check, a resident under the same UID could forge another
+/// resident's trace or exit.
 fn serve_shim(cp: &Arc<Cp>, stream: UnixStream) {
-    // Read kernel peer identity before believing caller-controlled messages.
+    // The kernel's peer identity is read before any message from the peer is
+    // acted on.
     let peer = match crate::launcher::Peer::of(&stream) {
         Ok(peer) => peer,
         Err(err) => {
@@ -525,11 +546,11 @@ fn serve_shim(cp: &Arc<Cp>, stream: UnixStream) {
                 } else {
                     tracing::warn!("oversized unauthenticated adapter line refused");
                 }
-                // The reader stops one byte past the bound and leaves the rest
-                // of the line unread, so the next read would start mid-line:
-                // framing is lost and the connection cannot go on. A bound
-                // peer must reach the epoch-safe unregister below; otherwise
-                // the retained writer keeps its dead socket alive.
+                // The reader stops one byte past the limit and leaves the rest
+                // of the line unread, so the next read would start mid-line.
+                // Framing is lost and the connection cannot continue. A bound
+                // peer must reach the epoch-checked unregister below, or the
+                // retained writer keeps its dead socket open.
                 break;
             }
             Ok(None) => break,
@@ -558,14 +579,15 @@ fn serve_shim(cp: &Arc<Cp>, stream: UnixStream) {
                         }),
                     );
                 }
-                // An unauthenticated peer that opens with an oversized event
-                // gets no further reading: hang up.
+                // A peer not yet bound that opens with an oversized event is
+                // disconnected.
                 if bound.is_none() {
                     break;
                 }
-                // Once bound, the line parsed, so framing is intact: refuse
-                // this one record and go on reading. Hanging up here made the
-                // shim redial, and each close read as the resident ending.
+                // For a bound peer the line parsed, so framing is intact. Only
+                // this record is refused and reading continues. Disconnecting
+                // would make the shim redial, and each close would be reported
+                // as the resident ending.
                 continue;
             }
         }
@@ -582,8 +604,9 @@ fn serve_shim(cp: &Arc<Cp>, stream: UnixStream) {
             None => {
                 let model_id = msg.model_id().to_string();
                 if let Err(err) = cp.launcher.verify_peer(&model_id, peer) {
-                    // Log claimed and kernel-observed identities, then drop
-                    // the connection because it cannot speak for this model.
+                    // Logs the claimed and the kernel-observed identities, then
+                    // drops the connection, because it may not act for this
+                    // model.
                     tracing::warn!(
                         claimed = %model_id,
                         peer_pid = peer.pid,
@@ -591,7 +614,8 @@ fn serve_shim(cp: &Arc<Cp>, stream: UnixStream) {
                         reason = %err,
                         "a connection on the adapter socket claimed a resident it does not belong to; refused"
                     );
-                    // Expose only safe refusal detail on the activity map.
+                    // The activity map shows only the refusal, not the peer's
+                    // identity details.
                     cp.note_refused_connection(&model_id);
                     return;
                 }
@@ -606,7 +630,8 @@ fn serve_shim(cp: &Arc<Cp>, stream: UnixStream) {
                     }
                 }
                 if let Ok(dup) = stream.try_clone() {
-                    // Bound replies so a stuck forwarder cannot hang this thread.
+                    // A write timeout, so a forwarder that stops reading cannot
+                    // block this thread.
                     let _ = dup.set_write_timeout(Some(SHIM_WRITE_TIMEOUT));
                     epoch = Some(cp.shims.register(&model_id, dup));
                 }
@@ -623,59 +648,64 @@ fn serve_shim(cp: &Arc<Cp>, stream: UnixStream) {
                 continue;
             }
         }
-        // Any harness message promotes `Starting` once. `Hello` proves only
-        // that the shim, not the harness, could start. `SessionStarted` is the
-        // exception to doing that here: its dedicated handler writes the
+        // The first harness message on a connection promotes `Starting`.
+        // `Hello` proves only that the shim started, not the harness.
+        // `SessionStarted` is not promoted here: its own handler writes the
         // session id and promotes in one registry transaction. Publishing
-        // `Running` first leaves a real interval in which an interrupt sees
-        // no session to relaunch and turns the requested restart into a stop.
+        // `Running` before the session id is written leaves an interval in
+        // which an interrupt finds no session to relaunch and turns the
+        // requested restart into a stop.
         let session_started = matches!(&msg, ShimToCp::SessionStarted { .. });
         let first_harness_message =
             !promoted && !matches!(&msg, ShimToCp::Hello { .. } | ShimToCp::NativeEvent { .. });
         if first_harness_message && !session_started {
             promoted = true;
             let model_id = msg.model_id().to_string();
-            // Through the registration-time rule, not straight at the table: a
-            // process a stop has already killed can still have a message
-            // buffered on this socket, and believing it would undo the stop.
+            // The promotion goes through the registration-time check, not
+            // directly to the registry. A process that a stop has already
+            // killed can still have a message buffered on this socket, and
+            // acting on it would undo the stop.
             let promote = cp.promote_if_fresh(&model_id, epoch);
             match promote {
-                // Out of `Starting`, and only out of `Starting`: it is the
-                // one of the five states this event lifts that a live
-                // harness cannot be sitting in. Outside the registry
-                // transaction, because releasing a request writes the
-                // mirror.
+                // Only a promotion out of `Starting` drops older pending
+                // approvals: of the five states this event promotes,
+                // `Starting` is the one a live harness cannot be in. The drop
+                // runs outside the registry transaction, because releasing a
+                // request writes the approvals mirror.
                 Ok(Some((ResidentState::Starting, stamped))) => {
                     cp.drop_pending_approvals_asked_before(&model_id, stamped);
                 }
-                // Nothing moved — a resident that was already running, which
-                // is every redial onto a healthy record — or it moved out of
-                // a state whose harness may be the one that asked. See
-                // `drop_pending_approvals_asked_before` for why the other
-                // four release nothing.
+                // Either nothing changed (a resident already running, which is
+                // every redial onto a healthy record), or the record left a
+                // state whose harness may be the one that asked.
+                // `drop_pending_approvals_asked_before` explains why the other
+                // four states release nothing.
                 Ok(Some(_)) | Ok(None) => {}
                 Err(err) => tracing::warn!(error = %err, "could not mark a resident running"),
             }
-            // A harness speaking owes the trace nothing itself — the pick-up
-            // and the resume are marked by the `Launched` that ordered them,
-            // which is the only transition that can tell one from the other.
-            // But the process that ordered it is often not this one: the
-            // operator's own `tunel-cp resume` writes the obligation and exits
-            // before the harness it launched ever connects. So the first
-            // message on a connection is the daemon's first chance to pay a
-            // debt somebody else recorded, and the drain runs here rather than
-            // leaving it to a reconciliation pass up to an interval away.
+            // The first harness message needs no trace record of its own. The
+            // pick-up and the resume are marked by the `Launched` transition
+            // that started them, which is the only transition that can tell
+            // the two apart. But that transition is often written by another
+            // process: the operator's own `tunel-cp resume` records the pending
+            // mark and exits before the harness it launched connects. So the
+            // first message on a connection is the daemon's first chance to
+            // append a mark another process recorded, and the drain runs here
+            // rather than waiting up to one interval for a reconciliation pass.
             //
-            // **Before this message is handled, and that is load bearing.** The
-            // other debt a `tunel-cp resume` records is the conversation the
-            // operator had at the keyboard, and this is the first record the
-            // relaunched harness will put in the same channel. Drained here, the
-            // held period is filed under the words that ended it; drained after,
-            // it arrives on top of the session that resumed.
+            // **The drain must run before this message is handled.** The other
+            // pending item a `tunel-cp resume` records is the conversation the
+            // operator had at the keyboard, and this message is the first
+            // record the relaunched harness appends to the same channel.
+            // Drained here, the held period is appended after the last record
+            // of the earlier session and before the relaunched harness's first
+            // record. Drained after this message, it would appear after the
+            // start of the resumed session.
             //
-            // Cheap and a no-op in the common case: it reads the record's own
-            // queue, never the trace, and reaches a transcript only for a record
-            // whose pick-up is still outstanding.
+            // In the common case the drain costs little and does nothing: it
+            // reads the record's own pending queue, never the trace, and reads
+            // a transcript only for a record whose pick-up import is still
+            // pending.
             cp.drain_owed(&model_id);
         }
         match cp.on_shim_message(msg, epoch, first_harness_message && session_started) {
@@ -686,40 +716,46 @@ fn serve_shim(cp: &Arc<Cp>, stream: UnixStream) {
             }
         }
     }
-    // Cgroup SIGKILL sends no `Exited`; EOF must retract the dead socket.
+    // A cgroup SIGKILL sends no `Exited`, so EOF must remove the dead
+    // connection.
     let (Some(model_id), Some(mine)) = (bound, epoch) else {
         return;
     };
-    // Current-epoch removal makes clean and lost exit announcement single-shot;
-    // replaced connections leave the replacement untouched.
+    // Removal only at the current epoch makes the exit announcement happen
+    // once, whether the exit was clean or lost. A replaced connection leaves
+    // its replacement untouched.
     if cp.shims.drop_if_current(&model_id, Some(mine)) {
         announce_lost_resident(cp, &model_id);
-        // After that handler, never inside it: it holds the model's gate around
-        // its own reads and writes and the drain takes the same gate. What it
-        // may have recorded — a lost shim, an unreachable unit — is owed to the
-        // trace now, and so is anything the one-shot process whose kill closed
-        // this connection recorded on its way out.
+        // The drain runs after that handler, never inside it, because the
+        // handler holds the model's gate around its reads and writes, and the
+        // drain takes the same gate. The marks the handler may have recorded
+        // (a lost shim, an unreachable unit) are appended to the trace now,
+        // with any mark recorded by the one-shot process whose kill closed
+        // this connection.
         cp.drain_owed(&model_id);
     }
 }
 
-/// Announces loss from connection evidence, but writes `Stopped` only after
-/// launcher-confirmed death. That state enables resume and irreversible forget;
-/// shim EOF alone cannot prove the harness is gone.
+/// Announces a lost resident on connection evidence, but writes `Stopped`
+/// only after the launcher confirms the unit is gone. That state allows
+/// resume and irreversible forget, and a shim EOF alone cannot prove the
+/// harness is gone.
 fn announce_lost_resident(cp: &Cp, model_id: &str) {
     announce_lost_resident_inner(cp, model_id);
     #[cfg(feature = "testing")]
-    cp.lost_resident_complete_for_test(model_id);
+    cp.test_hooks.lost_resident_complete(model_id);
 }
 
-/// Publishes a lost resident's end on the control channel, and pushes
-/// nothing. Returns whether the record's state made the end one to announce.
+/// Publishes a lost resident's end on the control channel, and sends no push
+/// notification. Returns whether the record's state called for an
+/// announcement.
 ///
-/// The frame goes out on connection evidence alone; the push does not. A
-/// connection can close under a unit that is still alive — a shim redialling
-/// — and a push for each of those is a banner per redial while the resident
-/// works on. The push rides the `stopped` mark the confirming transition owes
-/// (`Obligation::push_exit`), whichever path or pass confirms it.
+/// The frame is published on connection evidence alone, but the push is not.
+/// A connection can close while its unit is still alive (a shim redialling),
+/// and a push for each such close would show a banner per redial while the
+/// resident keeps working. The push is sent with the `stopped` mark that the
+/// confirming transition records (`Obligation::push_exit`), whichever path or
+/// pass confirms it.
 fn publish_lost_resident_exit(cp: &Cp, model_id: &str, state: ResidentState) -> bool {
     if matches!(
         state,
@@ -727,10 +763,10 @@ fn publish_lost_resident_exit(cp: &Cp, model_id: &str, state: ResidentState) -> 
     ) {
         return false;
     }
-    // This end was read from a connection closing, so no code was ever
-    // reported. That is what [`ResidentExited::code`] is an `Option` for, and
-    // the null it writes is the fact itself: `0` is the one number that would
-    // say the opposite — a harness that finished cleanly.
+    // This end was inferred from a connection closing, so no exit code was
+    // reported. [`ResidentExited::code`] is an `Option` for this case, and the
+    // null it writes states that fact. `0` would state the opposite, a harness
+    // that finished cleanly.
     if let Err(err) = cp.publish(super::frame(
         "control",
         Some(model_id),
@@ -747,13 +783,15 @@ fn publish_lost_resident_exit(cp: &Cp, model_id: &str, state: ResidentState) -> 
 }
 
 fn announce_lost_resident_inner(cp: &Cp, model_id: &str) {
-    // The gate handles local races; pre-kill registry intent orders this
-    // handler against handoff/interrupt running in one-shot CLI processes.
-    let gate = cp.stop_gate(model_id);
+    // The gate serialises this handler with lifecycle work in this process.
+    // The intent that a handoff or interrupt writes to the registry before its
+    // kill orders this handler against those operations in one-shot CLI
+    // processes.
+    let gate = cp.lifecycle.gate(model_id);
     let (rec, gone_committed) = {
-        let _settling = gate.lock().expect("settle gate");
-        let _lifecycle = match cp.resident_lifecycle_lock(model_id) {
-            Ok(lock) => lock,
+        let settling = gate.lock();
+        let claim = match settling.flock(&cp.cfg.store_dir) {
+            Ok(claim) => claim,
             Err(err) => {
                 tracing::warn!(
                     model_id,
@@ -764,8 +802,9 @@ fn announce_lost_resident_inner(cp: &Cp, model_id: &str) {
             }
         };
 
-        // Never nest shim then registry locks. A replacement connection is
-        // newer liveness evidence than the closing connection.
+        // The shim table is not held while the registry is locked below. A
+        // replacement connection is newer liveness evidence than the closing
+        // one.
         if cp.shims.is_connected(model_id) {
             return;
         }
@@ -774,9 +813,11 @@ fn announce_lost_resident_inner(cp: &Cp, model_id: &str) {
             .with(|registry| Ok(registry.get(model_id).cloned()))
         {
             Ok(Some(rec)) => rec,
-            // Forgotten while this waited. Nothing left to say it about.
+            // The record was forgotten while this handler waited, so there is
+            // nothing to announce.
             Ok(None) => return,
-            // Registry failure is not a resident state; mutate nothing.
+            // A registry failure says nothing about the resident's state, so
+            // nothing is changed.
             Err(err) => {
                 tracing::warn!(
                     model_id,
@@ -787,7 +828,7 @@ fn announce_lost_resident_inner(cp: &Cp, model_id: &str) {
                 return;
             }
         };
-        let resolution = match cp.reconcile_owner_hard_stop_intent_locked(model_id) {
+        let resolution = match cp.reconcile_owner_hard_stop_intent_locked(&claim) {
             Ok(resolution) => resolution,
             Err(err) => {
                 tracing::warn!(
@@ -805,31 +846,29 @@ fn announce_lost_resident_inner(cp: &Cp, model_id: &str) {
         }
     };
     if gone_committed {
-        // The exact Gone intent commit already released pending approvals and
-        // wrote the operator outcome. This is still the first EOF checkpoint,
-        // so preserve the ordinary null-code announcement when the prior
-        // lifecycle state was eligible, then do not apply generic ShimLost.
+        // Committing the hard Stop intent as gone already dropped the pending
+        // approvals and wrote the operator outcome. This is still the first
+        // point after EOF, so the ordinary null-code announcement is published
+        // when the earlier state calls for one, and the generic `ShimLost`
+        // event is not applied.
         publish_lost_resident_exit(cp, model_id, rec.state);
         return;
     }
-    // A handoff's kill is what closed this connection, and nothing else
-    // here will report it. `handoff` runs in a one-shot CLI process, whose
-    // own copy of the pending map is a build-time snapshot it does not own
-    // and does not write, so the drop beside its kill reaches nothing that
-    // outlives it; and the early return below means the `Gone` drop at the
-    // end of this handler is never reached either. Left in place, the
-    // entries are found by the sweep fifteen minutes later, which writes
-    // `expired` into the transcript — a resident that was killed recorded
-    // as one the operator was merely away from.
+    // A handoff's kill closed this connection, and no other code reports it.
+    // `handoff` runs in a one-shot CLI process, whose copy of the pending map
+    // is a snapshot taken when it was built, which it does not own or write,
+    // so the drop beside its kill changes nothing that outlives the process.
+    // The early return below also skips the `Gone` drop at the end of this
+    // handler. Left in place, the entries would be found by the expiry sweep
+    // after `APPROVAL_EXPIRY`, which writes `expired` into the transcript and
+    // so records a killed resident as one whose operator was only away.
     //
-    // Only the handoff states, not `Starting`: a handover is a kill with
-    // nothing coming back, so the close of this connection is the last
-    // thing that will ever be said about that harness. A `Starting` record
-    // whose shim closed may simply be redialling into a launch that is
-    // still coming up, and a restart declaration's kill *does* have
-    // something coming back — a new harness, whose first message releases
-    // what the old one was holding. See
-    // `drop_pending_approvals_asked_before`.
+    // Only the handoff states drop here, not `Starting`. A handoff is a kill
+    // with no replacement, so this connection's close is the last event for
+    // that harness. A `Starting` record whose shim closed may be redialling
+    // into a launch that is still starting, and a restart declaration's kill
+    // has a replacement: a new harness, whose first message releases what the
+    // old one was holding (see `drop_pending_approvals_asked_before`).
     if matches!(
         rec.state,
         ResidentState::HandingOff | ResidentState::HandedOff
@@ -838,18 +877,18 @@ fn announce_lost_resident_inner(cp: &Cp, model_id: &str) {
     }
     // `Starting` may be an initial launch or a replacement, and the two
     // handoff states record an intentional transfer whose kill closes this
-    // very connection; none of them is a session ending under the user.
-    // `Stopped` must still announce.
+    // connection. None of them is a session ending unexpectedly for the
+    // operator. `Stopped` must still be announced.
     if !publish_lost_resident_exit(cp, model_id, rec.state) {
         return;
     }
 
-    // Only positive launcher evidence permits `Stopped`, which authorizes
-    // resume and irreversible removal. Death that cannot be read is its own
-    // state, and the phone offers a stop from it.
+    // Only a positive launcher result allows `Stopped`, which authorizes
+    // resume and irreversible removal. A unit whose end cannot be confirmed
+    // gets its own state, `Unreachable`, from which the phone offers a stop.
     let liveness = cp.liveness_after_close(&rec.unit);
     #[cfg(feature = "testing")]
-    cp.lost_resident_after_probe_for_test(model_id);
+    cp.test_hooks.lost_resident_after_probe(model_id);
     if liveness != Liveness::Gone {
         tracing::warn!(
             model_id,
@@ -858,10 +897,11 @@ fn announce_lost_resident_inner(cp: &Cp, model_id: &str) {
             "a resident's connection ended and its unit was not confirmed gone"
         );
     }
-    // Do not hold the gate across polling; reacquire and re-read newer state.
-    let _settling = gate.lock().expect("settle gate");
-    let _lifecycle = match cp.resident_lifecycle_lock(model_id) {
-        Ok(lock) => lock,
+    // The gate was not held across the liveness poll, so it is taken again
+    // here and the state read again.
+    let settling = gate.lock();
+    let claim = match settling.flock(&cp.cfg.store_dir) {
+        Ok(claim) => claim,
         Err(err) => {
             tracing::warn!(
                 model_id,
@@ -871,11 +911,12 @@ fn announce_lost_resident_inner(cp: &Cp, model_id: &str) {
             return;
         }
     };
-    // A replacement shim connected during polling overrides the old verdict.
+    // A replacement shim that connected during the poll takes precedence over
+    // the poll's result.
     if cp.shims.is_connected(model_id) {
         return;
     }
-    match cp.reconcile_owner_hard_stop_intent_locked(model_id) {
+    match cp.reconcile_owner_hard_stop_intent_locked(&claim) {
         Ok(OwnerHardStopIntentResolution::NoIntent) => {}
         Ok(
             OwnerHardStopIntentResolution::Handled | OwnerHardStopIntentResolution::GoneCommitted,
@@ -897,10 +938,10 @@ fn announce_lost_resident_inner(cp: &Cp, model_id: &str) {
     if !matches!(unchanged, Ok(true)) {
         return;
     }
-    // Only a unit positively gone releases what it was waiting on. A shim
-    // that closed while its unit is still there may be redialling, and its
+    // Only a unit confirmed gone drops the approvals it was waiting on. A shim
+    // that closed while its unit is still running may be redialling, and its
     // harness is still blocked on an answer this control plane can deliver
-    // once the new connection lands.
+    // once the new connection registers.
     if liveness == Liveness::Gone {
         cp.drop_pending_approvals(model_id);
     }
@@ -908,7 +949,7 @@ fn announce_lost_resident_inner(cp: &Cp, model_id: &str) {
     let event = lifecycle::Event::ShimLost { liveness };
     let wrote = if confirmed_gone {
         cp.apply_confirmed_owner_outcome(
-            model_id,
+            &claim,
             &event,
             crate::native::NativeOwnerLifecycleOutcome::Failed,
         )
@@ -923,6 +964,84 @@ fn announce_lost_resident_inner(cp: &Cp, model_id: &str) {
             error = %err,
             "a resident is gone but its record could not be corrected"
         );
+    }
+}
+
+impl Cp {
+    /// Polls briefly, because a connection close may happen before systemd
+    /// moves the unit from deactivating to gone, then returns the last result.
+    /// A unit that is still alive and one that could not be read are
+    /// different facts and lead to different states.
+    fn liveness_after_close(&self, unit: &str) -> Liveness {
+        let deadline = std::time::Instant::now() + LOST_RESIDENT_DEADLINE;
+        loop {
+            let last = self.launcher.liveness(unit);
+            if last == Liveness::Gone
+                || std::time::Instant::now() >= deadline
+                || self.shutdown.stopping()
+            {
+                return last;
+            }
+            std::thread::sleep(LIVENESS_POLL);
+        }
+    }
+
+    /// Records a refused, unverified connection claim only when the record is
+    /// still `Starting` and its unit is confirmed gone. `Unknown` liveness
+    /// changes nothing.
+    ///
+    /// The two checks here are the only evidence on which `ConnectionRefused`
+    /// may be applied. The launcher probe is why they cannot run inside the
+    /// registry transaction: it is a subprocess, and the file lock is the only
+    /// ordering shared with one-shot CLI processes. The state check here is
+    /// therefore a cheap filter that avoids the probe, and the authoritative
+    /// check is the event's own `Starting` arm, evaluated under the lock. A
+    /// handoff or a replacement launch written while the probe ran takes
+    /// precedence, which a read followed by a separate write would not
+    /// guarantee.
+    pub(crate) fn note_refused_connection(&self, model_id: &str) {
+        let Some(rec) = self.record(model_id) else {
+            return;
+        };
+        if rec.state != ResidentState::Starting {
+            return;
+        }
+        if self.launcher.liveness(&rec.unit) != Liveness::Gone {
+            return;
+        }
+        let gate = self.lifecycle.gate(model_id);
+        let wrote = {
+            let local = gate.lock();
+            let claim = match local.flock(&self.cfg.store_dir) {
+                Ok(claim) => claim,
+                Err(err) => {
+                    tracing::warn!(model_id, error = %err, "could not claim lifecycle after a refused connection");
+                    return;
+                }
+            };
+            let unchanged = self.registry.with(|registry| {
+                Ok(registry.get(model_id).is_some_and(|current| {
+                    current.state == ResidentState::Starting
+                        && current.state_since == rec.state_since
+                }))
+            });
+            if !matches!(unchanged, Ok(true)) {
+                return;
+            }
+            self.apply_confirmed_owner_outcome(
+                &claim,
+                &lifecycle::Event::ConnectionRefused,
+                crate::native::NativeOwnerLifecycleOutcome::Failed,
+            )
+            .map(|_| ())
+        };
+        if let Err(err) = wrote {
+            tracing::warn!(model_id, error = %err, "could not record a refused connection");
+        }
+        // The refusal's explanation is carried only by the mark this queued.
+        // No state word says that a launch ended because its connection claim
+        // was refused rather than because the harness never connected.
+        self.drain_owed(model_id);
     }
 }
 
@@ -964,8 +1083,9 @@ mod tests {
         }
     }
 
-    /// What `log_native_refusal` writes for `envelope`, bound to `owner` or
-    /// not, captured by a subscriber scoped to this thread.
+    /// Returns what `log_native_refusal` writes for `envelope`, with or
+    /// without a bound `owner`, captured by a subscriber scoped to this
+    /// thread.
     fn refusal_log(owner: Option<&str>, envelope: &crate::native::NativeEventEnvelope) -> String {
         let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let writer = buffer.clone();
@@ -993,8 +1113,8 @@ mod tests {
         }
     }
 
-    /// A refusal is found in the journal by what was refused and how large it
-    /// was, whether or not the peer had been bound yet.
+    /// A refusal can be found in the journal by the refused event's kind and
+    /// size, whether or not the peer was bound yet.
     #[test]
     fn a_native_refusal_logs_its_event_type_and_size_bound_or_not() {
         use crate::native::{NativeEventEnvelope, NativeEventKind};
@@ -1040,7 +1160,8 @@ mod tests {
     #[test]
     fn a_native_refusal_logs_an_oversized_agent_id_cut() {
         use crate::native::{NativeEventEnvelope, NativeEventKind};
-        // Two bytes a character, so a cut by bytes would land mid-character.
+        // Each character is two bytes, so a cut by bytes would land inside a
+        // character.
         let agent = "é".repeat(proto::frame::MAX_FRAME_BYTES + 1);
         let envelope = NativeEventEnvelope {
             harness_session_id: "session-a".into(),

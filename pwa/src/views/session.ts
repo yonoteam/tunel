@@ -1,4 +1,4 @@
-import { basename, el, residentDisplayName } from './parts.js';
+import { backBracket, backLabel, basename, el, residentDisplayName } from './parts.js';
 import type { Handlers } from './types.js';
 import {
   stopStatusText, stopBannerClass, resumeStatusText, resumeBannerClass, resumeBannerIcon, stopBannerIcon,
@@ -24,21 +24,18 @@ import type { SessionState } from './session-parts.js';
 import { byRecency, unidentifiedChildId } from '../model/workspaces.js';
 import { FOUND_HINT, FOUND_LABEL } from '../model/found-words.js';
 import type { ActivityRow } from '../model/types.js';
-// Re-exported so the status vocabulary's callers can keep importing it from
-// here — the split is an internal one, not a change to this module's surface.
+// Preserve the public status exports while keeping their implementation in
+// `session-status.ts`.
 export { isDefiniteResumeRefusal } from './session-status.js';
 export { stopStatusText, stopBannerClass, resumeStatusText, resumeBannerClass, resumeBannerIcon, stopBannerIcon, stoppedDivider };
-// Re-exported for the same reason: the shared constants, the row builders and
-// the icon helpers live in `session-parts.ts`, but callers — including this
-// module's own tests — already reach them through here.
+// Preserve imports used by callers and tests after separating the row and
+// icon implementations into `session-parts.ts`.
 export { COMPOSER_MAX_ROWS, GAP_PAGE, traceRow, chatFailureRow, pathIcon, crossIcon, sendIcon } from './session-parts.js';
 export type { SessionState, SessionMode, TraceContext } from './session-parts.js';
 
-/** The thinking gears, refreshed on every render and outside the tail's
- *  redraw plan: whether they show depends on the newest record and the state
- *  word, and a tail that skipped its redraw has still been asked. The strip
- *  they sit in is kept free at the end of the conversation only while the
- *  switch is on, so the conversation never moves as they come and go. */
+/** Gears refresh independently of the tail's redraw plan. Reserve their strip
+ * while animation is enabled so showing or hiding them does not move the
+ * conversation. */
 function refreshThinking(shell: HTMLElement, modelId: string, state: SessionState): void {
   const on = (state.display ?? DEFAULT_DISPLAY_PREFS).thinkingAnimation;
   shell.toggleAttribute('data-thinking-strip', on);
@@ -46,10 +43,9 @@ function refreshThinking(shell: HTMLElement, modelId: string, state: SessionStat
   if (gears) gears.hidden = !(on && isThinkingNow(modelId, state));
 }
 
-/** The app hands the header a normalized eligibility decision and the same
- *  list/removal projection used elsewhere. Preserve the action and sheet nodes
- *  across unrelated trace rerenders so an open confirmation does not lose
- *  focus while another record arrives. */
+/** Session removal uses the app's removal eligibility and list projection.
+ * Preserve action and sheet nodes across unrelated trace renders so an open
+ * confirmation retains focus. */
 function refreshSessionRemoval(
   shell: HTMLElement, modelId: string, state: SessionState, h: Handlers,
 ): void {
@@ -115,67 +111,45 @@ function refreshSessionRemoval(
   slot.replaceChildren(confirmation);
 }
 
-/** How much of the screen has to disappear before we call it "something is
- *  covering the bottom", rather than the viewport merely moving.
+/** A viewport loss above this threshold counts as bottom coverage. The
+ * threshold exceeds browser-chrome changes (a URL bar is well under half of
+ * it) but is below phone keyboard heights (the smallest iPhone keyboard is
+ * around 216pt).
  *
- *  Below any keyboard on any phone, and above the largest browser-chrome
- *  change (a URL bar is well under half of this). The smallest iPhone
- *  keyboard is around 216pt.
- *
- *  A pinch is excluded by arithmetic, not by this threshold: it shrinks
- *  `visualViewport.height` as much as any keyboard (height is reported in
- *  CSS pixels divided by scale — half the screen at scale 2), while covering
- *  nothing. The comparison below multiplies the scale back out, so a pinched
- *  reader keeps the home-indicator clearance the keys have not taken. */
+ * Exclude pinch zoom by multiplying visual height by scale in the
+ * comparison. Zoom divides CSS-pixel height without covering the home
+ * indicator. */
 const KEYBOARD_MIN_PX = 150;
 
-/** Releases the viewport listeners belonging to the shell currently mounted in
- *  a root, keyed by the root so two roots — the app has one, the unit tests
- *  make several — cannot detach each other's. Weak, so a root that goes out of
- *  scope takes its entry with it. */
+/** Key listener cleanup by root so multiple rendered roots cannot detach each
+ * other's listeners. Weak keys do not retain unused roots. */
 const columnLock = new WeakMap<HTMLElement, () => void>();
 
-/** How many animation frames after a nudge the column's lock is applied
- *  again. See `lockColumnToVisualViewport`. */
+/** The viewport lock is reapplied for this many animation frames after a nudge.
+ * See `lockColumnToVisualViewport`. */
 export const RELOCK_FRAMES = 4;
 
 const DOCUMENT_NUDGES = ['focusin', 'focusout', 'visibilitychange'] as const;
 const WINDOW_NUDGES = ['pageshow', 'scroll', MEDIA_SETTLED_EVENT] as const;
 
-/** Keeps the session column exactly on the part of the screen the reader can
- *  see: height from `visualViewport.height`, position from
- *  `visualViewport.offsetTop`. The trace pane needs no sizing of its own —
- *  it is the column's one `flex:1` child (`.session-column` in app.css), so
- *  the engine gives it what is left after the bar, the slots, the composer
- *  and the sliders, at every layout. Two attempts computed that remainder in
- *  script — one took a share of the viewport, one measured the column — and
- *  both were wrong on a phone in ways every gate missed.
+/** Size and position the fixed column from visual viewport height and offset.
+ * Let the trace pane's `flex:1` consume the space left by headers, slots,
+ * composer and sliders. Script-calculated fractions or measured remainders
+ * failed on a phone despite passing the gates.
  *
- *  Why the column is `position:fixed` *and* translated: on iOS the keyboard
- *  shrinks only the visual viewport — `vh` and the layout viewport never move
- *  — and the browser then scrolls to reveal the focused composer, deciding
- *  that scroll from the geometry at focus time. An in-flow column is carried
- *  off the top of the phone by that scroll (the operator's report, verbatim:
- *  "everything goes beyond the top of the screen"), and shrinking the pane
- *  afterwards only opens dead space above the keyboard. A fixed element does
- *  not ride the document scroll, but it is anchored to the *layout* viewport,
- *  so a visual-viewport pan still slides it off screen; the translateY is
- *  what makes it follow the pan. `scroll` on `visualViewport` is therefore
- *  load bearing here, not a nicety — the pan fires no `resize` when the
- *  height does not change (a pinch does the same). The window's own `resize`
- *  is kept for a layout change that fires nothing else.
+ * On iOS the keyboard shrinks the visual viewport without changing `vh` or
+ * the layout viewport. Focus scrolling moves an in-flow column off the top.
+ * Fixing the column prevents document scrolling from carrying it away, while
+ * `translateY` follows visual-viewport panning relative to the layout
+ * viewport. Listen to visual `scroll` as well as `resize`: a pan or pinch
+ * can change offset without changing height. Retain window `resize` for
+ * layout-only changes.
  *
- *  A reader at the newest records stays at them across a height change: the
- *  pane shrinking under the keyboard would otherwise leave `scrollTop` where
- *  it was and hide the newest lines behind the composer — the pin mirrors
- *  what `refreshTail` does when a record arrives.
- *
- *  Only writes when the pair actually changes. A pinch produces a stream of
- *  `scroll` events, and a style write per event would relayout a scroller
- *  mid-gesture; measured on the previous sizer, a redundant write cost a
- *  keyboard scroll ~300ms of not starting. Values are not rounded for the
- *  same reason — any difference from what the engine already resolved is a
- *  relayout. */
+ * Keep a bottom-pinned reader at the newest records when the keyboard
+ * reduces the pane height. Write styles only when height or offset changes,
+ * without rounding. Redundant writes relayout during gestures. With the
+ * previous sizer, a redundant write delayed the start of keyboard scrolling
+ * by about 300ms. */
 function lockColumnToVisualViewport(column: HTMLElement): () => void {
   const vv = window.visualViewport;
   if (!vv) return () => {};
@@ -192,21 +166,19 @@ function lockColumnToVisualViewport(column: HTMLElement): () => void {
     if (frame !== 0) cancelAnimationFrame(frame);
     frame = 0;
   };
-  // Events that do not report the viewport but follow moments it may have
-  // changed with nothing telling the page. The microphone permission sheet is
-  // the case behind this: it dismisses the keyboard and no `visualViewport`
-  // event arrives, so the column stayed at keyboard height, translated down by
-  // where the keyboard had panned it, until something read the viewport
-  // again — and one read put it back. (Reproduced in WebKit at iPhone metrics
-  // by removing the keyboard's numbers with no event; that the iOS sheet does
-  // exactly this is inferred from the phone's symptom.) Each of these reads it now, and reads it
-  // again over the next `RELOCK_FRAMES` frames, because the numbers may land
-  // a frame or two after the event. `apply` writes nothing when they have not
-  // moved, so a nudge that finds nothing changed costs a read.
+  // Reread the viewport after focus, visibility, page, window-scroll and
+  // media-settled events. A microphone permission sheet left the phone's
+  // column at keyboard height and offset until another read. Missing
+  // viewport events are inferred from that symptom. WebKit at iPhone metrics
+  // reproduced the failure by restoring viewport values without dispatching
+  // an event.
+  //
+  // Read immediately and for `RELOCK_FRAMES` afterward because viewport
+  // values can update one or two frames after the event. Unchanged values
+  // cause no writes.
   function kick(): void {
     if (window.scrollY !== 0) window.scrollTo(0, 0);
     apply();
-    // `apply` releases everything when the column has gone.
     if (!column.isConnected) return;
     framesLeft = RELOCK_FRAMES;
     if (frame === 0 && framesLeft > 0) frame = requestAnimationFrame(again);
@@ -218,10 +190,10 @@ function lockColumnToVisualViewport(column: HTMLElement): () => void {
     if (framesLeft > 0 && column.isConnected) frame = requestAnimationFrame(again);
   }
   function apply(): void {
-    // The shell this column is can be torn out from under us by any other
-    // screen's render, which has no reason to know this listener exists.
-    // Self-releasing here rather than asking every caller to remember costs a
-    // detached subtree held until the next viewport event at worst.
+    // Other screens can detach the column without calling this cleanup.
+    // Release on the next viewport event rather than requiring every
+    // renderer to track these listeners. Until then, the listener can retain
+    // the detached subtree.
     if (!column.isConnected) { release(); return; }
     const h = vv!.height;
     const y = vv!.offsetTop;
@@ -229,31 +201,21 @@ function lockColumnToVisualViewport(column: HTMLElement): () => void {
     if (h <= 0 || key === wrote) return;
     wrote = key;
     const tail = column.querySelector<HTMLElement>('.trace-tail');
-    // Read before the writes below relayout the pane; same 8px tolerance as
-    // `refreshTail`'s own pin.
+    // Measure bottom pinning before relayout, using the same 8px tolerance
+    // as `refreshTail`.
     const atBottom = tail !== null && tail.scrollHeight - tail.scrollTop - tail.clientHeight < 8;
     column.style.height = `${h}px`;
     column.style.transform = y === 0 ? '' : `translateY(${y}px)`;
-    // Says whether something is covering the bottom of the screen, so the CSS
-    // can stop reserving room for a home indicator that is behind it.
+    // Remove home-indicator clearance when the keyboard covers the bottom.
+    // The constant safe-area inset otherwise reserves 34px below the Stop
+    // slider, plus the slot's 12px, producing a grey band above the keys on
+    // a phone.
     //
-    // `env(safe-area-inset-bottom)` is a constant: it describes the phone, not
-    // the moment, so it keeps reserving 34px under the stop slider while the
-    // keyboard is sitting on that exact area. With the column now pinned to
-    // the visible region, that reservation became a visible grey band between
-    // the sliders and the keys — reported from a phone as "there is grey space
-    // between the sliders and the keyboard", about three quarters of the stop
-    // slider's height, which is the 34px inset plus the slot's own 12px.
-    //
-    // Threshold, not a boolean: iOS moves the visual viewport for things that
-    // are not the keyboard, and a URL bar collapsing makes it *taller*. Only a
-    // large loss means something is occupying the bottom of the screen, and no
-    // keyboard is anywhere near this small. The scale factor is what tells a
-    // keyboard from a pinch — see the comment on KEYBOARD_MIN_PX. The layout
-    // reference is `documentElement.clientHeight` and deliberately not
-    // `window.innerHeight`: on iOS the latter follows the visual viewport
-    // under zoom (and in some versions the keyboard), which would make this
-    // difference read zero exactly when the keys are up.
+    // Use a threshold because browser chrome also moves the visual viewport.
+    // Multiply height by scale to exclude pinch zoom. Compare with
+    // `documentElement.clientHeight`: iOS `window.innerHeight` follows
+    // visual height under zoom and some keyboards, making the difference
+    // zero while the keyboard is visible.
     const covered = document.documentElement.clientHeight - h * (vv!.scale || 1) > KEYBOARD_MIN_PX;
     column.toggleAttribute('data-bottom-covered', covered);
     if (tail && atBottom) tail.scrollTop = tail.scrollHeight;
@@ -267,57 +229,35 @@ function lockColumnToVisualViewport(column: HTMLElement): () => void {
   return release;
 }
 
-/** The same glyph the browse screen draws for a directory. Duplicated as a
- *  path rather than shared, because a folder that looks slightly different in
- *  the header from the one in the listing reads as a different thing; the two
- *  must stay identical if either is ever redrawn. */
+/** Keep this path identical to the browse directory glyph so the header and
+ * listing use the same folder shape. */
 const FOLDER_D = 'M3 7.5A1.5 1.5 0 014.5 6h4.2l2 2.4h8.8A1.5 1.5 0 0121 9.9V18a1.5 1.5 0 01-1.5 1.5h-15A1.5 1.5 0 013 18z';
 
-/** The way into this session's files, in the top-right corner of its header.
- *  The explorer it opens is rooted at the resident's own working directory,
- *  which is why the button belongs to a conversation rather than to the launch
- *  picker: the question "what is in here" is asked about one resident, and the
- *  answer differs between them.
+/** Open files relative to this resident's working directory. Omit the button
+ * when `onOpenFiles` is absent, rather than exposing an inert control.
  *
- *  `null` where the caller has wired no handler — see `onOpenFiles` in
- *  `types.ts`. Nothing else on this bar is conditional, so the absence is the
- *  one thing to know when a build shows no way in.
- *
- *  A real `<button>`: `assertTargets` (`parts.ts`) selects native controls and
- *  `[role=button]`/`[data-tap]` and measures nothing else, so anything else
- *  here would be a control the 44px rule never sees. 44 square with a 20px
- *  glyph in it, exactly as the session list's bell is — the target is the
- *  square, not the icon's own box (`svg.i` is 1em). Set inline rather than in
- *  `app.css` because the geometry has to hold whether or not the stylesheet is
- *  the one this build ships with; the CSP allows it (`style-src
- *  'unsafe-inline'`).
- *
- *  `margin-left:auto` is what puts it in the corner, and it is also what keeps
- *  the bar intact on a narrow screen: the free space collapses into that
- *  margin first, and only then does the `h2` — which is `min-width:0` and
- *  ellipsised — give way. The button itself never shrinks (`flex:none`), so a
- *  long session id cannot squeeze the target below 44px or push it off the
- *  edge. */
+ * Use a real button so `assertTargets` measures it. Keep the 44px target
+ * geometry inline so target size does not depend on a matching cached
+ * stylesheet. The CSP permits inline styles. The button's `flex:none`
+ * prevents long titles from shrinking its target below 44px or pushing it
+ * off-screen. The gauge supplies `margin-left:auto` before Files, and the
+ * `min-width:0` title ellipsises as the header narrows. */
 function filesButton(modelId: string, h: Handlers): HTMLElement | null {
   if (!h.onOpenFiles) return null;
   const btn = el('button', { className: 'files-btn' });
-  // Carries the session it belongs to, so what the button opens is readable
-  // from the DOM rather than only from the closure below.
+  // Expose the button's session identity to DOM inspection.
   btn.setAttribute('data-open-files', modelId);
-  // The glyph says "folder" to a reader who can see it and nothing at all to
-  // one who cannot, so the control is named for both.
+  // Name the icon-only control for assistive technology.
   btn.setAttribute('aria-label', 'Files');
   btn.title = 'Files';
   btn.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;'
     + 'flex:none;width:44px;height:44px;border-radius:11px;'
     + 'margin-right:6px;color:var(--accent);';
-  // Sized so the folder's own closed outline stands 95% as tall as the gauge's
-  // ring beside it — the operator asked for the two glyphs to read as one
-  // family, and a 20px glyph drew an 11px folder against a 31px ring because
-  // this path's ink occupies only 13.5 of its 24-unit box vertically. The box
-  // is cropped to the ink and sized from the ring; see `gauge.ts`.
-  //
-  // `margin-left:auto` moved to the gauge, which is now the first of the two.
+  // Size the folder outline to 95% of the adjacent gauge ring's height. The
+  // path occupies only 13.5 of 24 vertical units: a 20px box drew an 11px
+  // folder beside a 31px ring. Crop to the outline and derive size from the
+  // ring in `gauge.ts`. The gauge, first in this pair, provides the
+  // automatic left margin.
   const { width, height } = folderBoxPx();
   const glyph = pathIcon([FOLDER_D]);
   glyph.setAttribute('viewBox', FOLDER_VIEWBOX);
@@ -345,40 +285,54 @@ function refreshFilesButton(shell: HTMLElement, modelId: string, state: SessionS
   }
 }
 
-/** The chevron that says the title opens something. Down, and never flipped
- *  when the sheet is open: what it opens is a sheet at the *bottom* of the
- *  screen, so a chevron that turned to point up would be pointing away from
- *  the thing it just revealed. */
+/** Reopen the last file opened from this resident. Hidden until
+ * `h.lastFile` names one and `h.onOpenLastFile` exists. */
+function lastFileButton(modelId: string, name: string, h: Handlers): HTMLElement {
+  const btn = el('button', { className: 'files-btn' });
+  btn.setAttribute('data-open-last-file', modelId);
+  btn.setAttribute('aria-label', `Open ${name} again`);
+  btn.title = `Open ${name} again`;
+  btn.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;'
+    + 'flex:none;width:44px;height:44px;border-radius:11px;'
+    + 'margin-right:6px;color:var(--accent);';
+  btn.appendChild(backBracket('right'));
+  btn.addEventListener('click', () => h.onOpenLastFile?.(modelId));
+  return btn;
+}
+
+function refreshLastFileButton(shell: HTMLElement, modelId: string, state: SessionState, h: Handlers): void {
+  const actions = shell.querySelector('[data-session-trailing-actions]') as HTMLElement | null;
+  if (!actions) return;
+  const existing = actions.querySelector('[data-open-last-file]') as HTMLElement | null;
+  const files = actions.querySelector('[data-open-files]');
+  const allowed = h.lastFile !== undefined && h.onOpenLastFile !== undefined && files !== null
+    && (state.native === undefined || state.native.controls.fileRoot);
+  if (!allowed) { existing?.remove(); return; }
+  const name = h.lastFile!.slice(h.lastFile!.lastIndexOf('/') + 1);
+  if (existing && existing.getAttribute('aria-label') === `Open ${name} again`) return;
+  existing?.remove();
+  files!.after(lastFileButton(modelId, name, h));
+}
+
+/** The chevron points down while the bottom sheet is open so it
+ * continues to indicate the sheet's location. */
 const CHEVRON_D = 'M6 9.5l6 6 6-6';
 
-/** The session's name, and — where a caller has wired the picker — the control
- *  that opens the model sheet.
+/** Nest the model-picker button inside the heading. A heading inside a button
+ * is invalid HTML. Replacing the heading with a button would also lose the
+ * heading in the accessibility tree and the `.session-top h2` shrink and
+ * ellipsis styles, while introducing default button styling.
  *
- *  **The `<button>` is nested inside the `<h2>`; the tag is not replaced.** An
- *  `h2` inside a `button` is invalid HTML, and swapping one for the other loses
- *  three things at once: `.session-top h2` in `app.css` stops matching, taking
- *  the ellipsis and the shrink with it; the UA's own button chrome appears; and
- *  the heading leaves the accessibility tree, so nothing on this screen is a
- *  heading any more.
+ * Set the 44px minimum inline so `assertTargets` measures a valid control
+ * instead of a roughly 22px heading. Keep the chevron `flex:none` so long
+ * text shrinks without hiding the affordance. The connected ellipsis rules
+ * for both elements belong in `.session-top h2 .title-btn` in `app.css`.
  *
- *  Three pieces of geometry are load-bearing and each is set where it has to
- *  hold. The **44px box** is inline, exactly as the files button's is, because
- *  the title is now a control and `assertTargets` measures every control's
- *  height — a bar sized to a 16px heading gives it 22. The **chevron is
- *  `flex:none`**, so a long folder name is eaten out of the text and never out
- *  of the glyph that says the title does something. And the **ellipsis chain**
- *  is in `app.css` (`.session-top h2 .title-btn`), because it is three
- *  properties on two elements that only mean anything together.
- *
- *  `null` handler draws the heading it has always been rather than a control
- *  that does nothing — `onOpenFiles`'s rule, and for its reason: a build that
- *  has not wired this has no way in, which is visible in one glance rather
- *  than on the second tap. */
+ * The callers leave a plain heading when model selection is unavailable. */
 function addModelPickerButton(heading: HTMLElement, modelId: string, label: HTMLElement, h: Handlers): void {
   const btn = el('button', { className: 'title-btn' }) as HTMLButtonElement;
   btn.setAttribute('data-model-picker', modelId);
-  // What it opens is a modal sheet, and the glyph says "there is more here" to
-  // a reader who can see it and nothing at all to one who cannot.
+  // Expose the icon-only modal action to assistive technology.
   btn.setAttribute('aria-haspopup', 'dialog');
   btn.setAttribute('aria-label', 'Model');
   btn.style.cssText = 'display:inline-flex;align-items:center;gap:4px;'
@@ -397,9 +351,8 @@ function canSelectNativeModel(state: SessionState): boolean {
 
 function sessionTitle(modelId: string, state: SessionState, h: Handlers): HTMLElement {
   const heading = el('h2');
-  // The text is its own element either way, so the refresh below patches one
-  // node whether or not this is a control: the folder name arrives with the
-  // activity row, which is after the shell is built.
+  // Use a stable text element with or without a picker. The folder name can
+  // arrive in an activity row after shell construction.
   const label = el('span', { className: 'title-text' });
   label.setAttribute('data-session-title', '');
   if (!h.onOpenModelPicker || !canSelectNativeModel(state)) {
@@ -410,17 +363,9 @@ function sessionTitle(modelId: string, state: SessionState, h: Handlers): HTMLEl
   return heading;
 }
 
-/** The name in the bar, patched rather than rebuilt.
- *
- *  It is `basename(dir, id)` — the folder, falling back to the id where a
- *  resident has no directory — which is the same rule the session's own row on
- *  the list reads, so the screen is named the way the row that opened it was.
- *  The directory arrives with the activity map, which is after this shell was
- *  built, so the text cannot simply be written once at creation.
- *
- *  Patched because the control around it is under the operator's thumb: the
- *  activity map lands on a timer they did not choose, and rebuilding a button
- *  mid-tap is how a control stops responding to the finger already on it. */
+/** Patch title text without replacing a control during an active tap. Prefer
+ * the projected title, falling back to the folder basename or resident id as
+ * on the list. Activity rows can supply the directory after shell creation. */
 function refreshSessionTitle(shell: HTMLElement, modelId: string, state: SessionState, h: Handlers): void {
   const label = shell.querySelector('[data-session-title]') as HTMLElement | null;
   if (!label) return;
@@ -438,14 +383,9 @@ function refreshSessionTitle(shell: HTMLElement, modelId: string, state: Session
   }
 }
 
-/** The gauge in the header, rebuilt whenever its number moves.
- *
- *  Rebuilt rather than patched: it is one small `<button>` with nothing inside
- *  it a person can be in the middle of — no text field, no open disclosure, no
- *  focus worth preserving — so the reuse-by-identity discipline the composer
- *  and the enrolment control need does not buy anything here. The slot itself
- *  is built once with the shell, so an incoming frame cannot take the control
- *  away with it. */
+/** Rebuild the small gauge button on each refresh. It contains no editable
+ * field or disclosure state. Keep its header slot stable across trace
+ * renders. */
 function refreshContextGauge(
   shell: HTMLElement, modelId: string, state: SessionState, h: Handlers,
 ): void {
@@ -468,9 +408,9 @@ function refreshNativeReadOnly(shell: HTMLElement, modelId: string, state: Sessi
   const line = el('div', { className: 'native-read-only' },
     'No measured direct-input route. This native conversation is read-only.');
   line.setAttribute('data-native-read-only', '');
-  // Neither harness takes a message for a sub-agent directly (measured); its
-  // parent can relay one, in the parent's own conversation. Patched in place,
-  // never rebuilt: it sits where a thumb rests.
+  // Neither measured harness route accepts direct sub-agent input. Offer a
+  // draft in the parent's conversation for relay instead. Preserve the relay
+  // button node across renders so an active tap is not interrupted.
   const relay = state.native?.owner && state.row && h.onAskParentRelay ? state.native.owner : null;
   const existing = slot.querySelector<HTMLButtonElement>('[data-ask-parent-relay]');
   if (!relay) { slot.replaceChildren(line); return; }
@@ -594,8 +534,8 @@ function refreshSpawnedPane(
     scope, displayedChildren, allRows, state.bulkRemoval, h, state.bulkConnected ?? true,
   );
   bulkControls.setAttribute('data-spawned-bulk', modelId);
-  // Edit/Done lives in the stable header action cluster; keeping another copy
-  // in this pane would add a row and split the same action across two places.
+  // Keep Edit/Done in the stable header. A second copy here would add a row
+  // and duplicate the action.
   bulkControls.querySelector('[data-edit-residents]')?.remove();
   bulkControls.querySelector('[data-bulk-done]')?.remove();
   heading.appendChild(bulkControls);
@@ -608,10 +548,8 @@ function refreshSpawnedPane(
     children.appendChild(el('p', { className: 'hint' }, 'No spawned residents.'));
   } else {
     const list = el('div', { className: 'spawned-child-list' });
-    // Newest activity first, by the row's own measured `last_activity`: the
-    // child the operator just caused to exist is the one at the top. The
-    // operator's words were "ordered by recency because to identify them
-    // quickly", and neither the arrival order nor the names say which is which.
+    // Sort spawned children by `last_activity` so the most recently active is easiest
+    // to locate. Names and arrival order do not identify recent activity.
     for (const child of byRecency(spawned.children)) {
       if (child.origin === 'found') {
         list.appendChild(foundRow(modelId, child, selecting !== undefined, h));
@@ -687,11 +625,10 @@ function finishedChildrenRow(
   return item;
 }
 
-/** A Claude Code process the resident started with a shell command, found
- *  running inside it. Read-only and never a control: it opens a conversation
- *  and carries no selection box, since there is nothing tunel could remove.
- *  Its name is the folder it works in; absent on the wire it reads as the id,
- *  which says nothing a person can use, so no nickname is drawn then. */
+/** A discovered Claude Code process has a read-only conversation and no
+ * removal selection: Tunel has no removable resident record for it. Use its
+ * working-folder name when supplied. Omit a nickname that is only the
+ * generated id. */
 function foundRow(modelId: string, child: ActivityRow, selecting: boolean, h: Handlers): HTMLElement {
   const item = el('article', { className: 'spawned-child spawned-found' });
   item.setAttribute('data-spawned-child', child.id);
@@ -712,18 +649,17 @@ function foundRow(modelId: string, child: ActivityRow, selecting: boolean, h: Ha
   return item;
 }
 
-/** Records from this resident's harness that no sub-agent could be keyed for,
- *  as one ordinary row with a readable conversation and no controls. Drawn
- *  last: it has no activity of its own to sort by, and it is the row the
- *  operator should least often need. */
+/** Group records without an attributed sub-agent in a read-only conversation.
+ * Place the unidentified row after the current children because it has no
+ * activity timestamp for recency sorting. Finished rows may follow it. */
 function unidentifiedRow(modelId: string, selecting: boolean, h: Handlers): HTMLElement {
   const item = el('article', { className: 'spawned-child spawned-unidentified' });
   const id = unidentifiedChildId(modelId);
   item.setAttribute('data-spawned-child', id);
   item.setAttribute('data-spawned-unidentified', '');
   item.setAttribute('aria-label', 'Unidentified sub-agent');
-  // Grey, "status unknown": nothing says whether whatever wrote these is
-  // still running.
+  // Use unknown status: these records do not establish whether their source
+  // is still running.
   const dot = el('span', { className: 'status-dot is-unknown' });
   dot.setAttribute('data-status-dot', 'unknown');
   dot.appendChild(el('span', { className: 'vh' }, STATUS_PHRASE.unknown));
@@ -740,10 +676,9 @@ function unidentifiedRow(modelId: string, selecting: boolean, h: Handlers): HTML
 }
 
 
-/** The Spawned pane is a different view, not an overlay below the parent's
- *  live controls. Keep every conversation slot mounted so a draft, focus, or
- *  pending control survives the switch, but make those stable nodes
- *  non-visible and non-interactive until Conversation is selected again. */
+/** Conversation nodes remain mounted across pane switches to retain drafts,
+ * focus and pending controls. Hide them and disable interaction while
+ * Spawned is selected so its list does not overlay active parent controls. */
 function refreshConversationRegions(shell: HTMLElement, inSpawnedPane: boolean): void {
   for (const selector of [
     '[data-context-slot]', '[data-session-remove]', '[data-session-remove-slot]',
@@ -753,9 +688,8 @@ function refreshConversationRegions(shell: HTMLElement, inSpawnedPane: boolean):
     const node = shell.querySelector<HTMLElement>(selector);
     if (node) node.hidden = inSpawnedPane;
   }
-  // This slot has its own capability-derived hidden state. Its normal refresh
-  // runs before this pane refresh, so only hide it for Spawned; Conversation
-  // leaves that truthful state untouched.
+  // Capability refresh already set this slot's hidden state. Hide it for
+  // Spawned, but preserve that capability-derived state for Conversation.
   if (inSpawnedPane) {
     const nativeScope = shell.querySelector<HTMLElement>('[data-native-scope-copy]');
     if (nativeScope) nativeScope.hidden = true;
@@ -764,10 +698,8 @@ function refreshConversationRegions(shell: HTMLElement, inSpawnedPane: boolean):
   if (contextSlot) contextSlot.style.display = inSpawnedPane ? 'none' : 'contents';
 }
 
-/** The sheet over the conversation, present only while it is open.
- *
- *  Appended to the shell rather than drawn into a slot, so it sits over
- *  everything the way the removal sheet sits over the session list. */
+/** Append the compact sheet to the shell so it overlays the whole
+ * conversation, like the list's removal sheet. */
 function refreshCompactSheet(
   shell: HTMLElement, modelId: string, state: SessionState, h: Handlers,
 ): void {
@@ -791,14 +723,10 @@ function refreshCompactSheet(
   else shell.appendChild(sheet);
 }
 
-/** The model sheet over the conversation, present only while it is open.
- *
- *  `refreshCompactSheet`'s shape and its reason: appended to the shell rather
- *  than drawn into a slot, so it sits over everything the way the removal sheet
- *  sits over the session list. Absent rather than hidden while it is shut —
- *  `assertTargets` skips a control inside a collapsed ancestor, so a sheet left
- *  in the tree with no height would take its buttons out of the only
- *  measurement that catches a mis-sized one. */
+/** Append the model sheet to the shell to overlay the whole conversation.
+ * Remove it when closed: `assertTargets` skips controls inside collapsed
+ * ancestors, so a zero-height retained sheet could escape target
+ * measurement. */
 function refreshModelSheet(
   shell: HTMLElement, modelId: string, state: SessionState, h: Handlers,
 ): void {
@@ -825,42 +753,35 @@ export function renderSession(
   now: number = Date.now(),
 ): void {
   let shell = root.firstElementChild as HTMLElement | null;
-  // Keyed on the model alone. The mode is an attribute *on* the shell, not
-  // part of its identity, so a stop landing under the user switches what the
-  // screen offers without taking the screen away — which is what two
-  // differently-keyed shells did, one replaceChildren() at a time: the
-  // composer went with them, and with it the half-typed message, the focus,
-  // and on iOS the keyboard.
+  // Key the shell only by resident id. Patch mode as an attribute so
+  // stopping does not replace the composer, lose a partial draft or focus,
+  // or dismiss the iOS keyboard.
   const fresh = !shell || shell.getAttribute('data-session') !== modelId;
   if (fresh) {
-    // The outgoing shell's viewport listeners outlive it otherwise, since
-    // `visualViewport` holds them.
+    // Release the outgoing listeners because `visualViewport` retains them
+    // after the shell is detached.
     columnLock.get(root)?.();
     columnLock.delete(root);
     root.replaceChildren();
-    // `.session-column`: a fixed column locked to the visual viewport, whose
-    // one flexible child is the trace tail — see the comment on
-    // `lockColumnToVisualViewport` above for why the screen must not rely on
-    // the document scrolling.
+    // Use a fixed column with the trace as its flexible child. See
+    // `lockColumnToVisualViewport` for the iOS document-scrolling
+    // constraint.
     shell = el('div', { className: 'session-column' });
     shell.setAttribute('data-session', modelId);
-    // First in the shell, so it is reachable with a thumb at the top of the
-    // screen — and the column never scrolls, so first means always on
-    // screen. Built here with the rest of the shell rather than in a
-    // refreshed slot, so an incoming frame cannot take the way out with it.
+    // Keep navigation in the fixed, non-scrolling header and build it once
+    // so an incoming frame cannot replace the Back control during a tap.
     const top = el('div', { className: 'session-top' });
     top.setAttribute('data-session-top', '');
-    // Its label does not wrap: `.session-top .back-btn` in `app.css` pins it
-    // with `flex:none`, so a long id squeezes the `h2` beside it and not the
-    // way out. Three items share this bar and only one of them may give way.
-    const back = el('button', { className: 'back-btn' }, '‹ Workspaces');
+    // Keep Back non-shrinking through `.session-top .back-btn`. Long titles
+    // must ellipsise instead of squeezing navigation.
+    const back = el('button', { className: 'back-btn' });
+    back.replaceChildren(backLabel('Workspaces'));
     back.setAttribute('data-back', '');
     back.addEventListener('click', () => h.onBack());
     top.appendChild(back);
     top.appendChild(sessionTitle(modelId, state, h));
-    // The gauge leads the trailing pair, so the folder keeps the corner it has
-    // always had and the new control does not displace a target the operator's
-    // thumb already knows.
+    // Place the gauge before Files to preserve the folder button's familiar
+    // corner position.
     const gauge = el('div', { className: 'ctx-slot' });
     gauge.setAttribute('data-context-slot', '');
     gauge.style.cssText = 'display:contents;';
@@ -877,10 +798,8 @@ export function renderSession(
     const removalSlot = el('div', { className: 'session-remove-slot' });
     removalSlot.setAttribute('data-session-remove-slot', '');
     shell.appendChild(removalSlot);
-    // Where the harness's own per-turn init record used to land in the
-    // conversation: named once, here, for as long as the session stays open —
-    // not rebuilt on every frame, since refreshSessionContext only ever
-    // updates this node's text.
+    // Report per-turn model context once in a persistent header node.
+    // `refreshSessionContext` updates text without rebuilding it.
     const context = el('div', { className: 'eyebrow session-context' });
     context.setAttribute('data-session-context', '');
     shell.appendChild(context);
@@ -890,18 +809,14 @@ export function renderSession(
     shell.appendChild(el('div', { className: 'state-slot' }));
     shell.appendChild(el('div', { className: 'resume-slot' }));
 
-    // The column's one flexible child (`.session-column > .trace-tail`,
-    // app.css): it takes what is left of the visible viewport and scrolls
-    // inside itself, so an unbounded stream can't push the controls
-    // off-screen. The inline overflow (allowed by the CSP's style-src
-    // 'unsafe-inline') keeps the tail a scroller even where the stylesheet
-    // has not loaded — the unit tests' jsdom documents among them.
+    // The trace consumes remaining column height and scrolls internally so
+    // an unbounded stream cannot push controls off-screen. Inline overflow
+    // keeps it scrollable before stylesheet loading, including in jsdom. The
+    // CSP permits it.
     const tail = el('div', { className: 'trace-tail trace' });
     tail.style.overflowY = 'auto';
-    // A stable test hook for the device layer (`pwa/test/device/screen.ts`):
-    // `.trace-tail` is also the class `session-shell.ts` toggles for the
-    // settled dimming, which is not a selector a scroll/rebuild-count test
-    // should have to share or become coupled to.
+    // Give device scroll and rebuild-count checks a stable selector
+    // independent of presentation classes used for settled-history dimming.
     tail.setAttribute('data-tail', '');
     shell.appendChild(tail);
     const spawnedPane = el('div', { className: 'spawned-pane' });
@@ -909,16 +824,11 @@ export function renderSession(
     spawnedPane.hidden = true;
     shell.appendChild(spawnedPane);
 
-    // Both of the consequential controls sit below the box the message is
-    // typed in: Send inside the composer under the field, Stop under that.
-    // Nothing below reads this order — every slot is found by its class, and
-    // `refreshActionSlot` and `refreshSendState` reach for `[data-pick-up]`
-    // and `[data-chat]` by attribute — so the sequence here is a layout
-    // decision and only that.
+    // Place Send below its text field and Stop below Send. Slots are queried
+    // by selectors, so this order controls layout rather than lookup.
     //
-    // The stop *status* trails the stop *control* rather than leading it: a
-    // banner that appeared above the slider would push it down under the thumb
-    // that had just let go of it.
+    // Place Stop status after the slider: a new banner above it would move
+    // the control under the thumb that just released it.
     const nativeReadOnly = el('div', { className: 'native-read-only-slot' });
     nativeReadOnly.setAttribute('data-native-read-only-slot', '');
     shell.appendChild(nativeReadOnly);
@@ -926,28 +836,25 @@ export function renderSession(
     shell.appendChild(el('div', { className: 'action-slot' }));
     shell.appendChild(el('div', { className: 'stop-slot' }));
     root.appendChild(shell);
-    // A restored draft was written before the field could be measured.
+    // Measure the restored draft after attachment.
     fitComposer(shell);
-    // After the shell is in the document, not beside its creation: the lock
-    // releases itself once its column is disconnected, and a column that has
-    // not been appended yet is indistinguishable from one that has been
-    // thrown away.
+    // Install the lock after attachment. Its self-cleanup treats an
+    // unattached column as disconnected and would immediately release the
+    // listeners.
     columnLock.set(root, lockColumnToVisualViewport(shell));
   }
   const back = shell!.querySelector('[data-back]') as HTMLButtonElement | null;
   if (back) {
-    back.textContent = state.backTarget === 'spawned' ? '‹ Spawned'
-        : state.backTarget === 'conversation' ? '‹ Conversation' : '‹ Workspaces';
+    const label = state.backTarget === 'spawned' ? 'Spawned'
+        : state.backTarget === 'conversation' ? 'Conversation' : 'Workspaces';
+    if (back.textContent !== label) back.replaceChildren(backLabel(label));
   }
-  // Which pane this shell last drew, read before it is overwritten below. A
-  // conversation coming back on screen — Spawned to Conversation, or a shell
-  // first built with Spawned selected — is pinned to its newest records once
-  // it is laid out again, because hiding the tail is where a real engine
-  // forgets its scroll offset and the top is where it then reappears.
-  // Operator, verbatim: "sometimes I was moved to the top of the
-  // conversation, but I care more about the latest messages". An ordinary
-  // refresh inside Conversation is not a return and keeps a reader's place
-  // exactly as before.
+  // Returning to Conversation sometimes scrolled to the top instead of the
+  // latest messages. Read the previous pane before updating it. On return,
+  // pin to the newest records after layout, including when the shell was
+  // first built in Spawned. Hiding the tail can reset its scroll offset in a
+  // real engine. Ordinary Conversation refreshes still preserve reading
+  // position.
   const pane = state.pane ?? 'conversation';
   const returningToConversation = pane === 'conversation' && shell!.getAttribute('data-pane') !== 'conversation';
   shell!.setAttribute('data-pane', pane);
@@ -960,6 +867,7 @@ export function renderSession(
   }
   refreshSessionTitle(shell!, modelId, state, h);
   refreshFilesButton(shell!, modelId, state, h);
+  refreshLastFileButton(shell!, modelId, state, h);
   refreshPaneSwitch(shell!, modelId, state, h);
   refreshSpawnedEditAction(shell!, modelId, state, h);
   refreshSpawnedPane(shell!, modelId, state, h);
@@ -976,27 +884,22 @@ export function renderSession(
   refreshActionSlot(shell!, modelId, state, h);
   if (pane === 'conversation') {
     const tail = shell!.querySelector('.trace-tail') as HTMLElement;
-    // Laid out before it is measured: `refreshTail` reads the tail's own
-    // geometry to decide whether the reader was at the bottom, and a hidden
-    // element measures as nothing.
+    // Unhide before measuring: `refreshTail` uses geometry for bottom
+    // pinning, and hidden elements report zero dimensions.
     tail.hidden = false;
     refreshTail(shell!, modelId, state, h, fresh, now);
   }
   refreshThinking(shell!, modelId, state);
   restoreUndeliveredDraft(shell!, state.chat);
   applyMode(shell!, state);
-  // Last, and on every call: it reads both the field and whatever
-  // refreshActionSlot just decided about a resume in flight. Read once at
-  // creation too, by way of this same path — an empty field must show Send as
-  // disabled from the very first paint, not only after the first keystroke or
-  // the first tap discovers it the hard way.
+  // Refresh after the field and action slot, including on first paint. An
+  // empty field and a pending resume must disable Send immediately.
   refreshSendState(shell!);
   refreshConversationRegions(shell!, pane === 'spawned');
-  // Pinned last, once every conversation region is back on screen. The tail
-  // is the column's one flexible child, so it shrinks by exactly the height
-  // of the composer and the sliders when those reappear; a pin written before
-  // that point lands the newest records that many pixels below the fold.
-  // Measured in WebKit at iPhone metrics: 225px short, the controls' height.
+  // Pin after every conversation region is visible. The composer and sliders
+  // reduce the flexible tail's height, so earlier pinning leaves newest
+  // records below the fold. WebKit at iPhone metrics measured a 225px
+  // shortfall, equal to the controls' height.
   if (returningToConversation) {
     const tail = shell!.querySelector('.trace-tail') as HTMLElement;
     tail.scrollTop = tail.scrollHeight;

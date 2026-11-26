@@ -1,5 +1,5 @@
-//! The policy format: what `tunel-cp` renders is exactly what the sandbox
-//! parses, and anything else is refused.
+//! Rendered policies must parse unchanged. Invalid directive syntax and
+//! restrictions that private tmp mounts would override must be refused.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
@@ -11,8 +11,8 @@ fn p(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// The two directives every policy must carry, so a test about a third one
-/// is not refused for lacking them.
+/// The base policy includes required directives so tests of other directives
+/// reach their checks.
 fn base() -> Vec<Directive> {
     vec![
         Directive::Ready(Ready::Resident),
@@ -20,7 +20,6 @@ fn base() -> Vec<Directive> {
     ]
 }
 
-/// A valid policy text with `body` added after the required lines.
 fn with(body: &str) -> String {
     format!("tunel-sandbox-policy 1\nready resident\ncredentials-hide /run/user/1000/credentials\n{body}")
 }
@@ -46,9 +45,8 @@ fn a_policy_without_its_version_line_is_refused() {
     refused("tunel-sandbox-policy\nready resident\ncredentials-hide /run/c\n");
     refused("tunel-sandbox-policy 1 extra\nready resident\ncredentials-hide /run/c\n");
     refused("");
-    // The version line comes first: after a directive it is an unknown one.
+    // A version line after a directive cannot satisfy the required header.
     refused("ready resident\ntunel-sandbox-policy 1\ncredentials-hide /run/c\n");
-    // Comments and blank lines before it are fine.
     let ok = parse("# written by tunel-cp\n\ntunel-sandbox-policy 1\nready resident\ncredentials-hide /run/c\n")
         .expect("a valid policy");
     assert_eq!(
@@ -104,11 +102,11 @@ fn an_extra_token_is_refused() {
 fn a_malformed_escape_is_refused() {
     for path in [
         "/a%", "/a%4", "/a%G0",
-        "/a%2a",  // lowercase hex is not what render writes ("*" is %2A)
-        "/a%00b", // an embedded NUL
-        "/a%2Fb", // an escape of a byte that needs none
-        "/a%41",  // likewise
-        "/a\"b",  // a raw byte that render would have escaped
+        "/a%2a",  // Lowercase hex is refused: the renderer encodes `*` as `%2A`.
+        "/a%00b", // Reject embedded NUL bytes.
+        "/a%2Fb", // Do not escape the safe byte `/`.
+        "/a%41",  // Do not escape the safe byte `A`.
+        "/a\"b",  // Quotes require escaping.
         "/a\\b", "/a%b",
     ] {
         refused(&with(&format!("rw {path}\n")));
@@ -162,7 +160,6 @@ fn paths_with_awkward_bytes_round_trip() {
             optional,
         });
     }
-    // Not UTF-8 at all.
     let raw = PathBuf::from(OsString::from_vec(b"/home/op/\xff\xfe".to_vec()));
     d.push(Directive::Rw {
         path: raw,
@@ -210,7 +207,7 @@ fn an_encoded_newline_cannot_add_a_directive() {
         !back.iter().any(|x| matches!(x, Directive::Rw { .. })),
         "no rw directive appeared: {back:?}"
     );
-    // A refusal names such a path encoded, so it stays one line too.
+    // Refusal messages must also encode path newlines to prevent extra lines.
     let e = parse(&format!("{}rw /home/op/x%0Arw%20/etc/\n", with(""))).unwrap_err();
     assert!(!e.to_string().contains('\n'), "{e}");
 }
@@ -253,21 +250,21 @@ fn a_restriction_private_tmp_would_cover_is_refused() {
     ] {
         let e = refused(&with(&format!("{pt}{line}\n")));
         assert!(e.contains("private"), "{line}: {e}");
-        // The same line in the other order is refused too.
+        // Directive order must not bypass the private tmp restriction check.
         refused(&with(&format!("{line}\n{pt}")));
     }
     let cover = "tunel-sandbox-policy 1\nready resident\ncredentials-hide /tmp/creds\nprivate-tmp /store/t /store/v\n";
     refused(cover);
-    // Without private tmp, nothing covers them.
+    // Without private tmp mounts, these restrictions can take effect.
     parse(&with("rw /tmp/x\nhide /var/tmp/y\n")).expect("no private tmp");
-    // A path that only shares a prefix is not under /tmp.
+    // Compare path components rather than text prefixes.
     parse(&with(&format!("{pt}rw /tmpfoo\nhide /var/tmpx\n"))).expect("not under /tmp");
 }
 
 #[test]
 fn hiding_the_root_is_refused() {
     refused(&with("hide /\n"));
-    // The hide step stages its placeholders on a tmpfs at /tmp.
+    // Hiding `/tmp` would obstruct the tmpfs used to stage hide placeholders.
     refused(&with("hide /tmp\n"));
     refused("tunel-sandbox-policy 1\nready resident\ncredentials-hide /tmp\n");
     refused("tunel-sandbox-policy 1\nready resident\ncredentials-hide /\n");
@@ -287,6 +284,6 @@ fn a_restriction_inside_a_private_tmp_source_is_refused() {
     }
     let cover = "tunel-sandbox-policy 1\nready resident\ncredentials-hide /store/t/creds\nprivate-tmp /store/t /store/v\n";
     refused(cover);
-    // A parent of a source is not inside it, and a sibling sharing a prefix is not either.
+    // Neither a source's parent nor a sibling is copied by its recursive bind.
     parse(&with(&format!("{pt}hide /store\nro /store/tx\n"))).expect("not inside a source");
 }

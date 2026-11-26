@@ -1,17 +1,14 @@
-// The document root never scrolls; `#app` is the one scroller. Measured in
-// real WebKit at iPhone metrics, scrolling with the keyboard idiom
-// (`Screen.scrollBy`) the rest of this layer uses. WebKit-on-Linux has no
-// rubber band, so the quantity is the document's own scroll position, which
-// is what the band is made of. A pass is `confirmed in simulator (WebKit,
-// iPhone metrics)`, not `confirmed on device`.
+// Keep the document root stationary while `#app` scrolls. WebKit-on-Linux
+// has no rubber-band overscroll, so these keyboard-scroll tests measure only
+// document position. A pass is `confirmed in simulator (WebKit, iPhone metrics)`,
+// not `confirmed on device`.
 import { test, expect, afterEach } from 'vitest';
 import type { Page } from 'playwright';
 import { deviceStory, deviceReady, teardownLiveDeviceStory } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
 
-// How much taller the content is than the window, whichever of the document
-// or `#app` is holding it, so the precondition reads the same before and
-// after the fix.
+// Measure overflow whichever element contains it, so the precondition also
+// holds if a regression moves scrolling from `#app` to the document.
 function contentOverflow(page: Page): Promise<number> {
   return page.evaluate(() => {
     const app = document.getElementById('app')!;
@@ -24,11 +21,9 @@ afterEach(async () => { await teardownLiveDeviceStory(); });
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
-// Operator, 2026-10-25: "one can scroll ip and down in the landing page … and
-// the landing page can still move up or down, showing dark parts (presumably
-// “behind” the interface)."
-// Quantity: the document's scroll position (must stay 0) while the inner list
-// scrolls. A short viewport makes a few residents overflow.
+// Scrolling the landing up and down moved the page and exposed dark areas outside
+// the interface. Only the resident list should scroll.
+// A short viewport forces list overflow while document scroll must stay zero.
 runIf('dragging on the landing moves the list, never the page', async () => {
   await deviceStory('landing-scroll-list', async (stack, screen) => {
     for (const name of ['alpha', 'bravo', 'charlie', 'delta']) await stack.startResident(name);
@@ -46,7 +41,7 @@ runIf('dragging on the landing moves the list, never the page', async () => {
   });
 }, 120_000);
 
-// Same operator words. Settings is the other long screen.
+// Settings also overflows and must keep scrolling inside `#app`.
 runIf('settings scrolls inside the app, not the page', async () => {
   await deviceStory('landing-scroll-settings', async (_stack, screen) => {
     await screen.open();
@@ -64,9 +59,9 @@ runIf('settings scrolls inside the app, not the page', async () => {
   });
 }, 120_000);
 
-// Operator, 2026-10-27: "the colours are different (lighter) from the black
-// background".
-// Quantity: computed background of <html> per colour scheme.
+// The area outside the app appeared lighter than its black background.
+// Match that area to the app background.
+// Check the computed root background in both colour schemes.
 runIf("what shows behind the app is the app's own ground in each scheme", async () => {
   await deviceStory('landing-scroll-ground', async (_stack, screen) => {
     await screen.open();

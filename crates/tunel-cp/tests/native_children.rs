@@ -1,5 +1,5 @@
-//! Native children as the harness announces them: rows, conversations, and
-//! the invariants that keep them below their authenticated owner.
+//! Native-child rows and conversations remain associated with their authenticated execution
+//! owner.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -32,8 +32,7 @@ impl FakeTunnel {
         }
     }
 
-    /// Collects what the control plane writes to the tunnel, so a test can
-    /// assert on the push notifications it queued.
+    /// Collects tunnel output, including queued push notifications.
     fn collect(&self, cp: Arc<Cp>) -> tunel_cp::testing::CollectedLink {
         tunel_cp::testing::collect(cp, self.listener.try_clone().expect("clone the listener"))
     }
@@ -135,9 +134,8 @@ fn reserve_owner_on(
         .unwrap()
 }
 
-/// Rule: a native child of a Codex resident running on Ollama carries the
-/// owner's provider, so its row reads "Codex · Ollama" as the owner's does,
-/// when it is first adopted and when it is seen again.
+/// Native children inherit the Codex owner's Ollama provider on adoption and subsequent
+/// observation.
 ///
 /// Mutation: leave `provider: None` on the new native record. Run: the
 /// first assertion fails. Second mutation: do not copy the provider when an
@@ -175,8 +173,7 @@ fn a_native_child_of_an_ollama_owner_carries_its_provider() {
     assert_eq!(row.provider, Some(proto::harness::Provider::Ollama));
     assert_eq!(row.harness, proto::harness::Harness::Codex);
 
-    // A child recorded before the provider was carried: its row on disk has
-    // none. Seeing it again fills it in.
+    // Remove the persisted provider to simulate a record written before provider inheritance.
     drop(registry);
     let mut on_disk: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -517,10 +514,8 @@ fn record(text: &str) -> serde_json::Value {
         "message":{"role":"assistant","content":[{"type":"text","text":text}]}}})
 }
 
-/// Waits until `check` holds over the registry and the store, which is the
-/// daemon having handled every line written so far. Both are opened afresh
-/// and dropped inside each probe: holding the registry's file lock across the
-/// tick starves the very handler being waited on.
+/// Open and drop the registry and store on every probe. Retaining the registry file lock would
+/// block the handler whose result is being awaited.
 #[track_caller]
 fn eventually(cfg: &CpConfig, what: &str, check: impl Fn(&Registry, &TraceStore) -> bool) {
     wait(what, || {
@@ -552,7 +547,6 @@ fn child_id(owner: &str, agent: &str) -> String {
     .stable_id()
 }
 
-/// Writes one ordinary harness record on the owner's own connection.
 fn owner_trace(shim: &mut std::os::unix::net::UnixStream, owner: &str, text: &str) {
     writeln!(
         shim,
@@ -573,20 +567,16 @@ fn owner_trace(shim: &mut std::os::unix::net::UnixStream, owner: &str, text: &st
     shim.flush().unwrap();
 }
 
-/// A child key longer than a native event's metadata may be. The control
-/// plane's bound is twice a frame (`MAX_NATIVE_METADATA_BYTES` in
-/// `daemon/shims.rs`, private), so the number is stated here from its source.
+/// Exceeds the private `MAX_NATIVE_METADATA_BYTES` limit in daemon/shims.rs, which is twice
+/// `MAX_FRAME_BYTES`.
 fn oversized_agent_id() -> String {
     "x".repeat(2 * proto::frame::MAX_FRAME_BYTES + 1)
 }
 
 #[test]
 fn an_oversized_native_record_is_refused_alone_and_the_connection_goes_on() {
-    // A native event whose identifiers are larger than its metadata bound is
-    // refused, and nothing else is: the line it came on parsed, so the
-    // framing of everything after it is intact. Hanging up instead made the
-    // shim redial, and every hang-up read as the resident ending — a push to
-    // the phone each time while the resident worked on.
+    // A parsed event with oversized identifiers must not close an authenticated connection:
+    // later lines remain framed, and closing it could publish a false resident exit.
     let dir = tempfile::tempdir().unwrap();
     let tunnel = FakeTunnel::bind();
     let cfg = config(&tunnel, dir.path());
@@ -594,8 +584,8 @@ fn an_oversized_native_record_is_refused_alone_and_the_connection_goes_on() {
     let cp = running_daemon(&cfg);
     let link = tunnel.collect(cp.clone());
     let mut shim = connect_and_route_owner(&cp, &cfg, &owner);
-    // Running, the way a working owner is: a `starting` record's connection
-    // closing announces nothing, so it could not show a push either way.
+    // Promote the owner to `ResidentState::Running`. Closing a `ResidentState::Starting`
+    // connection emits no exit notification and would miss the regression.
     owner_trace(&mut shim, &owner, "before the oversized record");
     eventually(&cfg, "the owner came up as running", |registry, _| {
         registry
@@ -668,8 +658,7 @@ fn an_oversized_native_record_is_refused_alone_and_the_connection_goes_on() {
 
 #[test]
 fn an_unbound_peer_opening_with_an_oversized_native_event_is_hung_up_on() {
-    // Continuing past an oversized record is for a connection already bound to
-    // its resident. A peer nobody has authenticated gets no further reading.
+    // Only authenticated connections may continue after a refused oversized event.
     let dir = tempfile::tempdir().unwrap();
     let tunnel = FakeTunnel::bind();
     let cfg = config(&tunnel, dir.path());
@@ -691,9 +680,8 @@ fn an_unbound_peer_opening_with_an_oversized_native_event_is_hung_up_on() {
 
 #[test]
 fn an_unbound_peer_opening_with_a_large_record_body_is_authenticated_not_refused() {
-    // The bound fences a native event's identifiers, not what the harness
-    // said. A shim whose first line is a large child record is the ordinary
-    // case on a busy sub-agent, and it is authenticated like any other.
+    // The metadata limit covers identifiers, not record content. A large first record must
+    // still authenticate the connection.
     let dir = tempfile::tempdir().unwrap();
     let tunnel = FakeTunnel::bind();
     let cfg = config(&tunnel, dir.path());
@@ -712,8 +700,7 @@ fn an_unbound_peer_opening_with_a_large_record_body_is_authenticated_not_refused
     tunel_cp::testing::shutdown(&cp);
 }
 
-/// The frames that carried the record at `seq`, joined back into its body: the
-/// single frame's body, or the pieces' `chunk`s in part order.
+/// Rejoins frames at `seq`, ordering chunks by part number.
 fn joined_at(mut frames: Vec<proto::frame::Frame>, seq: u64) -> (usize, serde_json::Value) {
     frames.retain(|frame| frame.seq == seq);
     frames.sort_by_key(|frame| frame.part);
@@ -735,10 +722,8 @@ fn live_frames(link: &tunel_cp::testing::CollectedLink, channel: &str) -> Vec<pr
         .collect()
 }
 
-/// Rule: every edit and command a Codex sub-agent made in the large capture
-/// is stored whole and reaches the phone whole, live and from history. Task
-/// 1's replay pins that the shim's record for each is that notification's
-/// `params`; this replays those `params` through the control plane.
+/// Replay the capture's file-change and command `params` through CP. Live delivery and history
+/// must reconstruct each whole record.
 ///
 /// Mutation: put the raw-record check back in `native_event_excess`. Run:
 /// the 64 KB file change is refused and never stored.
@@ -761,7 +746,6 @@ fn every_child_edit_and_command_of_the_capture_is_stored_whole_and_delivered() {
         })
         .map(|line| line["params"].clone())
         .collect();
-    // The child's file-change start and completion, then its command's.
     assert_eq!(inputs.len(), 4, "two file-change and two command records");
 
     let dir = tempfile::tempdir().unwrap();
@@ -846,8 +830,8 @@ fn every_child_edit_and_command_of_the_capture_is_stored_whole_and_delivered() {
     tunel_cp::testing::shutdown(&cp);
 }
 
-/// Rule: a child record past the chunking ceiling is kept whole on the server
-/// and reaches the phone as the "too large" marker, live and from history.
+/// Records above `MAX_CHUNKED_BYTES` remain whole in storage and use omission markers for live
+/// delivery and history.
 #[test]
 fn a_child_record_over_the_chunk_ceiling_is_stored_whole_and_marked_live_and_in_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -908,10 +892,8 @@ fn a_child_record_over_the_chunk_ceiling_is_stored_whole_and_marked_live_and_in_
     tunel_cp::testing::shutdown(&cp);
 }
 
-/// Rule: a Codex sub-agent's aggregated turn diff sent straight to the
-/// control plane, as a shim older than the deploy still sends it, is neither
-/// stored nor delivered, on a child's channel or the unattributed one, while
-/// the ordinary records beside it are.
+/// Older shims may send aggregated `turn/diff/updated` records. CP must drop them from child and
+/// unattributed channels while preserving ordinary records.
 ///
 /// Mutation: remove the `turn/diff/updated` drop in `Cp::on_native_record`.
 /// Run: the stored-records assertion fails with the diff in the list.
@@ -956,8 +938,8 @@ fn a_child_turn_diff_sent_straight_to_the_control_plane_is_dropped() {
         "unidentified",
         record("unattributed after the diff"),
     );
-    // One connection is handled in order, so the record written after each
-    // diff being stored means the diff before it was handled too.
+    // Connection input is handled in order, so storing the later records proves both preceding
+    // diffs were processed.
     eventually(&cfg, "both ordinary records stored", |_, store| {
         texts(store, &child_channel) == ["child after the diff"]
             && texts(store, &unattributed) == ["unattributed after the diff"]
@@ -991,8 +973,8 @@ fn a_child_turn_diff_sent_straight_to_the_control_plane_is_dropped() {
 
 #[test]
 fn sub_agents_ending_never_push_a_notification() {
-    // The operator is told when the resident they launched ends, never when
-    // one of its sub-agents does, however many of them there are.
+    // Only the independent resident's exit may trigger a notification. Native-child
+    // completion, failure and cancellation must remain silent.
     let dir = tempfile::tempdir().unwrap();
     let tunnel = FakeTunnel::bind();
     let cfg = config(&tunnel, dir.path());
@@ -1076,7 +1058,7 @@ fn a_child_the_harness_announces_gets_its_own_row_and_conversation() {
         },
     );
 
-    // A follow-up: the same child again, one more generation, never a second row.
+    // Reactivation increments the generation while preserving child identity.
     send(&mut shim, &owner, "a1", child("running", None, None));
     eventually(
         &cfg,
@@ -1097,6 +1079,66 @@ fn a_child_the_harness_announces_gets_its_own_row_and_conversation() {
     );
     drop((registry, store));
     tunel_cp::testing::shutdown(&cp);
+}
+
+/// Applies `states` in order and waits for both `want` and `generation`.
+fn child_ends_as(states: &[&str], want: proto::payload::NativeState, generation: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let tunnel = FakeTunnel::bind();
+    let cfg = config(&tunnel, dir.path());
+    let owner = reserve_owner(&cfg.registry_path, dir.path());
+    let cp = running_daemon(&cfg);
+    let mut shim = connect_and_route_owner(&cp, &cfg, &owner);
+    let id = child_id(&owner, "a1");
+    for state in states {
+        send(&mut shim, &owner, "a1", child(state, None, Some("seq-a")));
+    }
+    // The final record confirms that every preceding state event was handled.
+    send(&mut shim, &owner, "a1", record("end of sequence"));
+    eventually(&cfg, "the sequence was handled", |registry, store| {
+        texts(store, &format!("trace/{id}")) == ["end of sequence"]
+            && registry.get(&id).is_some_and(|row| {
+                row.execution.native_state == Some(want)
+                    && row.execution.native_generation == generation
+            })
+    });
+    tunel_cp::testing::shutdown(&cp);
+}
+
+#[test]
+fn a_message_to_a_finished_child_leaves_it_completed() {
+    child_ends_as(
+        &["running", "completed", "discovered"],
+        proto::payload::NativeState::Completed,
+        1,
+    );
+}
+
+#[test]
+fn an_unloaded_running_child_becomes_unknown() {
+    child_ends_as(
+        &["running", "unknown"],
+        proto::payload::NativeState::Unknown,
+        1,
+    );
+}
+
+#[test]
+fn an_unloaded_notice_after_completion_leaves_it_completed() {
+    child_ends_as(
+        &["running", "completed", "unknown"],
+        proto::payload::NativeState::Completed,
+        1,
+    );
+}
+
+#[test]
+fn a_new_turn_after_completion_reopens_the_child() {
+    child_ends_as(
+        &["running", "completed", "running"],
+        proto::payload::NativeState::Running,
+        2,
+    );
 }
 
 #[test]
@@ -1434,9 +1476,8 @@ fn hard_stop_and_handoff_of_native_id_never_widen_to_owner_unit() {
     );
 }
 
-/// Every deploy restarts the daemon, and a refused start takes the tunnel down
-/// with it. A child bound under a session its owner has since left (a new
-/// session id after a clear, say) must be left undrawn, never fatal.
+/// The daemon ignores bindings from the owner's earlier session during startup. Refusing startup over
+/// stale display data would take the control plane down after a deploy.
 #[test]
 fn a_binding_from_an_owners_earlier_session_does_not_stop_the_daemon_starting() {
     let dir = tempfile::tempdir().unwrap();

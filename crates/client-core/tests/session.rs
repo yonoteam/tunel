@@ -11,10 +11,8 @@ fn build_pair_payload_signs_the_handshake_hash() {
     assert!(verify_pop(&p.sign_pub, &h, &p.pop));
 }
 
-// The full pair and encrypted round trip is exercised against a live
-// `tunneld` in `crates/tunneld/tests/e2e.rs`. Do not reintroduce a
-// hand-rolled mock server here: the one that used to live in this file went
-// on passing against a wire format neither side spoke any more — a
-// struct-variant `Hello::Pair { token, name, sign_pub }` and a `pair()`
-// returning `(Client, Vec<u8>)` — because a mock server agrees with whatever
-// the client sends it.
+// Do not add a mock server here. Keep pairing and encrypted round-trip coverage
+// against the live `tunneld` in `crates/tunneld/tests/e2e.rs`. A mock server can
+// accept the client's own protocol mistakes. It previously passed with the incompatible
+// `Hello::Pair { token, name, sign_pub }` and a `pair()` return type of
+// `(Client, Vec<u8>)`, while neither real endpoint used those contracts.

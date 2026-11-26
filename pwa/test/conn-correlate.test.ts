@@ -73,7 +73,6 @@ test('entries yield value pairs without exposing timers or mutable map storage',
   const entries = [...pending.entries()];
   expect(entries).toEqual([['a', 'first'], ['b', 'second']]);
   expect(entries[0]).toHaveLength(2);
-  // A caller may alter its copied pair but cannot alter the owner's key/value.
   (entries[0] as [string, string])[1] = 'changed';
   expect([...pending.entries()]).toEqual([['a', 'first'], ['b', 'second']]);
   pending.cancelAll();
@@ -83,7 +82,7 @@ test('an ack naming a different request leaves the decision pending', () => {
   const pending = new Map([['n1', { modelId: 'm1', requestId: 'r1' }]]);
   const r = correlate(pending, 'n1', (p) => p.requestId === 'r2');
   expect(r.entry).toBeUndefined();
-  expect([...r.pending.keys()]).toEqual(['n1']);   // still outstanding
+  expect([...r.pending.keys()]).toEqual(['n1']);
 });
 
 test('an ack retires exactly its own entry and leaves its siblings alone', () => {

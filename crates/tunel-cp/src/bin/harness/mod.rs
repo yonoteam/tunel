@@ -1,25 +1,22 @@
-//! The seam between the link and the harness behind it.
+//! The interface between the link and the harness behind it.
 //!
-//! The shim's job splits in two. One half is the link: a socket to the control
-//! plane, a bounded spool, a redial and a settle. None of that has an opinion
-//! about what a harness is. The other half is the harness itself: how it is
-//! started, what its stdout means, and what bytes a message from the operator
-//! has to become before it will read them.
+//! The shim has two halves. The link half holds a socket to the control plane,
+//! a bounded spool, redial and settle logic, and none of it depends on which
+//! harness runs. The harness half starts the harness, interprets its stdout,
+//! and encodes each operator message into the bytes the harness reads on
+//! stdin.
 //!
-//! Those two halves used to be one file, and the harness half had leaked into
-//! places that read as link code — the link held the harness's `ChildStdin`
-//! and each connection's reader thread encoded the harness's stdin format
-//! directly. The cost of that shape is silent: a second harness handed those
-//! bytes receives a record it has no idea what to do with and says nothing
-//! about it.
+//! The link never encodes a harness's stdin format. When link code wrote one
+//! harness's format directly, a second harness given those bytes received a
+//! record it could not interpret and reported nothing.
 //!
-//! **Two traits rather than one**, because a single object cannot serve both
-//! sides. The reader thread that hands the harness what the operator sent is
-//! spawned inside the link, once per connection, and lives as long as that
-//! connection does — while the main loop is parked in a blocking read of the
-//! harness's output. A shared borrow from a reader thread, concurrent with the
-//! main loop's exclusive one, is not expressible on one object, and a
-//! cross-thread shared call needs `Sync` and not merely `Send`.
+//! **Two traits rather than one**, because one object cannot serve both sides.
+//! The link spawns a reader thread per connection, which delivers what the
+//! operator sent and lives as long as that connection. Meanwhile the main loop
+//! holds an exclusive borrow while blocked reading the harness's output. A
+//! shared borrow from the reader thread concurrent with the main loop's
+//! exclusive one cannot be expressed on one object, and a cross-thread shared
+//! call needs `Sync`, not only `Send`.
 
 mod bounded_lines;
 mod child_group;
@@ -32,41 +29,39 @@ use std::sync::Arc;
 use tunel_cp::adapter::{CpToShim, ShimToCp};
 
 /// The exit code reported for a harness that could not be executed at all.
-/// The shell's convention for "command not found", which is the overwhelmingly
-/// likely cause: a harness binary that does not resolve in the unit's own PATH.
+/// It is the shell's code for "command not found", the most likely cause: a
+/// harness binary that does not resolve in the unit's own PATH.
 pub const HARNESS_NOT_RUNNABLE: i32 = 127;
 
 /// The half the link hands to every reader thread it spawns.
 ///
-/// This is the typed successor of the `ChildStdin` the link used to hold, not
-/// its deletion: the link must have something durable and shareable to give
-/// each new connection's reader, and a connection can be made and remade for
-/// the whole life of the resident.
+/// The link keeps it for the whole life of the resident, because a connection
+/// can be made again at any time and each new connection's reader needs a
+/// shared handle to the harness's input.
 pub trait HarnessSink: Send + Sync {
-    /// Hand the harness something the operator sent. The harness owns the
-    /// encoding: the link never writes a harness's wire format.
+    /// Delivers a message from the operator to the harness. The implementation
+    /// encodes it; the link never writes a harness's wire format.
     ///
-    /// A failure here is reported and not fatal. The harness is a process that
-    /// may have already ended, and the shim's exit is what tears the unit
-    /// down — so a write that fails must not be allowed to do it early.
+    /// A failure is reported and is not fatal. The harness process may already
+    /// have ended, and the shim's exit is what stops the unit, so a failed
+    /// write must not end the shim early.
     fn deliver(&self, msg: &CpToShim) -> anyhow::Result<()>;
 }
 
-/// The half the main loop keeps. Blocks on the harness's output.
+/// The half the main loop keeps. It blocks reading the harness's output.
 pub trait HarnessSource: Send {
-    /// The next thing the control plane should hear, or `None` at end of
+    /// Returns the next message for the control plane, or `None` at end of
     /// stream.
     ///
-    /// **One line of harness output may produce more than one message** —
-    /// Claude's `system`/`init` line is both the news that a session exists
-    /// and a record the transcript wants verbatim — so an implementation holds
-    /// an internal queue and the mapping is deliberately not one to one.
+    /// **One line of harness output may produce more than one message.**
+    /// Claude's `system`/`init` line both announces the session and is stored
+    /// verbatim as a trace record. An implementation therefore holds an
+    /// internal queue, and lines do not map one to one onto messages.
     fn next_message(&mut self) -> Option<ShimToCp>;
-    /// Wait for the harness process and report its exit code.
     fn wait(&mut self) -> i32;
 }
 
-/// A harness that started: the two halves of it, already wired to the process.
+/// The two halves of a started harness, already connected to its process.
 pub struct Started {
     pub sink: Arc<dyn HarnessSink>,
     pub source: Box<dyn HarnessSource>,
@@ -74,9 +69,8 @@ pub struct Started {
 
 /// Everything a harness needs to start.
 ///
-/// The first prompt is written by the harness module rather than by the
-/// caller: it goes to the harness's stdin, and that is harness wire format
-/// like any other.
+/// The harness module writes the first prompt, not the caller, because it
+/// goes to the harness's stdin in the harness's wire format.
 pub struct StartArgs {
     pub model_id: String,
     pub dir: std::path::PathBuf,
@@ -84,48 +78,50 @@ pub struct StartArgs {
     /// Whether this resident's detected installed harness version passed the
     /// no-turn compatibility gate for the private MCP relay.
     pub mcp_enabled: bool,
-    /// Whether an exact, separately version-gated Claude transcript echo may
-    /// be treated as coordinator-message acceptance. This is not implied by
-    /// `mcp_enabled`: transport availability does not measure the reaction.
+    /// Whether an exact Claude transcript echo, gated on its own version
+    /// check, counts as acceptance of a coordinator message. The flag `mcp_enabled`
+    /// does not imply it: relay availability does not show how the harness
+    /// reacts to a message.
     pub claude_correlated_echo_acceptance_enabled: bool,
     pub prompt: Option<String>,
     pub resume: Option<String>,
     pub allowed_tools: Option<String>,
-    /// Which model the harness is to run, where the operator has chosen one.
+    /// The model the harness runs, when the operator has chosen one.
     ///
-    /// **Not `model_id`, which is this resident.** This is the AI model behind
-    /// it, in the harness's own vocabulary and unmapped, exactly as the control
-    /// plane stored it.
+    /// **Not `model_id`, which identifies this resident.** This is the AI
+    /// model, in the harness's own vocabulary, unmapped and exactly as the
+    /// control plane stored it.
     ///
-    /// `None` is not a default to fill in: it means nobody has chosen, and the
-    /// harness's own configuration decides — which is the operator's decision
-    /// too, made somewhere this process cannot see. A name invented here would
-    /// override it silently.
+    /// A `None` value is not a default to fill in. It means no model was chosen, so
+    /// the harness's own configuration selects one, and that configuration is
+    /// the operator's choice in a file this process does not read. A name
+    /// supplied here would override it without notice.
     ///
-    /// It arrives on argv rather than as a first message because a relaunch has
-    /// no session to send a message into, and because a switch injected as a
+    /// It is passed on argv rather than as a first message because a relaunch
+    /// has no session to send a message into, and because a switch sent as a
     /// message would appear in the transcript the operator reads on every
     /// pick-up.
     pub harness_model: Option<String>,
-    /// Who serves the model, where it is not the harness's own account.
-    /// `None` is the harness's own configuration. Only a Codex resident is
-    /// ever launched with one: the control plane refuses any other pairing.
+    /// The service that serves the model when it is not the harness's own
+    /// account. A `None` value means the harness's own configuration. Only a Codex
+    /// resident is launched with a provider: the control plane refuses any
+    /// other pairing.
     pub provider: Option<proto::harness::Provider>,
-    /// Compiled authority identity handed through argv by the control plane.
-    /// An older launcher leaves both absent, which remains unknown rather
-    /// than receiving a revision invented by the shim.
+    /// The compiled authority identity the control plane passes on argv. An
+    /// older launcher passes neither field, and the shim leaves both unknown
+    /// rather than inventing a revision.
     pub authority_generation: Option<String>,
     pub authority_revision: Option<String>,
 }
 
-/// A harness that did not start, and the account of it the resident's own
-/// trace should carry.
+/// A harness that did not start, with the records the resident's own trace
+/// carries about the failure.
 ///
-/// The records are the whole point. A harness that cannot be executed would
-/// otherwise leave its model sitting on the activity map as `starting` with
-/// nothing anywhere saying why — so the reason goes where the phone reads it,
-/// before this process ends. They are empty when the failure happened after
-/// the harness was already running and speaking for itself.
+/// Without the records, a harness that cannot be executed leaves its resident
+/// `starting` on the activity map with no reason shown anywhere. The records
+/// put the reason in the trace the phone reads before this process ends. They
+/// are empty when the failure happened after the harness was already running
+/// and writing its own output.
 pub struct StartFailure {
     pub records: Vec<ShimToCp>,
     pub error: anyhow::Error,

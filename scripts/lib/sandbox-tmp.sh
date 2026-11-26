@@ -1,5 +1,5 @@
-# Sourced by the desk installer. Callers pin DEST; fixtures use scratch paths.
-# Temporary siblings have no .conf suffix, so tmpfiles never reads half a rule.
+# Desk installers fix the destination. Fixtures use scratch paths.
+# Temporary siblings lack a .conf suffix so tmpfiles cannot read a partial rule.
 sandbox_tmp_rule_destination() {
     [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
 }

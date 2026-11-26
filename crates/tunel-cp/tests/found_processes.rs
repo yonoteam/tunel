@@ -1,16 +1,9 @@
-//! Claude Code found running inside a resident: the rows the control plane
-//! publishes for them, and the answers it gives for their conversations.
+//! Claude Code processes that a resident starts itself, outside Tunel's launcher, were not
+//! detected and were absent from the activity map. Such processes are published under their
+//! resident as transient rows, and their conversations can be read without granting controls.
 //!
-//! Operator, 2026-10-25: "the resident isatools has launched several Claude
-//! Code processes as part of the experiments and they are not detected by
-//! tunel." 2026-10-27: "(5) let’s try then."
-//!
-//! The launcher here is a table the test fills: which pids a unit holds. Two
-//! kinds of process stand behind those pids. Most tests spawn real ones, each
-//! `sleep 300` at most in a process group of its own, killed with the group
-//! when its guard drops whatever the test did. The identity tests write a fake
-//! `/proc` tree instead, so a pid's start time can change without waiting on
-//! the kernel to reuse one.
+//! Unit membership comes from a test table. Real processes run `sleep 300` in separate groups
+//! with drop guards. A fake `/proc` permits deterministic PID-reuse checks.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -30,23 +23,17 @@ use tunel_cp::registry::ResidentState;
 use tunel_cp::store::{TraceStore, MAX_DELIVER_BYTES};
 use tunel_cp::testing::{CpBuilder, TestCp};
 
-/// The device these tests ask from.
 const ASKED: &str = "phone-a";
 const OWNER: &str = "isatools";
 const PINNED: &str = "/x/isatoks/origs/claude-code/2.1.226";
 const U: &str = "0b4c5f1e-2a3d-4e6f-8a9b-0c1d2e3f4a5b";
 const V: &str = "9e8d7c6b-5a49-4382-9170-6f5e4d3c2b1a";
-/// No process these tests spawn has pid 1 as its parent, so it stands in for
-/// the unit's main process: nothing spawned here is the resident's own
-/// harness.
+/// The main PID is unrelated to the spawned processes so the scan treats them as nested
+/// harnesses.
 const UNRELATED_MAIN_PID: i32 = 1;
 
-// -- The launcher ------------------------------------------------------------
-
-/// Which pids each unit holds, as the test says. Launches and stops nothing:
-/// a launch or a stop is written down and refused, so a test can assert none
-/// was asked for. (A panic would land on a worker thread, where no test
-/// would see it.)
+/// Reports test-defined unit membership. Records and refuses launch or stop calls so
+/// assertions can detect them. A worker-thread panic would not fail the calling test.
 #[derive(Default, Clone)]
 struct UnitTable(
     Arc<Mutex<HashMap<String, Option<UnitPids>>>>,
@@ -85,8 +72,6 @@ impl ResidentLauncher for UnitTable {
     }
 }
 
-// -- Real processes ----------------------------------------------------------
-
 /// One spawned process group, killed and reaped on drop.
 struct Group {
     leader: Option<Child>,
@@ -94,13 +79,11 @@ struct Group {
 }
 
 impl Group {
-    /// A Claude-shaped process: `argv[0]` is the pinned build's path, the
-    /// rest is `args`, run in `cwd`. Its environment has no
-    /// `CLAUDE_CONFIG_DIR` unless `config_dir` names one.
+    /// Uses the pinned Claude path as argv[0] with `args` in `cwd`. `CLAUDE_CONFIG_DIR` is
+    /// absent unless explicitly supplied.
     fn claude(cwd: &Path, args: &str, config_dir: Option<&str>) -> Group {
-        // `sleep` would refuse the flags, so a bash carries them; two commands
-        // keep it from exec'ing `sleep` in its place. It prints its own pid
-        // once it has become the Claude-shaped process.
+        // Bash accepts the harness flags that sleep would reject. Backgrounding sleep prevents
+        // exec replacement. The printed PID synchronizes the test with the outer exec.
         let mut cmd = Command::new("bash");
         cmd.arg("-c")
             .arg(format!(
@@ -142,11 +125,8 @@ impl Drop for Group {
     }
 }
 
-// -- A fake /proc ------------------------------------------------------------
-
-/// Writes `/proc/<pid>` in the shape the scan reads: `stat` with the given
-/// start time in field 22, a Claude-shaped `cmdline`, an empty `environ`, and
-/// `cwd` as a link to `cwd`.
+/// Writes fake process metadata with `start` in stat field 22, a Claude cmdline, `HOME=/home/op`
+/// in environ, and a cwd symlink.
 fn fake_process(proc_root: &Path, pid: i32, start: u64, cwd: &str, args: &[&str]) {
     let dir = proc_root.join(pid.to_string());
     std::fs::create_dir_all(&dir).unwrap();
@@ -161,8 +141,7 @@ fn fake_process(proc_root: &Path, pid: i32, start: u64, cwd: &str, args: &[&str]
     std::os::unix::fs::symlink(cwd, dir.join("cwd")).unwrap();
 }
 
-/// `/proc/<pid>/stat` naming parent 2 (not the unit's main process, not a
-/// process that looks like Claude) and `start` in field 22.
+/// Uses parent PID 2, unrelated to the unit main process, and puts `start` in stat field 22.
 fn write_stat(proc_root: &Path, pid: i32, start: u64) {
     let middle = vec!["0"; 17].join(" ");
     std::fs::write(
@@ -171,8 +150,6 @@ fn write_stat(proc_root: &Path, pid: i32, start: u64) {
     )
     .unwrap();
 }
-
-// -- Transcripts -------------------------------------------------------------
 
 /// One assistant line naming `label`, padded to exactly `size` bytes including
 /// its newline, as the harness writes it.
@@ -225,16 +202,13 @@ fn label_of(rec: &serde_json::Value) -> String {
         .to_string()
 }
 
-// -- The control plane -------------------------------------------------------
-
 struct Fixture {
     cp: TestCp,
     units: UnitTable,
     projects: PathBuf,
     /// The fake `/proc`, for the tests that use one.
     proc_root: PathBuf,
-    /// A working directory for spawned processes, canonical as `/proc`
-    /// reports it.
+    /// Canonicalize the work directory to match /proc/<pid>/cwd.
     work: PathBuf,
     _dir: tempfile::TempDir,
 }
@@ -313,8 +287,7 @@ impl Fixture {
             .collect()
     }
 
-    /// Asks for a page with `body`, and answers with the one direct answer
-    /// it got.
+    /// Returns the single direct response added by this request.
     fn ask_frame(&self, body: serde_json::Value) -> (String, Frame) {
         let before = self.direct_found_answers().len();
         self.cp
@@ -375,10 +348,8 @@ fn assert_refused(answer: &FoundTranscript, word: &str) {
     assert!(answer.records.is_empty(), "a refusal carried records");
 }
 
-// -- Rows --------------------------------------------------------------------
-
-// Operator, 2026-10-25: "they are not detected by tunel"; 2026-10-27: "(5)
-// let’s try then." Quantity: rows in the published models map.
+// Claude processes launched by residents were absent from the map. Publish a found
+// process under the running resident whose unit contains it.
 #[test]
 fn a_claude_found_in_a_running_residents_unit_is_published_under_it() {
     let f = fixture();
@@ -409,13 +380,12 @@ fn a_claude_found_in_a_running_residents_unit_is_published_under_it() {
             && !native.file_root,
         "{native:?}"
     );
-    // Grouped with its owner, as a native child is.
     let owner = f.rows().into_iter().find(|r| r.id == OWNER).unwrap();
     assert_eq!(row.workspace_id, owner.workspace_id);
 }
 
-// Operator, 2026-10-25: "they are not detected by tunel". Quantity: rows in
-// the next published map once the process has exited.
+// Claude processes launched by residents were absent from the map. Remove each found row
+// after its process exits.
 #[test]
 fn a_found_row_disappears_when_its_process_exits() {
     let f = fixture();
@@ -427,22 +397,21 @@ fn a_found_row_disappears_when_its_process_exits() {
     assert_eq!(f.found_rows(), vec![]);
 }
 
-// Operator, 2026-10-25: "they are not detected by tunel". Quantity: found ids
-// in the registry file.
+// Claude processes launched by residents were absent from the map. Keep found rows
+// transient rather than writing them to the registry.
 #[test]
 fn found_rows_are_never_written_to_the_registry() {
     let f = fixture();
     let claude = Group::claude(&f.work, "", None);
     f.owner_holding(&claude);
-    // A heartbeat-shaped publication too, which is the path that writes the
-    // registry's activity fold.
+    // Also publish through the heartbeat path, which persists the registry activity summary.
     let _ = f.rows();
     let text = std::fs::read_to_string(&f.cp.cfg.registry_path).unwrap();
     assert!(!text.contains("found/"), "{text}");
 }
 
-// Operator, 2026-10-25: "they are not detected by tunel". Quantity: found
-// rows in the publication that follows the owner's stop, with no scan between.
+// Claude processes launched by residents were absent from the map. Publish found rows
+// only while their owning resident is running.
 #[test]
 fn found_rows_of_an_owner_that_is_not_running_are_not_published() {
     let f = fixture();
@@ -453,8 +422,8 @@ fn found_rows_of_an_owner_that_is_not_running_are_not_published() {
     assert_eq!(f.found_rows(), vec![]);
 }
 
-// Operator, 2026-10-25: "they are not detected by tunel". Quantity: found
-// rows in the map an approval landing publishes, against the heartbeat's.
+// Claude processes launched by residents were absent from the map. Publish the same found
+// rows through immediate and heartbeat activity updates.
 #[test]
 fn publish_now_carries_the_same_found_rows() {
     let f = fixture();
@@ -475,8 +444,8 @@ fn publish_now_carries_the_same_found_rows() {
     assert_eq!(now, heartbeat);
 }
 
-// Operator, 2026-10-25: "they are not detected by tunel". Quantity: rows
-// published for a unit whose processes the launcher could not report.
+// Claude processes launched by residents were absent from the map. Publish no found rows
+// when the launcher cannot report the unit's processes.
 #[test]
 fn a_unit_with_no_processes_reported_publishes_no_found_rows() {
     let f = fixture();
@@ -487,8 +456,6 @@ fn a_unit_with_no_processes_reported_publishes_no_found_rows() {
     assert!(f.cp.refresh_found_processes());
     assert_eq!(f.found_rows(), vec![]);
 }
-
-// -- Answers -----------------------------------------------------------------
 
 /// A process with a session id whose default-location transcript holds three
 /// records, recorded in its own working directory.
@@ -505,8 +472,9 @@ fn running_session(f: &Fixture) -> (Group, String) {
     (claude, id)
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: where the answer went,
-// its sequence, and the control log's bytes and sequence around it.
+// Transcript reads must not consume control-log sequence numbers or persist conversation
+// bytes.
+// A found transcript answer goes directly to the requesting device with `seq: 0`.
 #[test]
 fn a_found_transcript_answer_is_direct_seq_zero_and_never_stored() {
     let f = fixture();
@@ -532,13 +500,13 @@ fn a_found_transcript_answer_is_direct_seq_zero_and_never_stored() {
     assert_eq!(answer.from, 0);
     assert_eq!(answer.end, 3 * LINE as u64);
     assert_eq!(answer.size, 3 * LINE as u64);
-    // A record a phone draws, not the harness's own envelope.
+    // Omit harness metadata that the phone does not render.
     assert!(
         answer.records[0].get("cwd").is_none(),
         "{:?}",
         answer.records[0]
     );
-    // But it keeps the time it was written, which the phone draws.
+    // Preserve timestamps for display.
     assert_eq!(
         answer.records[0]["timestamp"], "2026-10-27T10:00:00.000Z",
         "{:?}",
@@ -546,8 +514,7 @@ fn a_found_transcript_answer_is_direct_seq_zero_and_never_stored() {
     );
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the serialized size of
-// the widest answer frame against what the link delivers.
+// A found transcript frame must fit the link budget with the widest id and nonce.
 #[test]
 fn a_found_transcript_frame_fits_the_link_at_its_widest() {
     let f = fixture_reading(true);
@@ -563,9 +530,7 @@ fn a_found_transcript_frame_fits_the_link_at_its_widest() {
     f.units.set(&owner, Some(vec![pid]));
     assert!(f.cp.refresh_found_processes());
 
-    // Several line sizes around 4 KiB, because how much room the last record
-    // that fits leaves under the ceiling depends on the size: a budget that
-    // forgot the envelope overruns only when that room is smaller than it.
+    // Vary line sizes so a nearly full page exposes any budget that omits the frame envelope.
     let mut largest = 0;
     for size in (LINE..LINE + 600).step_by(13) {
         let lines = 3 * 1024 * 1024 / size;
@@ -595,12 +560,11 @@ fn a_found_transcript_frame_fits_the_link_at_its_widest() {
         );
         largest = largest.max(bytes);
     }
-    // And the pages are full ones, not small ones that trivially fit.
+    // Ensure the fixture approaches the budget closely enough to expose envelope overhead.
     assert!(largest > MAX_DELIVER_BYTES - 2 * LINE, "{largest}");
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the labels served when
-// a sibling session's file sits beside this one's.
+// A found transcript request must return only the named session's file.
 #[test]
 fn a_found_transcript_serves_only_that_sessions_file() {
     let f = fixture();
@@ -613,8 +577,7 @@ fn a_found_transcript_serves_only_that_sessions_file() {
     assert_eq!(labels, ["r0", "r1", "r2"]);
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the refusal word for a
-// transcript of the same session id first recorded somewhere else.
+// A transcript with the same UUID from another directory must be refused as `unreadable`.
 #[test]
 fn a_same_uuid_transcript_from_another_directory_is_unreadable() {
     let f = fixture();
@@ -625,9 +588,7 @@ fn a_same_uuid_transcript_from_another_directory_is_unreadable() {
     assert_refused(&f.ask_tail(&id), "unreadable");
 }
 
-// Operator, 2026-10-27, on a process that saves its conversation elsewhere:
-// answered `not_saved`, the row kept. Quantity: the refusal word and the rows
-// published, with a default-location transcript of that session present.
+// A default-location transcript must not bypass the refusal for a custom `CLAUDE_CONFIG_DIR`.
 #[test]
 fn a_custom_config_dir_is_not_saved_even_with_a_default_transcript_present() {
     let f = fixture();
@@ -639,9 +600,7 @@ fn a_custom_config_dir_is_not_saved_even_with_a_default_transcript_present() {
     assert_eq!(f.found_rows().len(), 1, "the row went with the transcript");
 }
 
-// Operator, 2026-10-27, on a process that saves its conversation nowhere:
-// answered `not_saved`, the row kept. Quantity: the refusal word and the rows
-// published, with a default-location transcript of that session present.
+// A default-location transcript must not bypass `--no-session-persistence`.
 #[test]
 fn no_session_persistence_is_not_saved_even_with_a_default_transcript_present() {
     let f = fixture();
@@ -657,8 +616,7 @@ fn no_session_persistence_is_not_saved_even_with_a_default_transcript_present() 
     assert_eq!(f.found_rows().len(), 1, "the row went with the transcript");
 }
 
-// A print-mode run that saves nothing and names no session id: the truer
-// answer is `not_saved`, not `no_session_id`. Quantity: the refusal word.
+// When persistence is disabled, return `not_saved` before checking for a session id.
 #[test]
 fn no_session_persistence_without_a_session_id_is_not_saved() {
     let f = fixture();
@@ -668,8 +626,7 @@ fn no_session_persistence_without_a_session_id_is_not_saved() {
     assert_refused(&f.ask_tail(&id), "not_saved");
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the refusal word for a
-// process whose command line names no session.
+// A found process with no session id must answer `no_session_id`.
 #[test]
 fn a_process_with_no_session_id_answers_no_session_id() {
     let f = fixture();
@@ -679,8 +636,7 @@ fn a_process_with_no_session_id_answers_no_session_id() {
     assert_refused(&f.ask_tail(&id), "no_session_id");
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the refusal word for a
-// session that has written no transcript yet.
+// A found session whose transcript is not written yet must answer `no_transcript_yet`.
 #[test]
 fn a_session_with_no_transcript_yet_answers_no_transcript_yet() {
     let f = fixture();
@@ -690,8 +646,7 @@ fn a_session_with_no_transcript_yet_answers_no_transcript_yet() {
     assert_refused(&f.ask_tail(&id), "no_transcript_yet");
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the refusal word for a
-// process that exited after the last scan, with no scan since.
+// A transcript request after process exit must answer `gone` without another scan.
 #[test]
 fn asking_after_the_process_exited_answers_gone_without_a_refresh() {
     let f = fixture();
@@ -701,8 +656,8 @@ fn asking_after_the_process_exited_answers_gone_without_a_refresh() {
     assert_refused(&f.ask_tail(&id), "gone");
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the refusal word once
-// the row's pid belongs to a process started later, with no scan since.
+// Changing stat start time simulates PID reuse without requiring another scan.
+// A transcript request for a reused PID must answer `gone` without another scan.
 #[test]
 fn a_reused_pid_answers_gone_without_a_refresh() {
     let f = fixture_reading(true);
@@ -724,8 +679,7 @@ fn a_reused_pid_answers_gone_without_a_refresh() {
     assert_refused(&f.ask_tail(&id), "gone");
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the refusal word once
-// the owner stopped, with no scan since.
+// A transcript request after the owner stops must answer `gone` without another scan.
 #[test]
 fn asking_after_the_owner_stopped_answers_gone_without_a_refresh() {
     let f = fixture();
@@ -735,8 +689,7 @@ fn asking_after_the_owner_stopped_answers_gone_without_a_refresh() {
     assert_refused(&f.ask_tail(&id), "gone");
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the refusal word for a
-// pid that has left the owner's unit, with no scan since.
+// A transcript request must answer `gone` when the PID is no longer in the owner's unit.
 #[test]
 fn a_pid_no_longer_in_the_owners_unit_answers_gone() {
     let f = fixture();
@@ -746,8 +699,7 @@ fn a_pid_no_longer_in_the_owners_unit_answers_gone() {
     assert_refused(&f.ask_tail(&id), "gone");
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the refusal word for an
-// ask naming both directions at once.
+// A transcript request with both `before` and `after` cursors must answer `unreadable`.
 #[test]
 fn before_and_after_together_are_unreadable() {
     let f = fixture();
@@ -760,8 +712,7 @@ fn before_and_after_together_are_unreadable() {
     assert_eq!(answer.nonce.as_deref(), Some("f-2"));
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the labels served
-// before and after a line start an earlier page reported.
+// The `before` and `after` cursors must page from a reported line start.
 #[test]
 fn before_and_after_page_from_a_reported_line_start() {
     let f = fixture();
@@ -780,16 +731,15 @@ fn before_and_after_page_from_a_reported_line_start() {
     );
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the refusal word when
-// every worker is busy.
+// A transcript request with no free worker must answer `busy`.
 #[test]
 fn a_found_transcript_with_no_worker_free_answers_busy() {
     let f = fixture();
     let (_claude, id) = running_session(&f);
     let held = tunel_cp::testing::hold_all_worker_slots(&f.cp);
 
-    // Not `ask`: that waits for every worker to finish, and the test is
-    // holding them all. A busy answer is queued before `deliver` returns.
+    // Call deliver directly: ask waits for workers to finish, but this test holds every slot.
+    // The busy response is queued before deliver returns.
     f.cp.deliver(TunToCp::Inbound {
         device_id: ASKED.to_string(),
         frame: inbound(
@@ -808,8 +758,8 @@ fn a_found_transcript_with_no_worker_free_answers_busy() {
     drop(held);
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: what a `read` naming a
-// found id answers — the read path's root is not widened to a transcript.
+// A found id must not grant file-explorer access to the transcript.
+// A found id permits transcript requests, but must not authorize file-explorer reads.
 #[test]
 fn a_read_naming_a_found_id_is_still_refused() {
     let f = fixture();
@@ -836,9 +786,8 @@ fn a_read_naming_a_found_id_is_still_refused() {
         })
         .unwrap();
         assert!(f.cp.wait_for_inbound_workers());
-        // Exactly one new answer per read, and it is this read's: taking the
-        // last listing on the link would let the second pass re-read the
-        // first's answer.
+        // Require a new response for each read. Otherwise the second iteration could accept
+        // the first response again.
         let answers = directs(&f.cp);
         assert_eq!(answers.len(), before + 1, "{path:?}: {answers:?}");
         let frame = answers.last().unwrap();
@@ -854,8 +803,6 @@ fn a_read_naming_a_found_id_is_still_refused() {
         );
     }
 }
-
-// -- Controls ----------------------------------------------------------------
 
 /// A signed command as `tunneld` forwards it: fresh, validly signed, with the
 /// envelope naming no session.
@@ -887,11 +834,10 @@ fn answers_naming(cp: &TestCp, nonce: &str) -> Vec<(String, serde_json::Value)> 
         .collect()
 }
 
-// Operator, 2026-10-25: found rows carry "no controls". A found id has a `/`,
-// which `tunneld` does not check inside a signed body, so the closure that
-// holds is here: no registry record has that id. Quantity: per command, what
-// it was answered with; how many launches and stops reached the launcher;
-// and whether the owner and the found process are untouched.
+// Signed bodies can name found ids even though those ids contain `/`. Refuse controls because
+// found ids have no registry record or shim. Never route them to the owner.
+// Found rows have no controls. Commands naming a found id must not control its process or
+// its owning resident.
 #[test]
 fn a_signed_command_naming_a_found_id_controls_nothing() {
     let f = fixture();
@@ -939,7 +885,7 @@ fn a_signed_command_naming_a_found_id_controls_nothing() {
         .unwrap();
         assert!(f.cp.wait_for_inbound_workers());
     }
-    // `chat` is unsigned; it names its session in the body too.
+    // Chat carries the target id in its unsigned body.
     f.cp.deliver(TunToCp::Inbound {
         device_id: ASKED.to_string(),
         frame: inbound(
@@ -950,8 +896,7 @@ fn a_signed_command_naming_a_found_id_controls_nothing() {
     .unwrap();
     assert!(f.cp.wait_for_inbound_workers());
 
-    // What each was answered with, read off the wire: a found id names no
-    // registry record and no shim, so every one is a refusal of its own kind.
+    // Each command must return its own refusal type for the missing registry record or shim.
     let expected = [
         (
             "c-stop",
@@ -1024,25 +969,21 @@ fn a_signed_command_naming_a_found_id_controls_nothing() {
     assert_eq!(f.found_rows().len(), 1);
 }
 
-/// Moves `/proc/<pid>/cwd` in the fake tree to `target` without removing the
-/// old entry first: a new one is made beside it and renamed over it.
+/// Atomically replaces fake /proc/<pid>/cwd so probes never observe a temporary absence.
 fn repoint_cwd(proc_root: &Path, pid: i32, target: Option<&str>) {
     let dir = proc_root.join(pid.to_string());
     let next = dir.join("cwd.next");
     match target {
         Some(t) => std::os::unix::fs::symlink(t, &next).unwrap(),
-        // A plain file where the link was: a working directory that cannot be
-        // read as one.
+        // A regular file makes read_link fail.
         None => std::fs::write(&next, b"").unwrap(),
     }
     std::fs::rename(&next, dir.join("cwd")).unwrap();
 }
 
-// Operator, 2026-10-27: "(5) let’s try then." The transcript must have been
-// started in the process's own working directory as `/proc` reads it when
-// asked, not as the scan read it. Quantity: the answer before and after the
-// process's working directory moves, and once it cannot be read, with no
-// scan between.
+// Revalidate cwd when reading the transcript. A cached scan directory must not authorize a
+// transcript after the process changes directories.
+// A transcript request must revalidate the process's current working directory.
 #[test]
 fn the_working_directory_is_read_when_asked() {
     let f = fixture_reading(true);
@@ -1065,8 +1006,6 @@ fn the_working_directory_is_read_when_asked() {
     repoint_cwd(&f.proc_root, pid, None);
     assert_refused(&f.ask_tail(&id), "unreadable");
 }
-
-// -- Images ------------------------------------------------------------------
 
 /// The 8x8 PNG a harness was measured reading.
 const DOT_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
@@ -1107,11 +1046,8 @@ fn image_line(
     line.to_string() + "\n"
 }
 
-// Operator, 2026-11-14, asked whether a found conversation should show a
-// screenshot as "Image (png, 84 KB) not shown." too: "Yes, same placeholder".
-// Quantity: the placeholder text and the absence of the base64 in the answer
-// frame, for the measured image and for a screenshot-sized one whose line is
-// past a page's budget.
+// Found transcripts use the same image placeholders as resident traces, including a
+// screenshot-sized line above the page budget. No image base64 may reach the answer frame.
 #[test]
 fn a_found_conversation_shows_an_image_as_its_placeholder() {
     let f = fixture();

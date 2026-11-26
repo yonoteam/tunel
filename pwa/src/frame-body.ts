@@ -2,8 +2,8 @@ import type { Harness } from './views/types.js';
 import type {
   ActivityCapabilities, ActivityRow, DiskWarning, FoundTranscript, NativeCapabilities,
 } from './model/types.js';
-// The two device bodies live with their only reader; `devices.ts` imports
-// nothing but types, so naming them here closes no cycle.
+// Device-body parsers stay with their only state consumer.
+// The `devices.ts` imports are type-only, so this import creates no cycle.
 import { parseDeviceList, parseRevokeAck } from './model/devices.js';
 import { APP_REFUSALS } from './model/refusals.js';
 import type { AppRefusal } from './model/refusals.js';
@@ -11,33 +11,18 @@ import type {
   HarnessLimits, LaunchModelEntry, LaunchModelsAnswer, UsageLimits, UsageWindow,
 } from './wire.js';
 
-/**
- * Runtime checks for the bodies this app reads off the wire.
+/** Validate bodies before passing fields to views. Defaults such as
+ * `?? []` do not reject a string where an array is required. Invalid frames
+ * are ignored rather than partially rendered across server/app version skew.
  *
- * Every handler used to cast and hope. The casts were not obviously wrong —
- * `?? ''` and `?? []` handle a *missing* field — but nothing handled a field
- * of the wrong type, and `entries` arriving as a string passed straight
- * through the default into code that expected an array. The activity map's
- * read had no default at all, and that map is the session list.
+ * Noise and enrolment authenticate frames. These checks do not replace the
+ * security boundary in `tunneld/src/session.rs`. Optional fields preserve
+ * older-server defaults when absent and reject incorrect types when present.
+ * Required identity, range and outcome fields are checked by each parser.
  *
- * A frame is still authenticated by the Noise session and by enrolment; this
- * is not a security boundary and does not stand in for the one in
- * `tunneld/src/session.rs`. It is about what the app does when the server
- * speaks a shape it does not know — a version skew across a deploy — where
- * the honest answer is to ignore the frame rather than render half of it.
- *
- * A field this app has never sent as anything but a fixed type is still
- * allowed to be *absent* — an older server simply predates it — so every
- * check below only rejects a field that is present with the wrong type. A
- * missing one keeps the old, forgiving default.
- *
- * An *unknown* field is tolerated everywhere here, and that is not laxness
- * left over from the casts: leniency about fields nobody asked for is what
- * lets the protocol grow additively without a version bump, and a bump is
- * every installed copy of this app dead until it is force-closed once.
- * Strictness belongs where a field grants or withholds authority, which is
- * the signed payloads this app *sends* — nothing it reads is on that side.
- */
+ * Unknown fields are tolerated so additive protocol changes need no version
+ * bump. A bump makes installed copies unusable until force-closed. Signed
+ * payloads sent by the app have separate, strict authority checks. */
 export type Parsed<T> = { ok: true; value: T } | { ok: false; reason: string };
 
 const bad = (reason: string): Parsed<never> => ({ ok: false, reason });
@@ -118,11 +103,10 @@ export function parseDictationFailed(body: unknown): Parsed<{
   } };
 }
 
-/** The shape shared by every `*_ack` this app reads: `stop_ack`,
- *  `launch_ack`, `resume_ack`, `forget_ack`, and `chat_ack` (validated from
- *  `app.ts`, since that ack is applied there rather than in a `note*Ack`
- *  method of its own). `nonce` is the correlation an ack without one matches
- *  nothing against, so it is the one field this refuses to default. */
+/** Command acknowledgements require a non-empty nonce for correlation.
+ * This parser serves `stop_ack`, `launch_ack`, `resume_ack`, `forget_ack`
+ * and `chat_ack`. Chat acknowledgements are applied in `model/chat.ts`
+ * rather than a connection `note*Ack` method. */
 export function parseAck(body: unknown): Parsed<{ nonce: string; result?: string; model_id?: string }> {
   if (!isObj(body)) return bad('an ack body must be an object');
   if (!isStr(body.nonce) || body.nonce === '') return bad('an ack needs a nonce to be matched against');
@@ -138,18 +122,17 @@ export function parseAck(body: unknown): Parsed<{ nonce: string; result?: string
   };
 }
 
-/** A cooperative native-cancellation result. Unlike the legacy command ack,
- *  this correlation is generation-fenced: without the exact generation the
- *  phone cannot know which activation the outcome belongs to. The result is
- *  open so a newer server can add outcomes without stranding the nonce. */
+/** Native cancellation must name the exact generation so an outcome
+ * cannot be applied to another activation. Accept new result words from
+ * newer servers without leaving the nonce pending. */
 export function parseCancelNativeAck(body: unknown): Parsed<{
   nonce: string; model_id: string; native_generation: number; result: string;
 }> {
   if (!isObj(body)) return bad('a cancel_native_ack body must be an object');
   if (!isStr(body.nonce) || body.nonce === '') return bad('a cancellation ack needs a nonce');
   if (!isStr(body.model_id)) return bad('a cancellation ack needs a model_id');
-  // Rust serializes u64 generations as JSON integers. Requiring a safe integer
-  // avoids pretending a rounded JS number is the generation that was fenced.
+  // Rust serializes `u64` generations as JSON integers. Reject rounded
+  // JavaScript values that could identify a different activation.
   if (typeof body.native_generation !== 'number'
     || !Number.isSafeInteger(body.native_generation) || body.native_generation < 0) {
     return bad('native_generation must be a non-negative safe integer');
@@ -164,9 +147,8 @@ export function parseCancelNativeAck(body: unknown): Parsed<{
   };
 }
 
-/** The ordered per-resident outcomes for one signed bulk removal. Entries
- *  are kept in wire order and result words remain open; dropping an unknown
- *  result would turn a partial response into a false report of no outcome. */
+/** The parser preserves wire order and unknown result words. Dropping a new result
+ * would make a partial bulk-removal response appear to contain no outcome. */
 export function parseForgetManyAck(body: unknown): Parsed<{
   nonce: string; results: Array<{ model_id: string; result: string }>;
 }> {
@@ -183,14 +165,9 @@ export function parseForgetManyAck(body: unknown): Parsed<{
   return { ok: true, value: { nonce: body.nonce, results } };
 }
 
-/** A `compact_ack`. Its own parser rather than `parseAck` because it carries a
- *  `detail`: the harness's own sentence about why a compaction did not happen,
- *  which is worth more on the screen than any word this app would substitute
- *  for it.
- *
- *  `result` is required here, unlike on the generic ack. Every one of the five
- *  outcomes means something different to the operator, and an ack that arrived
- *  without one would leave the sheet unable to say anything at all. */
+/** The parser keeps the harness’s failure sentence in `detail` for display. Require
+ * `result`: each compaction outcome has a different meaning, and an absent
+ * one would leave the sheet unable to explain the outcome. */
 export function parseCompactAck(
   body: unknown,
 ): Parsed<{ nonce: string; model_id: string; result: string; detail?: string }> {
@@ -210,18 +187,10 @@ export function parseCompactAck(
   };
 }
 
-/** A `harness_model_ack`, the answer to a model switch.
- *
- *  The compact ack's shape and the compact ack's reasons: `result` is required
- *  because each of the five words means something different to the operator
- *  and an ack without one leaves the sheet unable to say anything at all, and
- *  `detail` carries a sentence written by whoever knew the reason — the
- *  harness's own prose on a failure, the control plane's on a refusal.
- *
- *  Its own function rather than a shared one parameterised by a noun: the
- *  reasons here are read by a person debugging a version skew, and "a compact
- *  ack needs a nonce" naming the wrong ack is the kind of small lie that
- *  costs an hour. */
+/** The parser requires `result` so the sheet can distinguish model-switch outcomes.
+ * Preserve `detail`, supplied by the harness on failure or the control plane
+ * on refusal. Keep a separate parser from `parseCompactAck` so version-skew
+ * errors name the acknowledgement that failed validation. */
 export function parseHarnessModelAck(
   body: unknown,
 ): Parsed<{ nonce: string; model_id: string; result: string; detail?: string }> {
@@ -241,12 +210,10 @@ export function parseHarnessModelAck(
   };
 }
 
-/** A `launch_models_answer`: the models one harness row offers at launch.
- *  Mirrors `proto::payload::LaunchModelsAnswer`. Every entry needs an `id`
- *  and a `label`; a `place` is `local` or `cloud` when present, because the
- *  wheel draws each as its own tag and a word with no tag is not a place this
- *  app can say anything true about. `unreachable` is required so that "offers
- *  nothing" and "did not answer" cannot be read one for the other. */
+/** The parser matches `proto::payload::LaunchModelsAnswer`. The wheel has tags only
+ * for `local` and `cloud`, so reject other supplied places. Require
+ * `unreachable` to distinguish an empty offer from a harness that did not
+ * answer. */
 export function parseLaunchModelsAnswer(body: unknown): Parsed<LaunchModelsAnswer> {
   if (!isObj(body)) return bad('a launch models answer body must be an object');
   if (!isStr(body.nonce) || body.nonce === '') return bad('a launch models answer needs a nonce');
@@ -274,24 +241,74 @@ export function parseLaunchModelsAnswer(body: unknown): Parsed<LaunchModelsAnswe
   };
 }
 
-/** A `resolve_paths_answer`: which of the candidates this device asked about
- *  are files. Mirrors `proto::payload::ResolvePathsAnswer`. Either `busy`,
- *  which says nothing about any candidate, or one result per candidate in the
- *  order asked, each a path relative to the resident's file root or `null`. */
+/** Mirror `proto::payload::WriteRefusal`: why one part of a save wrote
+ * nothing. */
+export const WRITE_REFUSALS = [
+  'too_large', 'not_a_file', 'outside', 'unreadable', 'incomplete', 'busy', 'read_only',
+] as const;
+export type WriteRefusal = (typeof WRITE_REFUSALS)[number];
+
+/** The answer to one part of a save, matching `proto::payload::FileWrite`.
+ * `sha256` is present exactly on `saved` (the new file) and `changed` (the
+ * file on disk), and `reason` exactly on `refused`. */
+export type FileWrite = {
+  model_id: string; path: string; upload_id: string; part: number; nonce: string;
+} & (
+  | { outcome: 'received' }
+  | { outcome: 'saved' | 'changed'; sha256: string }
+  | { outcome: 'refused'; reason: WriteRefusal }
+);
+
+const isSha256Hex = (v: unknown): v is string =>
+  isStr(v) && v.length === 64 && /^[0-9a-f]+$/.test(v);
+
+/** The parser matches `proto::payload::FileWrite`. A save's outcome decides
+ * whether a resident's work is kept, so an answer whose outcome, hash or
+ * reason does not fit is refused rather than read as some outcome. */
+export function parseFileWrite(body: unknown): Parsed<FileWrite> {
+  if (!isObj(body)) return bad('a file_write body must be an object');
+  const { model_id, path, upload_id, part, outcome, sha256, reason, nonce } = body;
+  if (!isStr(model_id)) return bad('model_id must be a string');
+  if (!isStr(path)) return bad('path must be a string');
+  if (!isStr(upload_id)) return bad('upload_id must be a string');
+  if (!isNum(part) || !Number.isInteger(part) || part < 0) return bad('part must be a count');
+  if (!isStr(nonce) || nonce === '') return bad('a file_write answer needs a nonce');
+  if (sha256 !== undefined && !isSha256Hex(sha256)) return bad('sha256 must be 64 lower-case hex characters');
+  if (reason !== undefined && !(WRITE_REFUSALS as readonly unknown[]).includes(reason)) {
+    return bad('a save was refused for a reason this app has no word for');
+  }
+  const base = { model_id, path, upload_id, part, nonce };
+  switch (outcome) {
+    case 'received':
+      if (sha256 !== undefined || reason !== undefined) return bad('a received part carries no hash or reason');
+      return { ok: true, value: { ...base, outcome } };
+    case 'saved':
+    case 'changed':
+      if (sha256 === undefined || reason !== undefined) return bad(`a ${outcome} answer carries a hash and no reason`);
+      return { ok: true, value: { ...base, outcome, sha256 } };
+    case 'refused':
+      if (reason === undefined || sha256 !== undefined) return bad('a refused part carries a reason and no hash');
+      return { ok: true, value: { ...base, outcome, reason: reason as WriteRefusal } };
+    default:
+      return bad('outcome must be received, saved, changed or refused');
+  }
+}
+
+/** The answer type matches `proto::payload::ResolvePathsAnswer`: `busy` provides no file
+ * results. Otherwise each candidate has a root-relative path or `null`
+ * at its original position. */
 export type ResolvePathsAnswer =
   | { nonce: string; busy: true }
   | { nonce: string; results: ({ path: string } | null)[] };
 
-/** Whether a resolved path is one a `read` can be asked for: relative to the
- *  root and never climbing out of it. Two dots inside a name are a name. */
+/** A read path must stay root-relative. Reject `..` components, while
+ * allowing dots embedded in a name. */
 const isRootRelative = (path: string): boolean =>
   path !== '' && !path.startsWith('/') && !path.split('/').includes('..');
 
-/** Reads a `resolve_paths_answer`. `busy` and `results` are kept apart: busy
- *  read as an empty list would say that no candidate is a file, which nobody
- *  looked at the disk to decide. One unreadable result refuses the answer
- *  whole, because results are matched to candidates by position and dropping
- *  one would move every result after it onto the wrong candidate. */
+/** The parser preserves `busy` instead of converting it to an empty file result: no disk lookup occurred.
+ * Reject the whole answer if any result is invalid. Removing one would
+ * shift positional matches onto the wrong candidates. */
 export function parseResolvePathsAnswer(body: unknown): Parsed<ResolvePathsAnswer> {
   if (!isObj(body)) return bad('a resolve paths answer body must be an object');
   if (!isStr(body.nonce) || body.nonce === '') return bad('a resolve paths answer needs a nonce');
@@ -359,9 +376,9 @@ function parseFinishedChildRow(raw: unknown): FinishedChildRow | null {
   return raw.slim === true ? { ...row, slim: true } : row;
 }
 
-/** Reads the two direct `finished_children_answer` forms. Rows use the same
- * strict activity-row parser as the map; a slim row therefore cannot shed a
- * reader field and acquire a guessed value through a second parser. */
+/** The parser uses the activity-map row parser for both finished-children answer
+ * forms so a slim row cannot bypass reader-field checks or gain defaults
+ * from a second parser. */
 export function parseFinishedChildrenAnswer(body: unknown): Parsed<FinishedChildrenAnswer> {
   if (!isObj(body)) return bad('a finished children answer body must be an object');
   if (!isStr(body.nonce) || body.nonce === ''
@@ -420,14 +437,9 @@ export function parseFinishedChildrenAnswer(body: unknown): Parsed<FinishedChild
   } };
 }
 
-/** An `approval_ack`, which is the one ack that answers something other than
- *  "the thing you asked for" — a phone can hold several cards for one session
- *  at once, so the ack names the request as well as the nonce.
- *
- *  `request_id` is required rather than defaulted, for the same reason `nonce`
- *  is: it is a correlation, and an ack missing one matches nothing. It cannot
- *  ride on `parseAck` — that parser drops every field it does not name, which
- *  would leave this ack unable to say which card it answers. */
+/** Several approval cards can be pending for one session. Require
+ * `request_id` as well as the nonce to identify the card. The generic
+ * `parseAck` drops fields it does not name, so extend its result here. */
 export function parseApprovalAck(
   body: unknown,
 ): Parsed<{ nonce: string; request_id: string; result?: string; model_id?: string }> {
@@ -455,30 +467,22 @@ export function parseListing(body: unknown): Parsed<{
   if (!isObj(body)) return bad('a listing body must be an object');
   const { path, parent, root, here_sessions, entries, error, nonce } = body;
   if (path !== undefined && !isStr(path)) return bad('path must be a string');
-  // The browse this listing answers. Additive, so a server that predates it
-  // simply does not send one; present and not a string is a shape nothing can
-  // be correlated against and is refused rather than guessed at.
-  //
-  // Checked here and deliberately not carried out: the correlation happens in
-  // `Conn.noteListing` *before* this parse runs, because a listing that fails
-  // to parse still has to be attributed to the browse that asked for it. A
-  // second copy of the field on the way out is how somebody comes to correlate
-  // on the later one and put that ordering back.
+  // Older servers may omit the browse nonce. Validate its type here but
+  // leave it out of the result: `ConnFiles.noteListing` correlates before parsing
+  // so even an invalid listing is attributed to its request. Returning a
+  // second copy would allow callers to reverse that ordering.
   if (nonce !== undefined && !isStr(nonce)) return bad('nonce must be a string');
   if (parent !== undefined && parent !== null && !isStr(parent)) return bad('parent must be a string or null');
   if (root !== undefined && !isStr(root)) return bad('root must be a string');
   if (here_sessions !== undefined && !isNum(here_sessions)) return bad('here_sessions must be a number');
   if (error !== undefined && !isStr(error)) return bad('error must be a string');
-  // `?? []` used to let a string sail through untouched, since the default
-  // only fires on `undefined` — so the array check has to run before
-  // anything downstream treats this as a list.
+  // An array default cannot reject strings. Validate before iteration.
   if (entries !== undefined && !Array.isArray(entries)) return bad('entries must be an array');
   const parsedEntries: Entry[] = [];
   for (const raw of (entries as unknown[] | undefined) ?? []) {
     const e = parseEntry(raw);
-    // The one that renders "undefined sessions running" on the row: a
-    // partial entry is not carried through with a gap in it, the whole
-    // listing is refused instead.
+    // Reject the whole listing instead of rendering an incomplete row
+    // such as "undefined sessions running".
     if (!e) return bad('an entry is missing its name, session count or modified time');
     parsedEntries.push(e);
   }
@@ -495,30 +499,18 @@ export function parseListing(body: unknown): Parsed<{
   };
 }
 
-/** Which harness a row is, decided here so no view has to.
- *
- *  The server omits this field for its default, so the overwhelmingly common
- *  row — a Claude one — arrives with no `harness` key at all: absent is the
- *  answer "Claude", not missing data, and the app carries no third state for
- *  a resident that failed to say.
- *
- *  A word this build does not know is read as the default rather than
- *  refusing the row, and that asymmetry with the launch payload is
- *  deliberate. A signed launch names a process that gets write authority over
- *  a directory, so an unknown word there must be refused. This is a row on
- *  the activity map — the screen the kill switch is on — where refusing costs
- *  the operator the ability to see or stop a resident that is running. A
- *  badge naming the wrong harness is wrong on one line; a resident missing
- *  from the map is wrong in the way this codebase fears most. The wrong word
- *  can only appear across a version skew, where the server knows a harness
- *  this build of the app does not. */
+/** The server omits `harness` for its Claude default. Absence means Claude,
+ * with no separate missing-harness state in the app. An unknown word
+ * also defaults to Claude so version skew cannot hide a running resident
+ * or its stop control. A wrong badge is preferable to losing that control.
+ * Signed launches use a stricter rule: an unknown harness there would
+ * select a process with write authority over a directory. */
 function parseHarness(v: unknown): Harness {
   return v === 'codex' ? 'codex' : 'claude-code';
 }
 
-/** Who serves a row's model. Only a word this build knows survives; any other
- *  becomes absence, because a row naming a provider this build has never heard
- *  of is still a resident the operator must be able to see and stop. */
+/** Omit unknown providers so a newer server’s resident remains visible
+ * and stoppable even when this app cannot label its provider. */
 function parseProvider(v: unknown): 'ollama' | undefined {
   return v === 'ollama' ? 'ollama' : undefined;
 }
@@ -532,9 +524,8 @@ function parseCapabilities(v: unknown): ActivityCapabilities | null {
   if (v === undefined) return { coordinator: false };
   if (!isObj(v)) return null;
   if (typeof v.coordinator !== 'boolean') return null;
-  // `can_spawn` is accepted only for compatibility with the launch-era wire
-  // row. It is not part of the normalized projection and cannot authorize a
-  // view to offer a control.
+  // Validate `can_spawn` for compatibility with older wire rows.
+  // It is excluded from the projection and cannot authorize a control.
   if (typeof v.can_spawn !== 'boolean') return null;
   return { coordinator: v.coordinator };
 }
@@ -562,49 +553,39 @@ function parseModelRow(v: unknown): ActivityRow | null {
       || !Number.isInteger(v[field]) || v[field] < 0 || v[field] > 0xffff_ffff)) return null;
   }
   if (v.finished_generation !== undefined && !isStr(v.finished_generation)) return null;
-  // A present word must be a non-empty string; an unknown non-empty one is
-  // read as the default by parseHarness and parseProvider, never refused.
+  // Unknown non-empty harness/provider words use compatibility defaults.
+  // An empty or non-string value is invalid.
   if (v.harness !== undefined && (!isStr(v.harness) || v.harness === '')) return null;
   if (v.provider !== undefined && (!isStr(v.provider) || v.provider === '')) return null;
-  // The four context fields are independently optional, and one of the
-  // combinations is meaningful rather than degenerate: `context_used` present
-  // with no window is a harness that reported what it used and could not say
-  // against what. So each is checked on its own and none implies another.
+  // Validate context fields independently. A reported `context_used`
+  // without a window means usage was reported without its capacity.
+  // No context field implies that another is present.
   if (v.context_pct !== undefined && !isNum(v.context_pct)) return null;
   if (v.context_used !== undefined && !isNum(v.context_used)) return null;
   if (v.context_window !== undefined && !isNum(v.context_window)) return null;
   if (v.context_threshold_pct !== undefined && !isNum(v.context_threshold_pct)) return null;
-  // The two model fields are independently optional and neither implies the
-  // other: a resident can say what it is running and offer no list (an older
-  // shim on one side of a deploy), and the sheet has a sentence for each
-  // absence. A `harness_models` that is present but not a list of strings is
-  // refused rather than passed through — the sheet turns each entry into a
-  // button that signs a switch, so a number in there would be drawn as a model
-  // the operator could pick.
+  // A resident may report its current model without offering a list,
+  // such as when an older shim remains running after deploy. The sheet
+  // explains each absence separately. Validate every offered name as text
+  // because each becomes a button that signs a switch.
   if (v.harness_model !== undefined && !isStr(v.harness_model)) return null;
   if (v.harness_models !== undefined
     && !(Array.isArray(v.harness_models) && v.harness_models.every(isStr))) return null;
-  // Whether a stop is in flight, and what is holding one up. Independently
-  // optional: a server can say a kill is running with nothing to add about
-  // why, which is what almost every kill looks like. Refused when present and
-  // of the wrong type rather than coerced, the same as every field above — the
-  // pill is a claim about a resident the kill switch is aimed at, and a
-  // truthy string would draw `Stopping…` over whatever the server actually
-  // said.
+  // A stop may be in progress without a note. Check each field
+  // independently and reject incorrect types: coercing a truthy string
+  // could display `Stopping…` against the server’s actual state.
   if (v.stopping !== undefined && typeof v.stopping !== 'boolean') return null;
   if (v.stopping_note !== undefined && !isStr(v.stopping_note)) return null;
-  // Workspace and execution metadata is additive on the wire. Each optional
-  // value may be absent for an older server, but an explicitly malformed
-  // value cannot be allowed to become a guessed grouping or capability.
+  // Allow older servers to omit workspace and execution metadata.
+  // Reject invalid supplied values rather than guess grouping or capabilities.
   for (const field of [
     'workspace_id', 'workspace_label', 'parent_id', 'origin', 'execution_kind',
     'execution_owner_id', 'authority_owner_id', 'execution_scope', 'native_state',
   ] as const) {
     if (v[field] !== undefined && !isStr(v[field])) return null;
   }
-  // These are closed enum words on the Rust side. The PWA keeps an unknown
-  // non-empty word for safe newer-server fallback, but the empty string is
-  // not a member of any current enum and is rejected by the conformance set.
+  // Keep unknown non-empty Rust enum words for newer-server fallback.
+  // Empty strings are invalid in the wire enums and conformance vectors.
   for (const field of ['origin', 'execution_kind', 'execution_scope', 'native_state'] as const) {
     if (v[field] === '') return null;
   }
@@ -612,7 +593,8 @@ function parseModelRow(v: unknown): ActivityRow | null {
     && (typeof v.native_generation !== 'number'
       || !Number.isSafeInteger(v.native_generation) || v.native_generation < 0)) return null;
   const capabilities = parseCapabilities(v.capabilities);
-  // Mirrors proto::payload::valid_native_task_label; paths/prose are not labels.
+  // Match `proto::payload::valid_native_task_label` so paths or prose
+  // cannot be treated as task labels.
   if (v.native_task_label !== undefined && (typeof v.native_task_label !== 'string'
     || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(v.native_task_label))) return null;
   if (!capabilities) return null;
@@ -630,8 +612,8 @@ function parseModelRow(v: unknown): ActivityRow | null {
     harness: parseHarness(v.harness),
     ...(parseProvider(v.provider) ? { provider: 'ollama' as const } : {}),
     name,
-    // `dir` remains display metadata. In particular, no fallback workspace
-    // key is ever derived from it: old rows each get their own workspace.
+    // Use `dir` only for display. Deriving a workspace key from it would
+    // group legacy rows together. Give each legacy row its own workspace.
     workspace_id: isStr(v.workspace_id) ? v.workspace_id : `legacy-model:${v.id}`,
     workspace_label: isStr(v.workspace_label) ? v.workspace_label : name,
     ...(v.parent_id !== undefined ? { parent_id: v.parent_id as string } : {}),
@@ -665,10 +647,9 @@ function parseModelRow(v: unknown): ActivityRow | null {
   };
 }
 
-/** The activity map: the session list itself. Unlike every other body here,
- *  the old read had no default at all — `.models` off whatever arrived — so
- *  a missing or malformed `models` used to throw or hand the view
- *  `undefined` where it expected an array, taking the main screen with it. */
+/** The parser requires a complete activity-map array. Missing or invalid `models`
+ * would otherwise reach the session-list view as a non-array and break
+ * the main screen. */
 export function parseActivity(body: unknown): Parsed<{ models: ActivityRow[]; warnings?: DiskWarning[] }> {
   if (!isObj(body)) return bad('an activity map body must be an object');
   if (!Array.isArray(body.models)) return bad('models must be an array');
@@ -692,11 +673,9 @@ export function parseActivity(body: unknown): Parsed<{ models: ActivityRow[]; wa
   return { ok: true, value: { models, ...(body.warnings !== undefined ? { warnings } : {}) } };
 }
 
-/** A device's own notification opt-ins, echoed back whole on every change. A
- *  missing `models` is an older server or a device with nothing turned on —
- *  both mean "nothing", the same leniency `?? []` gave before. A `models`
- *  that is present but not a list of ids is refused rather than passed
- *  through, since that is the one shape `?? []` could not catch. */
+/** A missing notification list means no opt-ins, including on older
+ * servers. Reject incorrect types because a default cannot turn a string
+ * into a list of session ids. */
 export function parseNotifyState(body: unknown): Parsed<{ models: string[] }> {
   if (!isObj(body)) return bad('a notify_state body must be an object');
   if (body.models === undefined) return { ok: true, value: { models: [] } };
@@ -706,40 +685,23 @@ export function parseNotifyState(body: unknown): Parsed<{ models: string[] }> {
   return { ok: true, value: { models: body.models } };
 }
 
-/** The control plane's liveness ping — and the one parser here that cannot
- *  fail, deliberately.
+/** The parser always accepts a heartbeat. The warning that the kill switch may be down
+ * depends only on heartbeat arrival, not body fields. Rejecting an unreadable
+ * body would discard evidence that the control plane is reachable.
  *
- *  Nothing reads a heartbeat's body. What the app does with one is note that
- *  it arrived: the "kill switch may be down" warning is raised by their
- *  *absence* and cleared by their arrival, and neither depends on a field.
- *  So there is no wrong type here that costs anything, and refusing a beat
- *  over one would take the warning down while the link was healthy — the
- *  operator sees a kill switch reported working, from a client that has
- *  stopped listening for the evidence. Nothing on screen changes, which is
- *  the failure shape this codebase fears most.
- *
- *  The beat time is offered because it is cheap, and omitted rather than
- *  defaulted when it is not readable: this app's own clock is the better
- *  answer to "how long since a beat", and a fabricated `t` would be worse
- *  than none. */
+ * Include `t` only when readable. The app measures heartbeat age with its
+ * own clock, so a fabricated timestamp would be worse than no timestamp. */
 export function parseHeartbeat(body: unknown): Parsed<{ t?: number }> {
   const t = isObj(body) ? body.t : undefined;
   return { ok: true, value: isNum(t) ? { t } : {} };
 }
 
-/** A resident's end, as the control plane witnessed it. `code` is the harness
- *  process's exit status, and `null` where the connection closed without one
- *  being read — a distinct fact from a clean zero, so it is carried rather
- *  than flattened.
- *
- *  Both fields are optional here for the usual reason, and `model_id` for one
- *  more: the frame's own envelope names the session, so the copy in the body
- *  is a convenience and not the correlation. Present and not a string is
- *  still refused — a session id of some other type names nothing.
- *
- *  No reader in this app today. It is declared here because the alternative
- *  is where every other body in this file started: a cast at whichever
- *  handler is written first. */
+/** The parser preserves a null harness exit code when the connection closed without
+ * an exit status. Null differs from a clean zero. Both body fields are
+ * optional for compatibility. The envelope identifies the session, so the
+ * body’s `model_id` is only a convenience, but still must be text if present.
+ * This parser is available before any body consumer is added to prevent
+ * a future handler from relying on an unchecked cast. */
 export function parseResidentExited(
   body: unknown,
 ): Parsed<{ model_id?: string; code?: number | null }> {
@@ -757,28 +719,19 @@ export function parseResidentExited(
   };
 }
 
-/** A command the server turned away that had no session to be recorded
- *  against, carried on `control` because there is no trace for it to ride.
- *
- *  Two machine words and nothing else. Both are required rather than
- *  defaulted — the same reason an ack's `nonce` is: a refusal that cannot say
- *  which command, or why, is a line on the operator's list naming nothing,
- *  and a refusal nobody can read is the exact state the record exists to end.
- *  It is reported rather than dropped, which is the caller's part.
- *
- *  Whether each word is one this app has a sentence for is decided where the
- *  sentences live (`model/refusals.ts`); that is a question about vocabulary,
- *  not about shape. Surplus fields are tolerated: the link message behind this
- *  record carries the device that sent the refused command and the record
- *  deliberately drops it, so this body is one that may grow. */
+/** Control-channel refusals describe commands with no session trace.
+ * Require the command and reason so the caller can display the refusal.
+ * `model/refusals.ts` decides vocabulary and display text separately.
+ * Allow additional fields: the link record includes the sending device,
+ * which the published record omits, and the body may grow additively. */
 export function parseRefused(
   body: unknown,
 ): Parsed<{ command: string; because: string; nonce?: string }> {
   if (!isObj(body)) return bad('the body is not an object');
   if (!isStr(body.command)) return bad('it does not say which command');
   if (!isStr(body.because)) return bad('it does not say why');
-  // The refused command's nonce, where the server read one from a payload
-  // that parsed. Optional, since older records and most refusals carry none.
+  // A nonce is available only when the server parsed the refused payload.
+  // Older records and most refusals omit it.
   if (body.nonce !== undefined && !isStr(body.nonce)) return bad('nonce must be a string');
   return {
     ok: true,
@@ -790,18 +743,10 @@ export function parseRefused(
   };
 }
 
-/** One name in a directory inside a resident's own working directory.
- *
- *  All four fields are required, for the reason `Entry`'s three are: an entry
- *  read with a gap in it renders a row claiming a file is an undefined number
- *  of bytes, and the listing is refused whole rather than delivered with one
- *  bad row in it.
- *
- *  `kind` — `dir` or `file` today — is an open string and not a closed set, for
- *  the reason a session's `state` is one. A word this build does not have is a
- *  newer server, and a name the operator cannot see at all is a worse answer
- *  than a row whose icon is wrong. So it is required to be *present* and any
- *  string will do, the empty one included. */
+/** Every file-entry field is required so the view cannot display an undefined
+ * byte count. Reject the complete listing if an entry is invalid.
+ * Keep `kind` open, including empty text: version skew must not hide a
+ * file name just because this app cannot choose its icon. */
 export interface FileEntry { name: string; kind: string; size: number; modified: number }
 
 function parseFileEntry(v: unknown): FileEntry | null {
@@ -810,18 +755,11 @@ function parseFileEntry(v: unknown): FileEntry | null {
   return { name: v.name, kind: v.kind, size: v.size, modified: v.modified };
 }
 
-/** One directory inside a resident's working directory — and, on the same
- *  kind, what a read that failed looks like.
- *
- *  Not `parseListing`, which answers the launch picker: that one counts
- *  residents per directory and carries directories only, because it exists to
- *  choose a place to start work in. This one carries every name and no counts.
- *
- *  `path` is **relative to the session root**, and `''` is the root itself, so
- *  the empty string is a legitimate value here rather than a missing one.
- *
- *  The failure arm carries `error` and no entries, which is why an empty
- *  `entries` is not treated as a shape to refuse. */
+/** File listings enumerate names within the session root. The launch
+ * picker’s `parseListing` lists only directories and counts residents.
+ * Here `path` is root-relative and an empty string names the root. A failed
+ * read carries `error` without entries, so absent entries default to an
+ * empty array. */
 export function parseFileListing(body: unknown): Parsed<{
   model_id: string; path: string; entries: FileEntry[];
   truncated?: number; error?: string; nonce?: string;
@@ -832,9 +770,8 @@ export function parseFileListing(body: unknown): Parsed<{
   if (path !== undefined && !isStr(path)) return bad('path must be a string');
   if (error !== undefined && !isStr(error)) return bad('error must be a string');
   if (nonce !== undefined && !isStr(nonce)) return bad('nonce must be a string');
-  // How many names were left out of a capped listing, and omitted rather than
-  // sent as zero — so it is carried through absent rather than defaulted, or
-  // every ordinary listing would claim it was cut short by nothing.
+  // Preserve absence of the truncation count. The server omits it
+  // for an uncapped listing instead of sending zero.
   if (truncated !== undefined && !isNum(truncated)) return bad('truncated must be a number');
   if (entries !== undefined && !Array.isArray(entries)) return bad('entries must be an array');
   const parsedEntries: FileEntry[] = [];
@@ -856,30 +793,16 @@ export function parseFileListing(body: unknown): Parsed<{
   };
 }
 
-/** A window of one file's text, and enough about the whole file for the rail
- *  to place it.
+/** The parser requires `total`, `offset` and `length`, which have existed since file
+ * windows were introduced. Zero is a valid value, so defaults could silently
+ * place a middle window at the top, prevent advancing to the next window,
+ * or size the rail against a false total.
  *
- *  **`total`, `offset` and `length` are required, and that is the one place
- *  this module's own leniency rule is deliberately not applied.** Everywhere
- *  else a missing field is an older server and the old forgiving default is
- *  kept. Here zero is a legitimate value — an offset of zero is the top of the
- *  file — so an absent `offset` read through a default is indistinguishable
- *  from a window that really does start at the beginning, and the reader draws
- *  the middle of a file as its opening lines and puts the rail at the top,
- *  silently. `length` is what the reader adds to the offset to ask for the next
- *  window, so a defaulted zero is not a short window but a rail that cannot
- *  advance; `total` is what the rail sizes itself against.
- *
- *  Nothing predates any of the three: they are fields of a type that did not
- *  exist before the file explorer, so there is no older server for the leniency
- *  to be protecting.
- *
- *  `first_line` is absent above the server's line-count ceiling, where the
- *  reader shows a percentage instead — absent rather than zero, because a
- *  1-based number has no value meaning "unknown". `refused` (`not_text`,
- *  `unreadable`, `too_large`) is set *instead of* `text`, and is an open string
- *  for the reason a refusal's `because` is one: which words have a sentence is
- *  decided where the sentences live. */
+ * An absent `first_line` means the file exceeds the server’s line-count
+ * ceiling and the reader shows a percentage. Zero cannot mean unknown for
+ * a 1-based line number. The server sets `refused` (`not_text`, `unreadable`,
+ * `too_large`) instead of `text`. Keep refusal words open for the display
+ * layer’s vocabulary handling. */
 export function parseFileWindow(body: unknown): Parsed<{
   model_id: string; path: string; total: number; offset: number; length: number;
   text: string; first_line?: number; refused?: string; nonce?: string;
@@ -909,13 +832,10 @@ export function parseFileWindow(body: unknown): Parsed<{
   };
 }
 
-/** One page of a found Claude Code conversation (`proto::payload::
- *  FoundTranscript`). `from`, `end` and `size` are required for a file
- *  window's `offset` reason: zero is a real position, so a defaulted one is a
- *  page drawn in the wrong place. `model_id` is required because it is what
- *  the answer is matched to the open screen by. The records themselves are not
- *  checked here: the trace renderer reads each one and falls an unknown shape
- *  to a visible raw line. */
+/** The parser matches `proto::payload::FoundTranscript`. Require page positions
+ * `from`, `end`, `size`: zero is a valid position and defaults could place a
+ * page incorrectly. Require `model_id` to match the open screen. Leave record
+ * validation to the trace renderer, which displays unknown shapes as raw text. */
 export function parseFoundTranscript(body: unknown): Parsed<FoundTranscript> {
   if (!isObj(body)) return bad('a found transcript body must be an object');
   const { model_id, records, from, end, size, too_large, refused, nonce } = body;
@@ -938,21 +858,13 @@ export function parseFoundTranscript(body: unknown): Parsed<FoundTranscript> {
   };
 }
 
-/** A minted preview capability: the app sends this view to `preview/<token>`
- *  and the server redeems it as many times as asked for while it lives — a reload is a second
- *  GET, and a PDF viewer pages a document by byte range, so one document is
- *  many requests, not one.
+/** A preview token permits repeated requests during its lifetime. Reloads
+ * and PDF byte-range reads need more than one GET. Reject absent or empty
+ * tokens rather than construct an unusable URL.
  *
- *  `token` is the one field in this module that is a capability rather than a
- *  description, so it is refused empty as well as absent — for the reason an
- *  ack's `nonce` is: an empty one redeems nothing, and a body naming none
- *  leaves the app building a URL with a hole in it.
- *
- *  `kind` is required too and is a closed set of one, `pdf`: a preview is
- *  handed to the engine's own PDF viewer and nothing else is served, so a body
- *  naming any other kind — the page kind an earlier server sent included — is
- *  refused, as the server's own check refuses it. A surplus `scripts` from such
- *  a server is an unknown field and is ignored like any other. */
+ * Accept only `pdf`, the sole kind the server serves and the engine’s viewer
+ * opens. Reject older page-kind responses. Ignore surplus fields such as
+ * `scripts` under the usual additive compatibility rule. */
 export function parsePreviewReady(body: unknown): Parsed<{
   model_id: string; token: string; kind: 'pdf'; nonce?: string;
 }> {
@@ -972,10 +884,8 @@ export function parsePreviewReady(body: unknown): Parsed<{
   };
 }
 
-/** An app is open and the phone may frame `origin`. Mirrors
- *  `proto::payload::AppReady`. `origin` is refused empty, as a preview's token
- *  is: the frame's `src` is built from it. `started` is required, being what
- *  decides whether the frame loads afresh. */
+/** The ready-app type matches `proto::payload::AppReady`. Require a non-empty origin for the
+ * frame’s `src` and `started` to decide whether to reload the frame. */
 export interface AppReady {
   model_id: string; path: string; name: string; origin: string; started: boolean; nonce?: string;
 }
@@ -995,8 +905,8 @@ export function parseAppReady(body: unknown): Parsed<AppReady> {
   };
 }
 
-/** An app did not open. Mirrors `proto::payload::AppRefused`. `reason` must be
- *  a word this build knows: the sentence drawn is chosen by it. */
+/** The refusal type matches `proto::payload::AppRefused`. Require a recognized reason
+ * because it selects the refusal sentence. */
 export interface AppRefused {
   model_id: string; path: string; reason: AppRefusal; detail?: string; nonce?: string;
 }
@@ -1021,12 +931,8 @@ export function parseAppRefused(body: unknown): Parsed<AppRefused> {
   };
 }
 
-/** One thing a staged build will replace, and how large the replacement is.
- *  Mirrors `proto::update::DeployTarget`. Both fields required: a target list
- *  is shown to the operator as the whole account of what a tap authorizes
- *  touching, and a row missing its own size is not a smaller claim, it is a
- *  gap in that account — the same reasoning `Entry` and `FileEntry` above are
- *  held to. */
+/** The target type matches `proto::update::DeployTarget`. Require name and byte count
+ * so the operator receives a complete list of replacements to approve. */
 export interface DeployTarget { name: string; bytes: number }
 
 function parseDeployTarget(v: unknown): DeployTarget | null {
@@ -1035,38 +941,23 @@ function parseDeployTarget(v: unknown): DeployTarget | null {
   return { name: v.name, bytes: v.bytes };
 }
 
-/** Whether `s` is exactly the shape a SHA-256 digest's hex encoding is: 64
- *  characters, each `0`-`9` or `a`-`f`. Mirrors
- *  `proto::update::is_lowercase_sha256_hex`. Checked on this side too, and not
- *  only on the one that mints the card: `bundle_sha256` is the fact a card's
- *  whole account rests on — it is what the operator's tap is shown as
- *  authorizing, and what a later `deploy_inner_string` reconstruction is
- *  signed against — so a malformed one is refused here rather than rendered
- *  and trusted, the same way `parsePreviewReady` refuses an empty token rather
- *  than build a URL with a hole in it. */
+/** The phone’s predicate matches `proto::update::is_lowercase_sha256_hex`.
+ * The bundle hash identifies both what the card offers for approval and
+ * what `deploy_inner_string` signs. Reject an invalid hash before display. */
 function isLowercaseSha256Hex(s: string): boolean {
   return s.length === 64 && /^[0-9a-f]+$/.test(s);
 }
 
-/** A build staged in quarantine, offered to the phone as something to
- *  approve. Mirrors `proto::update::DeployCard`.
+/** The parser matches `proto::update::DeployCard`. Require the original card fields
+ * except its optional claims: none predates the card type. Zero is valid for
+ * `serial`, timestamps and target byte counts. Defaults could falsely
+ * describe staging at the epoch, expiry or an empty replacement. Optional
+ * watchdog fields support older updaters.
  *
- *  Every field but the two claims is required and none is defaulted: this
- *  shape did not exist before this round, so there is no older server for the
- *  usual leniency to protect, on `FileWindow`'s reasoning above. `serial`,
- *  `staged_at`, `expires_at` and a target's `bytes` all have a real zero value,
- *  so an absent one is refused rather than read through a default that would
- *  silently claim a build was staged at the epoch, or already expired, or
- *  weighs nothing.
- *
- *  `claimed_commit` and `claimed_summary` are carried through **exactly as
- *  sent, verbatim, and never checked against anything** — including each
- *  other. They are the staging process's own account of itself, not a fact
- *  this reader can verify, and a parser that tried to make them agree with
- *  `provenance` or with one another would be pretending to a verification it
- *  cannot perform. `bundle_sha256`, `serial` and `targets` are different: the
- *  card names them as what quarantine itself measured, which is why they get
- *  a shape check here and the two claims do not. */
+ * Preserve `claimed_commit` and `claimed_summary` verbatim without comparing
+ * them to each other or to provenance. They are the staging process’s
+ * unverified claims. Quarantine measures `bundle_sha256`, `serial` and
+ * `targets`, so their shapes are checked here. */
 export function parseDeployCard(body: unknown): Parsed<{
   request_id: string; bundle_sha256: string; short_hash: string; serial: number;
   targets: DeployTarget[]; staged_at: number; expires_at: number; provenance: string;
@@ -1118,32 +1009,14 @@ export function parseDeployCard(body: unknown): Parsed<{
   };
 }
 
-/** What became of an install the phone approved. Mirrors
- *  `proto::update::DeployResult`.
+/** The parser matches `proto::update::DeployResult`. Require request id and serial
+ * for correlation. Default an absent `message` to empty text, matching Rust’s
+ * `#[serde(default)]`.
  *
- *  `request_id` and `serial` are required for `DeployCard`'s reasons.
- *  `message` is defaulted to `''` on a missing value, mirroring the Rust
- *  struct's own `#[serde(default)]` — open text nothing downstream branches
- *  on, so leniency here costs nothing.
- *
- *  **`outcome` is required but open, on `state`/`kind`'s footing — a
- *  deliberate departure from `DeployOutcome`'s own Rust type, not an
- *  oversight.** `DeployOutcome` is a closed `serde` enum with no
- *  `#[serde(other)]` fallback, so an unrecognised word fails to deserialize
- *  at all on that side — but that closedness is an artifact of how the type
- *  happens to be derived, not a considered "this must be unreadable" rule;
- *  `message` on the same struct is `#[serde(default)]` precisely because
- *  nothing branches on its bytes. The scenario that matters is a *newer*
- *  server sending a fourth outcome to an *older* phone: refusing the whole
- *  body there would throw away `request_id`, `serial` and — above all —
- *  `message`, the one field carrying the server's own human account of what
- *  happened ("the new tunneld failed its own health check"), at exactly the
- *  moment the operator is anxiously checking whether their approved install
- *  broke the server. `FileEntry.kind`'s own doc states the same trade-off:
- *  "a name the operator cannot see at all is a worse answer than a row whose
- *  icon is wrong." A view that switches on `outcome` decides how to render a
- *  word it does not recognise; this parser's job is only to not throw the
- *  rest of the result away over it. */
+ * Keep outcome words open even though Rust’s `DeployOutcome` enum is closed:
+ * a newer server’s unknown outcome must not discard its request id, serial
+ * and message, especially when the message explains a failed deploy. Views
+ * choose how to display unknown outcomes. */
 export function parseDeployResult(body: unknown): Parsed<{
   request_id: string; serial: number; outcome: string; message: string;
   candidate_build?: string; reason?: string; outstanding_rollback_failure?: boolean;
@@ -1173,19 +1046,12 @@ export function parseDeployResult(body: unknown): Parsed<{
   };
 }
 
-/** The updater's own identity, echoed back to a phone enrolling a
- *  deploy-signing key against it — the frame body `tunneld`'s
- *  `fingerprint_frame` actually sends (`crates/tunneld/src/cardlink.rs`),
- *  which is narrower than the card.sock `Fingerprint` variant it is built
- *  from: no `device_id`, because this rides a `Direct` frame already
- *  addressed to one device's own socket.
+/** The enrolment fingerprint body sent by `fingerprint_frame` in
+ * `crates/tunneld/src/cardlink.rs` omits the card-socket variant’s device id:
+ * the direct frame already targets one device connection.
  *
- *  Both fields are required and refused empty, on the same footing
- *  `parsePreviewReady`'s `token` is: `nonce` is the enroll's own correlation,
- *  which the phone's direct-answer path matches strictly, and an empty one
- *  matches nothing; `fingerprint` is the one fact the whole card exists to
- *  show the operator before they trust a key to it, and an empty string is not
- *  a smaller fingerprint, it is no identity at all. */
+ * Require a non-empty nonce to match the enrolment and a non-empty fingerprint
+ * to identify the key the operator will trust at the desk. */
 export function parseDeployFingerprint(body: unknown): Parsed<{ fingerprint: string; nonce: string }> {
   if (!isObj(body)) return bad('a deploy_fingerprint body must be an object');
   const { fingerprint, nonce } = body;
@@ -1194,12 +1060,9 @@ export function parseDeployFingerprint(body: unknown): Parsed<{ fingerprint: str
   return { ok: true, value: { fingerprint, nonce } };
 }
 
-/** A command a resident asked to run as root, as `tunel-updated` offers it
- *  (`proto::update::RootCard`). `argv` is exactly what runs, so every element
- *  must be a string and an absent list is refused rather than read as an
- *  empty one: the card shows the operator what they are approving, and a
- *  command it could not read whole is not a command it may show. `model_id`
- *  is optional; without it the card falls back to a generic title. */
+/** The parser matches `proto::update::RootCard`. Require the entire string argv list
+ * because it is the command the operator approves. An absent list must not
+ * become an empty command. An absent `model_id` uses the generic card title. */
 export function parseRootCard(body: unknown): Parsed<{
   request_id: string; model_id?: string; argv: string[]; cwd: string; requested_at: number; expires_at: number;
 }> {
@@ -1220,14 +1083,12 @@ export function parseRootCard(body: unknown): Parsed<{
   };
 }
 
-/** The words `proto::update::RootOutcome` sends. Closed on the phone too: each
- *  has its own sentence on the card, and a word with none would be a result
- *  the operator cannot read. `running` is not an ending: an approved command
- *  has started, and one of the others follows. */
+/** Root outcomes are restricted to `proto::update::RootOutcome`: each has
+ * a specific card sentence. The `running` outcome reports a command start,
+ * and a terminal outcome follows. */
 export const ROOT_OUTCOMES = ['running', 'ran', 'declined', 'expired', 'withdrawn', 'refused'] as const;
 export type RootOutcome = typeof ROOT_OUTCOMES[number];
 
-/** What became of a root request (`proto::update::RootResult`). */
 export function parseRootResult(body: unknown): Parsed<{
   request_id: string; outcome: RootOutcome; exit_code?: number; message: string;
 }> {
@@ -1248,12 +1109,10 @@ export function parseRootResult(body: unknown): Parsed<{
   };
 }
 
-/** A whole number of the kind the wire's integer fields carry. */
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v);
 
-/** One usage window, or `undefined` for one the harness did not report —
- *  absent and `null` both, as the writer's `Option` reads them. Anything else
- *  that is not a window refuses the whole body. */
+/** The reader treats absent and null windows as unreported, matching the writer’s
+ * `Option`. Reject the complete body for any other invalid window. */
 function readWindow(v: unknown, what: string): Parsed<UsageWindow | undefined> {
   if (v === undefined || v === null) return { ok: true, value: undefined };
   if (!isObj(v)) return bad(`${what} must be an object`);
@@ -1281,13 +1140,10 @@ function readHarnessLimits(v: unknown, what: string): Parsed<HarnessLimits> {
   };
 }
 
-/** The answer to a `usage_limits`: both harnesses, always.
- *
- *  As strict as the writer about every field, because what is drawn from it is
- *  a number the operator plans their week by: a percentage that cannot be read
- *  is not a smaller one, and a body missing a harness is not one where that
- *  harness has nothing to say. A refused body draws nothing, and the screen's
- *  own deadline says that no answer came. */
+/** The parser requires both harnesses and valid numeric fields, as the writer does.
+ * A percentage used for planning cannot default to a smaller one, and an
+ * absent harness does not mean it reported no usage. Invalid bodies leave
+ * the screen’s deadline to report that no answer arrived. */
 export function parseUsageLimits(body: unknown): Parsed<UsageLimits> {
   if (!isObj(body)) return bad('a usage_limits body must be an object');
   const claude = readHarnessLimits(body['claude-code'], 'claude-code');
@@ -1297,26 +1153,16 @@ export function parseUsageLimits(body: unknown): Parsed<UsageLimits> {
   return { ok: true, value: { claude: claude.value, codex: codex.value } };
 }
 
-/** Every kind the control plane sends a device, against the parser for its
- *  body. Two things are true of this table and neither is obvious.
+/** Index parsers for conformance checks without routing frames through
+ * this table. Callers select their parser and failure policy: dropping an
+ * invalid listing is appropriate, but dropping a heartbeat loses liveness
+ * evidence.
  *
- *  It is an index, not a gate. Nothing routes frames through it, and a caller
- *  that started doing so would be deciding — for every kind at once — that an
- *  unreadable body means a dropped frame. That answer is right for a listing
- *  and catastrophic for a heartbeat, which is why each caller reaches for the
- *  parser it needs by name. What the table is for is the question "is this
- *  kind still being cast and hoped over", which nothing could answer while
- *  the parsers were only ever named at their call sites.
- *
- *  Two shapes are absent on purpose. A **trace record** (`trace`) is read by
- *  `trace.ts`, which falls a record it does not recognise to a visible raw
- *  line rather than refusing it — a parser here would be a second and
- *  stricter opinion about the same bytes. A **piece of a split record**
- *  (`{"chunk": …}`) is not a body at all: it is a fragment of one, and the
- *  rejoin that puts it back together runs below everything here. A parser
- *  that ever saw a piece would refuse it, since no piece carries the fields
- *  of the record it belongs to, and the symptom is one already paid for — a
- *  large record readable after reopening a session and never live. */
+ * Trace records are parsed by `trace.ts`, which displays unknown records
+ * as raw text instead of rejecting them. Split-record fragments
+ * (`{"chunk": …}`) are rejoined before body parsing. A parser given a fragment
+ * would reject it, so a large record would display after the session is
+ * reopened but never live. */
 const PARSERS: Record<string, (body: unknown) => Parsed<unknown>> = {
   heartbeat: parseHeartbeat,
   models: parseActivity,
@@ -1327,9 +1173,8 @@ const PARSERS: Record<string, (body: unknown) => Parsed<unknown>> = {
   forget_ack: parseAck,
   cancel_native_ack: parseCancelNativeAck,
   forget_many_ack: parseForgetManyAck,
-  // Validated from `model/chat.ts` rather than a `note*Ack` on the
-  // connection, since that ack is applied where the sends it answers are
-  // remembered.
+  // Validate in `model/chat.ts`, where outstanding sends are recorded,
+  // rather than in a connection `note*Ack` method.
   chat_ack: parseAck,
   compact_ack: parseCompactAck,
   harness_model_ack: parseHarnessModelAck,
@@ -1348,18 +1193,16 @@ const PARSERS: Record<string, (body: unknown) => Parsed<unknown>> = {
   deploy_fingerprint: parseDeployFingerprint,
   root_card: parseRootCard,
   root_result: parseRootResult,
-  // Validated in `model/devices.ts` rather than here, because that slice is
-  // their only reader: the listing feeds its rows and nothing else, and the
-  // ack resolves a revoke this device sent and nothing else. Registered here
-  // all the same, so that the kind table is the whole answer to "what does
-  // this app validate" — it is what the conformance vectors reach a validator
-  // through, and a parser reachable by no kind is one the gate cannot measure.
+  // Device state is the sole consumer of these bodies, so validators stay
+  // in `model/devices.ts`. Register them here so conformance vectors can
+  // reach them through the complete wire-kind index.
   device_list: parseDeviceList,
   revoke_ack: parseRevokeAck,
   rename_refused: parseRenameRefused,
   request_refused: parseRequestRefused,
   usage_limits: parseUsageLimits,
   launch_models_answer: parseLaunchModelsAnswer,
+  file_write: parseFileWrite,
   resolve_paths_answer: parseResolvePathsAnswer,
   finished_children_answer: parseFinishedChildrenAnswer,
   dictation_ready: parseDictationReady,
@@ -1368,8 +1211,8 @@ const PARSERS: Record<string, (body: unknown) => Parsed<unknown>> = {
   dictation_failed: parseDictationFailed,
 };
 
-/** A `rename_refused` body: why the server turned a rename away. Closed to the
- *  two words it sends, because the phone holds a sentence for each. */
+/** The parser restricts rename reasons to the two words that select phone
+ * sentences. */
 export function parseRenameRefused(body: unknown): Parsed<{ reason: 'blank' | 'too_long' }> {
   if (!isObj(body)) return bad('a rename_refused body must be an object');
   if (body.reason !== 'blank' && body.reason !== 'too_long') {
@@ -1378,11 +1221,9 @@ export function parseRenameRefused(body: unknown): Parsed<{ reason: 'blank' | 't
   return { ok: true, value: { reason: body.reason } };
 }
 
-/** A `request_refused` body: the server could not carry out the command whose
- *  nonce this names, and has no answer of that command's own kind to give.
- *  Mirrors `proto::payload::RequestRefused`. `nonce` is refused empty, being
- *  the one thing it is matched by; `command` is read but nothing here acts on
- *  it, and no reason travels. */
+/** The parser matches `proto::payload::RequestRefused`: no command-specific answer
+ * is available. Require the nonce for matching. Read the command without
+ * acting on it. The body carries no refusal reason. */
 export function parseRequestRefused(body: unknown): Parsed<{ command: string; nonce: string }> {
   if (!isObj(body)) return bad('a request_refused body must be an object');
   if (!isStr(body.command)) return bad('a request_refused must name the command it refuses');
@@ -1390,7 +1231,6 @@ export function parseRequestRefused(body: unknown): Parsed<{ command: string; no
   return { ok: true, value: { command: body.command, nonce: body.nonce } };
 }
 
-/** The parser for a wire kind, or `undefined` where this module has none. */
 export function parserFor(kind: string): ((body: unknown) => Parsed<unknown>) | undefined {
   return PARSERS[kind];
 }

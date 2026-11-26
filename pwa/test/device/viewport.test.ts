@@ -1,19 +1,13 @@
-// Device stories about the trace pane and the viewport it is sized against.
-//
-// Separate file from `stories.test.ts` on purpose: this one carries the
-// simulated-visual-viewport instrument below, which is a stand-in for an
-// iPhone condition no test in this repository can produce for real, and
-// keeping it beside the ordinary geometry stories would invite it being
-// reached for as if it were one.
+// Keep viewport stubs separate from ordinary geometry stories. They reproduce
+// iPhone viewport conditions that this simulator cannot generate through
+// real pinch or resume gestures. Separation prevents a stubbed condition
+// from being mistaken for a reproduced phone gesture.
 import { test, expect, afterEach } from 'vitest';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
 
-// Same net as `stories.test.ts`: a vitest timeout rejects the story's promise
-// while `deviceStory`'s own `finally` is still parked mid-`await`, so that
-// `finally` never runs and this hook is the only teardown that happens. A new
-// device test file that omits it loses the timeout net — see `live` in
-// `screen.ts`.
+// A timeout can leave `deviceStory` suspended in an await before its `finally`
+// runs. This hook provides teardown then. See `live` in `screen.ts`.
 afterEach(async () => {
   await teardownLiveDeviceStory();
 });
@@ -21,46 +15,28 @@ afterEach(async () => {
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
-/** The height, in CSS pixels, this story pretends the reader can actually
- *  see. Well under the real layout viewport (715px at `iPhone 11` metrics),
- *  which is what makes the two answers distinguishable: a column sized from
- *  the layout viewport is *taller than the entire visible area*, and one
- *  sized from the visible viewport ends inside it. */
+// Use a simulated visible height well below the 715px layout viewport.
+// This distinguishes sizing against visible area from sizing against CSS height.
 const PRETEND_VISIBLE_H = 380;
 
-/** Makes `window.visualViewport` report a shorter viewport than the CSS one,
- *  and fires the event a real iPhone fires when that happens.
- *
- *  This is an instrument, and its limits matter more than what it does. The
- *  condition being reproduced — the visual viewport being shorter than the
- *  layout viewport — is what an iPhone is in after a resume and while pinched,
- *  and it is the one condition under which `vh` and "what the reader can see"
- *  give different answers. It cannot be produced for real here, measured
- *  rather than assumed: Playwright's WebKit refuses `mouse.wheel` under mobile
- *  emulation ("Mouse wheel is not supported in mobile WebKit"), its
- *  `touchscreen` exposes only `tap` and so cannot synthesize a pinch or a
- *  drag, and mutating the `<meta name=viewport>` scale changes none of
- *  `documentElement.clientHeight`, `visualViewport.height` or
- *  `visualViewport.scale` — all three were tried and all three left every
- *  reading identical.
- *
- *  So: the browser API is stubbed, the app is not. Everything asserted below
- *  is real geometry of the real app in real WebKit; only the browser's answer
- *  to "how much can be seen" is manufactured. A pass here is evidence that
- *  the pane follows the visible viewport rather than the CSS one. It is not
- *  evidence that the defect on the operator's phone is fixed — no gesture and
- *  no resume happened. */
+// Stub only the reported visual height, leaving app rendering intact. A
+// visible viewport shorter than the layout viewport reproduces the distinction
+// needed after resume or pinch. This engine cannot generate it directly:
+// mobile WebKit rejects `mouse.wheel`, touchscreen supports only taps, and
+// changing viewport meta scale was measured to leave client height, visual
+// height and scale unchanged.
+// The resulting geometry checks whether the app follows the reported visual
+// viewport. They do not establish that phone resume or pinch behavior is fixed.
 async function pretendVisibleViewportShrinks(screen: Screen, height: number): Promise<void> {
   await screen.page.evaluate((h: number) => {
     const vv = window.visualViewport;
     if (!vv) throw new Error('this WebKit has no visualViewport — the instrument cannot run');
-    // Shadows the prototype getter on the instance. `configurable` so a story
-    // could put it back; nothing does today, the page is torn down after.
+    // Shadow the prototype getter with a configurable instance property so it
+    // can be restored. This story instead discards the page at teardown.
     Object.defineProperty(vv, 'height', { get: () => h, configurable: true });
     vv.dispatchEvent(new Event('resize'));
   }, height);
-  // The style write happens inside the dispatch; the frame is for the
-  // relayout it causes.
+  // The resize dispatch writes styles synchronously. Wait a frame for relayout.
   await screen.nextFrame();
 }
 
@@ -84,71 +60,47 @@ runIf('the trace pane is sized by what the reader can see, not by the CSS viewpo
     const modelId = await stack.startResident('viewy');
     await screen.open();
     await screen.tap('viewy');
-    // Enough that the pane genuinely overflows: the point of the pane is that
-    // it scrolls inside itself, and a pane with nothing to scroll would pass
-    // every assertion below while proving nothing about a reader's screen.
+    // Force overflow so a pane that merely fits a short conversation cannot pass.
     await stack.waitForResidentSession(modelId);
     for (let i = 0; i < 40; i++) await stack.emitRecord(modelId, `line ${i}`);
     await screen.waitForText('line 39', 30_000);
 
-    // --- the ordinary case, where the two viewports agree ---------------
-    //
-    // This half passes both before and after the change and is not what the
-    // story discriminates on. It is here so that a fix which followed the
-    // visible viewport by collapsing the pane, or by leaving it unscrollable,
-    // could not be reported as a pass.
+    // First check the matching-viewport case to reject solutions that collapse
+    // the pane or disable scrolling.
     const rest = await paneMetrics(screen);
     const visibleAtRest = await screen.page.evaluate(() => window.visualViewport!.height);
     expect(rest.layoutViewport).toBe(visibleAtRest);
-    // The pane is the column's one flexible child, so its height is what the
-    // engine leaves after the bar, the slots, the composer and the sliders —
-    // not a fraction this story could restate without reimplementing the
-    // layout. What it can still say is what a reader would notice: the pane
-    // is a substantial part of the screen, it ends inside it, and it scrolls.
+    // The pane gets space remaining after fixed controls. Require a substantial
+    // visible scroll area without duplicating the layout calculation.
     expect(rest.clientHeight).toBeGreaterThan(visibleAtRest * 0.25);
     expect(rest.bottom).toBeLessThanOrEqual(visibleAtRest + 1);
     expect(rest.scrollable).toBe(true);
 
-    // --- the visible viewport shrinks under the app ---------------------
-    //
-    // The iPhone condition, simulated: `visualViewport.height` drops to 380
-    // while the CSS viewport stays 715, so `55vh` and "55% of what is
-    // visible" now give 393px and 209px. This is the assertion the pane's
-    // `55vh` cannot satisfy — not because it fails to re-measure (it does
-    // re-measure, on every layout-viewport change) but because the quantity
-    // it measures is the wrong one.
+    // Keep CSS height at 715px while reported visual height becomes 380px.
+    // A `55vh` pane remeasures on layout-viewport changes, but measures the wrong
+    // viewport here: about 393px instead of the visible-height-based 209px.
     await pretendVisibleViewportShrinks(screen, PRETEND_VISIBLE_H);
     const shrunk = await paneMetrics(screen);
 
-    // The CSS viewport genuinely did not move — without this the story could
-    // be passing because the whole page got shorter, which is a different
-    // thing and one `55vh` already handles.
+    // Require unchanged layout height so shrinking the entire page cannot
+    // explain the result.
     expect(shrunk.layoutViewport).toBe(rest.layoutViewport);
 
-    // Smaller than it was, because less of the screen is there to hold it —
-    // the fixed parts of the column keep their size and the pane is what
-    // yields (`.session-column > *{flex:none}` is the rule under this).
+    // The `.session-column > *{flex:none}` rule keeps other children at their
+    // sizes, so the pane must shrink with the visible viewport.
     expect(shrunk.clientHeight).toBeLessThan(rest.clientHeight);
-    // Not merely "smaller": the pane must not have vanished either, or a rule
-    // that hid it would pass the line above.
+    // Require nonzero height so hiding the pane cannot satisfy the shrink check.
     expect(shrunk.clientHeight).toBeGreaterThan(0);
-    // And the whole pane must be inside the part of the screen the reader can
-    // see. This is the geometric statement of the defect: a pane whose bottom
-    // edge is below the visible area is one whose newest records, and the
-    // composer and stop control under it, are off screen.
+    // A pane ending below the visible region also puts its newest records and
+    // the composer and Stop below the visible screen.
     expect(shrunk.bottom).toBeLessThanOrEqual(PRETEND_VISIBLE_H);
 
-    // Still a scroller, and still one the browser itself will move — a pane
-    // resized to a number is worth nothing if it stopped scrolling.
+    // Require native scrolling to work after the resize, beyond reporting a height.
     expect(shrunk.scrollable).toBe(true);
     const before = await screen.scrollTop('[data-tail]');
-    // Polled rather than read from `scrollBy`'s own return value. That value
-    // is settled — it waits for two readings to agree — but two readings
-    // agree just as well *before* WebKit's keyboard-scroll animation has
-    // started as after it has finished, and a short press run can outrun it:
-    // measured here, the identical call moved the pane on one run and
-    // returned the unmoved figure on the next, on the same build. The delta
-    // is the one the neighbouring stories use, for the same reason.
+    // Two equal samples can occur before keyboard-scroll animation starts, as
+    // measured across identical calls on the same build. Poll for movement
+    // rather than relying on `scrollBy`'s early stable return value.
     await screen.scrollBy('[data-tail]', -600);
     await expect
       .poll(() => screen.scrollTop('[data-tail]'), { timeout: 5_000, interval: 100 })
@@ -158,10 +110,9 @@ runIf('the trace pane is sized by what the reader can see, not by the CSS viewpo
   });
 }, 180_000);
 
-/** The iPhone 11 portrait keyboard with its suggestion bar — a real phone's
- *  number rather than a round fraction, because half the viewport is harsher
- *  than any device the operator holds and a story tuned against it fails over
- *  cases no phone produces. */
+// Use the iPhone 11 portrait keyboard height with suggestion bar. Half the
+// viewport exceeds the operator's keyboard height and tests unrealistically
+// harsh geometry.
 const IPHONE_11_KEYBOARD = 336;
 
 async function columnMetrics(screen: Screen) {
@@ -177,40 +128,33 @@ async function columnMetrics(screen: Screen) {
       barBottom: rect('[data-session-top]').bottom,
       columnTop: rect('[data-session]').top,
       columnBottom: rect('[data-session]').bottom,
-      // The last control's own edge, not the column box: a box pinned to the
-      // viewport with a gap inside it is exactly the gray band the operator
-      // reported, and only this edge can see it.
+      // Measure the control edge as well as the column. A contained column can
+      // still leave the reported grey gap beneath its last control.
       stopBottom: rect('.stop-slot').bottom,
       tailHeight: tail.clientHeight,
       tailScrollable: tail.scrollHeight > tail.clientHeight,
-      // The same tolerance `refreshTail`'s own pin uses.
+      // Match the bottom-pin tolerance used by `refreshTail`.
       tailAtBottom: tail.scrollHeight - tail.scrollTop - tail.clientHeight < 8,
       visible: window.visualViewport!.height,
     };
   });
 }
 
-// The operator's report, verbatim, is the specification this story asserts:
-// "I type the text box, and now everything goes beyond the top of the phone.
-// I have to scroll it down to put it in its right place. But its 'right
-// place' is now wrong because there is a gray space between the sliders and
-// the keyboard by default. ... Before, the elements were anchored to the
-// bottom and when the keyboard showed up, the keyboard moved them correctly.
-// Can't they stay there while the top is anchored to the top?"
+// The operator reported a header above the visible screen and a grey gap
+// between the sliders and keyboard. Require the header at the visible top
+// and the Stop slot at the keyboard boundary.
 runIf('the keyboard leaves the top anchored to the top and the sliders on the keyboard', async () => {
   await deviceStory('keyboard-anchored', async (stack, screen) => {
     const modelId = await stack.startResident('typey');
     await screen.open();
     await screen.tap('typey');
-    // Enough conversation that the pane is a size something decides, not a
-    // box that happens to fit its two records whatever the rule says.
+    // Force conversation overflow so pane sizing cannot pass incidentally
+    // with only two short records.
     await stack.waitForResidentSession(modelId);
     for (let i = 0; i < 30; i++) await stack.emitRecord(modelId, `line ${i}`);
     await screen.waitForText('line 29', 30_000);
 
-    // At rest the column already fills the screen edge to edge: top at the
-    // top, the sliders' slot ending at the bottom. This is the anchoring the
-    // keyboard must then preserve.
+    // Establish full-screen anchoring before raising the keyboard.
     const rest = await columnMetrics(screen);
     expect(rest.columnTop).toBeGreaterThanOrEqual(-1);
     expect(rest.columnTop).toBeLessThanOrEqual(1);
@@ -218,72 +162,60 @@ runIf('the keyboard leaves the top anchored to the top and the sliders on the ke
     expect(Math.abs(rest.stopBottom - rest.visible)).toBeLessThanOrEqual(2);
     expect(rest.tailScrollable).toBe(true);
 
-    // The keyboard, both halves of it: the visual viewport loses 336px and
-    // iOS scrolls to reveal the focused composer, from focus-time geometry.
+    // Simulate both the 336px reduction in visual height and iOS scrolling
+    // to expose the focused composer using its focus-time geometry.
     await screen.page.focus('[data-chat]');
     const vis = await screen.raiseKeyboard(IPHONE_11_KEYBOARD);
     const typing = await columnMetrics(screen);
     await screen.shot('keyboard-anchored', { fullPage: false });
 
-    // "everything goes beyond the top of the phone" — the bar must sit at the
-    // visible top, neither carried off it nor floated below it.
+    // Require the bar at the visible top, neither above it nor displaced below it.
     expect(
       typing.barTop,
       `the top of the screen is ${Math.round(vis.visibleTop - typing.barTop)}px beyond the top of the phone`,
     ).toBeGreaterThanOrEqual(vis.visibleTop - 1);
     expect(typing.barTop).toBeLessThanOrEqual(vis.visibleTop + 2);
 
-    // "a gray space between the sliders and the keyboard" — the sliders' own
-    // slot must end where the keyboard begins. Measured on the last control's
-    // edge, not the column box: a box pinned to the viewport with a gap
-    // inside it is exactly the band being asserted against.
+    // Measure the Stop slot edge against the keyboard boundary. The column
+    // rectangle alone cannot detect an internal gap beneath the controls.
     expect(
       typing.stopBottom,
       `${Math.round(vis.visibleBottom - typing.stopBottom)}px of dead space between the sliders and the keyboard`,
     ).toBeGreaterThanOrEqual(vis.visibleBottom - 2);
-    // …and not below it either, or Stop and Send are under the keys.
+    // The controls must also remain above the keys.
     expect(
       typing.stopBottom,
       `the controls run ${Math.round(typing.stopBottom - vis.visibleBottom)}px under the keyboard`,
     ).toBeLessThanOrEqual(vis.visibleBottom + 2);
 
-    // "the trace occupying what is between": still there, still a scroller,
-    // and still showing the newest records — the pane shrinking must not
-    // strand the reader mid-conversation with the newest lines hidden below.
+    // Shrinking the pane must preserve scrolling and the bottom-pinned view
+    // of newest records.
     expect(typing.tailHeight).toBeGreaterThan(40);
     expect(typing.tailScrollable).toBe(true);
     expect(typing.tailAtBottom, 'the pane shrank away from the newest records').toBe(true);
 
-    // With the keys covering the bottom edge, the slot that ends the screen
-    // stops reserving clearance for a home indicator that is behind them.
-    // Asserted on the computed padding, not on the flag that carries it: the
-    // flag and the CSS rule are both free to be renamed so long as the
-    // spacing behaves. What this engine cannot see is the inset itself —
-    // Playwright resolves `env(safe-area-inset-*)` to 0 — so the 34px the
-    // phone reported ("about three quarters of the stop slider" of grey) is
-    // representable here only as the slot's own 12px going away; the inset's
-    // share of the band is the phone's to confirm.
+    // Remove home-indicator clearance when the keyboard covers that edge. Check
+    // computed padding rather than an implementation flag. WebKit resolves safe-area
+    // insets to zero here, so only removal of the slot's 12px is measured. The
+    // phone reported about 34px of grey space. Its inset contribution requires
+    // a phone check.
     expect(
       parseFloat(await screen.computed('.stop-slot', 'padding-bottom')),
       'the slot still reserves bottom clearance while the keyboard covers it — grey band between the sliders and the keys',
     ).toBe(0);
 
-    // And the keyboard going away restores the resting anchoring — the pane
-    // does not stay keyboard-sized on a keyboard that has gone.
+    // Dismissing the keyboard must restore full-screen anchoring.
     await screen.lowerKeyboard();
     const after = await columnMetrics(screen);
-    // Including the clearance: a phone with no keyboard has a home indicator
-    // again, and a covered state that only ever went on would take the inset
-    // away for the rest of the session — a loss no phone test would ever
-    // catch, because nothing on the screen says clearance is missing.
+    // Restore bottom clearance when the home indicator becomes exposed again.
+    // An indicator-covered flag left set would silently remove that spacing.
     expect(
       parseFloat(await screen.computed('.stop-slot', 'padding-bottom')),
       'the bottom clearance did not come back with the keyboard gone',
     ).toBeGreaterThanOrEqual(12);
 
-    // A pinch is not a keyboard: it shrinks the visual viewport as much as
-    // one (height is reported divided by scale), while covering nothing —
-    // the home indicator is still exposed, so the clearance must stay.
+    // Pinch zoom reduces reported height by scale without covering the home
+    // indicator. Preserve clearance instead of classifying that shrink as a keyboard.
     await screen.page.evaluate(() => {
       const vv = window.visualViewport!;
       Object.defineProperty(vv, 'height', { get: () => document.documentElement.clientHeight / 2, configurable: true });

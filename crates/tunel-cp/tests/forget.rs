@@ -1,13 +1,6 @@
-//! `Cp::forget_resident` and the signed `forget` frame that reaches it.
-//!
-//! The one irreversible operation the phone can ask for: a trace is the only
-//! account of what a model did, and nothing here can put one back. So the
-//! tests below are as much about what a forget *refuses* to do as about what
-//! it does.
-//!
-//! Harness shape follows `tests/resume.rs`: a launcher double standing in for
-//! systemd, and `CpBuilder::open` (`Cp::open` underneath), which touches the
-//! registry and the trace store but binds no socket.
+//! Removal irreversibly deletes the trace, so test refusal paths as well as completed
+//! deletion. Use daemon test handles and launcher doubles to exercise both direct calls and
+//! signed dispatch.
 
 #[path = "support/group.rs"]
 mod owned_group;
@@ -27,8 +20,8 @@ use tunel_cp::testing::deliver_and_settle;
 
 const FAKE_CLAUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-claude.sh");
 
-/// Waits until the holder scan sees `bin` resumed onto `session_id` — the
-/// stand-in has exec'd, so the refusal under test has something to find.
+/// Wait for exec and holder detection so refusal tests cannot pass without an actual matching
+/// process.
 #[track_caller]
 fn held_in_proc(session_id: &str, bin: &str) {
     proto::testing::wait("the stand-in to show as holding the session", || {
@@ -36,11 +29,8 @@ fn held_in_proc(session_id: &str, bin: &str) {
     })
 }
 
-/// A forget starts nothing and stops nothing — it removes a record and a file
-/// belonging to a resident that is already down. Both verbs panic rather than
-/// returning something plausible, so a forget that ever grew a call into the
-/// launcher fails the whole suite loudly instead of quietly killing or
-/// relaunching something on a path nobody expected it to.
+/// Panic on launch or stop because forgetting an already-down resident must never start or
+/// kill a process.
 struct NeverLaunches;
 
 impl ResidentLauncher for NeverLaunches {
@@ -61,30 +51,23 @@ impl ResidentLauncher for NeverLaunches {
     }
 }
 
-/// The control plane under test, with the temporary directory holding its
-/// registry and trace store kept alive as `cp.dir` — dropping it would delete
-/// the store out from under the test.
+/// The helper retains the temporary registry and store directory for the test handle's lifetime.
 fn cp_for_test() -> tunel_cp::testing::TestCp {
     let t = tunel_cp::testing::CpBuilder::new_temp_with(|b| b.launcher(Arc::new(NeverLaunches)));
     t.collect_link();
     t
 }
 
-/// The on-disk path a channel maps to under the store's own naming — not a
-/// plain path join, since a channel like `trace/m1` is percent-encoded
-/// rather than treated as a path separator. `store_dir` is a test *input*
-/// (`cp.cfg.store_dir`); this reads it the same way `TraceStore` itself does.
+/// The helper uses the store's filename mapping because channel slashes are percent-encoded rather than
+/// path separators.
 fn store_path(cp: &tunel_cp::testing::TestCp, channel: &str) -> PathBuf {
     TraceStore::open(&cp.cfg.store_dir, u64::MAX)
         .unwrap()
         .channel_path(channel)
 }
 
-/// Inserts a resident record directly, bypassing `start_resident` entirely:
-/// these tests are about what `forget_resident` does with a record already on
-/// disk, not about how one gets there. `session_id` is a parameter, not a
-/// derived default, because a record with none can never be refused as
-/// in-use — the in-use tests need one that matches the terminal they spawn.
+/// Seed records directly to isolate removal. Supply session ids explicitly so holder tests can
+/// match their terminal fixtures.
 fn register(dir: &Path, model_id: &str, state: ResidentState, session_id: Option<&str>) {
     register_as(
         dir,
@@ -96,11 +79,8 @@ fn register(dir: &Path, model_id: &str, state: ResidentState, session_id: Option
     );
 }
 
-/// The same insert, for a record whose harness and working directory are what
-/// the test is about. The second-writer check `forget` runs reads both — a
-/// Codex keyboard holder is recognised by its resume grammar and by running in
-/// the resident's own directory — so a test about it cannot use the placeholder
-/// path above, which no process can have as its `cwd`.
+/// Codex holder cases need a real working directory. The wider scan checks both resume
+/// syntax and cwd, which cannot match a nonexistent placeholder path.
 fn register_as(
     dir: &Path,
     model_id: &str,
@@ -143,9 +123,8 @@ fn register_as(
         .unwrap();
 }
 
-/// A `forget` frame as it reaches the control plane: `tunneld` has already
-/// checked the signature over the envelope, and the payload it covers is the
-/// JSON string these tests vary.
+/// The boundary verifies the signature before forwarding this frame. Vary the signed payload
+/// string separately from its outer kind.
 fn control_frame(kind: &str, body: serde_json::Value) -> proto::frame::Frame {
     proto::frame::Frame {
         v: 1,
@@ -162,9 +141,8 @@ fn control_frame(kind: &str, body: serde_json::Value) -> proto::frame::Frame {
     }
 }
 
-/// Both halves, in one test, because leaving either behind is its own defect:
-/// a record with no trace is a session the phone can open onto nothing, and a
-/// trace with no record is a file nothing will ever name again.
+/// Check both deletions: a retained record points the phone at missing history, while a
+/// retained trace has no registry entry through which to find it.
 #[test]
 fn forgetting_a_stopped_resident_removes_its_record_and_its_trace() {
     let cp = cp_for_test();
@@ -254,8 +232,8 @@ fn store_path_for_config(cfg: &tunel_cp::daemon::CpConfig, channel: &str) -> Pat
         .channel_path(channel)
 }
 
-/// The one rule this frame has. A running resident's trace is the record of
-/// something still happening, and deleting it is not recoverable.
+/// A live resident can still append, so removing its record and trace would lose control and
+/// durable history.
 #[test]
 fn forgetting_a_running_resident_is_refused_and_changes_nothing() {
     let cp = cp_for_test();
@@ -274,8 +252,8 @@ fn forgetting_a_running_resident_is_refused_and_changes_nothing() {
     );
 }
 
-/// `Starting` is not yet running but is on its way to it, and the resident it
-/// stands for may be writing its first records at the moment the forget lands.
+/// A starting resident can be writing its first records when removal arrives. Refuse before
+/// deleting its history.
 #[test]
 fn forgetting_a_resident_that_is_still_starting_is_refused() {
     let cp = cp_for_test();
@@ -290,9 +268,7 @@ fn forgetting_a_resident_that_is_still_starting_is_refused() {
     assert!(cp.record("m1").is_some());
 }
 
-/// A handed-off record with no live terminal on its session is exactly as
-/// removable as any other down resident — its trace goes along with its
-/// record, not just the record on its own.
+/// Remove both trace and record when a handed-off session has no detected terminal holder.
 #[test]
 fn a_handed_off_session_with_no_terminal_is_removed() {
     let cp = cp_for_test();
@@ -313,10 +289,8 @@ fn a_handed_off_session_with_no_terminal_is_removed() {
     );
 }
 
-/// A handed-off record with no session id at all has no transcript a terminal
-/// could be holding, so there is nothing for the liveness check to examine —
-/// unlike `resume`, which cannot act without a session id to resume, forget
-/// only ever consulted one to look for a live holder.
+/// Without a session id there is no transcript holder to scan. Unlike resume, removal does not
+/// require that id for the operation itself.
 #[test]
 fn a_handed_off_session_with_no_session_id_is_removed() {
     let cp = cp_for_test();
@@ -326,8 +300,8 @@ fn a_handed_off_session_with_no_session_id_is_removed() {
     assert!(cp.record("m1").is_none());
 }
 
-/// Removal is irreversible, so a session someone is actively working in is
-/// refused — and under the word for that fact, not the word for running.
+/// Refuse irreversible removal of a terminal-held session as `in-use`, distinct from the
+/// managed resident state `running`.
 #[test]
 fn a_handed_off_session_with_a_live_terminal_is_refused_as_in_use() {
     let cp = cp_for_test();
@@ -354,9 +328,8 @@ fn a_handed_off_session_with_a_live_terminal_is_refused_as_in_use() {
     assert!(cp.record("m1").is_some(), "the record was removed anyway");
 }
 
-/// Each refused state carries its own word: `running`, `starting` and
-/// `handing-off` are three distinct facts, and none of them is truthfully
-/// reported under any of the others' words.
+/// The daemon uses distinct refusal words for `Running`, `Starting`, `HandingOff` and `Unreachable` so the
+/// answer matches the row state.
 #[test]
 fn every_refused_state_answers_with_its_own_word() {
     let cp = cp_for_test();
@@ -391,8 +364,8 @@ fn every_refused_state_answers_with_its_own_word() {
     assert_eq!(cp.forget_resident("m-unre").unwrap(), "unreachable");
 }
 
-/// A stopped session can still have a terminal on its transcript that the
-/// control plane never saw, and removal cannot be undone.
+/// Even a stopped registry record can have a live terminal holder the control plane did not
+/// observe.
 #[test]
 fn a_stopped_session_with_a_live_terminal_is_refused() {
     let cp = cp_for_test();
@@ -424,35 +397,23 @@ fn forgetting_what_is_not_there_says_so() {
     assert_eq!(cp.forget_resident("nobody").unwrap(), "not-found");
 }
 
-/// The state alone is not enough, because it can be wrong in exactly this
-/// direction. `ShimToCp::Exited` writes `Stopped` unconditionally — including
-/// when it describes a connection the resident has already replaced, which the
-/// epoch guard three lines below it exists to handle — and nothing lifts a
-/// record back out of `Stopped`: `serve_shim` promotes only from `Starting`,
-/// and only once per connection. So a live resident can sit behind a `Stopped`
-/// record indefinitely, still tracing.
-///
-/// Forgetting one would be the worst outcome this frame has: the trace is
-/// deleted and then recreated mid-sequence by the very next record, and with
-/// the registry entry gone `stop_resident` answers `not-found`, so neither the
-/// phone nor the CLI can reach the unit that is still running.
+/// Removal requires no attached shim independently of registry state. A stale `Stopped` record must not
+/// permit deletion while a process can still append. Otherwise the next trace could recreate a
+/// channel mid-sequence after removal also made Stop return not-found. Current exit handling
+/// rejects stale epochs, but removal retains this independent check.
 #[test]
 fn forgetting_a_resident_whose_shim_is_still_connected_is_refused() {
     let cp = cp_for_test();
     register(cp.dir.path(), "m1", ResidentState::Stopped, Some("sess-m1"));
     cp.record_trace("m1", serde_json::json!({"type":"assistant"}))
         .unwrap();
-    // Held for the length of the test: a shim that has hung up is not the case
-    // under test, and the entry is what every other liveness check consults.
+    // Keep the shim connected for the whole test so this exercises attachment rather than a
+    // closed connection.
     let _shim = cp.connect_shim("m1");
 
-    // Not `running`, which is the word the lifecycle table answers for a
-    // record that says so. This record says `stopped`, and telling the
-    // operator to "stop it first" sends them to a control that has already
-    // been used: what is actually here is a process still attached to a
-    // session the record has written off, and the only thing to do is wait
-    // for it. One word per fact, so a refusal never contradicts the label
-    // beside it.
+    // Return `attached` rather than `running` because the persisted row is stopped. The
+    // phone must explain the remaining connection without contradicting its state label
+    // or directing the user to stop a resident already stopped through that control.
     assert_eq!(cp.forget_resident("m1").unwrap(), "attached");
     assert!(
         store_path(&cp, "trace/m1").exists(),
@@ -464,20 +425,12 @@ fn forgetting_a_resident_whose_shim_is_still_connected_is_refused() {
     );
 }
 
-/// The order the two deletions happen in, which is otherwise asserted by a
-/// comment and nothing else.
-///
-/// The store is its own directory in the tempdir, separate from the registry
-/// and its lockfile, so taking write permission off it makes `remove_file` fail
-/// with `EACCES` and nothing else in the call is affected. If the record were
-/// removed first, the registry would be gone here and the trace would be a file
-/// nothing can ever name again; because the trace goes first, a failure leaves
-/// both in place and the whole forget can simply be asked for again.
+/// Delete the trace before the registry record. Deny store directory writes to isolate trace
+/// unlink failure: a retained registry entry lets the whole removal be retried, while deleting
+/// it first would leave unaddressable history.
 #[test]
 fn a_trace_that_cannot_be_deleted_leaves_the_record_where_it_is() {
-    // Permission bits do not bind uid 0, which would make every assertion below
-    // hold for the wrong reason. `smoke-root.sh` is where root-only behaviour
-    // is exercised; this is not that.
+    // Skip uid 0 because its privilege bypasses these permission-based failure injections.
     if unsafe { libc::getuid() } == 0 {
         eprintln!("skipped: file permissions do not constrain root");
         return;
@@ -490,8 +443,8 @@ fn a_trace_that_cannot_be_deleted_leaves_the_record_where_it_is() {
     let store = cp.dir.path().join("store");
     std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o500)).unwrap();
     let outcome = cp.forget_resident("m1");
-    // Restored before anything is asserted, so a failing assertion still leaves
-    // a directory the tempdir's own cleanup can remove.
+    // Restore permissions before asserting so unwinding can still clean the temporary
+    // directory.
     std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     assert!(
@@ -505,9 +458,8 @@ fn a_trace_that_cannot_be_deleted_leaves_the_record_where_it_is() {
     assert!(store_path(&cp, "trace/m1").exists());
 }
 
-/// The whole path the phone actually drives: a signed frame in, a `forget_ack`
-/// out carrying the nonce that was asked with, so the app can match the answer
-/// to the request rather than guessing which one it belongs to.
+/// Echo the signed request nonce in `forget_ack` so the phone can correlate completion with
+/// its request.
 #[test]
 fn a_signed_forget_frame_removes_the_resident_and_is_acked() {
     let cp = cp_for_test();
@@ -541,8 +493,8 @@ fn a_signed_forget_frame_removes_the_resident_and_is_acked() {
     assert!(!store_path(&cp, "trace/m1").exists());
 }
 
-/// A refusal is acked too. The phone is holding a screen open on the answer,
-/// and silence there is indistinguishable from the server being gone.
+/// A refusal also needs an acknowledgement so the phone does not confuse it with an
+/// unreachable server.
 #[test]
 fn a_signed_forget_of_a_running_resident_is_acked_as_refused() {
     let cp = cp_for_test();
@@ -573,17 +525,9 @@ fn a_signed_forget_of_a_running_resident_is_acked_as_refused() {
     assert!(cp.record("m1").is_some());
 }
 
-/// The frame arrives as a `forget`, but what the device signed is what counts.
-///
-/// The payload names a resident that is genuinely registered and genuinely
-/// forgettable (`m1`, stopped) rather than an absent one: were the inner
-/// action check deleted, `forget_resident` would have everything it needs to
-/// actually remove it. That is what makes the assertions below load-bearing.
-///
-/// Observed after `wait_for_inbound_workers`, not straight after the
-/// frame is handed in: the forget would run on a worker thread, and a registry
-/// read taken before that thread finished would pass whether or not the action
-/// was ever checked.
+/// The daemon rejects mismatches between outer frame kind and signed action. Seed a genuinely removable
+/// stopped resident so removing the check would cause deletion. Wait for the worker to finish
+/// before asserting, or an unread request could pass.
 #[test]
 fn a_payload_signed_for_another_action_is_not_carried_out_as_a_forget() {
     let cp = cp_for_test();
@@ -613,9 +557,8 @@ fn a_payload_signed_for_another_action_is_not_carried_out_as_a_forget() {
         store_path(&cp, "trace/m1").exists(),
         "a payload signed for a stop deleted a trace"
     );
-    // Not even an ack: a payload asking for something else is not a forget
-    // this server has been asked to answer, so there is nothing to answer it
-    // with.
+    // Do not emit `forget_ack` for a payload whose signed action is stop. Refusal belongs to
+    // action validation, not a forget result.
     assert_eq!(
         cp.bodies("forget_ack"),
         Vec::<serde_json::Value>::new(),
@@ -623,30 +566,18 @@ fn a_payload_signed_for_another_action_is_not_carried_out_as_a_forget() {
     );
 }
 
-// --- The Codex keyboard holder that names no thread ---
-//
-// `codex resume` reached through its picker, and `codex resume --last`, put no
-// thread id in argv at all, so the check that looks for the id sees nothing and
-// an irreversible deletion goes ahead over a live keyboard. `forget` therefore
-// also asks the wider rule, which reads an untargeted `codex resume` in the
-// resident's own directory as a holder. Three tests below are the whole of it:
-// what the wider rule must now catch and under which word, the thing it must
-// never catch — the control plane's own resident, which runs `codex app-server`
-// in exactly that directory — and the narrow match that keeps the definite word
-// rather than being swept into the hedge.
+// An untargeted Codex resume or --last contains no thread id in argv. Removal therefore also
+// checks cwd and resume syntax, returning `maybe-in-use` without claiming an exact session
+// match. Exclude app-server, and retain `in-use` when argv names the precise session.
 
-/// A UUID-shaped thread id in the shape the app-server mints, unique to this
-/// run: the check reads the whole of `/proc`, so a shared literal would let one
-/// test's stand-in answer another's question.
+/// The helper includes this process id in UUID-shaped thread ids so another test's process cannot satisfy
+/// the whole-proc scan.
 fn codex_thread_id(tag: &str) -> String {
     format!("01a030e8-{tag}-7932-93a2-{:012x}", std::process::id())
 }
 
-/// A live process with an exact `argv` and working directory. `sh <name> <args>`
-/// runs the script `<name>` from the process's own working directory, so a file
-/// written there called `resume` or `app-server` puts that word in argv exactly
-/// where the real harness puts its subcommand, and `arg0` supplies the harness
-/// name the control plane is configured with.
+/// Run a script named after the Codex subcommand under sh, with arg0 set to codex and the
+/// selected cwd. This retains the exact argv grammar without starting Codex.
 fn spawn_codex(dir: &Path, verb: &str, args: &[&str]) -> Group {
     use std::os::unix::process::CommandExt as _;
     std::fs::write(dir.join(verb), "sleep 30\n").expect("write the stand-in subcommand");
@@ -657,7 +588,8 @@ fn spawn_codex(dir: &Path, verb: &str, args: &[&str]) -> Group {
             .args(args)
             .current_dir(dir),
     );
-    // Exec'd once `/proc` shows the command line under test, not the test's.
+    // Wait for the expected subcommand argv after exec, rather than scanning the pre-exec test
+    // process.
     let cmdline = format!("/proc/{}/cmdline", child.id());
     let shown: String = std::iter::once(&verb)
         .chain(args)
@@ -670,23 +602,15 @@ fn spawn_codex(dir: &Path, verb: &str, args: &[&str]) -> Group {
     child
 }
 
-/// A directory a process can really have as its `cwd`, standing in for the
-/// worktree a resident was launched on.
+/// Create a real cwd for the process holder fixture.
 fn work_dir(cp: &tunel_cp::testing::TestCp, name: &str) -> PathBuf {
     let path = cp.dir.path().join(name);
     std::fs::create_dir_all(&path).unwrap();
     path
 }
 
-/// The deletion this whole clause exists for. An operator with `codex resume
-/// --last` open on the resident's worktree names no thread anywhere, so the
-/// id-matching rule reports the session free and the trace — the only account
-/// of what the model did — is removed out from under them.
-///
-/// The word is the hedged one, and that is the point of it: this scan has
-/// established that a terminal here is resumed onto *something*, not that it
-/// is resumed onto this transcript. `in-use` would claim the stronger fact,
-/// and the phone draws a sentence saying exactly that.
+/// An untargeted resume in this directory proves possible use, not that this thread is open.
+/// Block irreversible removal as `maybe-in-use` rather than claiming exact `in-use` evidence.
 #[test]
 fn a_codex_session_with_an_untargeted_resume_in_its_directory_is_refused_as_maybe_in_use() {
     let cp = cp_for_test();
@@ -712,11 +636,8 @@ fn a_codex_session_with_an_untargeted_resume_in_its_directory_is_refused_as_mayb
     assert!(cp.record("m1").is_some(), "the record was removed anyway");
 }
 
-/// The other half, and the expensive one. Every Codex resident this control
-/// plane runs is a `codex app-server` process whose `cwd` is the resident's own
-/// directory. If that counted as a holder, no Codex resident could ever be
-/// forgotten — and the operator would be told a session was in use by the very
-/// process the tunnel had just confirmed dead.
+/// Exclude `codex app-server` from the untargeted keyboard-holder rule. It runs in the
+/// resident directory too and does not establish an interactive resume there.
 #[test]
 fn a_codex_app_server_in_the_directory_does_not_block_a_forget() {
     let cp = cp_for_test();
@@ -742,13 +663,8 @@ fn a_codex_app_server_in_the_directory_does_not_block_a_forget() {
     assert!(cp.record("m1").is_none(), "the record survived the forget");
 }
 
-/// The narrow half of the same clause, and the reason the hedged word is not
-/// the only one a Codex forget can answer with. A `codex resume <thread-id>`
-/// names the transcript in argv, so the id-matching rule sees it directly and
-/// the refusal is about *this* session rather than about the directory. That
-/// distinction is the whole of the operator's sentence: one says a terminal
-/// has this session open, the other says a terminal here may have some Codex
-/// session open.
+/// An explicit thread id in resume argv establishes the stronger `in-use` result rather than
+/// the cwd-only `maybe-in-use` result.
 #[test]
 fn a_codex_session_named_in_a_terminals_argv_is_refused_as_in_use() {
     let cp = cp_for_test();

@@ -1,8 +1,5 @@
-// What the Weekly limits group on Settings is showing, as state.
-//
-// Operator: "Can we make tunel track the weekly session limits for both
-// harnesses in the settings page?" — checked "When Settings opens", and again
-// on the "Check again" button.
+// Settings must track weekly session limits for both harnesses.
+// Settings requests weekly limits on open and through Check again.
 import { test, expect } from 'vitest';
 import { initialLimits, limitsAnswered, limitsAsked, limitsUnanswered } from '../../src/model/limits.js';
 import { apply, initialState } from '../../src/model/app-model.js';
@@ -47,9 +44,8 @@ test('the app routes both connection events to this slice', () => {
   expect(b.state.limits.view).toEqual({ state: 'unanswered' });
 });
 
-// A refused check is an answer, not silence: the server said why it did not
-// check. Settings draws the app's existing sentence for that reason, and the
-// 20 s deadline must not then say nothing came back.
+// A refusal supplies a reason. Render its existing sentence and cancel the
+// deadline so the check cannot later be reported as unanswered.
 const refusedFrame = (because: string, command = 'usage_limits') => ({
   kind: 'frame' as const,
   frame: { channel: 'control', type: 'refused', seq: 1, ts: 1_700_000_000_000, body: { command, because } },
@@ -60,9 +56,8 @@ test('a usage_limits refusal while checking ends the check with the existing sen
   const r = apply(asked, refusedFrame('stale'));
   expect(r.state.limits.view).toEqual({ state: 'refused', sentence: 'it was signed too long ago — send it again' });
   expect(r.effects).toContainEqual({ kind: 'cancel-usage-deadline' });
-  // The landing still collects it, as before.
   expect(r.state.refusals.refused.map((x) => x.command)).toEqual(['usage_limits']);
-  // And a deadline that fired anyway would not turn it into silence.
+  // A deadline already queued when cancelled must not replace the refusal.
   expect(apply(r.state, { kind: 'usage-limits-unanswered' }).state.limits.view?.state).toBe('refused');
 });
 

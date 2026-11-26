@@ -1,63 +1,31 @@
-//! The receiving end of the descriptor handoff.
+//! Receive open preview descriptors because this daemon's system user and
+//! `ProtectHome=true` prevent opening resident files under the operator's
+//! home. Use a separate socket as explained in [`proto::preview`].
 //!
-//! This daemon runs as its own system user with `ProtectHome=true`, so it
-//! cannot open a resident's file at all — the operator's home directory is not
-//! in its filesystem view. A file it serves as a preview therefore arrives
-//! already open, as a descriptor passed by `tunel-cp` over a socket kept for
-//! exactly this. See [`proto::preview`] for why that socket is not `cp.sock`.
+//! Read the header from one `recvmsg` buffer. A buffered reader can consume
+//! the message bytes while discarding `SCM_RIGHTS`, losing the descriptor
+//! without an error.
 //!
-//! Three things here are load-bearing.
+//! Convert received descriptors to [`OwnedFd`] before validating anything.
+//! Every error path then closes all received descriptors it does not retain.
 //!
-//! **The header is parsed out of one `recvmsg`'s buffer, never through a
-//! `BufReader`.** `SCM_RIGHTS` delivery is pinned to the single `recvmsg` that
-//! consumes the message's bytes. A buffered reader issues its own larger read,
-//! takes the bytes into a buffer of its own, and discards the ancillary data
-//! that came with them; the descriptor is then gone with no error anywhere.
-//! That is the whole reason this socket exists, so the read here is one
-//! `recvmsg` into a fixed buffer and the header is deserialized from the bytes
-//! that call returned.
+//! Bound reads by the header length, even if the file grows after handoff.
+//! Both [`HeldPreview::into_reader`] and [`HeldPreview::into_reader_at`] apply
+//! this limit, including clamping range offsets and counts.
 //!
-//! **Every descriptor that arrives is owned before anything is decided about
-//! it.** The received raw file descriptors are turned into [`OwnedFd`] as the
-//! first thing after the `recvmsg` returns, so every path out of
-//! `receive_one` — a header that does not parse, a header naming no token, a
-//! message carrying two descriptors — closes what it does not keep. A
-//! descriptor nothing can redeem is a leak with no upside.
+//! Independently enforce [`proto::preview::PREVIEW_MAX_BYTES`] and regular-file
+//! status. The group-reachable socket accepts senders other than `tunel-cp`.
+//! A length check alone would still accept `/dev/zero` under the limit, while
+//! a file-type check alone would accept an oversized length.
 //!
-//! **The read is bounded by the length the header named.** The sender measured
-//! that length when it verified the file, and the file may grow afterwards; a
-//! resident writing to its own working directory is the ordinary case, not an
-//! attack. [`HeldPreview::into_reader`] and [`HeldPreview::into_reader_at`]
-//! are the only ways to the bytes and both apply the bound — the second
-//! clamps the offset and the count it is given, so serving a `Range` is not a
-//! second way past the ceiling — and a route therefore cannot serve past it by
-//! forgetting to.
+//! Allow repeated redemption for reloads and PDF byte-range requests. Each
+//! reader uses an independent offset so concurrent requests cannot divide
+//! the document between them.
 //!
-//! **But the length is checked here, not merely applied.** A bound taken from
-//! the header bounds a read by whatever the sender chose, and this socket is
-//! 0660 group `tunel-link` — the same group that makes the updater's staging
-//! socket reachable by a resident on purpose — so the sender is not
-//! necessarily `tunel-cp`. `receive_one` refuses a header claiming more than
-//! [`proto::preview::PREVIEW_MAX_BYTES`], and refuses a descriptor that is not
-//! a regular file: a character device or a FIFO has no end, so a header's
-//! length would be the only thing bounding a read of one. The two checks are
-//! independent, and neither covers the other — a `/dev/zero` handoff claiming
-//! a length under the ceiling passes the first and is stopped by the second.
-//!
-//! **A token is redeemable more than once inside its window, and worthless
-//! outside it.** A reload is a second GET and a PDF viewer pages a document by
-//! byte range, so a token spent by its first request renders as a blank frame.
-//! What that costs is stated on [`HeldPreview`]: every redemption is a reader
-//! of its own, positioned independently, because two readers sharing one file
-//! offset each see half a document.
-//!
-//! **The window is two windows**: [`PREVIEW_IDLE`], refreshed by every
-//! successful redemption, under [`PREVIEW_MAX_LIFETIME`], which is measured
-//! from the mint and never moves. A document being read stays readable; a
-//! token nobody is using stops being one; and neither can be kept alive
-//! forever by whoever holds it. Both are measured against a [`Clock`] a test
-//! can move, rather than slept out — the constants those tests assert are
-//! these, not copies.
+//! Refresh [`PREVIEW_IDLE`] on redemption, bounded by the fixed mint-time
+//! [`PREVIEW_MAX_LIFETIME`]. This permits active reading while expiring unused
+//! tokens and preventing indefinite renewal. Tests inject a [`Clock`] to
+//! exercise the production windows without real-time waits.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -75,75 +43,45 @@ use tokio::net::{UnixListener, UnixStream};
 use proto::payload::PREVIEW_KIND_PDF;
 use proto::preview::{PreviewHeader, PREVIEW_MAX_BYTES};
 
-/// The most a header may be, and the size of the buffer one `recvmsg` reads
-/// into.
-///
-/// A header is three short fields, so this is generous by two orders of
-/// magnitude. It is a ceiling rather than a guess because the read cannot be
-/// continued: the descriptor rides the first `recvmsg`, and a second one would
-/// be a different message with no ancillary data. So a header that does not
-/// fit is refused with its descriptor rather than half-parsed.
+/// The single `recvmsg` buffer's size limit exceeds the size of the three short
+/// header fields. Refuse headers that do not fit instead of continuing a read
+/// after ancillary data has already been received.
 pub const MAX_HEADER_BYTES: usize = 4096;
 
-/// How long a connection has to send its one message.
-///
-/// A peer that connects and then says nothing holds a task and a descriptor,
-/// and this socket is group-reachable rather than private to one process. The
-/// budget is wall-clock and generous: the sender writes one small message
-/// immediately after connecting, or it is not the sender.
+/// The idle handoff deadline limits connections because each holds a task and
+/// descriptor on a group-reachable socket. Normal senders write immediately
+/// after connecting.
 const HANDOFF_DEADLINE: Duration = Duration::from_secs(10);
 
-/// How long a token survives without being asked for.
+/// The idle lifetime of a token. Each successful redemption restarts it,
+/// subject to [`PREVIEW_MAX_LIFETIME`]. Expiry limits retained capability URLs
+/// and open descriptors. It does not replace enrolment controls: tunnel peers
+/// can already read resident files through authenticated sessions. The store
+/// cap bounds descriptor retention because a token cannot be guessed to refresh
+/// it.
 ///
-/// Refreshed by every successful redemption, so a document being read stays
-/// readable for as long as it is being read.
-///
-/// **What these two constants do and do not bound, because the obvious reading
-/// is wrong.** The window does not bound an unauthorized reader. The token
-/// rides the Noise session to the phone, the route sits behind the only public
-/// port, every reachable peer is enrolled, and an enrolled peer already holds
-/// read over every resident's files as well as launch, stop, forget and
-/// deploy — so a stolen token is a strict subset of what its only possible
-/// thief already has. What a window really bounds is two much smaller things:
-/// a URL persisting in the phone's own state past when the operator meant it
-/// to, and the descriptor this daemon pins for each live token. Only the
-/// second scales with the constant, and it is the **cap** that bounds it,
-/// because nothing can guess a token in order to refresh it.
-///
-/// Which is why this is not sixty seconds. A minute breaks real uses silently:
-/// a PDF paged by `Range` over several minutes, and an iOS web view evicted
-/// across a lock and unlock. With no `preview_refused` on the wire, each of
-/// those reads to the operator as a broken app rather than as an expiry.
+/// Allow several minutes for PDF range paging and iOS web-view eviction
+/// across phone locking. A minute-long expiry can interrupt these uses
+/// without an explanatory `preview_refused` frame. The absolute lifetime
+/// limit prevents token holders from retaining descriptors indefinitely.
 pub const PREVIEW_IDLE: Duration = Duration::from_secs(120);
 
-/// The longest a token can live, counted from the mint and never refreshed.
-///
-/// This is the bound that holds. [`PREVIEW_IDLE`] can be pushed out
-/// indefinitely by whoever holds the token, which is the point of it — but a
-/// descriptor pinned for as long as somebody keeps asking is a descriptor with
-/// no ceiling, and the operator who tapped a file an hour ago did not mean to
-/// leave a URL live. Past this a phone re-taps the file and is minted another.
+/// The maximum token lifetime, measured from mint time without renewal. An idle
+/// timeout alone lets a token holder retain a capability and descriptor
+/// indefinitely. After this limit, the phone must request a new preview.
 pub const PREVIEW_MAX_LIFETIME: Duration = Duration::from_secs(600);
 
-/// How often the listener lets go of what has expired.
-///
-/// Expiry is checked on every `put` and every `redeem` as well, which is what
-/// makes a stale token worthless the instant it is asked for. This is about
-/// the descriptor rather than the answer: without it, the last preview nobody
-/// reloaded and nothing displaced stays an open file until the daemon
-/// restarts.
+/// Release expired entries and their descriptor references even when no
+/// further `put` or `redeem` occurs. Without a sweep, an unused preview can
+/// retain an open descriptor until daemon restart. Both operations also
+/// check expiry, so redemption refuses expired tokens without waiting for
+/// this sweep.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// One file, open, waiting to be served.
-///
-/// **Cheap to clone, and every clone is the same open file.** A token is
-/// redeemable more than once inside its window, so the store hands out a clone
-/// per redemption rather than taking the entry away. What that costs is the
-/// property this type has to keep in exchange: two clones must never share a
-/// file offset, because two readers of one offset each see half a document and
-/// neither can say why. So the bytes are read positionally — see
-/// [`PreviewBytes`] — and nothing here ever moves the offset the descriptor
-/// arrived with.
+/// Clones share the open file but must use independent read offsets.
+/// Repeated redemption supports reloads and range requests. Positional
+/// reads through [`PreviewBytes`] prevent concurrent readers from each
+/// receiving only the bytes the other did not consume.
 #[derive(Debug, Clone)]
 pub struct HeldPreview {
     file: Arc<File>,
@@ -152,22 +90,11 @@ pub struct HeldPreview {
 }
 
 impl HeldPreview {
-    /// A descriptor that has arrived, with what the header beside it said.
-    ///
-    /// Nothing is asked of the file here, and nothing can be: this daemon
-    /// cannot see the path it came from, and the questions that decide whether
-    /// it may be served at all were answered by the sender against the open
-    /// descriptor before it crossed. `len` is that sender's answer and is a
-    /// bound on the read, not a label on it.
-    ///
-    /// **Test-only.** The fields are private to this module and `receive_one`
-    /// builds one directly, so in a production build this type can be made
-    /// only by the code that read a descriptor off the handoff socket. That is
-    /// the receiving half of the rule `tunel-cp` keeps on the sending half,
-    /// where the raw `SCM_RIGHTS` senders are gated the same way: what a route
-    /// serves is a file some other process opened, verified and handed over,
-    /// and nothing in either daemon can put a file of its own choosing in that
-    /// position.
+    /// Test-only construction without file validation. The supplied length
+    /// bounds reads. Production construction is private to `receive_one`,
+    /// which receives and checks a descriptor from the handoff socket.
+    /// Together with test-gated raw senders in `tunel-cp`, this prevents
+    /// production callers from bypassing the descriptor-handoff path.
     #[cfg(feature = "testing")]
     pub fn new(file: File, kind: impl Into<String>, len: u64) -> Self {
         Self {
@@ -177,56 +104,37 @@ impl HeldPreview {
         }
     }
 
-    /// What it is to be served as. `pdf` for everything the handoff socket
-    /// lets into the store. The route still maps the word to a media type and
-    /// refuses any other.
+    /// The handoff accepts only `pdf`. The route still maps the kind to a
+    /// media type and refuses unsupported kinds.
     pub fn kind(&self) -> &str {
         &self.kind
     }
 
-    /// How many bytes may be read from it: the length the sender verified,
-    /// **a bound on the read and not a label on it**. See
-    /// [`Self::into_reader`].
+    /// The sender's verified length bounds reads, even if the file grows.
     pub fn len(&self) -> u64 {
         self.len
     }
 
-    /// Whether the held length is zero. The sender refuses an empty file,
-    /// which carries no PDF signature, so this is a question about the bound
-    /// and not a state a correct handoff produces.
+    /// A valid sender refuses empty files, which lack a PDF signature.
+    /// This tests the held length rather than rechecking the file contents.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// The bytes to serve: the descriptor that was verified, stopped at the
-    /// length that was verified with it.
-    ///
-    /// The bound is applied here rather than left to the caller, because a
-    /// caller that forgets produces no error at all — just a larger response
-    /// than the number beside it claims.
+    /// The reader applies the verified length so a caller cannot accidentally
+    /// serve file growth beyond the advertised limit.
     pub fn into_reader(self) -> PreviewBytes {
         let len = self.len;
         self.into_reader_at(0, len)
     }
 
-    /// The bytes of one byte range: at most `want` bytes starting at `start`,
-    /// stopped at the length that was verified.
+    /// Support PDF range paging without reading from zero for each request.
+    /// Clamp both arguments to the verified length: a start past the end
+    /// returns no bytes, and an excessive count returns only what remains.
     ///
-    /// This exists because a viewer pages a PDF by `Range` and a reader that
-    /// can only start at zero would have to be handed the whole document for
-    /// every page of it. What it must not become is a second way past the
-    /// ceiling: both arguments are **clamped here**, so a range naming a start
-    /// beyond the file yields a reader of no bytes and a range naming more
-    /// than is left yields exactly what is left. A caller that computed its
-    /// own bound and got it wrong therefore still cannot read past the
-    /// length — the same reason [`Self::into_reader`] applies the bound rather
-    /// than leaving it to whoever calls it, and `into_reader` is now this
-    /// function with the whole file as its range.
-    ///
-    /// It does not decide what a range *means*: an unsatisfiable range is an
-    /// HTTP answer (416), not a reader of no bytes, and that distinction
-    /// belongs to the route. This clamp is the floor under that decision, not
-    /// a replacement for it.
+    /// The route still decides HTTP semantics, including 416 for an
+    /// unsatisfiable range. Clamping enforces the read bound independently
+    /// of that decision.
     pub fn into_reader_at(self, start: u64, want: u64) -> PreviewBytes {
         let at = start.min(self.len);
         let remaining = want.min(self.len - at);
@@ -238,14 +146,9 @@ impl HeldPreview {
     }
 }
 
-/// One redemption's bytes: the held descriptor, read positionally, stopped at
-/// the length the sender verified.
-///
-/// Positional rather than sequential, and that is the whole design. A second
-/// GET — a reload, or a viewer asking for a later byte range — gets its own
-/// `PreviewBytes` over the same open file, and `read_at` carries its own
-/// offset rather than the file's, so two requests in flight together cannot
-/// each be served the half of the document the other did not read.
+/// Read positionally up to the verified length. Each reload or range
+/// request maintains its own offset over the shared open file, so
+/// concurrent requests cannot consume bytes intended for each other.
 #[derive(Debug)]
 pub struct PreviewBytes {
     file: Arc<File>,
@@ -266,32 +169,20 @@ impl Read for PreviewBytes {
     }
 }
 
-/// The clock a token's window is measured against.
-///
-/// Injected rather than read from [`Instant::now`] where it is used, because
-/// expiry is the one property here that cannot honestly be tested by waiting:
-/// a test that slept out a real window would either take the window's length
-/// or measure a shorter window than the one that ships, and a shorter one is
-/// not the thing that ships.
-///
-/// Production calls [`Clock::system`] and nothing else. [`Clock::new`] is an
-/// injection point rather than a mode — a daemon that carried a "manual" state
-/// it never enters would be a daemon whose clock can be stopped.
+/// Inject time in tests to exercise the production expiry constants
+/// without waiting minutes or substituting shorter constants.
+/// Production uses [`Clock::system`]. The test-only constructor avoids
+/// carrying a stoppable manual clock in ordinary builds.
 #[derive(Clone)]
 pub struct Clock(Arc<dyn Fn() -> Instant + Send + Sync>);
 
 impl Clock {
-    /// The wall this daemon actually runs against.
     pub fn system() -> Self {
         Self(Arc::new(Instant::now))
     }
 
-    /// A clock that answers whatever `now` answers.
-    ///
-    /// **Test-only**, so that "production calls `Clock::system` and nothing
-    /// else" is enforced rather than asserted: a clock that can be stopped is
-    /// a token that never expires, and this is the only thing that could stop
-    /// one.
+    /// Test-only injection prevents ordinary builds from using a stopped
+    /// clock that would leave tokens valid indefinitely.
     #[cfg(feature = "testing")]
     pub fn new(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
         Self(Arc::new(now))
@@ -314,20 +205,13 @@ impl std::fmt::Debug for Clock {
     }
 }
 
-/// The previews handed over, and the tokens that redeem them.
+/// Clones share state. Hold the lock only for map operations, never
+/// across an await or file read.
 ///
-/// Cheap to clone; every clone is the same store. The lock is held only across
-/// a map operation, never across an await or a read of a file.
-///
-/// Two rules live here rather than in whatever route serves a preview, because
-/// a route that had to remember them would eventually forget one:
-///
-/// * **A token is redeemable until it expires, not until it is used.** See the
-///   module doc.
-/// * **A session has one live token.** A second mint from the same phone
-///   retires the first, and retiring it closes the file it named — a store
-///   that only forgot the name would hold one open descriptor per preview the
-///   operator ever tapped.
+/// Enforce token lifetime and session replacement in the store rather
+/// than requiring routes to apply them. Repeated redemption is allowed
+/// until expiry. A session's second token removes its previous entry,
+/// releasing the store's reference to that descriptor.
 #[derive(Clone, Default)]
 pub struct TokenStore {
     clock: Clock,
@@ -335,21 +219,12 @@ pub struct TokenStore {
     state: Arc<Mutex<State>>,
 }
 
-/// The two windows this store measures a token's life against.
+/// Each instance holds its expiry windows so walkthroughs can use shorter
+/// windows through `Config::preview_expiry_ms` while default stores use the
+/// production constants.
 ///
-/// A field rather than the constants read at each use, for one reason and no
-/// other: a walkthrough story has to watch a token stop working, and the
-/// windows that ship are minutes long for reasons stated on
-/// [`PREVIEW_IDLE`] — shortening *those* so a test can finish would mean the
-/// tests measure a window the server does not have. So the constants stay what
-/// they are and a harness may name a shorter pair; see
-/// `Config::preview_expiry_ms`, which is the only thing in either daemon that
-/// ever does.
-///
-/// Not public, and not two parameters on `put`: what a caller may choose is one
-/// duration for both (`Self::of`), because two `Duration`s of the same type at
-/// a call site are two arguments that can be swapped for a store that expires
-/// nothing.
+/// Expose one duration for both test windows through `Self::of`. Two
+/// same-typed positional durations could be swapped and break expiry.
 #[derive(Debug, Clone, Copy)]
 struct Windows {
     idle: Duration,
@@ -366,9 +241,8 @@ impl Default for Windows {
 }
 
 impl Windows {
-    /// Both windows set to the same span, which is what "this token stops
-    /// working in `d`" means when the difference between idle and cap is not
-    /// the thing under test.
+    /// Walkthrough scenarios testing expiry need a single duration, independent
+    /// of idle renewal.
     fn of(d: Duration) -> Self {
         Self { idle: d, max: d }
     }
@@ -377,20 +251,17 @@ impl Windows {
 #[derive(Default)]
 struct State {
     by_token: HashMap<String, Entry>,
-    /// Each session's one live token.
     live: HashMap<String, String>,
 }
 
 struct Entry {
     preview: HeldPreview,
-    /// When it dies if nobody asks for it again. Moved forward by every
-    /// successful redemption.
+    /// The idle deadline, refreshed only on successful redemption.
     idle_until: Instant,
-    /// When it dies whatever happens. Set at the mint and never moved: a token
-    /// that could extend this by being asked for would have no ceiling at all.
+    /// Fixed at mint time so redemption cannot extend the absolute lifetime.
     dies_at: Instant,
-    /// The session this token belongs to, so that expiring it also clears the
-    /// binding naming it. `None` for a handoff that named no session.
+    /// The session whose binding is cleared when the token expires. Sessionless
+    /// handoffs have no binding.
     session: Option<String>,
 }
 
@@ -403,14 +274,9 @@ impl TokenStore {
         }
     }
 
-    /// A store whose tokens die `expiry` after they are minted, whether or not
-    /// anything is asking for them.
-    ///
-    /// For a harness that has to watch a token stop working inside a test's
-    /// timeout — `Config::preview_expiry_ms` is the only caller, and it is
-    /// absent from every config either installer writes. A server built the
-    /// ordinary way and configured the ordinary way is
-    /// [`Self::new`]'s: the shipped windows, from constants nothing can move.
+    /// Override both windows for walkthroughs observing expiry before a
+    /// test deadline. Neither installer writes `Config::preview_expiry_ms`,
+    /// so ordinary configs retain the production constants via [`Self::new`].
     pub fn expiring_in(clock: impl Into<Clock>, expiry: Duration) -> Self {
         Self {
             clock: clock.into(),
@@ -419,42 +285,25 @@ impl TokenStore {
         }
     }
 
-    /// Leaves a preview to be redeemed under `token` for `window`, belonging
-    /// to no session.
+    /// The test wrapper supports handoffs without a session field, which cannot
+    /// apply per-session replacement.
     ///
-    /// The session-less form is what a handoff naming no session takes: the
-    /// header field is additive, so a sender that predates it is still
-    /// understood, and what it loses is only the retirement rule.
+    /// Refuse duplicate tokens and drop the incoming preview. OS-random
+    /// tokens are handed over once, so a collision indicates an error.
+    /// Replacing the original would invalidate a URL already sent to a phone.
     ///
-    /// `false` if the token is already held, in which case the newcomer is
-    /// dropped — and, being the last owner of its [`File`], closed. The first
-    /// arrival wins deliberately: a token is 32 bytes of OS randomness handed
-    /// over once, so a second under the same name is something having gone
-    /// wrong, and displacing the preview a phone already holds a URL for would
-    /// turn that into a broken screen.
-    ///
-    /// The two windows are not parameters. There is one set of them, they are
-    /// reasoned about where they are declared, and two `Duration`s of the same
-    /// type at a call site are two arguments that can be swapped for a store
-    /// that expires nothing.
-    ///
-    /// **Test-only**, with [`Self::put_for_session`]: both are thin wrappers
-    /// over the private `insert` that `receive_one` calls, so a production
-    /// build has no way to write to this store except by reading a descriptor
-    /// off the handoff socket. See [`HeldPreview::new`].
+    /// Windows belong to the store, avoiding same-typed duration arguments
+    /// that could be swapped. This and [`Self::put_for_session`] are
+    /// test-only wrappers over `insert`. Production inserts only through
+    /// the descriptor receiver, as with [`HeldPreview::new`].
     #[cfg(feature = "testing")]
     pub fn put(&self, token: &str, preview: HeldPreview) -> bool {
         self.insert(None, token, preview)
     }
 
-    /// The same, for a preview belonging to `session` — which retires whatever
-    /// that session's previous token was, closing its descriptor.
-    ///
-    /// A colliding token is refused *before* anything is retired: the session's
-    /// live preview is not destroyed on account of a handoff that was not
-    /// accepted.
-    ///
-    /// Test-only, for [`Self::put`]'s reason.
+    /// Remove the session's previous token only after accepting the new
+    /// unique token. A collision must not invalidate its current preview.
+    /// This insertion wrapper is test-only like [`Self::put`].
     #[cfg(feature = "testing")]
     pub fn put_for_session(&self, session: &str, token: &str, preview: HeldPreview) -> bool {
         self.insert(Some(session), token, preview)
@@ -486,34 +335,20 @@ impl TokenStore {
         true
     }
 
-    /// The preview a token names, if it names one that has not expired — and
-    /// the thing that keeps it alive.
-    ///
-    /// **Borrows rather than takes.** A reload is a second GET, and a viewer
-    /// paging a PDF by byte range asks many times for one document; a token
-    /// spent by its first request answers every one after it with nothing.
-    /// What is handed back is a second reader of the same open file, with an
-    /// offset of its own.
-    ///
-    /// **A successful redemption refreshes [`PREVIEW_IDLE`] and nothing else.**
-    /// Being asked for is the only evidence this daemon has that a document is
-    /// still on a screen, so it is what the idle window is measured from;
-    /// [`PREVIEW_MAX_LIFETIME`] is deliberately out of reach of that, or a
-    /// token would live for as long as anything kept asking.
+    /// Clone the held preview instead of consuming it so reloads and PDF
+    /// range requests can redeem repeatedly with independent read offsets.
+    /// A request indicates continued use, so refresh only the idle deadline.
+    /// Keep the mint-time lifetime limit fixed to prevent indefinite renewal.
     pub fn redeem(&self, token: &str) -> Option<HeldPreview> {
         let now = self.clock.now();
         let mut state = self.state.lock().ok()?;
         state.drop_expired(now);
         let entry = state.by_token.get_mut(token)?;
-        // The idle window moves, the cap does not. Refreshing both would make
-        // a token immortal in exactly the case that matters — a screen that
-        // keeps asking — and the cap is the only one of the two that bounds
-        // anything an adversary does not control.
+        // Keep the absolute lifetime fixed even while the idle deadline renews.
         entry.idle_until = now + self.windows.idle;
         Some(entry.preview.clone())
     }
 
-    /// Lets go of everything whose window has closed.
     pub fn sweep(&self) {
         let now = self.clock.now();
         if let Ok(mut state) = self.state.lock() {
@@ -521,7 +356,6 @@ impl TokenStore {
         }
     }
 
-    /// How many previews are held and still redeemable.
     pub fn held(&self) -> usize {
         let now = self.clock.now();
         let Ok(mut state) = self.state.lock() else {
@@ -533,12 +367,8 @@ impl TokenStore {
 }
 
 impl State {
-    /// Drops every entry whose window has closed, which closes its descriptor,
-    /// and clears any session binding that named one.
-    ///
-    /// A window is closed *at* the instant it names: a token idle for exactly
-    /// [`PREVIEW_IDLE`] is worth nothing, rather than worth one last request.
-    /// Either window closing is enough.
+    /// Expire at either deadline, including exact equality. Release the
+    /// store's descriptor reference and any current session binding.
     fn drop_expired(&mut self, now: Instant) {
         let expired: Vec<String> = self
             .by_token
@@ -548,9 +378,7 @@ impl State {
             .collect();
         for token in expired {
             if let Some(entry) = self.by_token.remove(&token) {
-                // Only if it is still the session's live token: a retired one
-                // whose session has since minted another must not take the
-                // newcomer's binding with it.
+                // Do not remove a session binding that now names a newer token.
                 if let Some(session) = entry.session {
                     if self.live.get(&session).is_some_and(|live| *live == token) {
                         self.live.remove(&session);
@@ -561,17 +389,9 @@ impl State {
     }
 }
 
-/// Binds the handoff socket and makes it reachable by the control plane.
-///
-/// A stale socket file from an unclean stop is replaced: a daemon that
-/// refused to start because its own leftover socket was in the way would need
-/// a hand after every crash.
-///
-/// The widening happens here, immediately after bind and before anything can
-/// accept on it, for the reason it happens for `cp.sock`: an `AF_UNIX` socket
-/// is created with the process umask, this daemon runs under `UMask=0077`,
-/// and 0600 has no group bits at all — `tunel-cp` runs as the operator, not
-/// as this user, and could never connect.
+/// Replace leftover socket files so an unclean stop does not prevent
+/// restart. After bind, widen group access before accepting: the unit's
+/// `UMask=0077` would otherwise exclude the operator-run control plane.
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
     if path.exists() {
         std::fs::remove_file(path)?;
@@ -581,22 +401,14 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-/// Accepts handoffs until the listener dies, letting go of expired previews
-/// as it goes.
-///
-/// One message per connection, each handled on its own task: a peer that
-/// connects and stalls must not delay the next handoff, and the deadline that
-/// bounds it is per-connection.
-///
-/// The sweep shares this task rather than taking one of its own, so that
-/// whatever aborts the listener stops the sweep with it — a separately spawned
-/// loop would outlive that and go on holding a store nothing is serving from.
-/// Both branches are cancel-safe: `accept` and `tick` are the two this
-/// `select!` is allowed to drop unfinished.
+/// Run each handoff in its own task with a per-connection deadline so a
+/// stalled sender cannot delay other connections. Keep sweeping inside
+/// the listener task so aborting it also stops its sweep and releases
+/// that store reference. Both `accept` and `tick` are cancel-safe in
+/// this select.
 pub async fn serve(listener: UnixListener, store: TokenStore) {
     let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
-    // The first tick is immediate and would sweep a store nothing has put
-    // anything in yet.
+    // Consume the immediate first tick before entries have been inserted.
     sweep.tick().await;
     loop {
         tokio::select! {
@@ -606,9 +418,8 @@ pub async fn serve(listener: UnixListener, store: TokenStore) {
                     tokio::spawn(async move { receive_one(stream, &store).await });
                 }
                 Err(err) => {
-                    // Descriptor exhaustion and the like are transient and would
-                    // otherwise spin this loop at full speed, turning a shortage
-                    // into a busy daemon that cannot recover from it.
+                    // Pause after accept failures such as descriptor exhaustion to avoid
+                    // a busy loop while resources are unavailable.
                     tracing::warn!(error = %err, "could not accept a preview handoff");
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
@@ -618,9 +429,7 @@ pub async fn serve(listener: UnixListener, store: TokenStore) {
     }
 }
 
-/// Reads one message and leaves what it describes in the store.
-///
-/// Every early return here drops owned descriptors, which closes them.
+/// Own all received descriptors so early returns close them.
 async fn receive_one(stream: UnixStream, store: &TokenStore) {
     let received = match tokio::time::timeout(HANDOFF_DEADLINE, recv_once(&stream)).await {
         Ok(Ok(received)) => received,
@@ -635,9 +444,8 @@ async fn receive_one(stream: UnixStream, store: &TokenStore) {
     };
     let Received { header, mut fds } = received;
 
-    // Zero descriptors: a header describing bytes that did not come, which
-    // would become a token resolving to nothing. More than one: not a message
-    // this sender writes. Both leave here with every descriptor closed.
+    // Require exactly one descriptor. Both missing and extra descriptors
+    // are protocol errors. Owned descriptors close on either error path.
     let fd = match (fds.len(), fds.pop()) {
         (1, Some(fd)) => fd,
         (n, _) => {
@@ -657,18 +465,14 @@ async fn receive_one(stream: UnixStream, store: &TokenStore) {
         }
     };
     if header.token.is_empty() {
-        // An empty token redeems nothing, exactly as an absent one does, so
-        // the descriptor beside it can never be asked for again.
+        // An empty token cannot be redeemed, so retaining its descriptor would leak it.
         tracing::warn!("a preview handoff named no token; its descriptor was dropped");
         return;
     }
 
-    // A PDF is the only kind this daemon serves, and the kind is refused HERE
-    // rather than only at the route: this socket is reachable by a resident on
-    // purpose, and a token minted for a kind nothing serves would still retire
-    // the session's live one. Whether the bytes really are a PDF was the
-    // sender's question, asked of the file; what this side decides is that it
-    // will only ever label a response `application/pdf`.
+    // Reject unsupported kinds before insertion, or an unservable preview
+    // could replace the session's valid token. The sender checks PDF bytes.
+    // This daemon only permits the `application/pdf` response type.
     if header.kind != PREVIEW_KIND_PDF {
         tracing::warn!(
             kind = %header.kind,
@@ -677,11 +481,8 @@ async fn receive_one(stream: UnixStream, store: &TokenStore) {
         return;
     }
 
-    // The ceiling is checked HERE, by the receiver, and not only by the sender
-    // that meant well. This socket is 0660 group `tunel-link` — the same group
-    // that makes the updater's staging socket reachable by a resident on
-    // purpose — so anything in that group can connect and write its own
-    // header. A receiver that took the number on trust would size a read by it.
+    // Enforce the limit at the receiver too. Any process in `tunel-link`
+    // can connect to this mode-0660 socket and supply its own header length.
     if header.len > PREVIEW_MAX_BYTES {
         tracing::warn!(
             len = header.len,
@@ -691,17 +492,12 @@ async fn receive_one(stream: UnixStream, store: &TokenStore) {
         return;
     }
 
-    // Owned before it is judged, as everything here is: `File::from` takes the
-    // descriptor, so every path below this line closes it.
     let file = File::from(fd);
 
-    // And the *nature* of the descriptor is checked too, not just the number
-    // beside it. A character device, a FIFO or a socket has no end: `/dev/zero`
-    // answers every read of it in full, forever, so the only thing bounding
-    // that read would be the length the sender chose — which on a
-    // group-reachable socket is not a bound at all. `is_file` is `S_ISREG` on
-    // the descriptor that actually arrived, asked of the kernel rather than
-    // inferred from anything in the header.
+    // Check regular-file status on the received descriptor, independently
+    // of header length. Character devices such as `/dev/zero`, FIFOs and
+    // sockets cannot be treated as finite files. Use kernel metadata
+    // rather than trusting the header.
     match file.metadata() {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => {
@@ -717,18 +513,15 @@ async fn receive_one(stream: UnixStream, store: &TokenStore) {
         }
     }
 
-    // Built here rather than through `HeldPreview::new`, which is gated: this
-    // is the one place a preview enters the store, and it is inside the module
-    // that owns the fields.
+    // Keep production construction inside the checked descriptor receiver.
+    // The public `HeldPreview::new` constructor is test-only.
     let preview = HeldPreview {
         file: Arc::new(file),
         kind: header.kind,
         len: header.len,
     };
-    // The session is what owns the token: a second handoff naming it retires
-    // whatever it had before. A header naming none is still understood — the
-    // field is additive on a link that is deliberately lenient about fields it
-    // does not know — and what it gives up is only that retirement.
+    // Replace the session's previous token when named. Accept headers from
+    // senders that omit the session field, omitting only the replacement rule.
     let placed = if header.session.is_empty() {
         store.insert(None, &header.token, preview)
     } else {
@@ -739,43 +532,27 @@ async fn receive_one(stream: UnixStream, store: &TokenStore) {
     }
 }
 
-/// What one `recvmsg` returned.
 struct Received {
     header: Vec<u8>,
     fds: Vec<OwnedFd>,
 }
 
-/// Waits for the connection to be readable and does exactly one `recvmsg`.
-///
-/// Readiness-based rather than on a blocking thread. A `recvmsg` moved to
-/// `spawn_blocking` pins one of a bounded pool of threads for as long as the
-/// peer stays silent, and this socket is reachable by any process in the link
-/// group — enough idle connections would exhaust that pool and take the
-/// daemon's other blocking work with it. Waiting on readiness costs a task
-/// and no thread.
+/// The receiver uses readiness instead of `spawn_blocking`: silent
+/// group-reachable peers must not exhaust the bounded blocking-thread pool and
+/// stall other daemon work. Readiness retains a task but no blocked thread.
 async fn recv_once(stream: &UnixStream) -> io::Result<Received> {
     stream
         .async_io(Interest::READABLE, || recvmsg_with_fds(stream.as_raw_fd()))
         .await
 }
 
-/// One `recvmsg` into a fixed buffer, with room for exactly one descriptor.
+/// Receive header bytes and ancillary data together into fixed buffers.
+/// A buffered reader would silently discard descriptors.
 ///
-/// The header is whatever bytes that call returned. Nothing reads this socket
-/// through a buffered reader, because the ancillary data is delivered with the
-/// bytes of this one call and a buffer that swallowed them would drop the
-/// descriptor silently.
-///
-/// Two failure modes are handled here rather than left to a caller:
-///
-/// * **`EINTR`** — a signal arriving before the kernel has delivered anything.
-///   Nothing has been consumed and no descriptor has been installed, so the
-///   call is simply retried. Returning the error instead would end the
-///   connection and lose a descriptor the sender believes it handed over.
-/// * **`MSG_CTRUNC`** — more ancillary data than one descriptor's worth was
-///   sent, and the kernel delivered what fitted. The check happens *after*
-///   the descriptors are taken into [`OwnedFd`]s, so whatever did fit is
-///   closed by the error path rather than left installed in this process.
+/// Retry `EINTR`: no data or descriptors were consumed, and disconnecting
+/// would lose a handoff the sender considered sent. On `MSG_CTRUNC`,
+/// first own every delivered descriptor, then return an error so all
+/// installed descriptors close even when ancillary data was truncated.
 fn recvmsg_with_fds(fd: RawFd) -> io::Result<Received> {
     let mut buf = [0u8; MAX_HEADER_BYTES];
     let mut cmsg = OneFdCmsg([0u8; ONE_FD_CMSG_BYTES]);
@@ -811,14 +588,12 @@ fn recvmsg_with_fds(fd: RawFd) -> io::Result<Received> {
         return Err(err);
     };
 
-    // Taken before anything else is decided, so every path out of here closes
-    // what it does not keep.
-    // SAFETY: `msg` was just filled in by a successful `recvmsg`, and the
-    // control buffer it points at is still alive and untouched.
+    // Own descriptors before validation so every error path closes them.
+    // SAFETY: A successful `recvmsg` filled `msg`, and its control buffer
+    // remains alive and unmodified.
     let fds = unsafe { take_scm_rights(&msg) };
 
     if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-        // `fds` drops on this return, closing whatever the kernel did install.
         return Err(io::Error::other(
             "a preview handoff carried more ancillary data than one descriptor",
         ));
@@ -829,28 +604,22 @@ fn recvmsg_with_fds(fd: RawFd) -> io::Result<Received> {
     })
 }
 
-/// The size of one file descriptor as the kernel passes it in an `SCM_RIGHTS`
-/// payload.
 const SIZE_OF_FD: usize = size_of::<libc::c_int>();
 
-/// The fixed ancillary buffer's size. `CMSG_SPACE(sizeof(int))` is 24 on
-/// 64-bit Linux, so this is comfortably above it; [`one_fd_cmsg_space`]
-/// refuses rather than overflowing if that ever stops being true.
+/// The buffer size allows space beyond Linux's 24-byte
+/// `CMSG_SPACE(sizeof(int))` on 64-bit systems. The size helper refuses any
+/// platform's larger result rather than overflowing the buffer.
 const ONE_FD_CMSG_BYTES: usize = 64;
 
-/// Ancillary space for exactly one descriptor, aligned for `struct cmsghdr`.
-///
-/// A bare `[u8; N]` is aligned to one byte, and `CMSG_FIRSTHDR` hands back a
-/// pointer into it that is then read as a `cmsghdr` — on a misaligned buffer
-/// that is undefined behaviour rather than a wrong answer, which is why the
-/// alignment is stated here rather than hoped for.
+/// Align the ancillary buffer for `cmsghdr`. A byte array alone has
+/// byte alignment, making dereferencing `CMSG_FIRSTHDR` undefined on
+/// platforms requiring aligned headers.
 #[repr(C, align(8))]
 struct OneFdCmsg([u8; ONE_FD_CMSG_BYTES]);
 
 const _: () = assert!(std::mem::align_of::<libc::cmsghdr>() <= 8);
 
-/// `CMSG_SPACE(sizeof(int))`, refused rather than truncated if it does not fit
-/// the fixed buffer.
+/// Refuse if the platform's ancillary space exceeds the fixed buffer.
 fn one_fd_cmsg_space() -> io::Result<usize> {
     // SAFETY: `CMSG_SPACE` is const arithmetic over its argument — it reads no
     // memory and dereferences nothing. It is `unsafe` only because libc emits
@@ -864,18 +633,14 @@ fn one_fd_cmsg_space() -> io::Result<usize> {
     Ok(space)
 }
 
-/// Every descriptor an `SCM_RIGHTS` control message delivered, owned.
-///
-/// Owned rather than borrowed on purpose: a `RawFd` read out of a control
-/// message is already installed in this process, and dropping it on the floor
-/// leaks it. Turning each into an [`OwnedFd`] here means the caller closes
-/// them by doing nothing.
+/// Convert every installed raw descriptor to [`OwnedFd`] so dropping the
+/// result closes descriptors rather than leaking them.
 ///
 /// # Safety
 ///
-/// `msg` must be a `msghdr` that a successful `recvmsg` has just filled in,
-/// whose control buffer is still alive and unmodified since. Calling this
-/// twice on one message would install two owners of the same descriptors.
+/// The message must come from a successful `recvmsg`, with its control
+/// buffer still alive and unmodified. Call once per message to avoid
+/// creating multiple owners for the same descriptors.
 unsafe fn take_scm_rights(msg: &libc::msghdr) -> Vec<OwnedFd> {
     let mut fds = Vec::new();
     let mut hdr = libc::CMSG_FIRSTHDR(msg);
@@ -884,9 +649,8 @@ unsafe fn take_scm_rights(msg: &libc::msghdr) -> Vec<OwnedFd> {
             let payload = ((*hdr).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
             let data = libc::CMSG_DATA(hdr);
             for i in 0..(payload / SIZE_OF_FD) {
-                // Copied out rather than read through a `*const c_int`: the
-                // payload's alignment is the kernel's business, not this
-                // reader's, and an unaligned copy costs nothing.
+                // Copy bytes instead of dereferencing a potentially unaligned
+                // `c_int` pointer in the ancillary payload.
                 let mut raw: libc::c_int = 0;
                 std::ptr::copy_nonoverlapping(
                     data.add(i * SIZE_OF_FD),

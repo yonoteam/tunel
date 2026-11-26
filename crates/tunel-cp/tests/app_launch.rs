@@ -81,7 +81,8 @@ fn property<'a>(argv: &'a [String], name: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// The app's own command: what the sandbox becomes, after its `--`.
+/// The app's own command: the arguments after the sandbox's `--`. The sandbox
+/// executes them in place of itself.
 fn command_of(argv: &[String]) -> Vec<String> {
     let policy = argv
         .iter()
@@ -255,8 +256,9 @@ fn app_argv_confines_the_unit() {
             vec![format!("{}ms", START_DEADLINE.as_millis()).as_str()],
             "{label}: the manager gives up on the start when the launcher does"
         );
-        // The boundary is the sandbox's: no systemd namespace property is
-        // left for a user manager that cannot build a namespace to skip.
+        // Confinement is the sandbox's job: the unit sets no systemd namespace
+        // property, which a user manager unable to build a namespace would
+        // skip without failing.
         for gone in [
             "ProtectSystem",
             "ProtectHome",
@@ -276,7 +278,7 @@ fn app_argv_confines_the_unit() {
         assert!(!has(&argv, "--property=Type=exec"), "{label}");
         // Never the resident's stop path.
         assert!(!argv.iter().any(|a| a.contains("SIGKILL")), "{label}");
-        // The unit runs the sandbox, which becomes the app.
+        // The unit runs the sandbox, which then executes the app.
         let sandbox = argv
             .iter()
             .position(|a| a == "/usr/local/bin/tunel-sandbox")
@@ -380,8 +382,8 @@ fn recording_launcher(
     (launcher, seen)
 }
 
-/// A sandbox that speaks this control plane's interface; every other command
-/// answers `rest`.
+/// A sandbox that reports this control plane's interface version. Every other
+/// command is answered by `rest`.
 fn current_sandbox(rest: impl Fn(&[String]) -> Ran + Send + Sync + 'static) -> Answer {
     Box::new(move |argv: &[String]| {
         if has(argv, "--interface-version") {
@@ -1011,8 +1013,8 @@ fn static_server_refuses_a_symlink_swapped_after_resolution() {
             "index.html",
             false,
             Arc::new(move |resolved: &Path| {
-                // Between the resolve and the open: the name it agreed to now
-                // leads outside.
+                // Between the resolve and the open: the name that resolved
+                // inside the root now leads outside.
                 std::fs::remove_file(resolved).unwrap();
                 std::os::unix::fs::symlink(&secret, resolved).unwrap();
                 flag.store(true, Ordering::SeqCst);
@@ -1117,7 +1119,8 @@ fn a_relative_program_runs_from_the_folder() {
         vec![folder.join("run.sh").display().to_string()]
     );
 
-    // The child launcher runs it from somewhere other than the folder too.
+    // The child launcher runs the relative program from the folder even though
+    // the launcher's own working directory is elsewhere.
     let launcher = ChildAppLauncher::new(dir.join("app-children.json"));
     launcher.start(&l).unwrap();
     assert_eq!(wait_for_file(&folder.join("marker")), "ran\n");
@@ -1301,7 +1304,8 @@ fn app_argv_passes_clear_site_data_only_when_reassigned() {
     l.reassigned = true;
     let cleared = command_of(&argv_of(&l).unwrap());
     assert!(has(&cleared, "--clear-site-data"), "{cleared:?}");
-    // A server app has no such flag to be given.
+    // A `[serve]` app does not run tunel's static server, so it never gets
+    // the flag.
     let mut serve = launch(Path::new("/srv/a"), serve_kind(Vec::new()));
     serve.reassigned = true;
     assert!(!has(

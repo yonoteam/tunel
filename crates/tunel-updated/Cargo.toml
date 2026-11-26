@@ -25,5 +25,5 @@ clap = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# The shared test waits (`proto::testing`).
+# Enable shared test waits from `proto::testing`.
 proto = { path = "../proto", features = ["testing"] }

@@ -1,8 +1,6 @@
-// The composition point: one `apply` routes an event to its owner, and the
-// cross-slice fan-outs — the rules that are nobody's single slice — live here
-// and are asserted here. What a launch event *means* is a decision the
-// `launch-outcome` owner makes and this one acts on; its own tests sit beside
-// it.
+// Test routing and effects across model slices here. Launch-result policy is
+// tested beside `launch-outcome`. These tests check how `apply` composes it
+// with the other slices.
 import { test, expect } from 'vitest';
 import { initialState, apply } from '../../src/model/app-model.js';
 import type { AppState } from '../../src/model/types.js';
@@ -28,8 +26,6 @@ test('disk warnings survive ordinary activity refreshes, navigation and launch f
   s = apply(s, frame({ models: [] })).state;
   expect(s.activity.warnings).toEqual([]);
 });
-
-// --- the cross-slice fan-outs: the rules no single owner can hold. ---
 
 test('a lost heartbeat disarms the removal mode, not only a dropped status', () => {
   let s = initialState;
@@ -87,7 +83,6 @@ test('a new launch retires the last attempt\'s line on the list and over the bro
   expect(s.activity.notice).toBeDefined();
   const r = apply(s, { kind: 'ui-launch', nonce: 'n2', name: 'reporter 2' });
   expect(r.state.activity.notice).toBeUndefined();
-  // The browse screen trades the old refusal for the new attempt's progress.
   expect(r.state.navigation.browsing?.notice).toBe('starting…');
   expect(r.state.lifecycle.pendingLaunchName).toBe('reporter 2');
 });
@@ -97,7 +92,7 @@ test('leaving a session clears the gap that belonged to its trace, not only the 
   s = apply(s, { kind: 'gap', channel: 'trace/m1', from: 1, to: 9, count: 8 }).state;
   const r = apply(s, { kind: 'ui-back' });
   expect(r.state.navigation.openModel).toBeNull();
-  // A marker left behind is offered over a trace it is no longer about.
+  // A stale marker would offer history loading for the wrong trace.
   expect(r.state.trace.gaps.size).toBe(0);
 });
 
@@ -106,8 +101,6 @@ test('a valid snapshot retires a removal outcome whose row is gone', () => {
   s = { ...s, removal: { ...s.removal, forget: { modelId: 'm1', state: 'acknowledged', result: 'forgotten' } } };
   const r = apply(s, { kind: 'frame', frame: { channel: 'control', type: 'models',
     seq: 1, body: { models: [] } } } as never);
-  // The row is gone from the authoritative map, so the outcome describing its
-  // removal has nothing left to say.
   expect(r.state.removal.forget).toBeUndefined();
 });
 
@@ -471,9 +464,10 @@ test('a row whose only descendants are counted can open its Spawned pane', () =>
   expect(opened.state.navigation.conversationPane).toBe('spawned');
 });
 
-// relayed from the operator: Petunio's conversation "shows only recent messages, and there is no 'Load 100 more' or 'Show N earlier' button."
-// The quantity is the gap the model still tracks for the parent's channel
-// after the route, which is what draws that button.
+// A conversation showed only recent messages, with neither Load 100 more nor Show N earlier.
+// Preserve the parent's history-loading control across navigation to Spawned.
+// Losing the parent's gap during navigation hides its history-loading button
+// and leaves only recent messages accessible.
 function spawnedPair(): AppState {
   const owner = {
     id: 'p', name: 'Coordinator', state: 'running', last_activity: 1, harness: 'claude-code',
@@ -629,8 +623,6 @@ test('native cancellation outcomes are activation-fenced by the current row gene
     .nativeCancellations.get('native-1')).toMatchObject({ state: 'acknowledged', nativeGeneration: 5 });
 });
 
-// --- a refused command with no conversation to appear in. ---
-
 const refusalFrame = (body: unknown, ts = 1_700_000_000_000) => ({
   kind: 'frame' as const,
   frame: { channel: 'control', type: 'refused', seq: 1, ts, body },
@@ -644,8 +636,8 @@ test('a refusal on the control channel lands where the operator will see it', ()
 });
 
 test('a refusal that named a session is not collected here', () => {
-  // It rides that session's trace and is drawn as a record there. Collecting
-  // it on the list as well would show one refusal in two places.
+  // The session trace renders this refusal. Collecting it on the list would
+  // show the same refusal twice.
   const r = apply(initialState, {
     kind: 'frame',
     frame: { channel: 'trace/m1', type: 'refused', seq: 1, ts: 1, body: { command: 'stop', because: 'malformed' } },
@@ -669,16 +661,12 @@ test('a readable refusal clears a frame error a previous one raised', () => {
 });
 
 test('a heartbeat is not a refusal and collects nothing', () => {
-  // The list is rendered on every control frame that changes it, and a
-  // heartbeat deliberately changes nothing — a slice that grew on one would
-  // redraw the screen every few seconds.
+  // Changing the slice on a heartbeat would redraw the list every few seconds.
   const r = apply(initialState, {
     kind: 'frame', frame: { channel: 'control', type: 'heartbeat', seq: 1, ts: 1, body: { t: 1 } },
   } as never);
   expect(r.state.refusals).toBe(initialState.refusals);
 });
-
-// --- the deploy overlay's own two published kinds. ---
 
 const deployCardFrame = (requestId = 'req-1') => ({
   kind: 'frame' as const,
@@ -691,23 +679,17 @@ const deployCardFrame = (requestId = 'req-1') => ({
   },
 } as never);
 
-// Property: a staged build is recorded in the model regardless of which
-// screen `navigation` says is open — the overlay only ever *draws* over the
-// session list, but the fact that a build is staged must survive the
-// operator having a conversation open when it arrives, so it is there the
-// next time the list is on screen. This is the adversarial "card arrives
-// while the app is on another screen" case at the model layer: `apply` never
-// consults `navigation` before writing `deploy`.
+// Record a staged build even while another screen is open, so the card can
+// render when the operator returns to the session list.
 // Mutation: guard the two `f.channel === 'update'` arms in `apply`'s `frame`
 // case on `!s.navigation.openModel` (or any other navigation read) — this
 // test opens a session first and then fails, because the card would be
-// silently dropped exactly when the from-bed scenario needs it kept.
+// silently dropped while a conversation is open.
 test('a deploy_card updates the deploy slice while a different screen is open', () => {
   let s = apply(initialState, { kind: 'ui-open-session', modelId: 'm1' }).state;
   expect(s.navigation.openModel).toBe('m1');
   const r = apply(s, deployCardFrame());
   expect(r.state.deploy.card?.request_id).toBe('req-1');
-  // The screen itself is untouched — this is not a navigation event.
   expect(r.state.navigation.openModel).toBe('m1');
 });
 
@@ -720,12 +702,8 @@ test('a deploy_result on the update channel settles the deploy slice', () => {
   expect(r.state.deploy.result).toEqual({ request_id: 'req-1', serial: 1, outcome: 'installed', message: 'ok' });
 });
 
-// Property: `apply` threads a `deploy-fingerprint` event's own `nonce`
-// through to `fingerprintReceived` (`model/deploy.ts`), which requires it
-// to match the nonce the currently pending attempt sent — pinned directly
-// at the reducer level in `test/model/deploy.test.ts`; this is the
-// end-to-end wiring check that `app-model.ts`'s own case actually passes
-// `e.nonce` through rather than, say, only `e.fingerprint`.
+// Check nonce forwarding through `apply`, beyond the reducer-only coverage in
+// `model/deploy.test.ts`.
 // Mutation: drop `e.nonce` from the `deploy-fingerprint` case in
 // `app-model.ts` (passing only `e.fingerprint`, as it did before this
 // fix) — `fingerprintReceived` then receives `undefined` where it expects
@@ -737,9 +715,8 @@ test('a deploy-fingerprint event records the fingerprint when it names the pendi
   expect(r.state.deploy.fingerprint).toBe('ab12cd34');
 });
 
-// Property: the other half of the same wiring — a fingerprint naming a
-// nonce that is *not* the one currently pending is ignored, end to end
-// through `apply`, not merely at the reducer in isolation.
+// Check rejection of a different nonce through `apply`, beyond reducer-only
+// coverage.
 test('a deploy-fingerprint event naming a different nonce is ignored', () => {
   const seeded = { ...initialState, deploy: { ...initialState.deploy, enrollBusy: true, pendingNonce: 'n1' } };
   const r = apply(seeded, { kind: 'deploy-fingerprint', fingerprint: 'ab12cd34', nonce: 'n2' } as never);
@@ -747,8 +724,8 @@ test('a deploy-fingerprint event naming a different nonce is ignored', () => {
   expect(r.state.deploy.enrollBusy).toBe(true);
 });
 
-// K6: an echo naming another key clears the stored key too, and only the key
-// this device sent, so the session and the storage agree after a reload.
+// A different echoed key must clear only the key this device sent, including
+// storage, so reload cannot restore it.
 // Mutation: drop the `forget-deploy-key` branch in `app-model.ts`; the
 // effect list is empty.
 test('a deploy-fingerprint that differs from the own key forgets the stored key', () => {
@@ -763,16 +740,10 @@ test('a deploy-fingerprint that differs from the own key forgets the stored key'
   const r = apply(seeded, { kind: 'deploy-fingerprint', fingerprint: 'feedf00d', nonce: 'n1' } as never);
   expect(r.effects).toEqual([{ kind: 'forget-deploy-key', publicHex: pub }]);
   expect(r.state.deploy.keyPublicHex).toBeNull();
-  // A matching echo forgets nothing.
   const ok = apply(seeded, { kind: 'deploy-fingerprint', fingerprint: '0a1b2c3d', nonce: 'n1' } as never);
   expect(ok.effects).toEqual([{ kind: 'mark-deploy-key-sent', publicHex: pub }]);
 });
 
-/* ---------------------------------------------------------------------------
- * The reader's own asks: another window of the file it is already holding.
- * ------------------------------------------------------------------------- */
-
-/** A session open, its explorer open, and one window of a file on screen. */
 function stateWithSpan() {
   let s = apply(initialState, { kind: 'ui-open-session', modelId: 'm1' }).state;
   s = { ...s, navigation: openFiles(s.navigation, 'm1', '').state };
@@ -785,16 +756,14 @@ function stateWithSpan() {
 test('turns a request for the next window into a read effect', () => {
   const { effects } = apply(stateWithSpan(),
     { kind: 'read-window', modelId: 'm1', path: 'a.md', offset: 9000 });
-  // The effect's kind, not the event's: they carry the same three fields, and
-  // an assertion that could not tell them apart would pass on an arm that
-  // handed its own argument back untouched.
+  // Check the effect kind: the event has identical fields, so ignoring kind
+  // would accept a reducer that returned its input event unchanged.
   expect(effects).toContainEqual({ kind: 'send-read-window', modelId: 'm1', path: 'a.md', offset: 9000 });
 });
 
-// The answer to the read it was queued behind has already cleared `loading`,
-// and a queue release puts its frame on the wire without going through the
-// effect that arms one. Nothing else re-arms it, so without this the reader
-// waits on a window with no sign it was ever asked for.
+// The preceding read's answer clears `loading`. Queue release sends directly,
+// bypassing the effect that sets `loading`, so this event must restore the
+// loading indication while the queued read is pending.
 test('a read released from the queue leaves the reader waiting on it', () => {
   const s = stateWithSpan();
   expect(s.navigation.files!.file!.loading).toBe(false);
@@ -802,15 +771,8 @@ test('a read released from the queue leaves the reader waiting on it', () => {
   expect(r.state.navigation.files!.file!.loading).toBe(true);
 });
 
-/* ---------------------------------------------------------------------------
- * The preview's two answers, which arrive on the connection and belong to the
- * navigation slice. Both arms were no-ops until this screen existed, and the
- * second one is the more consequential: there is no refusal shape for a
- * preview on the wire, so this single event is the whole of what four
- * server-side failures produce.
- * ------------------------------------------------------------------------- */
-
-/** A session open, its explorer open, and a preview of one page asked for. */
+// Preview outcomes update navigation. There is no preview-specific refusal
+// frame, so server failures reach the screen through `preview-unanswered`.
 function stateAwaitingPreview() {
   let s = apply(initialState, { kind: 'ui-open-session', modelId: 'm1' }).state;
   s = { ...s, navigation: openFiles(s.navigation, 'm1', '').state };
@@ -830,9 +792,8 @@ test('a preview nobody answered reaches the screen as an outcome, not as silence
   expect(r.state.navigation.preview?.unanswered).toBe(true);
 });
 
-// Operator, 2026-10-27: found sessions show under their resident, read-only,
-// and open to their conversation. Quantity: the route state and the effects —
-// the conversation is not a trace channel, so nothing is subscribed.
+// Found sessions open read-only under their resident. Their conversations
+// have no trace channel, so opening one must not subscribe.
 test('a found row opens over its owner with no subscribe, and Back returns to the Spawned pane', () => {
   const owner = {
     id: 'owner', name: 'Coordinator', state: 'running', last_activity: 1, harness: 'claude-code',
@@ -849,15 +810,15 @@ test('a found row opens over its owner with no subscribe, and Back returns to th
   let state: AppState = { ...initialState, activity: { models: [owner, found, spawned] as never } };
   state = apply(state, { kind: 'ui-open-session', modelId: 'owner' }).state;
   state = apply(state, { kind: 'ui-open-spawned-pane', ownerId: 'owner' }).state;
-  // Only a listed found row, under the owner on screen.
   expect(apply(state, { kind: 'ui-open-found', ownerId: 'owner', foundId: 'child' }).state).toBe(state);
   expect(apply(state, { kind: 'ui-open-found', ownerId: 'other', foundId: found.id }).state).toBe(state);
-  // Never through the child route, which would subscribe to a trace it has not got.
+  // The child route would subscribe to a trace channel the found row lacks.
   expect(apply(state, { kind: 'ui-open-spawned-child', parentId: 'owner', childId: found.id }).state).toBe(state);
   const opened = apply(state, { kind: 'ui-open-found', ownerId: 'owner', foundId: found.id });
   expect(opened.state.navigation.found).toEqual({ ownerId: 'owner', foundId: found.id });
   expect(opened.effects).toEqual([]);
-  // Its answers change nothing in the model; the screen holds them.
+  // Transcript pages remain in the screen's follow state. This fixture has
+  // no `found-asked` request, so an unsolicited answer must not change state.
   const answered = apply(opened.state, {
     kind: 'found-transcript', foundId: found.id, nonce: 'n1', cursor: 'tail',
     page: { model_id: found.id, records: [], from: 0, end: 0, size: 0 },
@@ -868,17 +829,13 @@ test('a found row opens over its owner with no subscribe, and Back returns to th
   expect(back.effects).toEqual([]);
 });
 
-// A header tree removal is signed and sent; the link drops before its answer.
-// Losing the link disarms the sheet and drops the tree, but the request itself
-// stays correlated, so its eventual outcome (here the device's own timeout) is
-// still this removal's outcome and the operator has to be told it. The root
-// it is read for comes from the request, since the tree is gone.
+// Link loss clears the header's confirmation and tree after a signed removal
+// was sent. Preserve request correlation so a late outcome, including timeout,
+// is reported. Read the root from the request because the tree is absent.
 test("a header removal's outcome after the link dropped still reaches the sheet", () => {
   const signed = headerTreeRequest('n1');
   let s: AppState = { ...signed, link: { ...signed.link, connState: 'live' } };
   s = apply(s, { kind: 'status', state: 'reconnecting' }).state;
-  // The drop leaves the request outstanding: that is what makes the late
-  // outcome this removal's and not a stranger's.
   expect(s.removal.tree.request?.nonce).toBe('n1');
 
   s = apply(s, { kind: 'forget-many', nonce: 'n1', state: 'unacknowledged',
@@ -887,9 +844,8 @@ test("a header removal's outcome after the link dropped still reaches the sheet"
   expect(s.removal.forget).toMatchObject({ modelId: 'root', state: 'unacknowledged' });
 });
 
-// A landing removal naming a resident is the same irreversible request as the
-// header's own, so the header sheet reopened for it shows that request as
-// pending and walks nothing.
+// A pending landing removal already includes this resident. Reopening its
+// header sheet must show that request rather than start another tree walk.
 test('the header sheet for a resident a landing removal still has out shows it pending', () => {
   const root = bulkResident('root');
   const child = bulkResident('child', { parent_id: root.id, execution_kind: 'native',

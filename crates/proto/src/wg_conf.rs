@@ -1,25 +1,24 @@
-//! Editing `wg0.conf` in place, safely enough for root to do it on a live
+//! Edits `wg0.conf` in place, with the checks root needs to do so on a live
 //! server.
 //!
-//! This lives in `proto` because two very different callers need to agree
-//! byte for byte on what a peer block *is*: `tunel-wg-helper`, which removes
-//! one on a phone's instruction, and `tunneld`'s own desk command, which
-//! removes one at the keyboard. Two implementations of "find the `[Peer]`
-//! whose `PublicKey` is X" that agreed until one of them was edited would be
-//! a way to disconnect the wrong device.
+//! The code is in `proto` because two callers must agree byte for byte on
+//! the extent of a peer block: `tunel-wg-helper`, which removes one on a
+//! phone's instruction, and `tunneld`'s desk command, which removes one at the
+//! keyboard. Two implementations of finding the `[Peer]` whose `PublicKey` is
+//! X could diverge after one was edited, and the divergence would disconnect
+//! the wrong device.
 //!
-//! **What a block is here.** A section runs from its `[Header]` line to the
-//! line before the next header, and it *owns the run of comment lines
-//! immediately above its own header*. That second half is not decoration.
+//! **The extent of a block.** A section runs from its `[Header]` line to the
+//! line before the next header, and it *includes the comment lines
+//! immediately above its own header*. That inclusion matters:
 //! `wg_enroll::render_peer_block` writes a label line above every `[Peer]` it
-//! appends, and the enrolment date the removal guard reads lives in that
-//! line. A removal that took the block and left the comment would leave an
-//! orphan sitting above the *next* peer, dating a stranger's block with a
-//! departed device's timestamp — and the guard that reads it would then be
-//! reasoning from a lie.
+//! appends, and the removal guard reads the enrolment date from that line. A
+//! removal that left the comment would leave it above the *next* peer, giving
+//! that peer the removed device's enrolment date, and the guard would then
+//! read a wrong date for it.
 //!
-//! **Line endings are preserved exactly.** Nothing here normalizes; a file is
-//! cut and rejoined at boundaries that already existed in it.
+//! **Line endings are preserved exactly.** No line is normalized. The file is
+//! cut and rejoined only at line boundaries it already had.
 
 /// Splits `text` into lines that still carry their own terminators, so
 /// rejoining a subset of them reproduces the original bytes exactly.
@@ -47,8 +46,8 @@ fn is_comment(line: &str) -> bool {
     line.trim_start().starts_with('#')
 }
 
-/// The index at which the section headed at `header` begins, once the run of
-/// comment lines directly above it is counted as part of it.
+/// The index at which the section headed at `header` begins, including the
+/// comment lines directly above the header.
 fn block_start(lines: &[&str], header: usize) -> usize {
     let mut start = header;
     while start > 0 && is_comment(lines[start - 1]) {
@@ -76,8 +75,8 @@ fn sections(lines: &[&str]) -> Vec<(usize, usize)> {
 /// exactly `peer_pub`.
 ///
 /// Whole-value equality, never a prefix or a substring: two base64 keys can
-/// share a long prefix, and matching one loosely disconnects a device nobody
-/// asked about.
+/// share a long prefix, and a loose match would disconnect a device the
+/// operator did not choose to remove.
 fn is_peer_with_key(lines: &[&str], range: (usize, usize), peer_pub: &str) -> bool {
     let mut header_seen = false;
     for line in &lines[range.0..range.1] {
@@ -103,10 +102,10 @@ fn is_peer_with_key(lines: &[&str], range: (usize, usize), peer_pub: &str) -> bo
 /// `text` with the one `[Peer]` block naming `peer_pub` removed, or `None` if
 /// no block names it.
 ///
-/// **`None` is not "nothing needed doing".** A caller that treated an absent
-/// key as success would write back an unchanged file and report to the phone
-/// that a peer had been removed while it was still carrying traffic. The two
-/// answers are kept apart here so the caller cannot merge them by accident.
+/// **`None` does not mean that nothing needed doing.** A caller that treated
+/// an absent key as success would write back an unchanged file and tell the
+/// phone that a peer had been removed while that peer could still connect.
+/// Returning `None` keeps the two outcomes distinct for the caller.
 pub fn remove_peer_block(text: &str, peer_pub: &str) -> Option<String> {
     let lines = lines_with_endings(text);
     let target = sections(&lines)
@@ -125,10 +124,10 @@ pub fn remove_peer_block(text: &str, peer_pub: &str) -> Option<String> {
 /// if that block carries one.
 ///
 /// `None` covers two cases the caller must treat the same way: the peer is
-/// not in the file, and the peer predates the dating of blocks. Every peer on
-/// a server today is undated, so `None` cannot be read as suspicious — the
+/// not in the file, or its block was written before blocks carried an
+/// enrolment date. Undated peers are normal, so `None` is not suspicious. The
 /// guard that uses this accepts an undated block and refuses only a block
-/// positively dated after the record it is being removed for.
+/// dated after the record it is being removed for.
 pub fn peer_enrolled_at(text: &str, peer_pub: &str) -> Option<u64> {
     let lines = lines_with_endings(text);
     let target = sections(&lines)

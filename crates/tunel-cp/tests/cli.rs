@@ -10,10 +10,7 @@ use tunel_cp::launcher::{
 use tunel_cp::registry::{Registry, ResidentRecord, ResidentState};
 use tunel_cp::testing::CpBuilder;
 
-/// Pre-binds and leaks a listener at the config's own tunnel socket path, so
-/// the path exists on disk without anything needing to hold the listener open
-/// to accept on it — none of the tests using this build call `Cp::run` or
-/// `run_link`, so nothing ever does.
+/// The helper keeps the tunnel socket path present for tests that never run a link accept loop.
 fn leak_tunnel_socket(builder: &CpBuilder) {
     std::mem::forget(
         std::os::unix::net::UnixListener::bind(&builder.config().tunnel_socket).unwrap(),
@@ -23,8 +20,7 @@ fn leak_tunnel_socket(builder: &CpBuilder) {
 #[path = "support/group.rs"]
 mod owned_group;
 
-/// A child process killed and reaped when the test ends, passing or not, so a
-/// failed wait does not leave it running.
+/// Reap the child even after a failed wait so a test panic cannot leave it running.
 struct Reap(std::process::Child);
 
 impl Drop for Reap {
@@ -43,12 +39,8 @@ fn cp(dir: &std::path::Path) -> (Arc<Cp>, std::path::PathBuf, Residents) {
     (builder.bind(), registry_path, residents)
 }
 
-/// Launches through `ChildLauncher` like every other test here, but its
-/// `stop` always reports `Failed`, standing in for `SystemdLauncher`
-/// returning `Failed` when a unit is still alive at its stop deadline: the
-/// kill was delivered but never confirmed. `ChildLauncher`'s own `stop`
-/// reliably confirms the kill, so it cannot exercise this path on its own.
-/// Reused from the same pattern in `tests/alerts.rs`.
+/// Return `StopOutcome::Failed` to model a unit still alive at the stop deadline. Ordinary
+/// `ChildLauncher::stop` confirms termination and cannot exercise an unconfirmed stop.
 #[derive(Default)]
 struct UnconfirmedStopLauncher {
     inner: Arc<ChildLauncher>,
@@ -63,25 +55,18 @@ impl ResidentLauncher for UnconfirmedStopLauncher {
         Ok(StopOutcome::Failed("unconfirmed".into()))
     }
 
-    /// Only the stop is a stand-in; the resident really was launched as a
-    /// child, so the identity of a connection is the inner launcher's to
-    /// answer.
+    /// The resident is a real child, so peer verification must still use the inner launcher.
     fn verify_peer(&self, model_id: &str, peer: Peer) -> anyhow::Result<()> {
         self.inner.verify_peer(model_id, peer)
     }
 
-    /// Likewise: the resident is a real child, so whether it is still there is
-    /// the inner launcher's to answer.
+    /// The function uses the inner launcher's liveness for the real child.
     fn liveness(&self, unit: &str) -> Liveness {
         self.inner.liveness(unit)
     }
 }
 
-/// Launches through `ChildLauncher` like every other test here, but also
-/// records the `resume` field of the last `LaunchSpec` it was handed. The
-/// launcher is the thing a resume actually asks, so a test that wants to see
-/// what it asked for reads it back here instead of `Cp` exposing that intent
-/// itself.
+/// The launcher records resume intent at the launcher boundary rather than exposing internal `Cp` state.
 #[derive(Default)]
 struct RecordingLauncher {
     inner: Arc<ChildLauncher>,
@@ -104,21 +89,10 @@ impl ResidentLauncher for RecordingLauncher {
     }
 }
 
-/// The config is read by the daemon *and* by every one-shot operator command,
-/// and both build a `Cp` from it. A validation that only ran in `serve` would
-/// leave `start`, `stop`, `handoff`, `resume` and `tail` on the decode that
-/// accepted a spinning heartbeat and a wrong-typed harness path — so this drives
-/// the real binary rather than the library, once per subcommand, and asks each
-/// one to refuse the same file.
-///
-/// The fault is a zero heartbeat rather than a negative one deliberately: a
-/// negative value is refused by the decode itself, so it would pass here with
-/// the validation deleted. Zero is a well-typed `u64` that only the validation
-/// rejects.
-///
-/// The subcommands are given arguments that would be valid against a good
-/// config, so nothing here can pass by being rejected as a malformed command
-/// line. `stop` in particular would really stop something.
+/// Drive every real subcommand because validation restricted to `serve` would leave one-shot
+/// commands accepting invalid config. Use zero heartbeat: it is a valid `u64` rejected only by
+/// validation, while a negative value fails decoding. Supply otherwise valid arguments so
+/// command-line rejection cannot satisfy the test. A valid `stop` could stop a resident.
 #[test]
 fn every_subcommand_refuses_a_config_the_daemon_would_refuse() {
     let dir = tempfile::tempdir().unwrap();
@@ -146,9 +120,8 @@ fn every_subcommand_refuses_a_config_the_daemon_would_refuse() {
         &["tail", "some-model"],
     ];
     for args in cases {
-        // Bounded rather than a plain `output()`: `serve` on a config it
-        // accepts does not return, so a regression that stopped refusing this
-        // file would hang the suite instead of failing it.
+        // Bound the wait because `serve` would run indefinitely if a regression accepted this
+        // config.
         let mut child = Reap(
             std::process::Command::new(env!("CARGO_BIN_EXE_tunel-cp"))
                 .arg("--config")
@@ -190,28 +163,18 @@ fn handoff_stops_the_resident_and_prints_the_resume_line() {
 
     let line = cp.handoff(&id).unwrap();
     assert!(line.contains("claude --resume sess-7"), "got: {line}");
-    // Down on purpose, so the activity map can say so rather than look crashed.
+    // The map must distinguish an intentional handoff from a crash.
     assert_eq!(cp.registry_state(&id).unwrap(), ResidentState::HandedOff);
 }
 
-// The trace marker for a handoff's opening (and its close, on pick-up) is
-// tested in `tests/alerts.rs`, alongside `a_handed_off_session_is_not_announced
-// _as_ended` — both need the two-process shape this file's `cp()` helper does
-// not build (a bound adapter socket with nothing accepting on it), and
-// `alerts.rs` already carries the harness that does: a real daemon serving its
-// adapter socket plus a second, `Cp::open`-built handle standing in for the
-// one-shot CLI, exactly as `handoff` and `resume` run in production.
+// Handoff trace marks are tested in `tests/alerts.rs` with a serving daemon and a separate
+// `Cp::open` handle. This file's `cp()` helper binds the adapter socket without accepting
+// connections.
 
-// The structural claim that a one-shot `Cp::open` handle — the shape every
-// subcommand in `bin/tunel-cp.rs` builds — never appends to any trace channel
-// is tested in `tests/import_on_resume.rs`, as
-// `a_one_shot_handle_never_appends_to_any_trace_channel`. It used to live here
-// and was **vacuous**: it drove `resume` with no transcript under the handle's
-// home, so the import found nothing to carry and the empty store proved only
-// that the file was missing. Arranging a transcript means arranging `HOME`,
-// which is process state — and this file's tests spawn real children that
-// inherit the environment, so it cannot be the file that moves it. The one file
-// that does holds a mutex across every construction in it.
+// The one-shot no-trace-write invariant is tested in `tests/import_on_resume.rs` with an
+// actual transcript and a mutex around `HOME` changes. Without a transcript, an empty store
+// proves only that import found no file. Do not change process-wide `HOME` here: these tests
+// launch children that inherit it.
 
 #[test]
 fn handoff_refuses_a_resident_with_no_session_yet() {
@@ -252,19 +215,10 @@ fn resume_brings_a_handed_off_resident_back_on_its_session() {
     assert_ne!(cp.registry_state(&id).unwrap(), ResidentState::HandedOff);
 }
 
-/// Ages a record so the startup deadline has already passed for it — the way
-/// a resident that was stopped some time ago genuinely looks, unlike a record
-/// created moments ago in this same test process, which is too fresh to ever
-/// cross the deadline within the test's own runtime regardless of whether the
-/// fix under test runs at all. Mirrors the identically named helper in
-/// `tests/daemon.rs`, duplicated rather than shared because the two files
-/// are separate compiled test binaries.
-///
-/// Reconciliation ages by `state_since`, so that is what moves; `last_trace_ts`
-/// follows it so the record cannot read as one that has spoken since. Dated
-/// rather than zeroed, because an unset `state_since` is how a registry written
-/// before that field existed is recognised, and every load would re-derive the
-/// stamp.
+/// Set a nonzero old `state_since` so reconciliation tests actually cross the startup
+/// deadline. Zero triggers legacy timestamp migration on load. Match `last_trace_ts` to avoid
+/// a record that appears to have spoken after the state change. The equivalent helper in
+/// `tests/daemon.rs` serves a separate test binary.
 fn age_record(registry_path: &std::path::Path, model_id: &str) {
     let long_ago = proto::frame::now_ms() - 120_000;
     let mut registry = tunel_cp::registry::Registry::load_or_create(registry_path).unwrap();
@@ -272,12 +226,9 @@ fn age_record(registry_path: &std::path::Path, model_id: &str) {
     registry.touch_trace(model_id, long_ago).unwrap();
 }
 
-/// The same property `resume_resident` (the phone's path onto this operation)
-/// holds, 130 lines away in the same file: a resident just brought back is
-/// stale by construction, so the write that records the relaunch has to stamp
-/// the record. Without that stamp it is already past the startup deadline the
-/// instant it is set, and the next reconciliation examines a resident that is
-/// coming up with no shim connected yet to say otherwise.
+/// A resume must refresh `state_since` before reconciliation. Otherwise the old stopped
+/// timestamp exceeds the startup deadline while the new shim is still connecting, allowing a
+/// `StartupDeadlinePassed` event to stop the record.
 #[test]
 fn a_cli_resumed_resident_survives_the_startup_sweep_before_its_shim_reconnects() {
     let dir = tempfile::tempdir().unwrap();
@@ -289,10 +240,8 @@ fn a_cli_resumed_resident_survives_the_startup_sweep_before_its_shim_reconnects(
     let id = cp.start_resident(&proj, &mandate, Some("x")).unwrap();
     tunel_cp::testing::set_session(&cp, &id, "sess-sweep-cli-1").unwrap();
     cp.handoff(&id).unwrap();
-    // Simulates the record's actual age: by the time an operator hands a
-    // session off and picks it back up, the handoff was however long ago, not
-    // "just now" the way a record created moments ago in this same test
-    // process would otherwise read regardless of the fix.
+    // Age the handed-off record so this test fails if resume does not refresh its startup
+    // timestamp.
     age_record(&registry_path, &id);
 
     cp.resume(&id).unwrap();
@@ -338,8 +287,7 @@ fn start_allows_a_second_resident_in_the_same_directory() {
     assert_ne!(first_record.unit, second_record.unit);
 }
 
-/// Both spellings group to the same canonical workspace while retaining
-/// separate independent identities.
+/// Canonicalise directory grouping while retaining independent resident identities.
 #[test]
 fn a_second_start_through_the_canonical_spelling_shares_the_same_workspace() {
     let dir = tempfile::tempdir().unwrap();
@@ -349,8 +297,7 @@ fn a_second_start_through_the_canonical_spelling_shares_the_same_workspace() {
     let linked = dir.path().join("linked");
     std::os::unix::fs::symlink(&real, &linked).unwrap();
 
-    // Reached through the symlinked ancestor, exactly as a typed
-    // `--dir` would spell it.
+    // Use the spelling a typed `--dir` can supply through a symlinked ancestor.
     let proj_via_link = linked.join("proj");
     std::fs::create_dir_all(&proj_via_link).unwrap();
     let mandate = proj_via_link.join("mandate.md");
@@ -359,8 +306,7 @@ fn a_second_start_through_the_canonical_spelling_shares_the_same_workspace() {
         .start_resident(&proj_via_link, &mandate, Some("x"))
         .unwrap();
 
-    // The same directory, spelled canonically — what a device's canonicalised
-    // browse-and-launch path would send.
+    // Use the canonical spelling supplied by phone browse and launch.
     let proj_canonical = real.join("proj").canonicalize().unwrap();
     let second = cp
         .start_resident(&proj_canonical, &mandate, Some("x"))
@@ -369,9 +315,6 @@ fn a_second_start_through_the_canonical_spelling_shares_the_same_workspace() {
     assert_eq!(cp.record(&id).unwrap().dir, cp.record(&second).unwrap().dir);
 }
 
-/// Once the resident in a directory is stopped, that directory is free
-/// again: the guard is about a *live* resident, not about the directory's
-/// history.
 #[test]
 fn start_is_allowed_again_once_the_previous_resident_is_stopped() {
     let dir = tempfile::tempdir().unwrap();
@@ -394,21 +337,9 @@ fn start_is_allowed_again_once_the_previous_resident_is_stopped() {
     );
 }
 
-/// A running daemon holds `Cp::new`'s singleton guard on the adapter socket
-/// for its whole life. The operator CLI is a separate process constructing its
-/// own `Cp` for a single command, and a `start`, `handoff`, `resume`, `tail`
-/// or `stop` that only touches the registry and
-/// the launcher has no business contending for that guard — doing so would
-/// make every one-shot command fail outright next to a live daemon. `Cp::open`
-/// is the constructor for that path: it skips the singleton guard and never
-/// binds the adapter socket, so it cannot steal it out from under the daemon
-/// either.
-///
-/// Built through raw `Cp::new`/`Cp::open` rather than `CpBuilder`: the whole
-/// point here is observing the *second* construction come back `Err` with a
-/// message naming the guard, and `CpBuilder::bind` panics on that failure
-/// instead of handing it back — there is nothing for this test to assert on
-/// through it.
+/// One-shot commands must use `Cp::open` alongside the daemon's singleton guard without
+/// binding its adapter socket. Construct `Cp` directly because `CpBuilder::bind` panics on a
+/// second-daemon error, preventing inspection of that refusal.
 #[test]
 fn a_one_shot_cp_open_works_alongside_a_running_daemons_singleton_guard() {
     let dir = tempfile::tempdir().unwrap();
@@ -426,27 +357,24 @@ fn a_one_shot_cp_open_works_alongside_a_running_daemons_singleton_guard() {
         heartbeat_ms: 10_000,
         browse_root: None,
         preview_socket: None,
-        // The shipped ceilings. A test that means to drive one names it for
-        // itself; nothing here is about what a resident may take.
+        // Use default ceilings because this case tests singleton admission rather than
+        // resource limits.
         memory_max: "8G".into(),
         tasks_max: 4096,
         cpu_weight: 50,
         trace_cap_bytes: tunel_cp::store::DEFAULT_TRACE_CAP_BYTES,
     };
 
-    // Stands in for `tunel-cp serve`: holds the singleton guard for as long
-    // as this `Cp` lives.
+    // Hold the daemon singleton guard throughout the one-shot command.
     let daemon = Cp::new(cfg.clone(), Arc::new(ChildLauncher::default())).unwrap();
 
-    // A second full daemon construction on the same config is exactly the
-    // collision the guard exists to prevent.
     assert!(
         Cp::new(cfg.clone(), Arc::new(ChildLauncher::default())).is_err(),
         "a second daemon must not be able to take the same adapter socket"
     );
 
-    // But the CLI's one-shot path must not be turned away by the same guard:
-    // it never touches the adapter socket at all.
+    // The one-shot constructor must bypass the singleton guard without binding the adapter
+    // socket.
     let launcher = Arc::new(ChildLauncher::default());
     let _residents = Residents::new(launcher.clone(), cfg.registry_path.clone());
     let cli = Cp::open(cfg, launcher)
@@ -457,17 +385,13 @@ fn a_one_shot_cp_open_works_alongside_a_running_daemons_singleton_guard() {
     let mandate = proj.join("mandate.md");
     std::fs::write(&mandate, "x").unwrap();
     let id = cli.start_resident(&proj, &mandate, Some("x")).unwrap();
-    // The registry is shared on disk under its own flock, so the daemon
-    // reads back exactly what the CLI process wrote.
+    // The daemon must read the CLI's registry update through the shared file and its flock.
     assert!(daemon.registry_state(&id).is_some());
 }
 
-/// `stop_resident` answers `Ok("failed")` when the launcher could not confirm
-/// the kill — that is not a mechanical failure `?` catches, so `handoff` has
-/// to check the result itself. Without that check, a stop that never landed
-/// would still be followed by a printed `claude --resume` line and a record
-/// saying the session had been handed over: the operator opens a second
-/// writer onto a transcript the old process may still be appending to.
+/// The stop returns `Ok("failed")` when termination is unconfirmed, so `?` alone cannot detect
+/// failure. Handoff must inspect the word before printing a resume command, or the operator
+/// could start a second writer while the original process still appends to the transcript.
 #[test]
 fn handoff_refuses_when_the_stop_cannot_be_confirmed() {
     let dir = tempfile::tempdir().unwrap();
@@ -495,11 +419,8 @@ fn handoff_refuses_when_the_stop_cannot_be_confirmed() {
         ResidentState::HandedOff,
         "an unconfirmed stop must never be marked handed off"
     );
-    // The declaration is taken back to a state that still refuses pick-up and
-    // removal, which is the property that matters — not necessarily the exact
-    // state the record held first. A kill in flight does not record what it
-    // was declared over, so there is one put-back target for it, and it
-    // carries the account the phone shows beside the row.
+    // An unconfirmed handoff returns to `Running` with an explanation, preserving the refusal
+    // of pick-up and removal. The in-flight handoff does not retain its prior state.
     assert_eq!(
         cp.registry_state(&id).unwrap(),
         ResidentState::Running,
@@ -512,10 +433,8 @@ fn handoff_refuses_when_the_stop_cannot_be_confirmed() {
     );
 }
 
-/// Reports that the stop could not be confirmed, but records the resident as
-/// stopped first — which is what a reconciliation pass in the *other* process
-/// does when it finds the unit gone, well inside the stop's own confirmation
-/// deadline. Everything else is the real `ChildLauncher`.
+/// The launcher models another process recording `Stopped` during the stop confirmation window, followed by
+/// an unconfirmed launcher result. Other operations use the real `ChildLauncher`.
 struct StopRecordedElsewhere {
     registry_path: std::path::PathBuf,
     inner: Arc<ChildLauncher>,
@@ -553,17 +472,10 @@ impl ResidentLauncher for StopRecordedElsewhere {
     }
 }
 
-/// A handoff declares `handing-off` before the kill, so that the process
-/// watching the resident's connection reads why it died rather than
-/// announcing the session as ended. When the kill is then not confirmed, that
-/// declaration has to be taken back — but only from the state it wrote.
-/// Seconds pass between the two, and anything that moved the record on in
-/// that time knew something newer: here, the resident's death being recorded.
-/// Writing back unconditionally puts `running` on a session that is over, and
-/// nothing contradicts it for a minute — the close path has already had its
-/// say, and reconciliation leaves a record inside its startup deadline alone.
-/// The phone is meanwhile left offering to chat with a dead process, on a row
-/// `forget` refuses to remove.
+/// The control plane records `HandingOff` before killing so the daemon does not announce an ordinary session end.
+/// If termination is unconfirmed, revert only that state. A concurrent sweep can already have
+/// recorded `Stopped`. Overwriting it with `Running` offers chat to a dead process and blocks
+/// removal until reconciliation corrects it.
 #[test]
 fn an_unconfirmed_handoff_does_not_put_back_a_state_something_else_has_moved_on() {
     let dir = tempfile::tempdir().unwrap();
@@ -595,13 +507,9 @@ fn an_unconfirmed_handoff_does_not_put_back_a_state_something_else_has_moved_on(
     );
 }
 
-/// A resident that is still `Running` was launched with a `prompt`, not
-/// `--resume`, so its command line never carries the session id and
-/// `session_in_use`'s process scan cannot see it. The registry's own state is
-/// what has to catch this case: `resume` must refuse anything other than
-/// `HandedOff` or `Stopped`, or a plain operator mistake — resuming a model
-/// that was never handed off — launches a second writer onto a transcript the
-/// first process is still appending to.
+/// A prompt-launched resident has no session id in its command line, so the process scan
+/// cannot detect it as a session holder. Registry state must refuse resume outside `HandedOff`
+/// or `Stopped` to prevent a second transcript writer.
 #[test]
 fn resume_refuses_a_still_running_resident() {
     let dir = tempfile::tempdir().unwrap();
@@ -613,8 +521,7 @@ fn resume_refuses_a_still_running_resident() {
     let id = cp.start_resident(&proj, &mandate, Some("x")).unwrap();
     tunel_cp::testing::set_session(&cp, &id, "sess-running").unwrap();
 
-    // Stands in for the harness's own session-init report (see
-    // `on_shim_message`), since this test drives no real shim connection.
+    // Apply `HarnessSpoke` because no real shim sends the session-init report in this test.
     {
         let mut registry = Registry::load_or_create(&registry_path).unwrap();
         registry
@@ -636,27 +543,17 @@ fn resume_refuses_a_still_running_resident() {
     );
 }
 
-/// A pick-up and a `forget` ask the second-writer check for deliberately
-/// different rules, and this is the half that must stay narrow.
-///
-/// `forget` also treats an untargeted `codex resume` running in the resident's
-/// directory as a holder, because it is about to delete a trace nothing can put
-/// back and a wrong refusal only costs a retry. A pick-up is the common path
-/// and cannot afford that trade: `codex resume --last` in that directory may be
-/// sitting on an entirely different thread, and an open picker holds nothing at
-/// all — so a pick-up refused on that evidence is friction with no cause the
-/// operator can see. The assertion before the pick-up is what keeps this test
-/// from passing vacuously: the process really is one the wider rule would call
-/// a holder.
+/// Pick-up uses `HolderRule::IdNamed`. Forget also blocks on an untargeted Codex resume in the
+/// directory because deletion is irreversible. That wider rule would incorrectly block
+/// ordinary pick-up for another thread or an open picker. Verify the process matches the wider
+/// rule first so a failed fixture cannot make the narrow-rule assertion pass.
 #[test]
 fn a_pick_up_is_not_refused_for_an_untargeted_codex_resume_in_the_directory() {
     use std::os::unix::process::CommandExt as _;
 
     let dir = tempfile::tempdir().unwrap();
-    // The check reads `argv[0]`'s file name, so the configured binary has to be
-    // called `codex` for a Codex command line to be recognised at all. A copy
-    // of the app-server fixture under that name is both: a real thing the
-    // launcher can spawn, and the right name.
+    // The process check compares the file name of `argv[0]`, so copy the executable fixture
+    // under the name `codex`.
     let codex_bin = dir.path().join("codex");
     std::fs::copy(
         concat!(
@@ -678,8 +575,8 @@ fn a_pick_up_is_not_refused_for_an_untargeted_codex_resume_in_the_directory() {
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(proj.join("agents")).unwrap();
     std::fs::write(proj.join("agents/mandate.md"), "x").unwrap();
-    // UUID-shaped, as the app-server mints them, and carrying this process's id
-    // so a concurrently running test's stand-in cannot answer for it.
+    // Include the process id in a UUID-shaped session id so concurrent stand-ins cannot match
+    // it.
     let session_id = format!("01a030e8-0c10-7932-93a2-{:012x}", std::process::id());
     {
         let mut registry = Registry::load_or_create(&registry_path).unwrap();
@@ -716,9 +613,8 @@ fn a_pick_up_is_not_refused_for_an_untargeted_codex_resume_in_the_directory() {
             .unwrap();
     }
 
-    // `sh <name>` runs the script of that name from the process's own working
-    // directory, so this is a process whose argv is exactly `codex resume
-    // --last` and whose `cwd` is exactly the resident's worktree.
+    // Run the script through `sh` with argv `codex resume --last` and the resident directory
+    // as cwd.
     std::fs::write(proj.join("resume"), "sleep 30\n").unwrap();
     let _keyboard = owned_group::Group::spawn(
         std::process::Command::new("sh")
@@ -727,8 +623,8 @@ fn a_pick_up_is_not_refused_for_an_untargeted_codex_resume_in_the_directory() {
             .arg("--last")
             .current_dir(&proj),
     );
-    // Until it does, this test would pass with the pick-up's narrow rule
-    // widened.
+    // Verify the stand-in matches the wider forget rule before checking pick-up's narrower
+    // rule.
     let wider_rule = tunel_cp::daemon::HolderRule::IdNamedOrUntargetedResume {
         harness: proto::harness::Harness::Codex,
         dir: &proj,
@@ -748,11 +644,8 @@ fn a_pick_up_is_not_refused_for_an_untargeted_codex_resume_in_the_directory() {
     );
 }
 
-/// Writes the config a `start` run by the real binary reads.
-///
-/// `resident_bin` is the fixture that records its pid in the project directory
-/// and exits, so a launch leaves behind a file proving it happened without
-/// leaving a process behind that outlives the test.
+/// The configuration uses a resident fixture that records its pid and exits, proving launch without leaving a
+/// child running.
 fn start_config(dir: &std::path::Path) -> std::path::PathBuf {
     let cfg_path = dir.join("cp.toml");
     std::fs::write(
@@ -774,7 +667,6 @@ fn start_config(dir: &std::path::Path) -> std::path::PathBuf {
     cfg_path
 }
 
-/// A project directory with the mandate `start` reads by default.
 fn start_project(dir: &std::path::Path) -> std::path::PathBuf {
     let proj = dir.join("proj");
     std::fs::create_dir_all(proj.join("agents")).unwrap();
@@ -782,12 +674,8 @@ fn start_project(dir: &std::path::Path) -> std::path::PathBuf {
     proj
 }
 
-/// Runs the real binary's `start`, the way an operator at a keyboard does, and
-/// returns its status with what it wrote to each stream.
-///
-/// The streams are files rather than pipes on purpose: a resident inherits
-/// `start`'s stdout, so reading a pipe to EOF would wait for the resident to
-/// die rather than for the command to return.
+/// Capture streams in files: a resident inherits `start`'s stdout, so reading a pipe to EOF
+/// would wait for the resident to exit rather than for the CLI command.
 fn run_start(
     cfg_path: &std::path::Path,
     out_dir: &std::path::Path,
@@ -812,10 +700,8 @@ fn run_start(
     )
 }
 
-/// The harness a resident becomes is decided at launch and never again, so the
-/// desk needs a way to say it. Asserted on the registry rather than on the
-/// launcher, because the registry is what every later resume, handoff and
-/// pick-up reads.
+/// Check the registry because later resume and handoff operations read the harness choice
+/// there.
 #[test]
 fn start_records_the_harness_the_operator_named() {
     let dir = tempfile::tempdir().unwrap();
@@ -843,8 +729,7 @@ fn start_records_the_harness_the_operator_named() {
         rows[0].model_id,
         "`start` prints the id it registered"
     );
-    // Waited for: `start` returns when the spawn succeeds, so the resident is
-    // still on its way to recording its pid when the command exits.
+    // The command returns after spawning, before the child necessarily writes its pid.
     wait_past(
         PROCESS_START,
         "the registered resident to be launched",
@@ -852,8 +737,6 @@ fn start_records_the_harness_the_operator_named() {
     );
 }
 
-/// The flag is an addition, not a change: a desk that says nothing still gets
-/// what `start` has always started.
 #[test]
 fn start_with_no_harness_named_starts_the_one_it_always_has() {
     let dir = tempfile::tempdir().unwrap();
@@ -874,10 +757,8 @@ fn start_with_no_harness_named_starts_the_one_it_always_has() {
     );
 }
 
-/// A launch gives a process write authority over a directory, so a word this
-/// build does not know is refused by name before anything is started — not
-/// quietly turned into the default, which would hand the directory to a
-/// different harness than the operator asked for.
+/// The CLI rejects an unknown harness before granting a process write authority over the directory.
+/// Defaulting would start a different harness than the operator requested.
 #[test]
 fn start_refuses_a_harness_word_it_does_not_know_and_launches_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -897,9 +778,8 @@ fn start_refuses_a_harness_word_it_does_not_know_and_launches_nothing() {
         stderr.contains("gpt-5-cli"),
         "the refusal must name the word that was wrong: {stderr}"
     );
-    // Looked at once, where the passing case waits: the spawn happens inside
-    // the command, so a process that has already exited refusing the word can
-    // no longer start one.
+    // No wait is needed after refusal: spawning occurs within the command, which has already
+    // exited.
     assert!(
         !proj.join("shim.pid").exists(),
         "a refused start launched a resident anyway"
@@ -912,15 +792,8 @@ fn start_refuses_a_harness_word_it_does_not_know_and_launches_nothing() {
     );
 }
 
-/// `tunel-cp tail` follows a channel by remembering how far into the file it
-/// has read. The store now rewrites that file with its oldest records dropped
-/// once the channel passes its cap — so the file gets *shorter*, and a
-/// remembered offset past the new end reads nothing at all.
-///
-/// Without the reset this is silent and permanent: the command stays up, the
-/// resident goes on talking, and nothing is ever printed again. Which is the
-/// worst shape a defect can take on a diagnostic tool — the thing you reach
-/// for when a resident has gone quiet is itself the thing that has gone quiet.
+/// Eviction shortens the trace file. A follower must reset an offset beyond its new end, or
+/// `tail` stays running while printing no subsequent records.
 #[test]
 fn tail_keeps_following_a_channel_the_store_has_evicted_from() {
     let dir = tempfile::tempdir().unwrap();
@@ -955,9 +828,8 @@ fn tail_keeps_following_a_channel_the_store_has_evicted_from() {
         parts: None,
     };
 
-    // Enough to put the follower's offset well past where the cap will later
-    // cut the file. Written uncapped, because the point is a follower that has
-    // already read a long file, not one watching it be trimmed.
+    // Seed without eviction so the follower first advances past the offset that the later cap
+    // will retain.
     {
         let store = tunel_cp::store::TraceStore::open(&store_dir, u64::MAX).unwrap();
         for i in 0..200 {
@@ -994,16 +866,14 @@ fn tail_keeps_following_a_channel_the_store_has_evicted_from() {
         || saw("before-199"),
     );
 
-    // Now the eviction. A cap far below the file's size takes it down to its
-    // floor on the next append, which is exactly what a long-running resident
-    // does to its own trace.
+    // Append under a low cap to trigger the same eviction a long-running resident causes.
     let store = tunel_cp::store::TraceStore::open(&store_dir, 4_000).unwrap();
     store.append(record("trigger")).unwrap();
     wait(
         "the channel to be evicted, without which nothing is proved",
         || Ok((store.disk_bytes(channel) <= 4_000).then_some(())),
     );
-    // Written after the shrink, so nothing but the reset can deliver it.
+    // Append after the shrink so the follower must reset its offset to read this record.
     store.append(record("after-the-eviction")).unwrap();
     wait(
         "`tail` to keep following the channel the store evicted from",
@@ -1011,11 +881,10 @@ fn tail_keeps_following_a_channel_the_store_has_evicted_from() {
     );
 }
 
-/// The desk's pick-up on a server whose sandbox cannot be used says what to
-/// do about it, in the same sentence the phone shows, and never that the
-/// resident "was not resumed" for a word the operator has to look up. The
-/// development launcher runs no sandbox, so the debug-only switch stands in
-/// for a missing one, as it does for the walkthrough.
+/// The debug-only switch models an unavailable sandbox because the development launcher does
+/// not use one. The desk pick-up must print the phone's repair guidance rather than only a
+/// refusal code.
+/// Saying the resident "was not resumed" leaves the operator with a code to look up.
 #[test]
 fn a_desk_pick_up_on_a_server_without_its_sandbox_prints_the_sentence() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/cli-sandbox");
@@ -1060,8 +929,7 @@ fn a_desk_pick_up_on_a_server_without_its_sandbox_prints_the_sentence() {
     assert!(!stderr.contains("was not resumed"), "{stderr}");
 }
 
-/// The desk's start on a server without its sandbox prints the same sentence
-/// the phone shows, first, and keeps the technical cause beneath it.
+/// The CLI shows the phone's sandbox repair guidance before the technical cause on a desk start.
 #[test]
 fn a_desk_start_on_a_server_without_its_sandbox_prints_the_sentence() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/cli-sandbox");
@@ -1102,11 +970,10 @@ fn a_desk_start_on_a_server_without_its_sandbox_prints_the_sentence() {
     );
 }
 
-/// `tunel-cp sandbox-interface` prints the version the sandbox crate declares
-/// and needs no config, because the staging script runs it on a bare checkout.
+/// The staging script runs `sandbox-interface` on a bare checkout, so it must print the
+/// sandbox crate's version without loading config.
 ///
-/// Mutation: print a different number from the subcommand. Run: the equality
-/// assertion fails.
+/// Mutation: printing a different version from the subcommand failed the equality assertion.
 #[test]
 fn sandbox_interface_prints_the_sandbox_crates_version_without_a_config() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_tunel-cp"))

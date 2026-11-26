@@ -1,7 +1,6 @@
-// Test-only IK responder — mirrors the tunneld server side of the resume()
-// handshake so tests can drive Conn.resume() through a REAL Noise_IK exchange
-// (msg1 in, msg2 out) instead of poking Conn's private fields directly.
-// NOT for production use; lives outside src/ on purpose (mirrors xx-responder.ts).
+// Test-only server handshake for `Conn.resume()`: a Noise_IK exchange
+// exercises resume without assigning private connection fields. Keep this
+// responder outside production source, as with `xx-responder.ts`.
 import { blake2s } from '@vendor/@noble/hashes/blake2.js';
 import { hmac } from '@vendor/@noble/hashes/hmac.js';
 import { chacha20poly1305 } from '@vendor/@noble/ciphers/chacha.js';
@@ -102,8 +101,8 @@ export class IKResponder {
   }
   intoSession(): Session {
     const [k1, k2] = this.ss.split();
-    // Mirror of the initiator: initiator does new Session(k1, k2) (send k1, recv k2),
-    // so the responder must swap: send k2, recv k1.
+    // The initiator sends with `k1` and receives with `k2`. The responder
+    // must reverse the keys to decrypt each other's messages.
     return new Session(k2!, k1!);
   }
   remoteStatic(): Uint8Array { return this.rs!; }

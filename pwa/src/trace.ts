@@ -1,19 +1,10 @@
 /**
- * Turns one harness record into what the chat view shows.
- *
- * The trace store keeps records exactly as the harness emitted them, so this
- * mapping is the only thing that decides how a trace reads — and a bug here
- * cannot corrupt the evidence, only the view of it.
- *
- * The `raw` arm is the point of the design rather than its fallback. If a
- * record shape changes, an unstyled line appears; the failure being avoided is
- * a line that quietly vanishes from a view whose whole job is to be complete.
- *
- * Two harnesses write records here and they share no vocabulary at all: `type`
- * names a Claude record kind and, one level down, a Codex thread item. Which
- * one a record is cannot be read off the record — the two overlap — so the
- * harness is passed in from the resident's own registry row, and is only ever
- * consulted for records the control plane did not write itself.
+ * Project stored records into conversation rows without modifying the stored
+ * evidence. Preserve unfamiliar shapes as `raw` rows rather than silently
+ * omitting records when a harness changes its output.
+ * Claude record types and Codex thread-item types overlap, so the registry's
+ * harness field selects their parser. Parse control-plane records identically
+ * for either harness before applying harness-specific interpretation.
  */
 import type { Harness } from './views/types.js';
 import type { CoordinatorOrigin } from './model/types.js';
@@ -23,31 +14,27 @@ export type { RefusedCommand, RefusalReason };
 
 export type TraceItem =
   | {
-      /** The parent's compact link to a delegation. `status` is the lifecycle
-       *  word the control plane kept on the sanitized item (`status`, else
-       *  `kind`); `coalesced` counts earlier consecutive links to the same
-       *  child this row stands for, set by the tail and never by the parser. */
+      /** Compact parent link to delegated work. Prefer the sanitized item's
+       * `status`, then `kind`. The tail sets `coalesced` to the number of earlier
+       * consecutive links to this child represented by the row. */
       kind: 'nativeDelegation'; itemId: string; childIds: string[]; raw: unknown;
       status?: string; coalesced?: number;
     }
   | {
-      /** A delegation's own detail, on the child's channel: the task it was
-       *  given and what it answered. No navigation — the reader is already in
-       *  the child. */
+      /** Display prompt and result on the child's channel without a navigation
+       * link, since the child conversation is already open. */
       kind: 'nativeActivity'; itemId: string; activity: string; status?: string;
       prompt?: string; result?: string; raw: unknown;
     }
   | { kind: 'nativeClaudeHistory'; items: TraceItem[]; source: unknown }
   | {
-      /** A turn the parent took because this child messaged it, drawn in
-       *  the child's own pane as the parent's answer. `answered` is the
-       *  child's message the turn was in reply to; `itemUuid` names the
-       *  parent record so a row is findable by it. */
+      /** Display a parent turn caused by this child's message as its answer
+       * in the child pane. The `answered` text identifies that message, while
+       * `itemUuid` identifies the parent record for row lookup. */
       kind: 'nativePeerTurn'; itemUuid: string; answered: string; items: TraceItem[]; source: unknown;
     }
   | {
-      /** `author` is set only for an inter-agent message, where the speaker
-       *  is an agent path rather than the operator or this resident. */
+      /** Set `author` only for inter-agent messages, using the agent path. */
       kind: 'text'; role: 'assistant' | 'user'; text: string; author?: string;
     }
   | { kind: 'tool'; name: string; summary: string; detail: string }
@@ -57,40 +44,32 @@ export type TraceItem =
       eventId: string; operationId: string; childId?: string; reason?: string; raw: unknown;
     }
   | {
-      /** A blocking native request surfaced before its source could be
-       *  authenticated to one child. It remains an owner-conversation record
-       *  after later attribution; the raw request is inspectable without
-       *  drawing a second approval card in the child. */
+      /** The owner trace retains requests whose child source was unverified
+       * even after attribution. Expose raw details without duplicating the
+       * approval card in the child conversation. */
       kind: 'nativeSourceUnverified'; eventId: string; diagnostic: string; raw?: unknown;
     }
   | { kind: 'note'; text: string; omittedBytes?: number }
   | {
-      /** A Codex resident's own thread starting, as the app-server announced
-       *  it. Drawn as a session boundary, the way a lifecycle mark is, but its
-       *  own kind rather than a `lifecycle` item: a lifecycle mark's subtype is
-       *  the control plane's word, and this boundary is the harness's. `at` is
-       *  the thread's `createdAt` in milliseconds; absent, the view uses the
-       *  frame's time. */
+      /** The app-server's own thread-start boundary is distinct from a
+       * control-plane lifecycle mark. Convert `createdAt` to milliseconds for
+       * `at`, falling back to frame time when absent. */
       kind: 'sessionStarted'; at?: number;
     }
   | {
-      /** A record that says the model is thinking and has nothing to read:
-       *  Claude's `thinking_tokens` tick, a Claude thinking block with empty
-       *  text, a Codex reasoning item with no summary and no content. Named here
-       *  and decided nowhere here — whether it draws a row or turns the gears is
-       *  the conversation's choice (`drawnItems`, `session-tail.ts`), because it
-       *  follows a switch this file knows nothing of. `phase` is set only for
-       *  Codex, whose item is recorded when it starts and again when it ends;
-       *  `raw` is what an unrecognised row would show. */
+      /** Signal reasoning without readable text: Claude `thinking_tokens`,
+       * empty thinking blocks, or Codex reasoning with empty summary and content.
+       * The conversation's `drawnItems` in `session-tail.ts` selects a row or
+       * gears animation from display preferences. Only Codex sets `phase` for
+       * start and completion records. Preserve `raw` for unrecognized-row display. */
       kind: 'thinkingSignal';
       source: 'claude-tokens' | 'claude-block' | 'codex-reasoning';
       phase?: 'started' | 'completed';
       raw: unknown;
     }
   | {
-      /** `label` names what an unrecognised record is where that is known —
-       *  a child notification's method, a child error's message — so the
-       *  folded disclosure says more than "unrecognised". */
+      /** The raw row uses a known notification method or error message as `label` so a
+       * collapsed raw disclosure identifies more than an unrecognized record. */
       kind: 'raw'; text: string; label?: string;
     }
   | {
@@ -122,147 +101,101 @@ export type TraceItem =
       requestId: string;
       outcome: ApprovalOutcome;
       reply?: string;
-      /** Whether the harness's own "don't ask again" offer travelled with the
-       *  allow. Only an allow carries it, and an allow that carried no offer at
-       *  all carries `false` — so it says nothing on its own about whether
-       *  anything was *meant* to be saved, and the row that draws it needs the
-       *  request's own offers to know. */
+      /** Only allow outcomes carry this flag. False can mean no persistence
+       * suggestion was offered, so the view must inspect the request's offers
+       * before reporting whether a requested permission change was applied. */
       suggestionApplied?: boolean;
-      /** Whether the words the operator typed were kept out of this record
-       *  because the question they answered was marked secret.
-       *
-       *  Set only where there were words to withhold, so it is never `false`:
-       *  the control plane omits the field entirely where nothing was kept
-       *  back. It says what happened to the *trace* and nothing more — the
-       *  harness was told the answer either way, and whether a harness echoes
-       *  it back into its own output is unmeasured on every version. */
+      /** Set true only when typed secret answers were omitted from this
+       * resolution record. Otherwise the server omits the field. The harness
+       * still receives the answer. On 27 August 2026, Codex 0.149.1 echoed no
+       * answer into its item stream or resumed transcript, but stored it in
+       * plaintext in its rollout. That measurement does not cover other versions
+       * or harnesses. */
       answerWithheld?: boolean;
-      /** The operator's own words about the card as a whole, where they wrote
-       *  any.
-       *
-       *  Always written by the control plane, including on a card whose answer
-       *  was withheld: a note belongs to no question, so nothing about it can
-       *  say whether it was meant to be secret. That is the operator's own
-       *  choice, made with the consequence in front of them. */
+      /** Persist notes about the whole card even when a question's answer
+       * is withheld. Notes belong to no individual question and cannot inherit
+       * its secret flag. The operator chooses whether to include them. */
       note?: string;
     }
   | {
       kind: 'lifecycle';
       mark: MarkSubtype;
-      /** Whether the session was up, down, unaccounted for — or exactly as it
-       *  was — after this boundary. The one thing the drawing varies with,
-       *  decided here beside the words rather than at the view: a mark and the
-       *  register it is drawn in are the same statement about the session. */
+      /** Pair lifecycle tone with its label so both describe the same state:
+       * live, ended, lost contact, or unchanged by a refusal. */
       tone: LifecycleTone;
       label: string;
-      /** What the mark means where the label alone cannot say it — carried
-       *  here rather than written at the view, so the words and the subtype
-       *  they belong to are decided in one place. */
+      /** The field holds explanatory wording beside its subtype rather than in the view. */
       detail?: string;
-      /** The control plane's own account of a transition nobody chose. */
+      /** The control plane's reason for an unrequested lifecycle transition. */
       reason?: string;
-      /** The boundary's own time (`state_since`), which is when the thing
-       *  happened rather than when the record was written. Absent on records
-       *  stored before the control plane carried it, and only then does the
-       *  view fall back to the frame's timestamp. */
+      /** The timestamp uses transition time from `state_since`, not record-write time.
+       * Older records may omit it, requiring the frame timestamp as fallback. */
       at?: number;
     }
   | {
-      /** A record this tunnel did not witness, read back afterwards out of the
-       *  harness's own transcript. The words themselves are drawn by whatever
-       *  ordinary item they turned into — a message, a tool call — and this
-       *  wraps it rather than duplicating it, so an imported tool call reads
-       *  exactly like a witnessed one with one thing added: the claim about
-       *  where it came from. */
+      /** Wrap transcript imports with provenance while reusing ordinary message
+       * and tool rows. Imported tool calls must render like live calls with the
+       * additional indication that Tunel reconstructed them afterwards. */
       kind: 'imported';
       item: TraceItem;
-      /** When it was said, from the transcript's own record, never from the
-       *  frame that carried it — the frame was written at import time, which
-       *  can be hours later. */
+      /** The transcript's timestamp. The frame records import time, which
+       * may be hours after the original event. */
       at?: number;
-      /** Set on the last item of a message the session was stopped before it
-       *  could answer. The model's reply was never persisted anywhere, so this
-       *  is not a reply that failed to arrive; it is a turn that has no reply
-       *  and never will. */
+      /** The flag marks only the last row of a message stopped before a persisted reply.
+       * Distinguish a missing reply from a reply merely awaiting delivery. */
       unanswered?: boolean;
     }
   | {
-      /** The edge of a held period, reconstructed rather than witnessed. */
+      /** Reconstruct a boundary of a terminal-held period from transcript evidence. */
       kind: 'importedBoundary';
       boundary: ImportedBoundary;
       label: string;
       detail?: string;
-      /** What this account of the period is missing: why the words could not be
-       *  read at all, or — on a period that *was* read — how much of the
-       *  transcript would not parse. One field because they are one statement
-       *  to a reader, and the two boundaries can never both make it: the server
-       *  expresses `reason` on `unreadable` alone and `unreadable_lines` on
-       *  `keyboard_resume` alone, structurally, so a boundary claiming both
-       *  would be claiming the transcript was and was not read. */
+      /** The field reports either an `unreadable` boundary's reason or a `keyboard_resume`
+       * boundary's `unreadable_lines`. Server shapes keep these mutually exclusive:
+       * a wholly unreadable transcript cannot also be partly reconstructed. */
       reason?: string;
       at?: number;
     }
   | {
-      /** Something went wrong with the resident itself, said by the shim about
-       *  its own troubles rather than by the harness or by the control plane.
-       *
-       *  Its own kind and not a lifecycle mark, on the same grounds
-       *  `importedBoundary` is its own kind: nothing about the session's state
-       *  changed, and a query for what the control plane recorded about a
-       *  session's life must not be answered with the shim's account of its own
-       *  spool. It is *drawn* like one — a rule across the conversation — since
-       *  that is what it is to a reader. */
+      /** Shim failures do not assert control-plane lifecycle transitions.
+       * Keep them distinct from `lifecycle` while drawing a conversation boundary
+       * to make resident problems, such as spool failures, visible. */
       kind: 'failure';
       subtype: ShimSubtype;
       label: string;
-      /** What went wrong, in the app's words. Always present: the record's
-       *  whole content is its subtype, and a rule carrying a label and nothing
-       *  else would tell the operator less than the JSON used to. */
+      /** The detail always explains the subtype in app prose, not only a label, so the
+       * formatted boundary retains the information available in raw JSON. */
       detail: string;
-      /** The record's own account of the particular occurrence — which binary,
-       *  which errno, which request the harness asked about. Absent where the
-       *  record carries none. */
+      /** The field preserves occurrence-specific details such as binary, errno, or request,
+       * when supplied by the record. */
       reason?: string;
     };
 
-/** Every `type` a stored trace record carries.
- *
- *  All but three are the harness's own, forwarded by the shim exactly as it
- *  emitted them; `tunel`, `imported` and `native_adapter_refused` are this
- *  tunnel's, minted in
- *  `crates/tunel-cp/src/daemon/`. A `type` outside this list is drawn raw, and
- *  that is the design rather than a gap — a later harness may invent one, and a
- *  record whose shape nothing here understands must still be readable.
- *
- *  Declared as a union rather than left as literals in a `switch` so that
- *  `RECORD_READER` below is a total function of it: a word cannot be added to
- *  the vocabulary without a reader, and a reader cannot exist for a word the
- *  vocabulary does not name. */
+/** Declare supported stored record types so `RECORD_READER` requires a reader
+ * for every member. The control plane writes `tunel`, `imported`, and
+ * `native_adapter_refused`. The shim forwards harness records. Preserve unknown
+ * types as raw rows so later harness vocabulary remains visible. */
 export type RecordType = 'system' | 'assistant' | 'user' | 'result' | 'rate_limit_event' | 'tool_progress' | 'tunel' | 'imported'
   | 'native_adapter_refused';
 
-/** Every subtype the `{"type":"tunel","subtype":…}` namespace holds — the
- *  control plane's marks, the approval pair, and the four the shim mints about
- *  its own troubles.
- *
- *  The namespace is snake_case throughout. `ResidentState`'s wire words, which
- *  ride the activity map and not the trace, are kebab-case; the two have been
- *  confused before, and a mark written in the wrong spelling is a word in a
- *  durable trace that no reader is looking for. */
+/** Mirror the `type: tunel` subtype namespace. Lifecycle and approval subtypes
+ * use snake_case, unlike activity-map `ResidentState` words in kebab-case.
+ * Preserve each wire spelling, including the kebab-case write-grant subtypes,
+ * or durable records will not match their readers. */
 export type TunelSubtype = MarkSubtype | ApprovalSubtype | ShimSubtype | WriteGrantSubtype
   | HiddenTunelSubtype | 'coordinator_message' | 'spawn_outcome' | 'native_delegation';
 
-/** Control-plane facts consumed by the conversation projection but never
- *  drawn as rows. Their keys still participate in `TUNEL_SUBTYPES`, so a new
- *  durable word cannot be minted without the reader declaring it. */
+/** The type keeps hidden projection facts in `TUNEL_SUBTYPES` for conformance checks
+ * even though they produce no conversation rows. */
 type HiddenTunelSubtype = 'codex_turn_completed';
 
 const HIDDEN_TUNEL_SUBTYPE: Record<HiddenTunelSubtype, true> = {
   codex_turn_completed: true,
 };
 
-/** The approval pair, from `request_record`/`resolved_record` in
- *  `crates/tunel-cp/src/daemon/approvals.rs`. */
+/** The type matches `request_record` and `resolved_record` in
+ * `crates/tunel-cp/src/daemon/approvals.rs`. */
 export type ApprovalSubtype = 'approval_request' | 'approval_resolved';
 
 export type WriteGrantSubtype = 'write-grant-phase' | 'write-grant-outcome';
@@ -274,17 +207,14 @@ export type GrantPhase = (typeof GRANT_PHASES)[number];
 export const GRANT_OUTCOMES = ['effective', 'rolled-back', 'stopped', 'expired'] as const;
 export type GrantOutcome = (typeof GRANT_OUTCOMES)[number];
 
-/** What the shim says about itself, from
- *  `crates/tunel-cp/src/bin/tunel-resident.rs`. */
+/** Diagnostic subtypes written by the resident shim. */
 export type ShimSubtype =
   | 'spool_overflow'
   | 'unknown_control_request'
   | 'harness_failed'
   | 'no_approval_channel'
-  // What a Codex resident says about its own link to the app-server it drives.
-  // Every one of these is a way for a resident to be alive and unable to do
-  // what was asked of it, which is the state that is hardest to see from a
-  // phone: the session looks open and nothing is happening.
+  // App-server failures can leave a resident alive but unable to perform
+  // requests. Keep diagnostics visible even when the session appears open.
   | 'harness_handshake_timeout'
   | 'harness_thread_unusable'
   | 'harness_request_timed_out'
@@ -295,52 +225,34 @@ export type ShimSubtype =
   | 'harness_history_unreadable'
   | 'message_undeliverable'
   | 'approval_answer_undeliverable'
-  // What a Codex resident says about the operator's own answer to a card.
-  // `approval_answer_not_delivered` is that adapter's own word for the trouble
-  // `approval_answer_undeliverable` names above, on the other path; the two
-  // are drawn in the same words below rather than renamed, because a rename
-  // changes what an operator reads on a path that already ships.
+  // Keep both adapters' stored spellings for failed approval delivery.
+  // Their shared display wording describes the same failure without
+  // changing either durable subtype.
   | 'approval_answer_not_addressable'
   | 'approval_answer_not_delivered'
   | 'steer_fell_back_to_turn_start'
   | 'unknown_server_request'
   | 'allowed_tools_not_applied'
-  // A Codex resident's notes about its own sub-agents.
   | 'harness_version_unmeasured'
   | 'harness_events_dropped';
 
-/** The words each of the shim's four troubles is drawn with, and the field its
- *  own account of the occurrence arrives in.
- *
- *  **Every one of these is the only account the operator gets of the thing it
- *  names** — not a friendlier restatement of a log line, and not a duplicate of
- *  some other signal. A resident with no approval channel refuses every gated
- *  call for its whole life without ever asking; a spool overflow is work that
- *  happened and will never be seen; `harness_failed` is why a session that
- *  looks like it is starting never starts. They reached the screen as
- *  `JSON.stringify` output until this build: complete, and unreadable.
- *
- *  `label` is upper case for the reason `REFUSED` is — it is a verdict rather
- *  than a description of something the session did — and `detail` is the
- *  sentence under it. `reason` names the record's own field, because the four
- *  do not agree on one: the two that carry server prose call it `detail`, the
- *  spawn failure calls it `error`, and the spool carries no sentence at all,
- *  only counts — so it says how to compose one out of them instead.
- *
- *  A table for the reason `LIFECYCLE` is one: a subtype added to `ShimSubtype`
- *  with nothing saying how it reads fails to compile here rather than reaching
- *  a phone as an unlabelled rule. */
+/** Provide labels, explanations, and occurrence details for shim diagnostics.
+ * These may be the only visible indication of a resident failing to start,
+ * refusing gated calls without an approval channel, or losing spooled records.
+ * Uppercase labels identify outcomes, with explanatory prose in `detail`.
+ * Select the record field named by `reason`, such as `detail` or `error`, or
+ * compose counts through `account` for spool loss. Requiring every
+ * `ShimSubtype` in this table prevents newly added diagnostics from reaching
+ * the phone without display wording. */
 const SHIM_FAILURE: Record<
   ShimSubtype,
   {
     label: string;
     detail: string;
-    /** The record's own field to read the account out of. */
+    /** Select the record field containing occurrence-specific details. */
     reason?: string;
-    /** Or, where the account is not a field but several, how to say it. Read
-     *  only when `reason` names nothing; returns `undefined` where the record
-     *  does not carry what the sentence needs, because a figure for how much
-     *  was lost must be the record's and never this build's. */
+    /** Compose details from multiple fields only when `reason` is absent.
+     * Return undefined for missing source values rather than inventing loss counts. */
     account?: (rec: Record<string, unknown>) => string | undefined;
   }
 > = {
@@ -375,9 +287,8 @@ const SHIM_FAILURE: Record<
     reason: 'detail',
   },
   harness_history_unreadable: {
-    // Not a failure of the session in front of the operator: this one is about
-    // a period they are not looking at and cannot ask for again. It says the
-    // consequence rather than the protocol defect, like the two above it.
+    // Describe the missing keyboard transcript, not a failure of the active
+    // session. That earlier period cannot be requested again through this path.
     label: 'THE KEYBOARD PERIOD IS MISSING',
     detail: 'What was done at the keyboard can’t be shown here.',
     reason: 'detail',
@@ -388,9 +299,8 @@ const SHIM_FAILURE: Record<
     reason: 'raw',
   },
   message_undeliverable: {
-    // The one on this list the operator is most likely to meet, and the only
-    // one that is about words they typed themselves. It must not read as a
-    // harness problem: their message did not arrive.
+    // Attribute the failure to the operator's undelivered message rather
+    // than describing it only as a harness problem.
     label: 'YOUR MESSAGE DID NOT ARRIVE',
     detail: 'Send it again.',
     reason: 'detail',
@@ -401,29 +311,24 @@ const SHIM_FAILURE: Record<
     reason: 'detail',
   },
   approval_answer_not_delivered: {
-    // The same event as the one above, reached down the Codex adapter's own
-    // path and minted with its own word. Drawn identically on purpose: two
-    // sentences for one trouble would tell the operator they had met two.
+    // Match `approval_answer_undeliverable`: these adapter-specific subtypes
+    // represent the same failure and must not imply different outcomes.
     label: 'YOUR ANSWER DID NOT ARRIVE',
     detail: 'Your choice didn’t reach the question.',
     reason: 'error',
   },
   approval_answer_not_addressable: {
-    // Not the same as the two above: the answer reached the harness, and part
-    // of what the operator sent had nowhere in it to go. The response shape is
-    // a map keyed by question id, so an answer chosen from a question carrying
-    // no id has no address — and delivering it under some other question's id
-    // would be a choice the operator never made. Nothing else says this
-    // happened: the control plane's own record says the request resolved,
-    // which on its own reads as an answer that landed whole.
+    // Delivery succeeded, but a question without an id cannot be addressed in
+    // the harness's question-id map. Substituting another id would misattribute
+    // the answer. Report the partial loss explicitly because the control-plane
+    // resolution alone would imply the whole answer arrived.
     label: 'PART OF WHAT YOU SENT DID NOT ARRIVE',
     detail: 'One of your answers had nowhere to go.',
     reason: 'detail',
   },
   steer_fell_back_to_turn_start: {
-    // Not a failure: the words arrived. It is here because which path carried
-    // them is the difference between redirecting work in flight and starting
-    // fresh after it finished, and only the trace can say which happened.
+    // The message arrived after the turn ended and started a new turn.
+    // Distinguish this successful delivery from redirecting work still in progress.
     label: 'ARRIVED AFTER THE TURN',
     detail: 'The turn had ended, so your message started a new one.',
     reason: 'error',
@@ -434,16 +339,15 @@ const SHIM_FAILURE: Record<
     reason: 'method',
   },
   allowed_tools_not_applied: {
-    // Never drawn: `RECORD_READER.tunel` returns nothing for this subtype. The
-    // entry remains so the subtype stays part of the vocabulary stored records
-    // are checked against.
+    // Keep the durable subtype for conformance, although `RECORD_READER.tunel`
+    // deliberately suppresses its stored records.
     label: 'ALLOWLIST IGNORED',
     detail: 'this harness has no tool allowlist, so that setting did nothing here',
     reason: 'detail',
   },
   harness_version_unmeasured: {
-    // Sub-agents are still shown under an unmeasured version; this is what
-    // to suspect first if they look wrong.
+    // Unknown harness versions still display children. This diagnostic helps
+    // investigate incorrect display without hiding those children.
     label: 'VERSION NOT MEASURED',
     detail: 'Untested harness version — sub-agents may be shown wrongly.',
     reason: 'version',
@@ -466,11 +370,9 @@ const SHIM_FAILURE: Record<
   spool_overflow: {
     label: 'RECORDS LOST',
     detail: 'Some messages were lost on the way.',
-    // `report_drops` writes `dropped_records`, `dropped_bytes` and
-    // `spool_max_bytes`, and they are the only quantification of the loss that
-    // exists anywhere in this system. They were legible while the record was
-    // drawn raw and nowhere at all once it had a sentence — a readable line
-    // that says less than the JSON it replaced.
+    // Preserve `report_drops`'s `dropped_records`, `dropped_bytes`, and
+    // `spool_max_bytes`: they quantify loss and capacity, information that a
+    // fixed explanation alone would omit.
     account: (rec) => {
       const records = count(rec.dropped_records);
       const bytes = count(rec.dropped_bytes);
@@ -492,20 +394,12 @@ const SHIM_FAILURE: Record<
 const isShimSubtype = (v: unknown): v is ShimSubtype =>
   typeof v === 'string' && Object.prototype.hasOwnProperty.call(SHIM_FAILURE, v);
 
-/** The boundaries an imported record can be.
- *
- *  Deliberately its own list rather than two more `LifecycleMark`s. That type
- *  is one word per transition the control plane actually performed and
- *  recorded, out of the server's own `MarkKind`; neither of these is one.
- *  Nothing witnessed a keyboard resume — it is inferred from the transcript's own
- *  timestamps — and "we could not read it" is not something that happened to
- *  the session at all. Folding them in would make that type stop meaning what
- *  its comment says it means. */
+/** Imported boundaries are not control-plane transitions. Infer
+ * `keyboard_resume` from transcript timestamps. The `unreadable` boundary
+ * describes reconstruction failure, not a change in the session's state. */
 export type ImportedBoundary = 'keyboard_resume' | 'unreadable';
 
-/** The words each imported boundary is drawn with. A table for the same reason
- *  `LIFECYCLE` is one: adding a boundary without saying what it reads as fails
- *  to compile here rather than reaching a phone unlabelled. */
+/** The table requires display wording for every imported boundary at compile time. */
 const IMPORTED_BOUNDARY: Record<ImportedBoundary, { label: string; detail?: string }> = {
   keyboard_resume: {
     label: 'Carried on at a keyboard',
@@ -513,9 +407,8 @@ const IMPORTED_BOUNDARY: Record<ImportedBoundary, { label: string; detail?: stri
       'Read back afterwards from the terminal’s own transcript. Nothing here saw it happen.',
   },
   unreadable: {
-    // The honest failure, and the reason it is a record at all: a conversation
-    // that resumed with a hole in it and no mark over the hole would read as
-    // though nothing had been missed.
+    // Explicitly mark unreadable history so the resumed conversation cannot
+    // appear to contain the entire terminal-held period.
     label: 'What was said at the keyboard could not be read',
     detail: 'Nothing has been reconstructed from it.',
   },
@@ -524,36 +417,15 @@ const IMPORTED_BOUNDARY: Record<ImportedBoundary, { label: string; detail?: stri
 const isImportedBoundary = (v: unknown): v is ImportedBoundary =>
   typeof v === 'string' && Object.prototype.hasOwnProperty.call(IMPORTED_BOUNDARY, v);
 
-/** The subtypes that are *transitions*: the session was up and now is not, or
- *  was held at a terminal and now is not.
- *
- *  Once one per mark in `crates/tunel-cp/src/lifecycle.rs`, and no longer —
- *  that enum grew an eighth kind, `Refused`, which is not a transition at all:
- *  nothing about the session changed, a command aimed at it was turned away
- *  before it ran. It is a mark on the session and is drawn as one, but it
- *  belongs to neither this list nor the table below, both of which say what the
- *  session *became*. `MarkSubtype` is the full mirror of the marks — and only
- *  of those; `TunelSubtype` above is the mirror of the whole subtype namespace,
- *  of which the marks are one part. `refused` is composed by `refusalItem`,
- *  since its words come from two more fields and not from the subtype alone.
- *
- *  The server's own authority for these eight words is `MarkDetail::SUBTYPES`,
- *  a list something can walk — not `MarkKind`, which is the shape the
- *  **registry file** holds while an obligation waits and is nested where the
- *  wire is flat. Mirror the wire: `command` and `because` arrive beside
- *  `subtype`, not under it.
- *
- *  These words go into a durable trace and are read back months later, so the
- *  list is a mirror of the server's and not a restatement of it: a subtype
- *  missing here renders as an unrecognised record, visible and unstyled, rather
- *  than vanishing.
- *
- *  Mirrored by hand, and knowingly so — this file and `lifecycle.rs` agree
- *  because two people kept them in step, which is why the comment above went
- *  stale the moment an eighth kind landed. It is extended once more here
- *  because the operator has to be able to see a refusal, not because hand
- *  mirroring is the intended end state: generating both sides from one schema
- *  is what removes this, and until then every addition costs a paired edit. */
+/** Mirror transition subtypes from `MarkDetail::SUBTYPES` in
+ * `crates/tunel-cp/src/lifecycle.rs`. Exclude `refused`, which changes no
+ * session state and is rendered by `refusalItem` using `command` and `because`.
+ * The full mark vocabulary is `MarkSubtype`, within `TunelSubtype`.
+ * Mirror the flat wire representation, not the nested registry `MarkKind`
+ * stored while a lifecycle marker is pending. Wire `command` and `because`
+ * are beside `subtype`, not inside it. Keep paired Rust and TypeScript edits
+ * until both derive from one schema. Unknown durable subtypes remain raw
+ * and readable rather than disappearing. */
 export type LifecycleMark =
   | 'handed_off'
   | 'picked_up'
@@ -563,41 +435,23 @@ export type LifecycleMark =
   | 'exited'
   | 'unreachable';
 
-/** Every subtype a control-plane mark record can carry — the transitions, plus
- *  the refusal. What `data-lifecycle` on the row says, so a test or an agent
- *  asking "what did the control plane record here?" reads the server's own word
- *  rather than the prose beside it. */
+/** Publish the server mark subtype in `data-lifecycle`, including refusals,
+ * so tests and agents can inspect it independently of display prose. */
 export type MarkSubtype = LifecycleMark | 'refused';
 
-/** What the session was after the boundary. `lost` is its own value and not a
- *  shade of `ended`, for the same reason `Unreachable` is its own state on the
- *  server: absence of evidence is not death, and a reader deciding whether to
- *  go and look at the machine needs to see the difference.
- *
- *  `unchanged` is the refusal's, and is not a shade of `ended` either: a
- *  refused command left the session exactly as it was, and drawing it in the
- *  register that means "and it is down" would report a stop that never
- *  happened. It draws the hollow dot every non-live mark draws and takes no
- *  colour of its own — the alarm register belongs to `lost`, which is the one
- *  mark that asks the operator to go and look at the machine. */
+/** Distinguish uncertain death (`lost`) from confirmed termination (`ended`).
+ * Refusals use `unchanged` because they perform no transition and must not
+ * imply a stop. They use a neutral hollow dot. Reserve the alarm color for
+ * lost contact so operators can identify sessions needing investigation. */
 export type LifecycleTone = 'live' | 'ended' | 'lost' | 'unchanged';
 
-/** The words each mark is drawn with, and the register it is drawn in.
- *
- *  A table rather than a `switch`, so that adding a subtype to `LifecycleMark`
- *  without saying what it reads as fails to compile here rather than reaching
- *  a phone as an unlabelled rule across the conversation.
- *
- *  Two of these say what was *ordered* rather than what was witnessed, matching
- *  what the server's own table asserts: `interrupted` stands even where the
- *  interrupt's kill failed, and `resumed`/`picked_up` are written when the
- *  relaunch is ordered, not when the harness speaks again. The labels are
- *  worded to survive that — "interrupted to be relaunched" is true of an
- *  interrupt that did not complete, "relaunched" would not be. */
+/** The table requires a tone and label for every `LifecycleMark` at compile time.
+ * Describe ordered operations accurately: `interrupted` is recorded even if
+ * its kill fails, while `resumed` and `picked_up` are recorded when relaunch
+ * is ordered, before harness output. Wording must not claim a completed
+ * relaunch where only the instruction is recorded. */
 const LIFECYCLE: Record<LifecycleMark, { tone: LifecycleTone; label: string; detail?: string }> = {
-  // The wording that shipped before this round, kept: it is the one mark whose
-  // meaning is a *hole* in the record rather than a change of state, and the
-  // sentence explaining that is the whole reason the marker exists.
+  // Explain the unrecorded terminal period, not only the handoff state change.
   handed_off: {
     tone: 'ended',
     label: 'Handed off to a terminal',
@@ -607,9 +461,7 @@ const LIFECYCLE: Record<LifecycleMark, { tone: LifecycleTone; label: string; det
   resumed: { tone: 'live', label: 'Resumed' },
   interrupted: { tone: 'live', label: 'Interrupted to be relaunched' },
   stopped: { tone: 'ended', label: 'Stopped' },
-  // Distinguished from `stopped` in words, because they are different news: a
-  // stop is something a person did, and this is the session reaching its own
-  // end with nobody asking.
+  // Distinguish unrequested process exit from an operator-requested stop.
   exited: { tone: 'ended', label: 'Ended on its own' },
   unreachable: { tone: 'lost', label: 'Contact lost' },
 };
@@ -617,63 +469,40 @@ const LIFECYCLE: Record<LifecycleMark, { tone: LifecycleTone; label: string; det
 const isLifecycleMark = (v: unknown): v is LifecycleMark =>
   typeof v === 'string' && Object.prototype.hasOwnProperty.call(LIFECYCLE, v);
 
-/** The two vocabularies this build has words for, published for the
- *  conformance gate that holds them against the Rust that mints them.
- *
- *  Derived from the tables rather than written out again, the way
- *  `RECORD_TYPES` and `TUNEL_SUBTYPES` below are: a second list would be one
- *  more thing agreeing by description, and a word deleted from a table would
- *  go on being claimed by the list nobody updated.
- *
- *  Nothing in this file consults them — the lookups above fall back on the
- *  table itself — so their only reader is `pwa/test/vectors.test.ts`. That is
- *  deliberate: the drift these catch is between languages, and only a test
- *  reading both sides can see it. */
+/** Derive refusal vocabularies from their display tables so removed entries
+ * cannot remain in a separate list. The test `pwa/test/vectors.test.ts`
+ * compares them with Rust to detect cross-language drift. */
 export const REFUSED_COMMANDS: readonly RefusedCommand[] =
   Object.keys(REFUSED_COMMAND) as RefusedCommand[];
 
 export const REFUSAL_REASONS: readonly RefusalReason[] =
   Object.keys(REFUSAL_REASON) as RefusalReason[];
 
-/** The rule's own word. Upper case because it is a label on a rule rather than
- *  a sentence — the other marks read as prose because they describe something
- *  that happened to the session, and this one is a verdict on a command. */
+/** Uppercase identifies a command refusal rather than a lifecycle description. */
 const REFUSAL_LABEL = 'REFUSED';
 
-/** What a word this build has never heard of reads as.
- *
- *  A later server may refuse a command, or refuse for a reason, that did not
- *  exist when this bundle was built. Rendering the word it sent would put an
- *  unvetted string on the screen, which is the one thing the record's shape
- *  exists to prevent — so the row says honestly that it does not know, and the
- *  record itself is still in the trace for anyone who needs the word. */
+/** Describe unknown command and reason words without displaying unvetted
+ * protocol text. Preserve the original record in the trace for inspection
+ * when newer servers extend the vocabulary. */
 const UNKNOWN_COMMAND = 'A command this build does not know';
 const UNKNOWN_REASON = 'it was refused for a reason this build does not know';
 
-/** A table lookup that cannot be walked off its own table: `hasOwnProperty`
- *  rather than a truthiness test, so a `subtype` of `"toString"` reads as a
- *  word nobody knows and not as a function off the prototype chain.
- *
- *  Every lookup in this file on a word that arrived over the wire goes through
- *  here. One of them — the tool table — is provably safe without it today,
- *  because nothing on `Object.prototype` is a string and the caller falls back
- *  on anything that is not one; it goes through here anyway, so that a reader
- *  does not have to re-derive that, and so the next table added does not have
- *  to be argued about. */
+/** The function restricts lookups to own properties so wire values like `toString` cannot
+ * resolve to prototype functions. Apply the same check to the tool table even
+ * though its string-only caller already rejects prototype functions, keeping
+ * wire-key lookups consistent as tables change. */
 function own<T>(table: Record<string, T>, v: unknown): T | undefined {
   return typeof v === 'string' && Object.prototype.hasOwnProperty.call(table, v)
     ? table[v]
     : undefined;
 }
 
-/** The same lookup where a miss has a word of its own to fall back to. */
 function wordFrom(table: Record<string, string>, v: string, unknown: string): string {
   return own(table, v) ?? unknown;
 }
 
-/** The card the phone draws, projected from `crates/tunel-cp/src/approval.rs`'s
- *  `ApprovalCard`. `card` is the tag on the wire (`#[serde(tag = "card",
- *  rename_all = "snake_case")]`). */
+/** The type matches `ApprovalCard` in `crates/tunel-cp/src/approval.rs`. The wire tag is
+ * `card`, with snake_case variant names from serde. */
 export type ApprovalCardView =
   | { card: 'permission'; input: unknown }
   | { card: 'plan'; plan: string }
@@ -696,23 +525,18 @@ export interface ApprovalQuestionView {
   header: string;
   question: string;
   multiSelect: boolean;
-  /** Whether the operator may answer in their own words rather than only by
-   *  tapping. Both harnesses expect the *client* to offer that: Codex marks it
-   *  per question, and Claude's `AskUserQuestion` tells the model not to write
-   *  an "Other" option because one is provided automatically. This app is that
-   *  client, so without this the model's invitation to type is dropped. */
+  /** The client supplies free-text entry when requested. Codex marks this
+   * per question, while Claude `AskUserQuestion` assumes the client provides
+   * Other automatically. Dropping this flag would remove the offered input. */
   isOther: boolean;
-  /** Whether the harness asked for an answer it does not want echoed on the
-   *  screen. Only a question with no options can be typed into at all, so this
-   *  reaches the card as the field's `type`; on a question that offers options
-   *  it has nothing to act on. */
+  /** The client uses password input for secret free-text answers. Text entry is
+   * available without options, or with `isOther` on a single-question card. */
   isSecret: boolean;
   options: { label: string; description: string }[];
 }
 
-/** The harness's own offer, carried opaquely. `label` is what the button says;
- *  `raw` goes back to the server untouched — the server requires byte-equality
- *  with what the harness offered, so `raw` must never be reshaped. */
+/** Return `raw` unchanged: the server compares the whole suggestion with
+ * the harness's original offer. Only the button's `label` is derived. */
 export interface ApprovalSuggestion {
   label: string;
   raw: unknown;
@@ -720,7 +544,7 @@ export interface ApprovalSuggestion {
 
 const CLIP = 80;
 
-/** The input field that identifies a call of each tool, for the one-line summary. */
+/** Select identifying input fields for one-line tool summaries. */
 const IDENTIFYING: Record<string, string> = {
   Read: 'file_path',
   Write: 'file_path',
@@ -735,11 +559,9 @@ function raw(v: unknown): Extract<TraceItem, { kind: 'raw' }> {
   return { kind: 'raw', text: JSON.stringify(v) };
 }
 
-/** A Claude sidechain transcript arrives as a durable native attribution
- *  receipt, not as an ordinary Claude record. Only the exact typed envelope
- *  and its repeated session/agent identity fields authorize using the Claude
- *  parser; every malformed or lookalike shape stays visible as the receipt's
- *  full raw JSON. */
+/** Claude sidechain records arrive in native attribution receipts. Require
+ * the typed envelope and matching session and agent ids before Claude parsing.
+ * Keep malformed or lookalike receipts visible as full raw JSON. */
 function nativeClaudeHistory(body: unknown): TraceItem[] | undefined {
   if (!isObj(body) || !isObj(body.raw) || body.raw.method !== 'native/claude-history') return undefined;
   const params = body.raw.params;
@@ -756,18 +578,16 @@ function nativeClaudeHistory(body: unknown): TraceItem[] | undefined {
     return [raw(body)];
   }
   const role = item.type;
-  // Use the same role distinction as the ordinary Claude trace. A user record
-  // without the tunnel's explicit operator marker is harness context, not a
-  // claim that the owner typed those words.
+  // As on the live Claude path, unmarked user records are harness context.
+  // Only `tunel_origin: operator` attributes words to the operator.
   const items = blocks(item, role, role === 'user' && item.tunel_origin !== 'operator');
   if (items.length === 1 && items[0]?.kind === 'raw') return [raw(body)];
   return [{ kind: 'nativeClaudeHistory', items, source: body }];
 }
 
-/** Whether a stored record is one of the control plane's native child
- *  receipts: the envelope `persist_native_projection` writes on a child's
- *  channel — `event_id` beside `raw: { method, params }`. Read by the tail to
- *  keep every such record out of a parent conversation, whatever its method. */
+/** Recognize `persist_native_projection` envelopes by `event_id` and
+ * `raw: { method, params }`. The tail excludes every such receipt from parent
+ * conversations regardless of method. */
 export function isNativeReceipt(body: unknown): body is NativeReceipt {
   return isObj(body) && typeof body.event_id === 'string' && isObj(body.raw)
     && typeof body.raw.method === 'string' && isObj(body.raw.params);
@@ -778,8 +598,6 @@ interface NativeReceipt {
   raw: { method: string; params: Record<string, unknown> } & Record<string, unknown>;
 }
 
-/** The text of an inter-agent message's content blocks, or nothing where no
- *  block is text. */
 function agentMessageText(content: unknown): string | undefined {
   if (!Array.isArray(content)) return undefined;
   const parts = content.filter((block): block is { text: string } =>
@@ -787,24 +605,8 @@ function agentMessageText(content: unknown): string | undefined {
   return parts.length > 0 ? parts.map((block) => block.text).join('\n') : undefined;
 }
 
-/** One native child receipt, read in the child's own pane.
- *
- *  - `native/collaboration` is an inter-agent message the harness wrote as a
- *    raw `agent_message`: author and recipient are agent paths. Drawn as an
- *    authored text row, and which side of the conversation it sits on is
- *    decided by path depth — agent paths are hierarchical, so the deeper of
- *    the two is the child and a message it authored is the child's reply;
- *    one authored by the shallower path is the task it was given.
- *  - `native/delegation-detail` is the delegation's own payload, kept off the
- *    parent: drawn as an activity row with the prompt and result in words.
- *  - A receipt carrying `params.item` (`native/history`, `item/completed`,
- *    `item/started`) draws that item the way the harness's own records do.
- *  - Proven harmless lifecycle bookkeeping is suppressed. Other notifications,
- *    including goal/usage evidence and failures, keep a closed labelled raw
- *    disclosure. Unknown or detail-bearing success payloads stay inspectable. */
-/** The message a peer notice carried, from the structured `origin` the
- *  harness writes beside the prose, or from the prose's own tag where a
- *  record carries only that. One body or several, joined by a line. */
+/** The function prefers structured `origin.body`, falling back to tagged agent-message
+ * text. Join multiple tagged bodies with newlines. */
 function peerNoticeBodies(notice: Record<string, unknown>): string | undefined {
   if (isObj(notice.origin) && typeof notice.origin.body === 'string') return notice.origin.body;
   const content = isObj(notice.message) ? notice.message.content : undefined;
@@ -816,11 +618,10 @@ function peerNoticeBodies(notice: Record<string, unknown>): string | undefined {
   return bodies.length > 0 ? bodies.join('\n') : undefined;
 }
 
-/** `native/claude-peer-turn`: the control plane's receipt for a root record
- *  of the owner's transcript that a verified child's `SendMessage` caused.
- *  Read only when the item is a root record of the named session and the
- *  notice is the harness's own `isMeta` user record naming this child;
- *  anything else stays raw rather than being drawn as a conversation. */
+/** Parse `native/claude-peer-turn` only when its item is a root transcript
+ * record for the named session and its notice is an `isMeta` user record
+ * identifying the verified child. Other shapes remain raw rather than
+ * acquiring a conversational author. */
 function nativePeerTurn(body: NativeReceipt): TraceItem[] | undefined {
   const { params } = body.raw;
   const item = params.item;
@@ -838,14 +639,20 @@ function nativePeerTurn(body: NativeReceipt): TraceItem[] | undefined {
     || (isObj(notice.origin) && notice.origin.from !== undefined && notice.origin.from !== agentId)) return [raw(body)];
   const answered = peerNoticeBodies(notice);
   if (answered === undefined) return [raw(body)];
-  // A `user` record here is the harness feeding tool results back to the
-  // parent, never the operator; it reads as context, as the ordinary tail
-  // reads one without the operator's marker.
+  // These user records supply tool results to the parent, not operator
+  // input. Render them as context, as on the live path without an operator marker.
   const items = item.type === 'user' ? blocks(item, 'user', true) : toTraceItems(item);
   if (items.length === 1 && items[0]?.kind === 'raw') return [raw(body)];
   return [{ kind: 'nativePeerTurn', itemUuid: item.uuid, answered, items, source: body }];
 }
 
+// Child receipts display in the child's pane. For `native/collaboration`,
+// hierarchical author and recipient paths distinguish the child's reply from
+// its task. The `native/delegation-detail` method displays prompt and result
+// here rather than in the parent. Receipts with `params.item`, including
+// `native/history` and item start/completion, reuse the Codex item parser.
+// Suppress validated bookkeeping only. Keep goal, usage, failure, unknown, and
+// detail-bearing success notifications inspectable in labelled raw disclosures.
 function nativeReceipt(body: NativeReceipt, harness: Harness): TraceItem[] {
   const { method, params } = body.raw;
   if (method === 'native/claude-peer-turn') return nativePeerTurn(body) ?? [raw(body)];
@@ -897,28 +704,27 @@ function harmlessThreadStatus(value: unknown): boolean {
     && (value.type === 'idle' || value.type === 'notLoaded');
 }
 
-/** A thread's unread marker moving: bookkeeping on the owner's thread and, in
- *  principle, a child's. Folded only when it carries nothing but the thread id
- *  and the marker. */
+/** Suppress read-state bookkeeping only when it contains a thread id and
+ * read-state object with no extra top-level details. */
 function harmlessReadState(params: Record<string, unknown>): boolean {
   return onlyKeys(params, ['threadId', 'readState'])
     && typeof params.threadId === 'string' && params.threadId !== ''
     && isObj(params.readState);
 }
 
-/** Codex's start-up note that the features tunel switches on are unfinished.
- *  Every thread printed it, children included, and it says nothing the
- *  operator can act on; the resident now asks Codex not to send it, and this
- *  hides the copies already stored. Matched on the sentence's opening words,
- *  which name the condition, rather than on the feature list after them. */
+/** The predicate identifies stored Codex warnings to hide for experimental features Tunel enables.
+ * Codex repeats the warning in every thread, including children, but it
+ * offers the operator no action for features Tunel requires.
+ * Match the condition's opening words rather than a changing feature list.
+ * The resident also suppresses new copies at harness startup. */
 function isUnstableFeaturesWarning(method: string, params: Record<string, unknown>): boolean {
   return method === 'warning' && typeof params.message === 'string'
     && params.message.startsWith('Under-development features enabled');
 }
 
-/** A method name alone cannot prove harmlessness: even lifecycle notifications
- *  may carry system errors, transcript or future detail. Fold only validated
- *  empty bookkeeping shells; preserve everything else in a raw disclosure. */
+/** A lifecycle method can still contain errors, transcript, or future fields.
+ * Suppress only validated bookkeeping shapes and retain other details as raw
+ * disclosures, except the explicitly suppressed experimental-feature warning. */
 function harmlessChildNotification(method: string, params: Record<string, unknown>): boolean {
   if (isUnstableFeaturesWarning(method, params)) return true;
   if (method === 'thread/status/changed') {
@@ -975,7 +781,6 @@ function harmlessChildNotification(method: string, params: Record<string, unknow
   return false;
 }
 
-/** One line, whitespace collapsed, clipped to a character count so a test can assert it. */
 function clip(s: string): string {
   const flat = s.replace(/\s+/g, ' ').trim();
   return flat.length <= CLIP ? flat : `${flat.slice(0, CLIP - 1)}…`;
@@ -986,22 +791,17 @@ function toolSummary(name: string, input: unknown): string {
   const obj = input as Record<string, unknown>;
   const named = own(IDENTIFYING, name);
   let v: unknown = named !== undefined ? obj[named] : undefined;
-  // An unlisted tool, or one whose identifying field is missing: the first
-  // string field in key order is the best guess available and beats showing
-  // nothing but a tool name.
+  // For unknown tools or missing identifying fields, use the first string
+  // value in key order to retain context beyond the tool name.
   if (typeof v !== 'string') v = Object.values(obj).find((x) => typeof x === 'string');
   return typeof v === 'string' ? `${name}: ${clip(v)}` : name;
 }
 
 /**
- * The full input, readable. `JSON.stringify` would render a shell command or a
- * written file body as one line littered with `\n` — unreadable exactly when
- * someone is inspecting it — so string values print raw under their key.
- *
- * Exported because the approval card shows the same thing for the same reason:
- * the input a tool call *would* run, in the form a person can check. Two
- * spellings of it would let the card and the trace disagree about what a
- * request contains.
+ * Preserve multiline commands and file contents as text under their input
+ * keys. JSON stringification would escape newlines and obscure inspection.
+ * Share this rendering with approval cards so proposed and traced tool inputs
+ * cannot acquire different presentations.
  */
 export function detailOf(input: unknown): string {
   if (input === null || typeof input !== 'object') return JSON.stringify(input ?? null);
@@ -1012,7 +812,6 @@ export function detailOf(input: unknown): string {
   return parts.join('\n\n');
 }
 
-/** A tool result's content is either a string or a list of blocks. */
 function resultBlockText(content: unknown): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -1027,13 +826,11 @@ function resultBlockText(content: unknown): string {
 }
 
 /**
- * `role: 'user'` text blocks come from two sources indistinguishable on the
- * wire: something the operator typed, and something the harness injected into
- * its own conversation mid-turn — a skill's body, say. Only the control plane
- * knows which, because it writes the operator's own records itself
- * (`deliver_chat`, marked `tunel_origin: "operator"`). `textAsContext` is that
- * verdict, decided once by the caller: true renders a text block as collapsed
- * context, like a tool call, rather than as though the operator sent it.
+ * Claude user-role blocks include both operator input and harness-injected
+ * context, such as skills. The control plane marks operator records through
+ * `deliver_chat` with `tunel_origin: operator`. Callers set `textAsContext`
+ * for unmarked records so injected context displays collapsed rather than
+ * being attributed to the operator.
  */
 function blocks(
   rec: Record<string, unknown>,
@@ -1047,9 +844,8 @@ function blocks(
   for (const b of content) {
     const blk = (b ?? {}) as Record<string, unknown>;
     if (blk.type === 'thinking' && typeof blk.thinking === 'string') {
-      // The model's reasoning, closed like a tool call. Claude often sends
-      // only a signature with empty text, which has nothing to show: that is
-      // the model thinking, said without words.
+      // Claude can send a thinking signature with no text. Emit a signal
+      // instead of an empty reasoning disclosure.
       if (blk.thinking.trim() === '') out.push({ kind: 'thinkingSignal', source: 'claude-block', raw: b });
       else out.push({ kind: 'tool', name: 'thinking', summary: `thinking: ${clip(blk.thinking.split('\n')[0] ?? '')}`, detail: blk.thinking });
     } else if (blk.type === 'text' && typeof blk.text === 'string') {
@@ -1079,33 +875,26 @@ function blocks(
       out.push(raw(b));
     }
   }
-  // A content array that produced nothing would make the record disappear.
-  // Keeping it raw is the same rule as an unknown shape: visible, unstyled.
+  // Preserve empty or unknown content arrays as raw records instead of
+  // silently removing the record.
   return out.length > 0 ? out : [raw(rec)];
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
 
-/** A string field the server sends as `null` when absent — `Option<String>`
- *  through `serde_json::json!` renders `None` as an explicit `null`, not a
- *  missing key, so both have to read as "not present." */
+/** The function treats both missing fields and null as absent. Through `serde_json::json!`,
+ * an `Option<String>::None` becomes explicit null rather than an omitted key. */
 function optionalString(v: unknown): string | undefined {
   return typeof v === 'string' ? v : undefined;
 }
 
-/** A count the record carries, or `undefined` where it carries nothing this
- *  build can read as one. The counts this is used on are the only measure of a
- *  loss that exists anywhere, so a record that does not carry them leaves the
- *  sentence unsaid rather than having a figure supplied for it. */
+/** The function uses only finite recorded numbers for loss reporting. Missing or invalid
+ * source counts must not produce an invented quantity. */
 function count(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
-/** The noun for a count. One is the count every sentence with a number in it
- *  reads wrong on, and it is never the rare case: a spool reports its first
- *  drop as readily as its thousandth, and a transcript with one truncated write
- *  loses exactly one line. */
 function plural(n: number, noun: string): string {
   return n === 1 ? noun : `${noun}s`;
 }
@@ -1122,10 +911,8 @@ function validateQuestion(v: unknown): ApprovalQuestionView | null {
   if (typeof v.question !== 'string') return null;
   if (v.header !== undefined && typeof v.header !== 'string') return null;
   if (v.multi_select !== undefined && typeof v.multi_select !== 'boolean') return null;
-  // Absent on every card written before the field existed, and absent on the
-  // wire for every question that is not secret — the control plane skips it
-  // when false. So a missing field is `false`, and only a value of the wrong
-  // type refuses the card.
+  // Non-secret questions omit `is_secret`, as do older cards. Default
+  // absence to false but reject an explicitly invalid type.
   if (v.is_secret !== undefined && typeof v.is_secret !== 'boolean') return null;
   if (v.options !== undefined && !Array.isArray(v.options)) return null;
   const options: { label: string; description: string }[] = [];
@@ -1138,8 +925,7 @@ function validateQuestion(v: unknown): ApprovalQuestionView | null {
     header: typeof v.header === 'string' ? v.header : '',
     question: v.question,
     multiSelect: typeof v.multi_select === 'boolean' ? v.multi_select : false,
-    // Absent on every card stored before the field existed, and absent on the
-    // wire whenever false, so absence means false rather than unknown.
+    // Older cards and false values can omit this flag. Absence means false.
     isOther: typeof v.is_other === 'boolean' ? v.is_other : false,
     isSecret: typeof v.is_secret === 'boolean' ? v.is_secret : false,
     options,
@@ -1172,10 +958,9 @@ function validateGrantWarning(v: unknown): GrantWarningView | null {
   }
 }
 
-/** The one place that turns the wire's internally-tagged `card` object into a
- *  typed view. Anything short of the exact shape returns `null` — the caller
- *  falls the whole record to `raw` rather than render a card missing a field
- *  this screen uses to talk a person into granting authority. */
+/** Validate every card field used in an authority decision. Return null for
+ * incomplete shapes so the caller shows the whole record raw instead of
+ * offering approval based on missing information. */
 function validateCard(v: unknown): ApprovalCardView | null {
   if (!isObj(v)) return null;
   switch (v.card) {
@@ -1266,10 +1051,9 @@ function parseGrantOutcome(rec: Record<string, unknown>): TraceItem | null {
     || (rec.generation !== undefined && typeof rec.generation !== 'string')
     || (rec.revision !== undefined && typeof rec.revision !== 'string')
     || (rec.reason !== undefined && typeof rec.reason !== 'string')) return null;
-  // An effective claim is trusted only when the typed outcome names its
-  // registered generation and effective revision, both of which the daemon
-  // includes on this record. A thinner record remains raw rather than making
-  // the requested revision look effective by implication.
+  // An `effective` outcome must name the registered generation and revision.
+  // Otherwise retain raw evidence instead of implying the requested grant
+  // became effective.
   if (rec.outcome === 'effective'
     && (typeof rec.generation !== 'string' || typeof rec.revision !== 'string')) return null;
   return {
@@ -1281,9 +1065,8 @@ function parseGrantOutcome(rec: Record<string, unknown>): TraceItem | null {
   };
 }
 
-/** `setMode` describes itself with a mode name and where it applies; neither
- *  is a closed set on this side, so an unfamiliar mode still reads rather than
- *  vanishing into the generic fallback. */
+/** Render open-string permission mode and destination values rather than
+ * losing unfamiliar modes to a generic label. */
 function describeSetMode(s: Record<string, unknown>): string {
   const mode = typeof s.mode === 'string' ? s.mode : undefined;
   if (!mode) return 'Change the permission mode';
@@ -1299,8 +1082,7 @@ function describeSetMode(s: Record<string, unknown>): string {
   return dest === 'session' ? `${label} for this session` : dest ? `${label} (${dest})` : label;
 }
 
-/** `addRules` carries one or more `{toolName, ruleContent}` pairs; the label
- *  names what would be allowed rather than the suggestion's own type tag. */
+/** Describe the tools and rules that would be allowed, not the `addRules` tag. */
 function describeAddRules(s: Record<string, unknown>): string {
   const rules = Array.isArray(s.rules) ? s.rules : [];
   const parts: string[] = [];
@@ -1314,21 +1096,16 @@ function describeAddRules(s: Record<string, unknown>): string {
   return parts.length > 0 ? `Always allow ${parts.join(', ')}` : 'Add a permission rule';
 }
 
-/** Every suggestion the harness offers gets a label, however unfamiliar its
- *  shape — dropping an offer nobody recognises is worse than showing a
- *  generic button for it, since the raw object it applies rides along
- *  regardless of what the label says. */
+/** The function gives unfamiliar suggestions a generic label. Their unmodified raw
+ * offer still accompanies the button for server validation. */
 export function suggestionLabel(s: unknown): string {
   if (isObj(s)) {
     if (s.type === 'setMode') return describeSetMode(s);
     if (s.type === 'addRules') return describeAddRules(s);
   }
-  // Codex's own offer, and a bare string rather than an object: the control
-  // plane matches a returned offer against the stored request by whole-value
-  // equality, so the shim forwards the wire word exactly as the harness said
-  // it. Its own branch because the generic label below says nothing at all,
-  // and this button appears on the screen where authority is granted — the
-  // one place a label that does not say what it does is worst.
+  // Codex sends `acceptForSession` as a bare string, matched by whole-value
+  // equality at the server. Keep it unchanged but label its permission scope
+  // explicitly at the point where authority is granted.
   if (s === 'acceptForSession') return "Don't ask again for this session";
   return 'Apply the suggested permission change';
 }
@@ -1364,22 +1141,13 @@ function parseApprovalRequest(rec: Record<string, unknown>): TraceItem | null {
   };
 }
 
-/** Every outcome `resolved_record` (`crates/tunel-cp/src/daemon/approvals.rs`)
- *  can write, and the whole of what this build will read.
- *
- *  One list, with the item type derived from it, because two spellings of it
- *  is a defect this file has already produced: a record whose outcome is not
- *  named here is refused outright, draws as a raw line, and — because the card
- *  above it folds its buttons on the *presence* of a resolution — leaves the
- *  operator a live card for a question that has already been settled. So a
- *  word the server can write and this list does not name is not a cosmetic
- *  gap; it is a control that still asks.
- *
- *  `withdrawn` is the harness taking a question back — a turn ended, was
- *  interrupted, or the server cleared the request. Deliberately not folded
- *  into `expired`, which says the operator let a window close on them: nobody
- *  missed anything here, and telling them they did is telling them something
- *  untrue about their own attention. */
+/** The list matches outcomes from `resolved_record` in
+ * `crates/tunel-cp/src/daemon/approvals.rs`. The type is derived from this list.
+ * Omitting a valid outcome would render its resolution raw and leave a
+ * settled question's approval controls enabled.
+ * Distinguish `withdrawn`, when a turn ends, is interrupted, or has its request
+ * cleared, from `expired`, when the answer window elapsed. Withdrawal must
+ * not imply the operator missed the deadline. */
 export const APPROVAL_OUTCOMES = ['allowed', 'declined', 'answered', 'expired', 'withdrawn'] as const;
 
 export type ApprovalOutcome = (typeof APPROVAL_OUTCOMES)[number];
@@ -1397,43 +1165,30 @@ function parseApprovalResolved(rec: Record<string, unknown>): TraceItem | null {
     requestId: rec.request_id,
     outcome,
     ...(typeof rec.reply === 'string' ? { reply: rec.reply } : {}),
-    // Read only where it is a boolean, unlike `reply` above which falls the
-    // whole record to `raw`. A malformed flag is no information about the rule,
-    // and no information is the safe answer: it draws nothing. Refusing the
-    // record over it would cost the outcome — which is the record's content —
-    // to save a footnote.
+    // Ignore malformed optional flags rather than losing the resolution
+    // outcome and leaving the card unresolved. Unlike an invalid `reply`,
+    // a missing suggestion flag only omits supplementary feedback.
     ...(typeof rec.suggestion_applied === 'boolean'
       ? { suggestionApplied: rec.suggestion_applied }
       : {}),
-    // Read on the same terms and for the same reason. This one was written by
-    // the control plane, stored, and then thrown away here — leaving the row
-    // that draws the resolution unable to say the answer had been kept back,
-    // and a withheld answer indistinguishable from an answer of no words.
+    // Preserve the withheld flag so omitted secret text is distinguishable
+    // from an answer containing no words. Ignore invalid optional flag types.
     ...(typeof rec.answer_withheld === 'boolean'
       ? { answerWithheld: rec.answer_withheld }
       : {}),
-    // Lenient like the two above and unlike `reply`, which falls the whole
-    // record to `raw`: the outcome is the record's content, and a malformed
-    // note is not worth costing it.
+    // A malformed optional note must not prevent the outcome from resolving
+    // the card, unlike an invalid `reply`.
     ...(typeof rec.note === 'string' && rec.note !== '' ? { note: rec.note } : {}),
   };
 }
 
-/** One lifecycle marker, from a record whose subtype is already known to be
- *  one. Deliberately lenient about everything except the subtype, which is the
- *  opposite of `parseApprovalRequest` above and for the opposite reason: an
- *  approval card talks a person into granting authority and must not be drawn
- *  from a record missing a field, whereas this record's whole content *is* its
- *  subtype. A malformed `state_since` or a `reason` that is not a string costs
- *  the time or the explanation; falling the record to `raw` over either would
- *  cost the account of the boundary itself, which is the thing worth having.
- *
- *  `state_since` is read as the time, never `frame.ts` — the drain stamps `ts`
- *  when the record is written, and an obligation queued by a one-shot process
- *  can be discharged a daemon restart later. The frame's own time is the
- *  fallback and only that: records written before the control plane carried
- *  `state_since` have no other answer, and "when we wrote it down" is nearer
- *  the truth than nothing. */
+/** The parser keeps recognized lifecycle subtypes even if optional time or reason fields
+ * are malformed. Missing details must not remove the transition's display.
+ * Approval requests need stricter validation because they grant authority.
+ * Use `state_since` for transition time. The drain stamps the frame's `ts`
+ * on writing, possibly after a restart if a one-shot process queued the
+ * marker. Use frame time only when transition time is unavailable, including
+ * records from older servers. */
 function lifecycleItem(rec: Record<string, unknown>, mark: LifecycleMark): TraceItem {
   const spec = LIFECYCLE[mark];
   const at = rec.state_since;
@@ -1449,32 +1204,15 @@ function lifecycleItem(rec: Record<string, unknown>, mark: LifecycleMark): Trace
   };
 }
 
-/** One refusal: a command aimed at this session was turned away at the wire and
- *  never acted on.
- *
- *  A mark on the session and drawn as one, because that is what it is — the
- *  trace is the account of a session's life, and a command that was refused is
- *  something that happened to it. A banner would fade, and be invisible both to
- *  an operator who was not holding the phone and to an agent reading the trace
- *  afterwards.
- *
- *  **Every word here is the app's.** The record carries `command` and `because`
- *  and no prose at all, so the sentence is composed from two tables that fail
- *  to build when a word arrives with nothing saying how to read it. Both tables
- *  fall back rather than quote: an unrecognised word is described, never
- *  rendered.
- *
- *  Strict about the two words and lenient about the time, which is the opposite
- *  balance to `lifecycleItem` and follows from the same rule. A lifecycle
- *  mark's whole content is its subtype, so a bad `state_since` costs only a
- *  clock reading; a refusal's content *is* the two words, and a rule across the
- *  conversation saying nothing but `REFUSED` tells the operator less than the
- *  record does. With either word unreadable the caller falls the record to
- *  `raw`, where it is visible, unstyled and complete.
- *
- *  The record never carries a `reason`: the server writes none for a refusal,
- *  deliberately, because a sentence beside the two words would be server prose
- *  a phone renders as it stands. Nothing here reads one. */
+/** The parser keeps session refusals as durable boundaries so operators returning later
+ * and agents inspecting history can find commands rejected before execution.
+ * Require string `command` and `because` fields, since a REFUSED label alone
+ * would omit their meaning. Invalid fields fall back to the full raw record.
+ * Optional malformed time can be omitted without losing the refusal itself.
+ * Compose app prose from closed tables, describing unknown values without
+ * quoting them. Server records contain no prose `reason` for refusals, and this
+ * parser reads none. New vocabulary entries require table entries at compile
+ * time. */
 function refusalItem(rec: Record<string, unknown>): TraceItem | null {
   if (typeof rec.command !== 'string' || typeof rec.because !== 'string') return null;
   const command = wordFrom(REFUSED_COMMAND, rec.command, UNKNOWN_COMMAND);
@@ -1483,7 +1221,7 @@ function refusalItem(rec: Record<string, unknown>): TraceItem | null {
   return {
     kind: 'lifecycle',
     mark: 'refused',
-    // Nothing about the session changed; see `LifecycleTone`.
+    // A refused command made no lifecycle transition.
     tone: 'unchanged',
     label: REFUSAL_LABEL,
     detail: `${command} — ${because}`,
@@ -1491,20 +1229,10 @@ function refusalItem(rec: Record<string, unknown>): TraceItem | null {
   };
 }
 
-/** One of the shim's four troubles, from a record whose subtype is already
- *  known to be one.
- *
- *  Lenient about everything except the subtype, which is `lifecycleItem`'s
- *  balance and follows from the same rule: this record's whole content *is* its
- *  subtype, and a shim that stopped writing its `detail` — or wrote a number
- *  where a sentence was — must still reach the operator with the news that its
- *  resident cannot ask them anything. Losing the explanation costs the
- *  explanation; falling the record to `raw` would cost the account itself,
- *  which is the thing worth having.
- *
- *  The reason is read from a field this table names, never from one the record
- *  names: a key chosen by the sender is how a lookup comes to walk somewhere
- *  nobody intended. */
+/** The parser preserves recognized shim diagnostics even without optional details.
+ * For example, a malformed `detail` must not hide `no_approval_channel`.
+ * Select reason fields only from `SHIM_FAILURE`, never a sender-chosen key,
+ * to prevent lookups outside the intended record fields. */
 function failureItem(rec: Record<string, unknown>, subtype: ShimSubtype): TraceItem {
   const spec = SHIM_FAILURE[subtype];
   const reason =
@@ -1518,39 +1246,23 @@ function failureItem(rec: Record<string, unknown>, subtype: ShimSubtype): TraceI
   };
 }
 
-/** One imported record.
- *
- *  A boundary record carries a `subtype` and no words; anything else is
- *  something that was said, and is turned into ordinary items by exactly the
- *  code that renders a witnessed message — the server normalises a typed
- *  prompt's plain-string content into the block shape before it ever reaches
- *  here, so there is one parser rather than two. Each item is then wrapped, so
- *  what a reader sees is the record it would have seen with the one extra
- *  claim that nothing here witnessed it.
- *
- *  Two forms of the same envelope, one per harness. Claude's carries a `role`
- *  and the harness's own `message`; a Codex thread has neither, and what a held
- *  period carries back is the app-server's own `ThreadItem` under `item`. They
- *  are told apart by which of the two the record carries and not by the
- *  session's harness — an `imported` record is this control plane's own and is
- *  settled before the harness is consulted at all — and the shapes are
- *  disjoint, so nothing here has to guess.
- *
- *  Lenient about the time and strict about the shape, the same split
- *  `lifecycleItem` makes: a missing `at` costs a clock reading, whereas a
- *  record whose role this build does not recognise could be drawn as the wrong
- *  person's words, which is the one failure this whole path exists to avoid. */
+/** Parse imported boundaries separately from imported content. The server
+ * normalizes Claude string prompts into blocks, allowing reuse of the live
+ * parser with provenance wrappers instead of a second message renderer.
+ * Select the disjoint envelope shapes directly: Claude supplies `role` and
+ * `message`, while Codex supplies a `ThreadItem` under `item`. Control-plane
+ * imports are parsed before consulting the session harness.
+ * Omit malformed timestamps but preserve strict role and content-shape checks:
+ * missing time loses a timestamp, while a guessed role misattributes words. */
 function importedItems(rec: Record<string, unknown>, body: unknown): TraceItem[] {
   const raw_at = rec.at;
   const at = typeof raw_at === 'number' && Number.isFinite(raw_at) ? raw_at : undefined;
   if (rec.subtype !== undefined) {
     if (!isImportedBoundary(rec.subtype)) return [raw(body)];
     const spec = IMPORTED_BOUNDARY[rec.subtype];
-    // A transcript this control plane could only partly read has to say so, or
-    // the period reads as reconstructed whole. The server omits the count when
-    // it read every line — "a zero written out reads as a claim rather than as
-    // silence" — so anything that is not a positive number is silence here
-    // too, and a phone must not manufacture the claim the server withheld.
+    // Report positive unreadable-line counts so partial reconstruction cannot
+    // appear complete. The server omits zero counts. Do not invent a zero-loss
+    // claim when the record provides no readable positive count.
     const lines = count(rec.unreadable_lines);
     const partly =
       lines !== undefined && lines > 0
@@ -1568,29 +1280,19 @@ function importedItems(rec: Record<string, unknown>, body: unknown): TraceItem[]
       },
     ];
   }
-  // A held Codex item, through the same mapper a witnessed Codex record goes
-  // through: an imported command has to read exactly like a live one with the
-  // one claim added, and a second mapper is how the two come to disagree about
-  // a record the server writes identically for both. An item kind this build
-  // does not know reaches `raw` there and is wrapped like any other, so a
-  // changed shape is a visible line rather than an absent one.
+  // Reuse the live Codex mapper so imported commands render identically
+  // with provenance added. Unknown items remain visible as wrapped raw records.
   if (isObj(rec.item)) return wrapImported(codexItem(rec.item, body), rec, at);
   if (rec.role !== 'user' && rec.role !== 'assistant') return [raw(body)];
   const role = rec.role;
-  // The same verdict the live path makes on a `user` record, and for the same
-  // reason: only what the operator actually typed reads as theirs. The server
-  // marks a typed prompt with the marker `deliver_chat` uses, so one rule
-  // covers both paths.
+  // Imported prompts use the same `deliver_chat` operator marker as live
+  // records. Unmarked user content remains harness context.
   const items = blocks(rec, role, role === 'user' && rec.tunel_origin !== 'operator');
   return wrapImported(items, rec, at);
 }
 
-/** The rows one imported record turned into, each carrying the claim about
- *  where it came from.
- *
- *  One wrapper for both forms of the envelope, because the wrapper is the same
- *  statement however the rows underneath it were produced — and because the
- *  `unanswered` rule below is about a *record*, not about a harness. */
+/** The function applies the same provenance and per-record unanswered rule to Claude and
+ * Codex imports, regardless of how their content rows were parsed. */
 function wrapImported(
   items: TraceItem[],
   rec: Record<string, unknown>,
@@ -1600,14 +1302,12 @@ function wrapImported(
     kind: 'imported' as const,
     item,
     ...(at !== undefined ? { at } : {}),
-    // On the last item only. A record can produce several rows, and a mark
-    // repeated under each of them would read as several unanswered messages
-    // where there is one.
+    // Mark the last row only: several rows from one record must not appear
+    // to represent several unanswered messages.
     ...(rec.unanswered === true && i === items.length - 1 ? { unanswered: true as const } : {}),
   }));
 }
 
-/** One result record. No result text means this is not the shape we know. */
 function resultItem(rec: Record<string, unknown>): TraceItem | null {
   if (typeof rec.result !== 'string') return null;
   const secs =
@@ -1616,28 +1316,19 @@ function resultItem(rec: Record<string, unknown>): TraceItem | null {
   return { kind: 'result', text: `${sub}${rec.result}${secs}` };
 }
 
-/** How one `tunel` subtype is read. `null` means "no item" and the caller draws
- *  the record raw — either because the record was the wrong shape for the
- *  subtype it claims, or because this build has no words for the subtype at
- *  all. Both are the same answer on the screen and deliberately so: a record
- *  the app could not turn into a row is shown as itself. */
+/** A null reader result falls back to the complete raw record, whether its
+ * fields are malformed or its subtype is unrecognized. */
 type SubtypeReader = (rec: Record<string, unknown>) => TraceItem | null;
 
-/** Every `tunel` subtype that is neither a lifecycle mark nor one of the shim's
- *  troubles, and how each is read.
- *
- *  The other two thirds are dispatched by `isLifecycleMark` against `LIFECYCLE`
- *  and by `isShimSubtype` against `SHIM_FAILURE`, each keyed by its own union
- *  and therefore just as total; splitting them keeps eleven words from being
- *  restated here. `TUNEL_SUBTYPES` below is the union of the three tables'
- *  keys, so the vocabulary this file publishes is the one its dispatch actually
- *  consults and cannot drift from it. */
+/** Dispatch remaining visible subtypes here. Lifecycle marks and shim
+ * diagnostics use `LIFECYCLE` and `SHIM_FAILURE`. Hidden facts use
+ * `HIDDEN_TUNEL_SUBTYPE`. Each table is exhaustive over its union. Derive
+ * `TUNEL_SUBTYPES` from all tables so published vocabulary matches dispatch. */
 const TUNEL_SUBTYPE: Record<
   Exclude<TunelSubtype, LifecycleMark | ShimSubtype | HiddenTunelSubtype>,
   SubtypeReader
 > = {
-  // Its words come from two more fields rather than from the subtype alone,
-  // which is why it is not one of the marks in `LIFECYCLE`.
+  // Refusal text depends on `command` and `because`, not subtype alone.
   refused: refusalItem,
   approval_request: parseApprovalRequest,
   approval_resolved: parseApprovalResolved,
@@ -1667,17 +1358,11 @@ function parseSpawnOutcome(rec: Record<string, unknown>): TraceItem | null {
   };
 }
 
-/** The control plane's own record of the session's life, not something the
- *  harness said. Nothing else marks a stop, a resume, an exit or the period a
- *  terminal holds a session, so without these the trace reads as one unbroken
- *  conversation across boundaries where it is nothing of the kind — the words
- *  either side of a stop were said to two different processes, hours apart.
- *
- *  `handed_off` and `picked_up` were the only two of these once, written by an
- *  inference in the daemon rather than by the transition itself. They are the
- *  same words on the wire, so records stored by that older server still land
- *  here and still read; what changed is who writes them and that they now carry
- *  their own time. */
+/** Dispatch control-plane diagnostics, approvals, and lifecycle records
+ * independently of harness output. Lifecycle boundaries distinguish separate
+ * processes and terminal-held periods that otherwise appear continuous.
+ * Older `handed_off` and `picked_up` records use the same wire spelling but
+ * may omit transition time, so their display remains compatible. */
 function tunelItem(rec: Record<string, unknown>): TraceItem | null {
   if (isLifecycleMark(rec.subtype)) return lifecycleItem(rec, rec.subtype);
   if (isShimSubtype(rec.subtype)) return failureItem(rec, rec.subtype);
@@ -1685,10 +1370,9 @@ function tunelItem(rec: Record<string, unknown>): TraceItem | null {
   return read ? read(rec) : null;
 }
 
-/** The harness's own system records. `init` is a per-turn header (see below).
- *  The sub-agent bookkeeping Claude emits is drawn only where it says
- *  something: a child's task as its first message, how it ended, and nothing
- *  for progress ticks, task lists or hook lifecycle. Anything else stays raw. */
+/** The parser shows Claude task starts and completion outcomes. Suppress per-turn init
+ * headers, progress, task-list, and hook bookkeeping. Unknown system shapes
+ * remain raw, while thinking ticks become signals. */
 function systemItems(rec: Record<string, unknown>, body: unknown): TraceItem[] {
   switch (rec.subtype) {
     case 'init':
@@ -1703,14 +1387,14 @@ function systemItems(rec: Record<string, unknown>, body: unknown): TraceItem[] {
     case 'task_started':
       if (rec.task_type !== undefined && rec.task_type !== 'local_agent') return [];
       return typeof rec.prompt === 'string' && rec.prompt !== ''
-        // The parent wrote it, not the operator: never labelled "You".
+        // Attribute the prompt to the parent, never to the operator.
         ? [{ kind: 'text', role: 'user', text: rec.prompt, author: 'Task from parent' }] : [];
     case 'task_notification': {
-      // Every task ends with one of these, a shell command's as well as a
-      // sub-agent's, and the record does not say which. Measured on 2.1.312:
-      // a sub-agent's id starts "a" and a completed one carries `usage`; a
-      // shell's id starts "b" and carries none. Either mark reads as a
-      // sub-agent; a misjudgement changes only the word, never hides the line.
+      // On 1 November 2026, Claude 2.1.312 measurements found child task ids
+      // starting with `a`, completed children with `usage`, and shell task ids
+      // starting with `b` without `usage`. Failed children may omit `usage`.
+      // The record lacks `task_type`, so classify using either child indicator.
+      // Misclassification changes the label only, never visibility.
       if (typeof rec.status !== 'string') return [];
       const agent = rec.usage !== undefined || (typeof rec.task_id === 'string' && rec.task_id.startsWith('a'));
       return [{ kind: 'note', text: `${agent ? 'Sub-agent' : 'Background task'} ${rec.status}` }];
@@ -1720,63 +1404,50 @@ function systemItems(rec: Record<string, unknown>, body: unknown): TraceItem[] {
   }
 }
 
-/** How one record of one `type` is read. `body` rides alongside `rec` because
- *  the raw fallback stringifies the record as it arrived, not as this file
- *  narrowed it. */
+/** The reader retains the original `body` for raw display rather than stringifying a
+ * narrowed or reconstructed record. */
 type RecordReader = (rec: Record<string, unknown>, body: unknown) => TraceItem[];
 
-/** How one record of each `type` is read. Total over `RecordType`, so a word
- *  cannot join that vocabulary without something here that reads it. */
+/** The table requires a reader for every declared `RecordType` at compile time. */
 const RECORD_READER: Record<RecordType, RecordReader> = {
-  // The harness emits an init record at the start of every turn, carrying the
-  // working directory, the model and its whole tool list. It is a per-turn
-  // context header, not news that a session began — rendered in the
-  // conversation it reads as though the session restarted on every message,
-  // and it is several kilobytes of lists nobody reads. The folder and the
-  // model it carries belong to the session, and the header shows them there.
+  // Init is a per-turn context header containing cwd, model, and tool lists.
+  // Displaying it in the conversation implies a restart on every turn. Put
+  // cwd and model in the session header instead of repeating kilobytes of context.
   system: (rec, body) => systemItems(rec, body),
   assistant: (rec) => blocks(rec, 'assistant'),
-  // Only `deliver_chat`'s own records carry the marker; everything else
-  // shaped like a user message is something the harness said on its own.
+  // Only records marked by `deliver_chat` represent operator input.
+  // Other user-shaped records are harness context.
   user: (rec) => blocks(rec, 'user', rec.tunel_origin !== 'operator'),
   result: (rec, body) => [resultItem(rec) ?? raw(body)],
-  // The harness's account bookkeeping, sent as often as every turn. Nothing to
-  // read while the account is allowed; anything else (a rejection) is a
-  // sentence the operator needs, so it is drawn raw rather than hidden.
+  // Suppress `allowed` and `allowed_warning` account bookkeeping. Keep
+  // rejections and unrecognized rate-limit shapes visible as raw records.
   rate_limit_event: (rec, body) => {
     const info = rec.rate_limit_info;
     return isObj(info) && (info.status === 'allowed' || info.status === 'allowed_warning')
       ? [] : [raw(body)];
   },
-  // Claude Code's heartbeat while a Bash command runs. Nothing to draw: the
-  // Bash row already shows the call is running.
+  // The Bash call row already represents running work. Suppress its
+  // `tool_progress` heartbeats.
   tool_progress: () => [],
-  // `allowed_tools_not_applied` stays in the vocabulary because records of it
-  // are already in the store, but it draws nothing: the resident no longer
-  // writes it, and it told the operator nothing they could act on.
+  // Keep `allowed_tools_not_applied` in the stored vocabulary but hide its
+  // non-actionable legacy records. Validated `codex_turn_completed` facts
+  // update projection state without creating conversation rows.
   tunel: (rec, body) =>
     rec.subtype === 'allowed_tools_not_applied'
       || (own(HIDDEN_TUNEL_SUBTYPE, rec.subtype)
         && rec.subtype === 'codex_turn_completed' && typeof rec.turn_id === 'string')
       ? [] : [tunelItem(rec) ?? raw(body)],
-  // Words the tunnel never saw. A session stopped from the phone and carried
-  // on at a keyboard is written to the harness's own transcript and nowhere
-  // else, and the control plane reads that file when the session is picked
-  // back up. Its own record kind, not a witnessed kind with a label in the
-  // text: an agent reading a trace has to be able to tell what this control
-  // plane observed from what it read afterwards out of another program's
-  // file, and it does that by looking at this field.
+  // Preserve the distinct `imported` kind for transcript reconstruction
+  // after terminal use. Agents must distinguish later file imports from
+  // events observed by the control plane at the time.
   imported: (rec, body) => importedItems(rec, body),
-  // The control plane's record that a sub-agent's line was too large to keep.
-  // Records of it are already in the store; its reason and hash tell the
-  // operator nothing they can act on, so it reads as one plain line.
+  // Describe oversized native records in one line. Stored reason and hash
+  // fields provide no operator action and do not need separate rows.
   native_adapter_refused: () => [{ kind: 'note', text: 'A record was too large to show.' }],
 };
 
-/** The vocabulary this build reads, published for the tests that hold it
- *  against the Rust that mints it. Derived from the dispatch tables rather than
- *  written out again: a second list would be one more thing agreeing by
- *  description, which is the failure this whole file is an instance of. */
+/** Derive conformance vocabularies from dispatch keys so tests compare Rust
+ * against the words this parser actually reads, not a separately maintained list. */
 export const RECORD_TYPES: readonly RecordType[] = Object.keys(RECORD_READER) as RecordType[];
 
 export const TUNEL_SUBTYPES: readonly TunelSubtype[] = [
@@ -1786,27 +1457,16 @@ export const TUNEL_SUBTYPES: readonly TunelSubtype[] = [
   ...(Object.keys(TUNEL_SUBTYPE) as Exclude<TunelSubtype, LifecycleMark | ShimSubtype | HiddenTunelSubtype>[]),
 ];
 
-/** One Codex thread item, drawn as the row it is nearest to.
- *
- *  The vocabulary is `ThreadItem` from the app-server's own generated types:
- *  `agentMessage` and `userMessage` are things said, `commandExecution`,
- *  `fileChange` and `mcpToolCall` are work done, and `reasoning` and `plan` are
- *  the model's own account of what it is doing. Everything else — and there is
- *  a great deal else, growing — falls to `raw`.
- *
- *  Kept deliberately thin. Codex is experimental and moving, and a mapper that
- *  guesses at a shape it half-recognises turns a changed record into a *wrong*
- *  row, which is worse than an unstyled one: an unstyled row says "this build
- *  does not know what this is", and a wrong row says nothing at all. So every
- *  branch here demands the exact fields it draws and falls to `raw` otherwise. */
+/** Map recognized app-server `ThreadItem` fields to messages, tool calls,
+ * reasoning, and plans. Require the fields used by each row: guessing a
+ * changed shape could produce a misleading row. Retain other item types or
+ * malformed shapes as inspectable raw records. */
 function codexItem(item: Record<string, unknown>, body: unknown): TraceItem[] {
   switch (item.type) {
     case 'agentMessage': {
-      // Codex collaboration delivery envelopes are structured records, not
-      // assistant prose. Keep them inspectable but never turn them into a
-      // parent conversation bubble. `author`/`recipient` identify only this
-      // envelope shape: neither field is correlated to a thread or used to
-      // adopt/open a particular child.
+      // Collaboration envelopes are not assistant prose. Keep them inspectable
+      // without creating parent message bubbles. Author and recipient identify
+      // the envelope shape only, not a child thread to adopt or open.
       if (typeof item.author === 'string' && item.author.trim() !== ''
         && typeof item.recipient === 'string' && item.recipient.trim() !== '') {
         return [{
@@ -1825,19 +1485,15 @@ function codexItem(item: Record<string, unknown>, body: unknown): TraceItem[] {
     case 'subAgentActivity':
     case 'collabAgentToolCall':
       return [{ kind: 'nativeDelegation', itemId: typeof item.id === 'string' ? item.id : '', childIds: [], raw: body }];
-    // The operator's own words, echoed back by the server as a thread item.
-    // Drawn as a message and not as collapsed context — unlike Claude's `user`
-    // records, which arrive from two indistinguishable sources; a Codex thread
-    // carries the turn input the shim itself sent.
+    // Codex echoes turn input sent by the shim, so render it as operator
+    // text. Claude user records also contain injected context and need its
+    // separate origin marker.
     case 'userMessage': {
       const text = codexUserText(item.content);
       return text !== undefined ? [{ kind: 'text', role: 'user', text }] : [raw(body)];
     }
-    // Two rows per command, by design: a command is traced when it starts and
-    // again when it finishes, which is the same shape a Claude tool call
-    // already draws in. The status therefore has to reach the summary — two
-    // rows reading identically would be indistinguishable from the record
-    // having arrived twice.
+    // Start and completion each produce a command row, as for Claude tools.
+    // Include status so they cannot look like duplicate delivery of one record.
     case 'commandExecution':
       return typeof item.command === 'string'
         ? [{
@@ -1868,10 +1524,8 @@ function codexItem(item: Record<string, unknown>, body: unknown): TraceItem[] {
             detail: detailOf(item),
           }]
         : [raw(body)];
-    // The model's account of its own working. A note and not a message: it is
-    // not addressed to the operator, and putting it in the column of things
-    // that were said reads as the model talking to them.
-    // With nothing in either, it is the model thinking and nothing more.
+    // Reasoning and plans are notes rather than messages addressed to the
+    // operator. Empty reasoning lists emit only a thinking signal.
     case 'reasoning': {
       const text = codexLines(item.summary) ?? codexLines(item.content);
       if (text !== undefined) return [{ kind: 'note', text }];
@@ -1886,9 +1540,8 @@ function codexItem(item: Record<string, unknown>, body: unknown): TraceItem[] {
   }
 }
 
-/** How a piece of work ended, appended to its summary — or nothing at all
- *  while it is still running. `inProgress` says nothing on purpose: the row is
- *  there, and the absence of an ending is what "still going" looks like. */
+/** Omit `inProgress` from summaries: absence of a final status indicates
+ * running work. Append terminal status and exit code when present. */
 function codexOutcome(item: Record<string, unknown>): string {
   const status = typeof item.status === 'string' ? item.status : undefined;
   if (status === undefined || status === 'inProgress') return '';
@@ -1896,8 +1549,8 @@ function codexOutcome(item: Record<string, unknown>): string {
   return ` — ${status}`;
 }
 
-/** The text of a user turn's input. Images, audio and file mentions carry no
- *  words and are left to the detail nobody drew — this row is what was said. */
+/** The function includes text blocks only. Images, audio, and file mentions contribute
+ * no words to this message row. */
 function codexUserText(content: unknown): string | undefined {
   if (!Array.isArray(content)) return undefined;
   const said = content
@@ -1907,16 +1560,15 @@ function codexUserText(content: unknown): string | undefined {
   return said.length > 0 ? said.join('\n') : undefined;
 }
 
-/** An absent list or one holding only blank strings: nothing to read. */
 function emptyList(v: unknown): boolean {
   return v === undefined || (Array.isArray(v) && v.every((s) => typeof s === 'string' && s.trim() === ''));
 }
 
-/** Whether a stored reasoning record is the item starting or ending. The
- *  stored body is the notification's `params`, and the app-server stamps the
- *  one `startedAtMs` and the other `completedAtMs`, never both (measured on
- *  0.162.1 and 0.163.0). A child's receipt carries the same params one level
- *  down. Neither stamp, as on an imported item, says nothing. */
+/** On 20 October 2026, Codex 0.162.1 and 0.163.0 measurements found
+ * `startedAtMs` on started notifications and `completedAtMs` on completed
+ * notifications, never both. Stored records contain notification `params`,
+ * nested one level deeper in child receipts. Imports may have neither stamp,
+ * in which case the phase is unknown. */
 function reasoningPhase(body: unknown): 'started' | 'completed' | undefined {
   const params = isObj(body) && isObj(body.raw) && isObj(body.raw.params) ? body.raw.params : body;
   if (!isObj(params)) return undefined;
@@ -1925,15 +1577,14 @@ function reasoningPhase(body: unknown): 'started' | 'completed' | undefined {
   return undefined;
 }
 
-/** A list of strings as one block, or nothing where there is nothing to say. */
 function codexLines(v: unknown): string | undefined {
   if (!Array.isArray(v)) return undefined;
   const lines = v.filter((s): s is string => typeof s === 'string' && s.trim() !== '');
   return lines.length > 0 ? lines.join('\n') : undefined;
 }
 
-/** The lifecycle word on a sanitized parent delegation: the item's `status`,
- *  else its `kind` (a `subAgentActivity` says `interacted`, `started`…). */
+/** The function prefers a sanitized delegation's `status`, otherwise its `kind`, such as
+ * `interacted` or `started` on `subAgentActivity`. */
 function delegationStatus(raw: unknown): string | undefined {
   if (!isObj(raw) || !isObj(raw.item)) return undefined;
   if (typeof raw.item.status === 'string') return raw.item.status;
@@ -1941,15 +1592,13 @@ function delegationStatus(raw: unknown): string | undefined {
   return undefined;
 }
 
-/** A record from a Codex resident. The envelope is the app-server's own
- *  `item/started`/`item/completed` notification body, forwarded verbatim, so
- *  `item` is what this build reads first; the notifications it recognises
- *  without one are read below. Any other shape (an `error`, a
- *  `configWarning` with no sentence, a method nothing here has heard of) is a
- *  visible unstyled line rather than nothing. */
+/** Read Codex app-server item notifications and recognized non-item messages.
+ * Preserve unrecognized shapes as raw rows, including errors and warnings
+ * without readable summary text. */
 function codexItems(rec: Record<string, unknown>, body: unknown): TraceItem[] {
-  // Only the CP's durable, generation-checked history receipt is unwrapped;
-  // arbitrary raw evidence stays evidence, not guessed assistant authorship.
+  // Unwrap the control plane's native-history envelope and the direct
+  // `native/history` form only. Do not infer assistant authorship from
+  // arbitrary raw evidence.
   if (typeof rec.event_id === 'string' && isObj(rec.raw)
     && rec.raw.method === 'native/history' && isObj(rec.raw.params) && isObj(rec.raw.params.item)) {
     return codexItem(rec.raw.params.item, body);
@@ -1957,8 +1606,8 @@ function codexItems(rec: Record<string, unknown>, body: unknown): TraceItem[] {
   if (rec.method === 'native/history' && isObj(rec.params) && isObj(rec.params.item)) {
     return codexItem(rec.params.item, body);
   }
-  // App-server bookkeeping that every thread emits on start and each turn:
-  // nothing to read unless it reports a failure. A warning is a sentence.
+  // Suppress recognized app-server bookkeeping shapes. Keep failure
+  // diagnostics and readable warnings visible.
   if (rec.method === 'turn/moderationMetadata') return [];
   if (isObj(rec.params)) {
     if (rec.method === 'thread/readState/changed' && harmlessReadState(rec.params)) return [];
@@ -1972,8 +1621,8 @@ function codexItems(rec: Record<string, unknown>, body: unknown): TraceItem[] {
       || (typeof rec.params.status === 'string' && !['starting', 'ready'].includes(rec.params.status));
     if (!failed) return [];
   }
-  // The owner's own thread starting. A thread naming a parent is a child's,
-  // and keeps the unstyled reading it has always had.
+  // Only owner thread starts create session boundaries. Child starts
+  // retain raw display.
   if (rec.method === 'thread/started' && isObj(rec.params) && isObj(rec.params.thread)
     && typeof rec.params.thread.id === 'string' && rec.params.thread.id !== ''
     && (rec.params.thread.parentThreadId === undefined || rec.params.thread.parentThreadId === null)) {
@@ -1983,8 +1632,8 @@ function codexItems(rec: Record<string, unknown>, body: unknown): TraceItem[] {
       ...(typeof created === 'number' && Number.isFinite(created) ? { at: created * 1000 } : {}),
     }];
   }
-  // A turn that changed a thread setting is followed by the settings it left.
-  // One quiet line, the model and the effort, each only where the harness said it.
+  // Display only model and effort fields actually reported after a
+  // settings-changing turn.
   if (rec.method === 'thread/settings/updated' && isObj(rec.params) && isObj(rec.params.threadSettings)) {
     const { model, effort } = rec.params.threadSettings;
     const named = (v: unknown): v is string => typeof v === 'string' && v !== '';
@@ -1997,15 +1646,14 @@ function codexItems(rec: Record<string, unknown>, body: unknown): TraceItem[] {
     if (isUnstableFeaturesWarning(rec.method, rec.params)) return [];
     return [{ kind: 'note', text: rec.params.message }];
   }
-  // Start-up bookkeeping Codex sends with only a sentence: the folder is not
-  // trusted yet, or something it has deprecated. One quiet line; a shape
-  // without a sentence stays visible as an unrecognised record.
+  // Display startup trust and deprecation summaries as notes. A shape
+  // without a summary remains raw for inspection.
   if ((rec.method === 'configWarning' || rec.method === 'deprecationNotice')
     && isObj(rec.params) && typeof rec.params.summary === 'string') {
     return [{ kind: 'note', text: rec.params.summary }];
   }
-  // An inter-agent message the harness wrote on the owner's thread: author
-  // and recipient are agent paths, and the deeper of the two is the child.
+  // Agent paths are hierarchical. Use their relative depth to distinguish
+  // a child's reply from a message sent to that child.
   if (rec.method === 'rawResponseItem/completed' && isObj(rec.params) && isObj(rec.params.item)
     && rec.params.item.type === 'agent_message') {
     const item = rec.params.item;
@@ -2019,18 +1667,9 @@ function codexItems(rec: Record<string, unknown>, body: unknown): TraceItem[] {
   return isObj(rec.item) ? codexItem(rec.item, body) : [raw(body)];
 }
 
-/** Read one stored record as the rows it draws.
- *
- *  `harness` decides only how a *harness* record is read. The control plane's
- *  own records — `tunel` marks, the approval pair, an `imported` transcript —
- *  are written by the same code whatever the resident is running, so they are
- *  dispatched first and read identically for both: a resolved approval that
- *  drew differently on a Codex session would be this build inventing a
- *  difference the server does not have.
- *
- *  Defaulted rather than required, and the default is the one every record
- *  written before this field existed came from. The wire omits `harness` for a
- *  Claude row for the same reason. */
+/** Parse control-plane records identically for both harnesses before using
+ * `harness` to interpret harness-specific records. Default to Claude because
+ * older registry rows omit that field and contain Claude records. */
 export function toTraceItems(body: unknown, harness: Harness = 'claude-code'): TraceItem[] {
   if (body === null || typeof body !== 'object') return [raw(body)];
   const rec = body as Record<string, unknown>;
@@ -2039,10 +1678,9 @@ export function toTraceItems(body: unknown, harness: Harness = 'claude-code'): T
   if (childHistory) return childHistory;
   if (isNativeReceipt(body)) return nativeReceipt(body, harness);
 
-  // A record the control plane could not send whole. It stands in the trace at
-  // its own position, marked so it reads as a footnote about the trace rather
-  // than as something the model said. Read before the `type` because the
-  // marker replaces the body outright and carries none.
+  // Check omission markers before `type`: they replace the original body
+  // and carry no type field. Render a trace note at that position instead
+  // of attributing it to the model.
   if (typeof rec.omitted_bytes === 'number') {
     return [
       {
@@ -2056,14 +1694,10 @@ export function toTraceItems(body: unknown, harness: Harness = 'claude-code'): T
     ];
   }
 
-  // One lookup, own-property only, so a `type` of `"toString"` is a word nobody
-  // knows rather than a function. A record with no reader is drawn raw, which
-  // is the point of the design and not its fallback.
-  //
-  // The record's own kind is asked first, before the harness is consulted at
-  // all: `tunel` and `imported` records are this control plane's and read the
-  // same way for every resident, and a Codex session's approval cards,
-  // lifecycle marks and imported transcript are all of them.
+  // Own-property lookup prevents `toString` from resolving to a function.
+  // Dispatch recognized control-plane records before harness-specific parsing
+  // so approvals, lifecycle markers, and imports render identically for all
+  // residents. Unknown records remain raw and visible.
   const read = own(RECORD_READER, rec.type);
   if (read) return read(rec, body);
   if (harness === 'codex') return codexItems(rec, body);

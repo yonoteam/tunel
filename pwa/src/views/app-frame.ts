@@ -1,44 +1,40 @@
-import { el, dismissible, wordSwitch } from './parts.js';
+import { backLabel, el, dismissible, wordSwitch } from './parts.js';
 import {
-  APP_MANIFEST, clearReader, renderReaderInto, type FileSpanView, type ReaderHandlers,
+  APP_MANIFEST, clearReader, renderReaderInto, tooLargeLine, type FileSpanView, type ReaderHandlers,
 } from './files.js';
+import {
+  clearEditor, editorIn, renderEditorBody, syncRightSlot,
+  type EditorScreenHandlers, type EditorScreenView,
+} from './editor-screen.js';
 import { APP_REFUSAL_SENTENCE, commandWord, refusalReason } from '../model/refusals.js';
 import type { AppScreenState, AppSourceState } from '../model/types.js';
 import type { Handlers } from './types.js';
 
-/** What the app screen asks for: Back, the App switch turned off (the source)
- *  and on (the app again), and the reader's own asks while the source is
- *  shown. */
+/** The App switch reports through `onEditorSwitch`: on shows the app, off
+ *  shows its file in the editor. */
 export type AppFrameHandlers =
-  Required<Pick<Handlers, 'onCloseApp' | 'onOpenAppSource' | 'onCloseAppSource'>> & ReaderHandlers;
+  Required<Pick<Handlers, 'onCloseApp'>> & ReaderHandlers & EditorScreenHandlers;
 
-/** The public ports an app can be framed on, mirroring `proto::app::APP_PORTS`
- *  (`crates/proto/src/app.rs`). A test reads the Rust range so the two cannot
- *  drift. */
+/** The app port range equals `proto::app::APP_PORTS` in
+ *  `crates/proto/src/app.rs`. A test compares the two ranges. */
 export const APP_PORT_LO = 8600;
 export const APP_PORT_HI = 8799;
 
-/** What the app's frame may do, exactly. `allow-same-origin` grants the app
- *  its **own** origin — a different port, so never tunel's, where the device
- *  keys live — and `allow-top-navigation` is never in the set: an app cannot
- *  take the page away from the back bar. */
+/** The `allow-same-origin` permission grants the app its separate port's origin,
+ *  never tunel's origin containing the device keys. Excluding
+ *  `allow-top-navigation` prevents the app from replacing the back bar. */
 export const APP_SANDBOX =
   'allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads';
 
-/** The App switch's one word. The operator: "a toggle … only for those files
- *  that can actually be app" — so it lives on this screen and nowhere else. */
+/** Show the App switch only for files that can open as apps. */
 const APP_SWITCH = 'App';
 
-/** The words on this screen. Each says what happened and what to do. */
 const NOT_FRAMABLE = "This app's address is not one tunel opens.";
 const UNANSWERED = 'The app did not answer. Try again.';
 
-/** Whether `origin` is one the phone frames an app on: `https`, on the host
- *  this page was loaded from, on a port inside the app range, and never this
- *  page's own origin. Anything else gets no frame — above all tunel's own
- *  origin, where the sandbox's `allow-same-origin` would hand the app the
- *  device's keys. `origin` must be an origin and nothing more: a path or a
- *  query would be a URL the answer smuggled in. */
+/** The origin check rejects tunel's own origin: `allow-same-origin` would expose the device keys.
+ *  Require an origin without a path or query so an answer cannot select an
+ *  arbitrary URL within an otherwise permitted origin. */
 export function isFramableAppOrigin(origin: string, here: string): boolean {
   let u: URL;
   let h: URL;
@@ -57,14 +53,13 @@ export function isFramableAppOrigin(origin: string, here: string): boolean {
   return u.origin !== h.origin;
 }
 
-/** The name at the end of a path; `~` for the session's own root. */
+/** The path label uses `~` for the session's root. */
 function leaf(path: string): string {
   const name = path.slice(path.lastIndexOf('/') + 1);
   return name === '' ? '~' : name;
 }
 
-/** What the app is called before its own name arrives: the page's file name,
- *  or, for a manifest tapped, the folder it makes an app. */
+/** The app label uses the file or manifest folder name until the app reports its name. */
 function appLabel(path: string): string {
   const name = leaf(path);
   if (name !== APP_MANIFEST) return name;
@@ -72,14 +67,11 @@ function appLabel(path: string): string {
   return cut === -1 ? '~' : leaf(path.slice(0, cut));
 }
 
-/** How many times the source's red line has appeared since the page loaded, so a
- *  dismissal belongs to that appearance — no nonce reaches this screen for a
- *  read, which is the explorer's reason for the same counter. */
+/** Reads expose no nonce here. Count error appearances so dismissing one does
+ *  not hide a later error. */
 let sourceErrorAttempts = 0;
 
-/** What the body is showing, as one word plus the key that identifies this
- *  appearance of it. The key is what a dismissal is remembered by, and what
- *  lets a redraw of the same thing leave the node alone. */
+/** The line key identifies an appearance for dismissal and DOM reuse. */
 type BodyState =
   | { readonly kind: 'frame'; readonly origin: string }
   | { readonly kind: 'line'; readonly state: string; readonly key: string; readonly text: string; readonly halt: boolean }
@@ -91,8 +83,7 @@ function bodyState(view: AppScreenState, here: string): BodyState {
     if (view.refused.reason === 'superseded') return { kind: 'nothing' };
     const template = APP_REFUSAL_SENTENCE[view.refused.reason];
     const detail = view.refused.detail ?? '';
-    // A sentence with a slot takes the detail in it; `start-failed` has none,
-    // and shows a detail after itself only when one came.
+    // The `start-failed` template has no placeholder. Append its detail instead.
     const sentence = template.includes('{detail}')
       ? template.replace('{detail}', detail)
       : detail === '' ? template : `${template} ${detail}`;
@@ -102,8 +93,7 @@ function bodyState(view: AppScreenState, here: string): BodyState {
     };
   }
   if (view.boundary !== undefined) {
-    // The landing's own sentence for the reason, as a continuation of "the
-    // command was refused because…", which is how those sentences are written.
+    // Refusal sentences are written to follow "the command was refused because…".
     const why = refusalReason(view.boundary) ?? 'it could not be read at all';
     return {
       kind: 'line', state: 'boundary', halt: true,
@@ -132,39 +122,26 @@ function bodyState(view: AppScreenState, here: string): BodyState {
   };
 }
 
-/** One app, framed on its own origin under a back bar, with the App switch at
- *  the bar's right.
+/** The app frame renderer reuses the frame across link events to preserve the operator's work. Assign
+ *  `src` again only when the process generation or origin changes.
  *
- *  Takes the root and reuses what it drew, as `renderPreview` does and for its
- *  reason: the app re-renders on every frame the link delivers, and a rebuilt
- *  `<iframe>` would reload the app — losing whatever the operator was doing in
- *  it — several times a minute. The frame node is kept, and its `src` is
- *  assigned again only when `generation` moves (the process was started
- *  afresh) or the origin changes.
+ *  Showing source hides the app shell without removing its frame or document.
+ *  Move the single navigation bar between the app and source columns so Back
+ *  and the switch remain visible without duplication.
  *
- *  **The switch, off, hides the app; it never removes it.** The reader is
- *  drawn in a sibling of the app's shell and the shell is `hidden`, so the
- *  frame, its `src` and the document inside it are exactly where they were
- *  when the switch, on again, shows them. The bar — Back, the title, the
- *  switch — is one node that moves to the top of whichever column is shown,
- *  so there is only ever one Back and one switch, both on screen.
- *
- *  `here` is the page's own address, a parameter so a test can state one. */
+ *  The `here` parameter supplies the page address for origin checks in tests. */
 export function renderAppFrame(
   root: HTMLElement, view: AppScreenState, h: AppFrameHandlers,
-  here: string = location.href,
+  here: string = location.href, editor?: EditorScreenView,
 ): void {
-  // A different screen is a different app: nothing drawn for the last one is
-  // worth keeping. The same screen re-rendered — a heartbeat, a reopen —
-  // keeps everything.
+  // Reopens and heartbeats retain the screen id and must preserve its DOM.
   let shell = root.firstElementChild as HTMLElement | null;
   const fresh = !shell
     || shell.getAttribute('data-app-shell') === null
     || shell.getAttribute('data-app-screen') !== view.screen;
 
   if (fresh) {
-    // A screen change rather than a redraw: whatever was here is the explorer
-    // or the preview this app was opened from, or another app screen.
+    clearEditor(root);
     root.replaceChildren();
     shell = el('div', { className: 'files-column' });
     shell.setAttribute('data-app-shell', '');
@@ -172,17 +149,16 @@ export function renderAppFrame(
 
     const nav = el('div', { className: 'filesnav' });
     nav.setAttribute('data-app-bar', '');
-    const back = el('button', { className: 'back-btn' }, '‹ Back');
+    const back = el('button', { className: 'back-btn' });
+    back.replaceChildren(backLabel('Back'));
     back.setAttribute('type', 'button');
     back.setAttribute('data-app-back', '');
     nav.appendChild(back);
     const title = el('div', { className: 'filestitle' });
     title.setAttribute('data-app-title', '');
     nav.appendChild(title);
-    // The one control at the right: the App switch. The operator: "I think a
-    // toggle is better than a button. And I think the better experience is to
-    // open the app first with the toggle on. And then if you turn it off, then
-    // it shows the source."
+    // Use a switch to choose between the app and its source. Open on the app
+    // with the switch on. Turning it off shows source.
     const slot = el('div', { className: 'source-slot' });
     slot.appendChild(wordSwitch(APP_SWITCH, 'data-app-switch'));
     nav.appendChild(slot);
@@ -194,32 +170,28 @@ export function renderAppFrame(
 
   const s = shell!;
   const bar = root.querySelector('[data-app-bar]') as HTMLElement;
-  // The app's name over the app; the file's name over its source.
+  // The app's own file in the editor, with the switch off.
+  const source = editor !== undefined && !editor.rendered && editor.modelId === view.modelId
+    && editor.path === view.path ? editor : undefined;
+  const sourceShown = source !== undefined || view.source !== undefined;
   (bar.querySelector('[data-app-title]') as HTMLElement).textContent =
-    view.source !== undefined ? leaf(view.path) : view.name ?? appLabel(view.path);
-  // Re-pointed every render, by assignment, so one handler is ever attached.
-  // Back leaves the app whichever way the switch is: it stops the app and
-  // returns to where it was opened from.
+    sourceShown ? leaf(view.path) : view.name ?? appLabel(view.path);
+  // Assignment replaces the handler on redraw. Back stops the app and returns
+  // to its opener from both the app and source views.
   (bar.querySelector('[data-app-back]') as HTMLElement).onclick = () => h.onCloseApp();
-  const sw = bar.querySelector('[data-app-switch]') as HTMLInputElement;
-  // **The state's word, never the tap.** On while no source is shown. Written
-  // on every render, and put straight back in the handler: a native checkbox
-  // moves the moment it is tapped, and left there it would draw a screen this
-  // is not — a source that was asked for and not shown, say.
-  const on = view.source === undefined;
-  if (sw.checked !== on) sw.checked = on;
-  sw.onchange = () => {
-    const asked = sw.checked;
-    sw.checked = on;
-    if (asked) h.onCloseAppSource();
-    else h.onOpenAppSource();
-  };
+  // The checked state follows the model, never the tap. While the source
+  // has changes, Undo takes the switch's place.
+  const slot = bar.querySelector('.source-slot') as HTMLElement;
+  syncRightSlot(slot, bar.querySelector('[data-app-switch]') as HTMLInputElement, {
+    switchable: true, on: !sourceShown, dirty: source?.doc.dirty === true,
+    onSwitch: (on) => h.onEditorSwitch(on),
+    onUndo: () => { editorIn(root, view.modelId, view.path)?.undo(); },
+  });
 
   drawBody(s.querySelector('.app-body') as HTMLElement, view, here);
-  drawSource(root, s, bar, view, h);
+  drawSource(root, s, bar, view, h, source);
 }
 
-/** The frame, or the one line that stands in for it. */
 function drawBody(body: HTMLElement, view: AppScreenState, here: string): void {
   const want = bodyState(view, here);
 
@@ -234,15 +206,13 @@ function drawBody(body: HTMLElement, view: AppScreenState, here: string): void {
       body.appendChild(frame);
     }
     frame.title = view.name ?? appLabel(view.path);
-    // **Before `src`, always.** A sandbox applies at the frame's next
-    // navigation, so the set has to be in place when the first one starts.
+    // Set the sandbox before `src`: its permissions apply at navigation time.
     if (frame.getAttribute('sandbox') !== APP_SANDBOX) frame.setAttribute('sandbox', APP_SANDBOX);
     const src = `${want.origin}/`;
     const generation = String(view.generation);
     if (frame.getAttribute('data-app-generation') !== generation || frame.getAttribute('src') !== src) {
       frame.setAttribute('data-app-generation', generation);
-      // Assigned, not compared: the same URL assigned again is a reload, which
-      // is exactly what a freshly started process needs.
+      // A new process generation requires a reload even at the same URL.
       frame.src = src;
     }
     return;
@@ -256,9 +226,8 @@ function drawBody(body: HTMLElement, view: AppScreenState, here: string): void {
     return;
   }
 
-  // One line. Left alone while it is the same appearance of the same thing —
-  // rebuilding a live region every render re-announces it, and a red line the
-  // operator dismissed must stay dismissed.
+  // Reuse each status appearance to avoid repeated live-region announcements
+  // and preserve dismissal across redraws.
   if (body.getAttribute('data-app-drawn') === want.key) return;
   body.replaceChildren();
   body.setAttribute('data-app-drawn', want.key);
@@ -272,18 +241,15 @@ function drawBody(body: HTMLElement, view: AppScreenState, here: string): void {
     body.appendChild(line);
     return;
   }
-  // Red, so it carries the ×, keyed by this appearance.
   if (dismissible(line, want.key)) body.appendChild(line);
 }
 
-/** What the reader is handed before the first window has come back: a span
- *  with nothing in it, which the reader draws as its own waiting line. */
+/** An empty loading span makes the reader display its waiting line. */
 function waitingSpan(path: string): FileSpanView {
   return { path, total: 0, windows: [], prefix: [], deadTop: false, deadBottom: false, loading: true };
 }
 
-/** Puts the bar at the top of `column`, if it is not there already. Moving a
- *  focused control blurs it, so focus is handed back to the same node. */
+/** Moving a focused control blurs it. Restore focus after moving the bar. */
 function seatBar(bar: HTMLElement, column: HTMLElement): void {
   if (bar.parentElement === column) return;
   const focused = document.activeElement instanceof HTMLElement && bar.contains(document.activeElement)
@@ -292,22 +258,25 @@ function seatBar(bar: HTMLElement, column: HTMLElement): void {
   focused?.focus();
 }
 
-/** The source, with the switch off: drawn while `view.source` is set, in a
- *  sibling of the app's shell, which is hidden meanwhile and shown again —
- *  untouched — when the switch is on again. The bar moves with what is shown.
- *  Built once per opening and reused across redraws, for the reader's sake:
- *  it keeps the operator's scroll position on its own node. */
+/** The source pane holds the app's file in the editor, or, for a file the
+ *  editor would not take, in today's reader. It is a sibling of the hidden
+ *  app shell, which stays intact so the app keeps its state. */
 function drawSource(
   root: HTMLElement, shell: HTMLElement, bar: HTMLElement, view: AppScreenState, h: AppFrameHandlers,
+  editor: EditorScreenView | undefined,
 ): void {
   let pane = root.querySelector(':scope > [data-app-source-pane]') as HTMLElement | null;
   const src: AppSourceState | undefined = view.source;
-  if (src === undefined) {
+  const kind = editor !== undefined ? 'editor' : src !== undefined ? 'reader' : null;
+  if (pane && pane.getAttribute('data-app-source-pane') !== kind) {
+    clearEditor(pane);
+    for (const slot of pane.querySelectorAll('.reader-slot')) clearReader(slot as HTMLElement);
+    if (bar.parentElement === pane) seatBar(bar, shell);
+    pane.remove();
+    pane = null;
+  }
+  if (kind === null) {
     seatBar(bar, shell);
-    if (pane) {
-      clearReader(pane);
-      pane.remove();
-    }
     shell.hidden = false;
     return;
   }
@@ -315,18 +284,26 @@ function drawSource(
 
   if (!pane) {
     pane = el('div', { className: 'files-column' });
-    pane.setAttribute('data-app-source-pane', '');
-    pane.appendChild(el('div', { className: 'hint-slot' }));
-    pane.appendChild(el('div', { className: 'reader-slot' }));
+    pane.setAttribute('data-app-source-pane', kind);
+    if (kind === 'reader') {
+      pane.appendChild(el('div', { className: 'hint-slot' }));
+      pane.appendChild(el('div', { className: 'notice-slot' }));
+      pane.appendChild(el('div', { className: 'reader-slot' }));
+    }
     root.appendChild(pane);
   }
   seatBar(bar, pane);
 
-  // A read that produced nothing, or an answer that could not be read: red,
-  // so it carries the ×, numbered per appearance and left alone while it is
-  // the same one.
+  if (editor !== undefined) {
+    renderEditorBody(pane, editor, h);
+    return;
+  }
+  const reader = src!;
+
+  // Key errors per appearance so a dismissal lasts across redraws but does
+  // not suppress a later failed read or unreadable answer.
   const hint = pane.querySelector('.hint-slot') as HTMLElement;
-  if (src.error === undefined) {
+  if (reader.error === undefined) {
     if (hint.firstChild) hint.replaceChildren();
     hint.removeAttribute('data-error-attempt');
     hint.removeAttribute('data-drawn');
@@ -336,7 +313,7 @@ function drawSource(
       attempt = String(++sourceErrorAttempts);
       hint.setAttribute('data-error-attempt', attempt);
     }
-    const key = `app-source-error:${view.screen}:${attempt}:${src.error}`;
+    const key = `app-source-error:${view.screen}:${attempt}:${reader.error}`;
     if (hint.getAttribute('data-drawn') !== key) {
       hint.replaceChildren();
       hint.setAttribute('data-drawn', key);
@@ -345,15 +322,19 @@ function drawSource(
       line.setAttribute('role', 'status');
       line.style.display = 'flex';
       line.style.alignItems = 'flex-start';
-      const words = el('span', {}, src.error);
+      const words = el('span', {}, reader.error);
       words.style.flex = '1';
       line.appendChild(words);
       if (dismissible(line, key)) hint.appendChild(line);
     }
   }
+  const notice = pane.querySelector('.notice-slot') as HTMLElement;
+  const large = reader.file ? tooLargeLine(reader.file) : null;
+  if (large) notice.replaceChildren(large);
+  else if (notice.firstChild) notice.replaceChildren();
 
   const slot = pane.querySelector('.reader-slot') as HTMLElement;
-  if (src.file !== undefined) renderReaderInto(slot, view.modelId, src.file, h);
-  else if (src.loading === true) renderReaderInto(slot, view.modelId, waitingSpan(view.path), h);
+  if (reader.file !== undefined) renderReaderInto(slot, view.modelId, reader.file, h);
+  else if (reader.loading === true) renderReaderInto(slot, view.modelId, waitingSpan(view.path), h);
   else clearReader(slot);
 }

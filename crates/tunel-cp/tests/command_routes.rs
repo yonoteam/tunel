@@ -1,12 +1,6 @@
-//! Every command `tunneld` forwards to the control plane is carried out here,
-//! and every command the table routes elsewhere is refused here.
-//!
-//! The expected answers are written out in this file, independently of
-//! `proto::command::CommandKind::spec`: a test that read the route from the
-//! table would only check that dispatch follows the table, and would pass
-//! with a row routed wrongly or an arm emptied out. What is checked is what a
-//! phone would see: the answer a command produces, carrying the nonce of the
-//! request it answers.
+//! Check dispatch outcomes independently of `CommandKind::spec`. Deriving expectations from
+//! that table would accept an incorrect route or an empty handler. Each request must produce
+//! the expected answer with its nonce, or be refused when routed to another daemon.
 
 use std::sync::{Arc, Mutex};
 
@@ -18,14 +12,11 @@ use tunel_cp::testing::{CpBuilder, TestCp};
 #[path = "../../proto/tests/common/signed_payloads.rs"]
 mod signed_payloads;
 
-/// The device every exemplar is sent from.
 const DEVICE: &str = "dev-phone-1";
-/// The resident every exemplar that names one names: the id
-/// `signed_payloads::minimal` writes into its payloads.
+/// The resident id written by `signed_payloads::minimal`.
 const RESIDENT: &str = "tunel-a1b2";
 
-/// Starts nothing and stops whatever it is asked to, so a stop is answered
-/// with the harness's ordinary outcome and no process is involved.
+/// Return a confirmed stop without starting any process.
 struct FakeLauncher;
 
 impl ResidentLauncher for FakeLauncher {
@@ -43,12 +34,8 @@ impl ResidentLauncher for FakeLauncher {
     }
 }
 
-/// A control plane with one running resident and a collecting link, whose
-/// harnesses and usage probe are paths that start nothing.
-///
-/// The harness paths are under a directory handed back beside the control
-/// plane and kept for as long as it is, so they name nothing for the whole
-/// test rather than a directory that has already gone.
+/// The helper keeps the scratch directory alive beside the control plane so its nonexistent harness paths
+/// remain under an existing directory for the entire test.
 fn control_plane() -> (TestCp, tempfile::TempDir) {
     let scratch = tempfile::tempdir().expect("scratch");
     let cp = CpBuilder::new_temp_with(|b| {
@@ -69,9 +56,8 @@ fn control_plane() -> (TestCp, tempfile::TempDir) {
     (cp, scratch)
 }
 
-/// Delivers `msg` on this thread under a log subscriber scoped to the call,
-/// and hands back what it logged. Every arm runs on the reader first, so a
-/// refusal made there is in the text, whatever a worker logs later.
+/// Scope the log subscriber to delivery on this thread. Dispatch starts on the reader, so its
+/// refusal is captured independently of later worker logs.
 fn deliver_logged(cp: &TestCp, msg: TunToCp) -> String {
     let log = Captured::default();
     let writer = log.clone();
@@ -101,9 +87,8 @@ fn frame(kind: &str, model_id: Option<&str>, body: serde_json::Value) -> Frame {
     }
 }
 
-/// A signed command as `tunneld` forwards one: the payload `minimal` builds
-/// for `action`, under the frame kind `kind`. The control plane does not
-/// verify the signature, which is the boundary's job, so any will do.
+/// The boundary verifies signatures, so this fixture may use any signature with the payload
+/// from `minimal`.
 fn signed(kind: &str, action: &str) -> (Frame, String) {
     let payload = signed_payloads::minimal(action);
     let nonce = payload["nonce"].as_str().unwrap().to_string();
@@ -111,7 +96,6 @@ fn signed(kind: &str, action: &str) -> (Frame, String) {
     (frame(kind, Some(RESIDENT), body), nonce)
 }
 
-/// Where an answer goes, and which kinds of it count.
 #[derive(Debug, Clone, Copy)]
 enum Answer {
     /// Published on `control`, as one of these frame kinds.
@@ -120,7 +104,7 @@ enum Answer {
     Direct(&'static [&'static str]),
     /// A direct answer that carries no nonce: the usage limits.
     DirectWithoutNonce(&'static str),
-    /// `AppReady` or `AppRefused`, to the asking device.
+    /// Send `AppReady` or `AppRefused` to the requesting device.
     App,
 }
 
@@ -165,21 +149,15 @@ fn as_answer(m: &CpToTun) -> Option<(&'static str, String, Option<String>, Optio
     }
 }
 
-/// Whether `kind` is a refusal: what a command that was not carried out is
-/// answered with, so a row that wants something else fails on it at once
-/// rather than waiting out the deadline.
+/// Stop waiting on any refusal so an incorrect dispatch fails immediately instead of reaching
+/// the deadline.
 fn is_refusal(how: &str, kind: &str) -> bool {
     (how == "direct" && kind == "request_refused") || (how == "published" && kind == "refused")
 }
 
-/// Delivers `msg`, then waits for the answer `want` describes or for a
-/// refusal, and checks that what arrived is the answer, to the asking device,
-/// carrying `nonce`.
-///
-/// It also checks that the command was not turned away as one for another
-/// daemon. A row whose own handler can answer `request_refused` (a preview on
-/// a server with no preview socket) would otherwise read the same whether it
-/// was carried out here or never reached its arm.
+/// Also reject a dispatch logged as intended for another daemon. A handler can itself answer
+/// `request_refused`, such as preview without a socket, so the answer alone cannot prove its
+/// handler ran.
 fn assert_answered(row: &str, msg: TunToCp, want: Answer, nonce: &str) {
     let (cp, _scratch) = control_plane();
     let log = deliver_logged(&cp, msg);
@@ -229,9 +207,8 @@ fn inbound(frame: Frame) -> TunToCp {
     }
 }
 
-/// One exemplar of every command `tunneld` forwards to the control plane, and
-/// the answer it must produce here. Each runs against its own control plane,
-/// so one command's effect (a stop, a forget) cannot answer for another's.
+/// The test uses a separate control plane per command so a stop or forget cannot supply another
+/// request's answer.
 #[test]
 fn every_kind_routed_to_the_control_plane_is_carried_out_here() {
     use Answer::*;
@@ -326,8 +303,7 @@ fn every_kind_routed_to_the_control_plane_is_carried_out_here() {
         );
     }
 
-    // An app open reaches the control plane as its own message, not as an
-    // `Inbound`, and is answered on the app's own two messages.
+    // App opens arrive as `TunToCp::OpenApp`, with `AppReady` or `AppRefused` answers.
     let (frame, nonce) = signed("open_app", "open_app");
     assert_answered(
         "open_app",
@@ -342,8 +318,6 @@ fn every_kind_routed_to_the_control_plane_is_carried_out_here() {
     );
 }
 
-/// A writer into a buffer the test reads back, for a log subscriber scoped to
-/// one call.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
@@ -362,13 +336,9 @@ impl Captured {
     }
 }
 
-/// A deploy, an enrolment, a root approval, a revoke or a dictation start that
-/// reached the control plane is not carried out here. It is refused to the
-/// device that sent it by the nonce inside its signed payload, and the
-/// operator's log says it was not for this daemon.
-///
-/// The refusal runs on the reader, so a subscriber scoped to the delivering
-/// thread sees its log line.
+/// Commands routed to other daemons must return `request_refused` with the signed payload's
+/// nonce to the requesting device. Capture the reader-thread diagnostic with a subscriber
+/// scoped to delivery.
 #[test]
 fn a_kind_not_for_this_daemon_is_refused_by_its_nonce_and_logged() {
     for (kind, action) in [
@@ -384,7 +354,6 @@ fn a_kind_not_for_this_daemon_is_refused_by_its_nonce_and_logged() {
         assert!(cp.wait_for_inbound_workers(), "{}", cp.state());
 
         let answers: Vec<_> = cp.sent().iter().filter_map(as_answer).collect();
-        // The refusal and nothing else: no ack, no publish, no app answer.
         assert_eq!(
             answers,
             [(

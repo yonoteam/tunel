@@ -1,31 +1,17 @@
-// The model picker in the session bar and the sheet it opens, measured — real
-// WebKit at real iPhone metrics, against the same real
-// `tunneld`/`tunel-cp`/resident stack the walkthrough boots.
-//
-// The walkthrough already proves the chain works: a real harness's account of
-// its own model reaches the banner, and a tap sends a signed switch that
-// reaches a real harness process. jsdom proves the sheet draws a row per
-// offered model. Neither can say whether the title is actually a thumb's
-// width now that it is a control, whether the rows in the sheet are, or
-// whether making the heading a button left the folder and the gauge beside it
-// on screen when the folder name is long — jsdom reports zero for every one of
-// those measurements and has no layout at all.
-//
-// The title becoming a control is the specific risk. It was an `<h2>` sized to
-// a 16px heading, which gives about 22px of height; `assertTargets` measures
-// every control's box, and a bar sized for a heading does not give a button
-// 44. The device layer is the only place that reading is real.
-//
-// A pass here is `confirmed in simulator (WebKit, iPhone metrics)`. It is not
+// Measure model-picker targets and header layout in WebKit at iPhone metrics
+// against the walkthrough daemon/resident stack. The walkthrough checks model
+// reporting and signed switching. jsdom checks offered rows but has no layout.
+// A 16px heading is about 22px tall, so converting it to a button requires an
+// explicit 44px target. Long folder names must truncate without shrinking
+// the chevron, folder button or gauge.
+// A pass is `confirmed in simulator (WebKit, iPhone metrics)`, not
 // `confirmed on device`.
 import { test, expect, afterEach } from 'vitest';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
 
-// Fires even when a story's own test has timed out, which is exactly when
-// `deviceStory`'s own `finally` does not run — see `live` in `screen.ts`. A
-// device test file without this hook leaks a real `tunneld`, a real
-// `tunel-cp` and a real resident on every timeout.
+// A timeout can leave `deviceStory` suspended before its `finally` runs.
+// This hook stops the daemons and resident in that case. See `live` in `screen.ts`.
 afterEach(async () => {
   await teardownLiveDeviceStory();
 });
@@ -33,30 +19,19 @@ afterEach(async () => {
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
-/** The smallest a control may be and still be aimed at with a thumb — the
- *  same rule `assertTargets` (`pwa/src/views/parts.ts`) enforces in Chromium,
- *  restated here because that function measures a hand-built DOM tree and has
- *  no way to reach into a real WebKit page. */
+// Match the 44px minimum enforced by `assertTargets` in Chromium.
+// That helper cannot measure this WebKit page.
 const FINGER = 44;
 
-/** Opens a resident's session the way a finger does, then waits for the
- *  header's own folder button — which exists on every session and is a safe
- *  signal that the header itself has finished drawing.
- *
- *  Copied from `stories-compact.test.ts`'s own idiom rather than imported, for
- *  the reason every device stories file gives: importing from a test file
- *  would run its stories a second time. */
+// The folder button signals that the header has rendered, even without a gauge.
+// Keep this helper local: importing a test file runs its stories again.
 async function openSession(screen: Screen, modelId: string): Promise<void> {
   await screen.page.locator(`[data-resident-open="${modelId}"]`).tap();
   await screen.waitForSelector('[data-open-files]');
 }
 
-/** Fails unless the control is a finger target and wholly inside the phone.
- *
- *  Copied from `stories-compact.test.ts`, which restates `assertTargets`'s own
- *  rule for a real page: size alone is a state a control passes in while being
- *  unreachable, so both the size and the position are checked from the same
- *  box. */
+// Measure position as well as size: a 44px control can be outside the viewport.
+// Keep this helper local to avoid running another test file's stories on import.
 async function assertFingerTarget(screen: Screen, selector: string): Promise<void> {
   const box = await screen.box(selector);
   expect(box.height, `${selector} is a finger target`).toBeGreaterThanOrEqual(FINGER);
@@ -70,12 +45,8 @@ async function assertFingerTarget(screen: Screen, selector: string): Promise<voi
     .toBeLessThanOrEqual(viewport.height + 0.5);
 }
 
-/** What the session bar is made of, measured on the real engine.
- *
- *  `overflowing` is the one thing a width cannot say on its own: an element
- *  whose text is wider than its box is one the ellipsis is actually working
- *  on, which is the difference between "the title gave way" and "the title
- *  happened to fit". */
+// Require overflowing title text to distinguish exercised truncation from
+// a title that happened to fit.
 async function barGeometry(screen: Screen): Promise<{
   titleWidth: number;
   titleOverflowing: boolean;
@@ -91,8 +62,7 @@ async function barGeometry(screen: Screen): Promise<{
     const title = document.querySelector('[data-session-title]') as HTMLElement;
     return {
       titleWidth: title.getBoundingClientRect().width,
-      // A pixel of slack: WebKit reports fractional widths, and a title that
-      // exactly fits reports the two within a rounding error of each other.
+      // Allow one pixel for fractional-width rounding when the title fits exactly.
       titleOverflowing: title.scrollWidth > title.clientWidth + 1,
       chevronWidth: width('[data-title-chevron]'),
       filesWidth: width('[data-open-files]'),
@@ -101,19 +71,12 @@ async function barGeometry(screen: Screen): Promise<{
   });
 }
 
-/* ---------------------------------------------------------------------------
- * Story 1 — the title is a control, and it is the only thing that gives way
- * ------------------------------------------------------------------------- */
 
-// 55 characters. A folder name, not a session id: the bar prints
-// `basename(dir, id)` now, so the folder is what can make the title long.
+// The bar displays the folder basename, so a long folder name exercises title truncation.
 const LONG_FOLDER = 'a-project-folder-name-long-enough-to-fill-the-whole-bar';
 
-// Two sessions in one stack, because the claim is comparative. "The title is
-// the only item that gives way" cannot be read off one screen — a chevron that
-// had been squeezed to nothing, or a folder button that had, would look
-// perfectly ordinary on its own. Measuring the same three controls beside a
-// short name and beside a long one is what makes the claim checkable.
+// Compare short and long folder names. A single layout cannot establish that
+// only the title shrank: a collapsed chevron or folder button might look intentional.
 runIf('the model picker is a finger target, and a long folder name gives way before anything else does', async () => {
   await deviceStory('model-picker-target', async (stack, screen) => {
     const shortId = await stack.startResident('alpha');
@@ -124,9 +87,7 @@ runIf('the model picker is a finger target, and a long folder name gives way bef
 
     await openSession(screen, shortId);
     await screen.waitForSelector(`[data-model-picker="${shortId}"]`);
-    // The title is a real `<button>` and `assertTargets` will measure it —
-    // this is the real-engine half of that claim, and the one the explicit
-    // 44px box in `sessionTitle` exists for.
+    // Measure the 44px button target supplied by `sessionTitle` in WebKit too.
     await assertFingerTarget(screen, `[data-model-picker="${shortId}"]`);
     await screen.assertNoOverflow();
     const short = await barGeometry(screen);
@@ -139,21 +100,16 @@ runIf('the model picker is a finger target, and a long folder name gives way bef
     await screen.waitForSelector(`[data-model-picker="${longId}"]`);
 
     await assertFingerTarget(screen, `[data-model-picker="${longId}"]`);
-    // The two neighbours in the same bar. Either could have been squeezed
-    // below target or pushed off the edge by a title that grew into a control.
+    // A long title could shrink adjacent controls below target size or push them off screen.
     await assertFingerTarget(screen, '[data-open-files]');
     await assertFingerTarget(screen, `[data-context-gauge="${longId}"]`);
     await screen.assertNoOverflow();
     await screen.shot('model-picker-long-folder');
 
     const long = await barGeometry(screen);
-    // The title gave way — the ellipsis is doing work, which is the state
-    // this story is named for.
     expect(long.titleOverflowing, 'the long folder name was not truncated at all').toBe(true);
-    // And nothing else did. The chevron carries `flex:none` precisely so the
-    // truncation is eaten out of the text and never out of the glyph that says
-    // the title does something; without it there is nothing on screen to say
-    // the heading is a control at all.
+    // The chevron's `flex:none` preserves the visual indication that the heading
+    // is a control while the title text truncates.
     expect(long.chevronWidth, 'the chevron was squeezed by a long folder name')
       .toBeCloseTo(short.chevronWidth, 0);
     expect(long.chevronWidth, 'the chevron painted nothing').toBeGreaterThan(0);
@@ -164,9 +120,6 @@ runIf('the model picker is a finger target, and a long folder name gives way bef
   });
 }, 90_000);
 
-/* ---------------------------------------------------------------------------
- * Story 2 — the sheet: every row a finger target, and the tap is not inert
- * ------------------------------------------------------------------------- */
 
 runIf('tapping the title opens the model sheet, every row is a finger target, and picking one asks for it', async () => {
   await deviceStory('model-sheet', async (stack, screen) => {
@@ -179,33 +132,27 @@ runIf('tapping the title opens the model sheet, every row is a finger target, an
     expect(await screen.count('[data-model-sheet]'), 'the sheet is on screen before it was asked for')
       .toBe(0);
 
-    // A real `<button>`, tapped directly — nothing sits over it the way
-    // `.rowhit` sits under a session row's decorative text, so a locator tap
-    // is the real gesture here.
+    // No decorative row text overlays this button, so a locator tap needs no
+    // coordinate workaround.
     await screen.page.locator(`[data-model-picker="${modelId}"]`).first().tap();
     await screen.waitForSelector(`[data-model-sheet="${modelId}"]`);
 
-    // The resident's own four aliases, each one a row a thumb has to hit.
-    // Measured per row rather than on the first: they are laid out by the same
-    // rule, but a row whose text wraps is a taller box and a row that does not
-    // is the one at risk, and only the engine knows which is which.
+    // Measure every offered row. Wrapping changes row height, and an unwrapped
+    // row could be below target size even when another row passes.
     const rows = await screen.count('[data-harness-model]');
     expect(rows, 'the sheet drew no rows for a resident that offered four').toBe(4);
     for (const name of ['opus', 'sonnet', 'haiku', 'fable']) {
       await assertFingerTarget(screen, `[data-harness-model="${name}"]`);
       await screen.assertTextInsideItsBox(`[data-harness-model="${name}"]`);
     }
-    // The way out, which is this sheet's only control for a resident that
-    // offered nothing at all.
+    // Cancel is the only sheet control when the resident offers no models.
     await assertFingerTarget(screen, '[data-model-sheet-no]');
     await screen.assertTextInsideItsBox('[data-model-sheet] h3');
     await screen.assertNoOverflow();
     await screen.shot('model-sheet-open');
 
-    // And the tap is not inert. jsdom can say a listener fired; only this can
-    // say a finger at these metrics reaches the row and that what follows is
-    // drawn where a person would look for it — the sheet gone, and the arrow
-    // in the line under the bar.
+    // A jsdom listener assertion cannot establish that a tap reaches this row
+    // or that the pending selection remains visible after the sheet closes.
     await screen.page.locator('[data-harness-model="sonnet"]').first().tap();
     await screen.waitFor(async () => (await screen.count('[data-model-sheet]')) === 0,
       'the sheet to close on the tap that picks');

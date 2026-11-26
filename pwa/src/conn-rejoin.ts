@@ -1,18 +1,13 @@
 import type { Frame } from './wire.js';
 
-/** Pieces of split records held per `channel:seq`, waiting for the rest.
- *
- *  This buffer outlives both the live path and the history path — the rest
- *  of a record can arrive on a later page or a later reconnect, whichever
- *  comes first — so it is a value the caller carries across both, not state
- *  hidden inside either. */
+/** The buffer holds split records by `channel:seq` across live and history delivery.
+ * Remaining parts can arrive on another page or after reconnect, so the
+ * caller must share this buffer across both paths. */
 export type Pieces = ReadonlyMap<string, readonly Frame[]>;
 
-/** The whole record, once every piece of it is here; otherwise `null`.
- *
- *  A piece held is not a frame dropped: a set that never completes, or that
- *  completes but does not parse, still surfaces as a frame at that sequence
- *  carrying a user-visible note, rather than vanishing in silence. */
+/** Return null while parts are missing and the reconstructed record once
+ * complete. If the completed text does not parse, return a frame at that
+ * sequence with a visible omission note rather than dropping it. */
 export function rejoin(pieces: Pieces, f: Frame): { pieces: Pieces; frame: Frame | null } {
   if (f.parts === undefined || f.parts <= 1) return { pieces, frame: f };
   const key = `${f.channel}:${f.seq}`;
@@ -31,9 +26,8 @@ export function rejoin(pieces: Pieces, f: Frame): { pieces: Pieces; frame: Frame
     const { part: _part, parts: _parts, ...rest } = sorted[0]!;
     return { pieces: map, frame: { ...rest, body: JSON.parse(text) as unknown } };
   } catch {
-    // Pieces that do not rejoin into a record are not silently dropped: the
-    // sequence stands, carrying the same note an oversized record gets, so
-    // the reader is told there is something here they are not seeing.
+    // Preserve the sequence with an omission note, as for oversized records,
+    // so parse failure is visible rather than silently removing a record.
     const { part: _part, parts: _parts, ...rest } = sorted[0]!;
     return {
       pieces: map,

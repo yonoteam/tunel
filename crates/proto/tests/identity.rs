@@ -64,11 +64,8 @@ fn pop_roundtrips_and_rejects_tampering() {
     let h = vec![7u8; 32];
     let pop = sign_pop(&keys, &h);
     assert!(verify_pop(&keys.device_id(), &h, &pop));
-    // wrong hash fails
     assert!(!verify_pop(&keys.device_id(), &[9u8; 32], &pop));
-    // wrong key fails
     let other = Keys::generate();
     assert!(!verify_pop(&other.device_id(), &h, &pop));
-    // garbage pop fails
     assert!(!verify_pop(&keys.device_id(), &h, "not-base64!!"));
 }

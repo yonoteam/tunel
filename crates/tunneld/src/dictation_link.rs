@@ -1,4 +1,5 @@
-//! One authenticated duplex link, independent of cp.sock's ordered controls.
+//! Dictation uses a separate duplex link so audio cannot delay ordered
+//! controls on `cp.sock`. Apply the configured control-plane peer check.
 use crate::dictation::DictationIngressStore;
 use proto::dictation::*;
 use std::io;
@@ -71,13 +72,13 @@ pub async fn run(
             _ = &mut relay.closed => {},
             () = expiry => {},
         }
-        // Drop both socket halves and the relay before accepting another peer.
+        // Release both socket halves and the relay before accepting another peer.
         tracing::debug!(outcome = "disconnected", "dictation relay ended");
     }
 }
 
-/// Terminal has no body. Read a bounded envelope asynchronously, then use the
-/// shared codec to validate it. No second packet vocabulary is defined here.
+/// A terminal packet has no body. Bound the envelope before allocation
+/// and validate it with the shared codec rather than a separate parser.
 async fn read_terminal(read: &mut tokio::net::unix::OwnedReadHalf) -> io::Result<DictationEgress> {
     let len = read.read_u32().await? as usize;
     if len == 0 || len > DICTATION_MAX_HEADER_BYTES {

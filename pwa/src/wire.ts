@@ -1,19 +1,11 @@
-/** The wire schema this client speaks.
+/** The greeting and every outgoing frame carry this version. A test compares it with
+ * `PROTO_V` in `crates/proto/src/frame.rs`.
  *
- *  One number for the whole protocol: the greeting that opens a connection
- *  carries it, and so does every frame this client sends. It is the same
- *  number as `PROTO_V` in `crates/proto/src/frame.rs`, and the two are checked
- *  against each other by a test rather than by anyone remembering.
- *
- *  There is no grace period. A server refuses a greeting older than its own
- *  outright, because accepting two schemas means two paths through the one
- *  match arm that decides what a device may send, and a second path there is
- *  how a containment bypass has twice been introduced here.
- *
- *  Bumping this therefore kills every installed copy of the app until it is
- *  force-closed and reopened once. That cost is the point of bumping it at a
- *  deploy that is being watched, rather than discovering the version mechanism
- *  does not work at the first moment it is genuinely needed. */
+ * The server requires an exact match. Supporting multiple schemas would add
+ * authorization paths, which have caused containment bypasses. A version bump requires
+ * installed apps to reload the new build. Make that change during an observed deploy so
+ * the refusal path is exercised before an incompatible schema needs it.
+ */
 export const PROTO_V = 2;
 
 export interface Frame {
@@ -30,61 +22,35 @@ export interface Frame {
   parts?: number;
 }
 
-/** Whether a frame carries anything the user interface shows.
+/** Heartbeats report liveness through `heartbeat-ok` / `heartbeat-lost`. Redrawing for
+ * each heartbeat can destroy input in views that replace their DOM.
  *
- *  The control plane's heartbeat is a liveness ping and nothing more — its
- *  arrival is already surfaced as `heartbeat-ok` / `heartbeat-lost`. Redrawing
- *  the whole view for one means the interface rebuilds itself every few seconds
- *  while the user is standing still, which is churn at best and, where a view
- *  replaces its own DOM, actively destructive to whatever they are doing in it.
+ * Keep `notify_state` eligible for redraw: it arrives on control subscription and after
+ * notification changes, when the bell needs updating.
  *
- *  `notify_state` is not exempt, and the difference is worth stating: it is not
- *  periodic. It arrives when this device subscribes to the control channel —
- *  once per connection, at a moment the view is being rebuilt anyway — and
- *  after a change, which is always this device's own tap and is the only thing
- *  that moves the bell it just pressed. A heartbeat redraws for nothing; this
- *  redraws exactly when something the user is looking at has changed.
- *
- *  A **read's answer** — `file_listing` or `file_window` — is exempt for a
- *  different reason again, and it is the sharper of the two. It is not
- *  periodic and it does carry something the user is looking at; but it is
- *  addressed to one screen, which draws it from the state the connection's own
- *  `file-listing` / `file-window` event produces. A blanket redraw on top of
- *  that is not a second copy of the same paint: it is a full re-render of the
- *  whole app for every page of a scrub, on the one screen whose entire purpose
- *  is to redraw smoothly under a moving finger — and it is what would take the
- *  half-typed path out of the path field, which survives a re-render of its own
- *  screen and not a rebuild of the screen.
- *
- *  The connection already returns these above the frame event, so nothing
- *  reaches here through that path today. This is the second answer to the same
- *  question and it is stated rather than assumed: a read answer is not a record
- *  and no view redraws for one.
+ * Read replies (`file_listing` and `file_window`) update their screen through dedicated
+ * connection events. A second, app-wide redraw for each reader page can rebuild the
+ * screen and erase a half-typed path. The connection returns before emitting a frame
+ * event for these replies. Excluding them here also preserves that rule for callers
+ * that pass them directly.
  */
 export function frameAffectsView(frame: Frame): boolean {
   if (frame.channel !== 'control') return true;
   return frame.type !== 'heartbeat' && frame.type !== 'file_listing' && frame.type !== 'file_window';
 }
 
-/** The greeting that opens a connection, before any Noise message.
- *
- *  Plaintext, and the only thing on this link that is: the encrypted session
- *  it announces does not exist yet. It carries the version so a stale client
- *  is refused at the greeting — before it is enrolled, before a token is
- *  burned, and before its first frame arrives in a shape the server no longer
- *  parses.
+/** The only plaintext message on the link precedes the Noise handshake. Its version lets
+ * the server reject an incompatible app before enrolment, token consumption or frame
+ * parsing.
  */
 export interface ClientHello {
   op: 'pair' | 'resume' | 'pair_request';
   v: number;
 }
 
-/** Builds the greeting for `op`.
- *
- *  Here rather than at the two call sites in `conn.ts`, so the version cannot
- *  be sent on the resume path and forgotten on the pairing path — the version
- *  gates both, and a phone pairing fresh from a stale cached app is a real
- *  state rather than a hypothetical one. */
+/** Both pairing and resume use this greeting builder so neither path omits the version.
+ * The server can therefore reject pairing from a stale cached app at the greeting.
+ */
 export function encodeHello(op: ClientHello['op']): string {
   const hello: ClientHello = { op, v: PROTO_V };
   return JSON.stringify(hello);
@@ -103,45 +69,34 @@ export type ServerMsg =
   | { op: 'frame'; frame: Frame }
   | { op: 'replay_gap'; channel: string; missing_from: number; missing_to: number }
   | { op: 'history'; channel: string; frames: Frame[] }
-  // A store-served tail for `channel` has been relayed whole — gap marker and
-  // records ahead of it. Sent even for an empty tail.
+  // The store-served tail for `channel`, including its gap marker and following
+  // records, has been relayed completely. Sent even for an empty tail.
   | { op: 'tail_complete'; channel: string }
-  // FROZEN. `{op:'error', message}` is the one shape on this wire that can
-  // never change, and it is not frozen for tidiness.
+  // Keep `{op: 'error', message}` compatible with installed apps. The switch in
+  // `Conn.onTransport` silently drops unknown operations, so a new refusal operation
+  // would be invisible to the stale clients that need it.
   //
-  // The switch in `Conn.onTransport` drops any op it does not know, silently
-  // and by design — a client cannot act on a message it cannot read. That
-  // makes every *other* op invisible to an out-of-date app, which is exactly
-  // the app that has to be told it is out of date. A refusal on a new,
-  // dedicated op would reach nobody who needed it.
-  //
-  // So the version refusal rides this one, and the sentence the operator reads
-  // is composed entirely by the server: an old client cannot help compose it,
-  // because it does not know the server's version and does not know it is old.
-  // Adding a required field here, renaming it, or moving the sentence out of
-  // `message` breaks the refusal for every app already installed — which is
-  // every app that will ever see it.
+  // The server composes the entire version-refusal sentence in `message`. Adding a
+  // required field, renaming a field or moving the sentence would prevent installed
+  // clients from displaying the refusal.
   | { op: 'error'; message: string };
 
 export interface PairingBundle {
   token: string;
   server_pub_hex: string;
-  /** The CA fingerprint an older QR carries. Optional, and never read.
-   *
-   *  Nothing in this app ever recomputed or compared it. What authenticates a
-   *  pairing is the pinned server Noise static key, checked against
-   *  `server_pub_hex` before msg3. The server has stopped emitting it; the
-   *  field stays here only so a QR printed before that change still parses,
-   *  because a paper QR does not get redeployed. */
+  /** Retained for older printed QR bundles, but never read or compared. The pinned
+   * server Noise static key authenticates pairing through the `server_pub_hex` check
+   * before message 3. The server no longer emits the CA fingerprint.
+   */
   ca_fingerprint?: string;
   ws_url: string;
   wg_endpoint: string;
   wg_subnet_base: string;
 }
 
-/** Why the server turned a `pair_request` away. The list `PairRefusal::ALL`
- *  in `crates/proto/src/wire.rs` names. The phone draws no sentence for any of
- *  them: every one is answered by asking again, with the same code. */
+/** Mirrors `PairRefusal::ALL` in `crates/proto/src/wire.rs`. The phone retries every
+ * refusal with the same code and displays no refusal sentence.
+ */
 export const PAIR_REFUSALS = ['no_session', 'wrong_peer', 'busy', 'limit', 'expired'] as const;
 export type PairRefusal = typeof PAIR_REFUSALS[number];
 
@@ -160,17 +115,13 @@ export interface PairPayload {
   pop: string;
 }
 
-/** One enrolled device, as `device_list` describes it.
+/** The server supplies these fields without client recomputation. It derives `this_one`
+ * from the Noise session used for the listing. Do not infer it from locally stored ids.
  *
- *  Every field is the server's judgement rather than this app's, and none of
- *  them is recomputed here. `this_one` in particular is decided from the Noise
- *  session the listing was asked on — the only place the answer is honest —
- *  so a phone must never derive it by comparing ids it happens to hold.
- *
- *  `revocable` says whether a slide on this row can take the device's access
- *  away *completely*; `note` is what to do instead when it cannot. `note` is
- *  `null` rather than absent when there is nothing to say, so the shape does
- *  not change between rows. */
+ * The `revocable` flag indicates whether the slider can remove all access. The `note`
+ * field describes the alternative when access cannot be removed, and is `null` when no
+ * note is needed.
+ */
 export interface DeviceRow {
   device_id: string;
   name: string;
@@ -181,27 +132,28 @@ export interface DeviceRow {
   this_one: boolean;
   revocable: boolean;
   note: string | null;
-  /** When the device last connected, in unix milliseconds; 0 means unknown
-   *  (a server older than the field, or a device not seen since). */
+  /** Last connection time in Unix milliseconds. Zero means unknown: the server predates
+   * the field or the device has not connected since it was added.
+   */
   last_seen_at: number;
 }
 
-/** The most characters a device name may have, as
- *  `proto::payload::DEVICE_NAME_MAX`. Counted in characters (code points),
- *  as the server counts them, never in UTF-16 units. */
+/** Matches `proto::payload::DEVICE_NAME_MAX`. Count Unicode code points, as the server
+ * does, rather than UTF-16 code units.
+ */
 export const DEVICE_NAME_MAX = 32;
 
-/** The answer to `list_devices`: every enrolled device, in the server's own
- *  order. Never stored and carrying `seq: 0`, like a read's answer. */
+/** Lists every enrolled device in server order. Replies use `seq: 0` and are never
+ * stored, like read replies.
+ */
 export interface DeviceList {
   devices: DeviceRow[];
 }
 
-/** The answer to a `revoke_device`, correlated by the nonce the phone signed.
- *
- *  `ok` is true for one outcome only — the one where every step ran. `reason`
- *  is a word out of a closed set the server holds, or a word of the root
- *  helper's own passed through verbatim; `null` when `ok`. */
+/** Correlated by the signed nonce. The `ok` flag is true only when every revocation step
+ * succeeds. The `reason` field is a server refusal word or a verbatim root-helper
+ * reason, and is `null` on success.
+ */
 export interface RevokeAck {
   nonce: string;
   device_id: string;
@@ -209,20 +161,18 @@ export interface RevokeAck {
   reason: string | null;
 }
 
-/** One usage window as a harness reported it: the share used, in whole
- *  percent and not capped at 100, and when it starts again, in unix
- *  milliseconds. */
+/** Harness-reported usage in whole percent, without a cap at 100. The reset time is in
+ * Unix milliseconds.
+ */
 export interface UsageWindow {
   pct: number;
   resets_at_ms: number;
 }
 
-/** What one harness answered about its usage limits.
- *
- *  **A window is absent rather than zero when it was not reported**, and the
- *  phone draws a dash for it. `error` is the sentence the operator reads about
- *  why there is no number, composed on the server and drawn verbatim; a body
- *  carrying one carries no window from an earlier check. */
+/** An unreported window is absent, so the phone displays a dash rather than zero. The
+ * server composes `error` for verbatim display. An error response includes no windows
+ * from earlier checks.
+ */
 export interface HarnessLimits {
   weekly?: UsageWindow;
   five_hour?: UsageWindow;
@@ -231,32 +181,33 @@ export interface HarnessLimits {
   checked_at_ms: number;
 }
 
-/** The answer to a `usage_limits`, one entry per harness and always both. The
- *  wire key for Claude Code is `claude-code`; this side names it `claude`.
- *  Sent to the asking device alone with `seq: 0`, and never stored. */
+/** The usage report always includes both harnesses. The wire key `claude-code` maps to
+ * `claude` here.
+ * Sent only to the requesting device with `seq: 0` and never stored.
+ */
 export interface UsageLimits {
   claude: HarnessLimits;
   codex: HarnessLimits;
 }
 
-/** Where an offered model runs. Only the Ollama row sets one. Mirrors
- *  `proto::payload::ModelPlace`. */
+/** Only Ollama entries specify a location. Mirrors `proto::payload::ModelPlace`.
+ */
 export type ModelPlace = 'local' | 'cloud';
 
-/** One model a launch can start on. `id` is the run name a launch carries and
- *  the recents store; `label` is what the wheel shows. Mirrors
- *  `proto::payload::LaunchModelEntry`. */
+/** The `id` is sent in launches and stored in recents. The wheel displays `label`.
+ * Mirrors `proto::payload::LaunchModelEntry`.
+ */
 export interface LaunchModelEntry {
   id: string;
   label: string;
   place?: ModelPlace;
 }
 
-/** The answer to a `launch_models`: the models one harness row offers, the
- *  ones used recently (newest first), and the one the wheel opens on when none
- *  was. `unreachable` is set when the list's source did not answer. Sent to
- *  the asking device alone with `seq: 0`, never stored, correlated by nonce.
- *  Mirrors `proto::payload::LaunchModelsAnswer`. */
+/** Lists one harness row's models, recents in newest-first order, and the initial wheel
+ * selection when no recent model exists. The `unreachable` flag means the list source
+ * did not answer. Replies are nonce-correlated, sent only to the requesting device with
+ * `seq: 0`, and never stored. Mirrors `proto::payload::LaunchModelsAnswer`.
+ */
 export interface LaunchModelsAnswer {
   nonce: string;
   models: LaunchModelEntry[];
@@ -272,20 +223,14 @@ export function encodeClient(msg: ClientMsg): Uint8Array {
   return enc.encode(JSON.stringify(msg));
 }
 
-/** Reads what the server sent, and deliberately does not check its version.
+/** The server's greeting check validates the version so this client can display
+ * the server's refusal. Rejecting frames here would produce an empty screen without an
+ * explanation.
  *
- *  The asymmetry with the greeting is intended. The greeting's version is
- *  checked once, by the server, which is the side that can act on the answer:
- *  it refuses and says so. Nothing useful is available to this side of a
- *  version disagreement — an app that rejected the server's frames would
- *  produce a dead screen with no sentence on it, which is the outcome the
- *  refusal exists to prevent.
- *
- *  A frame from an *older* server must therefore keep working exactly as it
- *  did: unknown ops are dropped by the caller, unknown frame kinds are ignored
- *  by the views, and a body in a shape this app does not know is rejected by
- *  its own validator with a reason. A version test here would convert all
- *  three of those into one new failure mode and buy nothing. */
+ * For frames from older servers, the caller drops unknown operations, views ignore
+ * unknown frame kinds, and body validators reject unsupported shapes with a reason. A
+ * version check here would replace those behaviors with a single failure mode.
+ */
 export function decodeServer(bytes: Uint8Array): ServerMsg {
   return JSON.parse(dec.decode(bytes)) as ServerMsg;
 }

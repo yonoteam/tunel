@@ -1,9 +1,7 @@
 use super::*;
 
-// -- The marks table ---------------------------------------------------
-
-/// Every event the machine can be handed, each liveness included, so a
-/// walk over this and `ALL` visits every cell of `next`.
+/// Every event `next` accepts, with each liveness, so iterating over this
+/// and `ALL` visits every cell of `next`.
 fn every_event() -> Vec<Event> {
     let mut evs = vec![
         E::HarnessSpoke,
@@ -39,22 +37,21 @@ fn owes(kind: MarkKind) -> Option<Mark> {
     Some(Mark { kind, reason: None })
 }
 
-/// The marks table, cell by cell, walked against `next` itself.
+/// Checks the marks table cell by cell against the transitions `next`
+/// returns.
 ///
-/// The rows are written out by hand. A table derived from `mark` would
-/// agree with it by construction and check nothing — the failure mode this
-/// codebase has paid for more than once.
+/// The rows are written out by hand. Rows derived from `mark` would agree
+/// with it by construction and check nothing.
 ///
-/// Three properties, and each can fail on its own:
+/// Three properties, each of which can fail on its own:
 ///
-/// - every `To` cell of `next` owes exactly the mark decided for it,
-///   **including the cells that owe nothing** — a row asserting `None` is
-///   what stops `HandoffDeclared` or `Swept { Alive }` quietly acquiring a
-///   mark, and skipping them is how a cell drifts unnoticed;
-/// - a `To` cell the rows do not mention fails the walk, so a new
-///   transition cannot appear owing an undecided mark;
-/// - a row the walk never reaches fails too, so a row cannot survive the
-///   transition it describes being deleted.
+/// - every `To` cell of `next` queues exactly the mark in its row,
+///   **including the cells that queue nothing**. A row asserting `None`
+///   catches `HandoffDeclared` or `Swept { Alive }` starting to queue a mark.
+/// - a `To` cell with no row fails, so a new transition cannot be added
+///   without a decided mark.
+/// - a row that no cell reaches fails, so a row cannot remain after its
+///   transition is removed.
 #[test]
 fn every_transition_that_moves_a_record_owes_exactly_the_mark_decided_for_it() {
     let unknown = || Liveness::Unknown("systemctl said nothing".into());
@@ -63,9 +60,9 @@ fn every_transition_that_moves_a_record_owes_exactly_the_mark_decided_for_it() {
     let swept = |liveness| E::Swept { liveness };
 
     let rows: Vec<(S, Event, S, Option<Mark>)> = vec![
-        // A harness message is liveness and nothing else; the pick-up and
-        // resume marks are owed by `Launched`, which still knows what the
-        // session was before it.
+        // A harness message only proves liveness. The `Launched` event queues the
+        // pick-up and resume marks, because its origin state still shows
+        // what the session was before.
         (S::Starting, E::HarnessSpoke, S::Running, None),
         (S::HandedOff, E::HarnessSpoke, S::Running, None),
         (S::Stopped, E::HarnessSpoke, S::Running, None),
@@ -82,8 +79,8 @@ fn every_transition_that_moves_a_record_owes_exactly_the_mark_decided_for_it() {
             S::Starting,
             owes(MarkKind::Resumed),
         ),
-        // The mark rides `KillConfirmed`; marking the declaration would
-        // need a retraction on `KillFailed`, and a trace has none.
+        // The mark is queued on `KillConfirmed`. Marking the declaration
+        // would need a retraction on `KillFailed`, and a trace has none.
         (S::Starting, E::HandoffDeclared, S::HandingOff, None),
         (S::Running, E::HandoffDeclared, S::HandingOff, None),
         (
@@ -128,10 +125,10 @@ fn every_transition_that_moves_a_record_owes_exactly_the_mark_decided_for_it() {
             S::Stopped,
             owes(MarkKind::Stopped),
         ),
-        // Undoing a declaration is not something that happened to the
-        // session. The `interrupted` mark from a `Starting` record stands
-        // regardless: `KillFailed` there is a `Stay` and reaches none of
-        // this, so these marks say what was ordered, not what completed.
+        // Undoing a declaration is not an event in the session. The
+        // `interrupted` mark already queued remains: `KillFailed` from
+        // `Starting` is a `Stay` and has no row here, so these marks record
+        // what was ordered, not what completed.
         (S::HandingOff, E::KillFailed, S::Running, None),
         (
             S::Running,
@@ -145,8 +142,8 @@ fn every_transition_that_moves_a_record_owes_exactly_the_mark_decided_for_it() {
             S::Stopped,
             owes(MarkKind::Exited),
         ),
-        // The one mark with a reason, asserted by value: it is the only
-        // account of a refusal anywhere, and no state word says it.
+        // The one mark with a reason, asserted by value: no other record
+        // explains the refusal, and no state word states it.
         (
             S::Starting,
             E::ConnectionRefused,
@@ -204,10 +201,10 @@ fn every_transition_that_moves_a_record_owes_exactly_the_mark_decided_for_it() {
             S::Stopped,
             owes(MarkKind::Stopped),
         ),
-        // A ceiling kill owes the same `stopped` record a confirmed kill
-        // does, and carries no reason of its own: `next` writes the
-        // sentence onto the record and the queue takes that, so the trace
-        // and the activity map cannot come to say different things.
+        // A ceiling kill queues the same `stopped` mark as a confirmed kill,
+        // with no reason of its own: `next` writes the sentence onto the
+        // record and the queue uses it, so the trace and the activity map
+        // cannot show different sentences.
         (
             S::Starting,
             E::KilledAtLimit,
@@ -244,16 +241,16 @@ fn every_transition_that_moves_a_record_owes_exactly_the_mark_decided_for_it() {
             S::Running,
             None,
         ),
-        // No generation of the reconfigured resident remains: a confirmed
-        // death, owed the same `stopped` record as every other.
+        // No generation of the reconfigured resident remains. That is a
+        // confirmed stop and queues the same `stopped` mark as every other.
         (
             S::Reconfiguring,
             E::ReconfigurationGone,
             S::Stopped,
             owes(MarkKind::Stopped),
         ),
-        // A sweep that finds a record's unit alive corrects this control
-        // plane's bookkeeping. Nothing happened to the session.
+        // A sweep that finds a record's unit alive corrects the control
+        // plane's own record. Nothing happened to the session.
         (S::HandingOff, swept(Liveness::Alive), S::Running, None),
         (S::Stopped, swept(Liveness::Alive), S::Running, None),
         (S::Unreachable, swept(Liveness::Alive), S::Running, None),

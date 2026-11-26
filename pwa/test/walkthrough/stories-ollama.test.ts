@@ -1,26 +1,18 @@
 // @vitest-environment jsdom
 //
-// Codex on Ollama, driven end to end against a fake Ollama.
+// These stories launch Codex against fake Ollama through the picker, real control plane
+// and shim. The Ollama row offers local and cloud models on one wheel, using the
+// labels Ollama and local. The session row, banner and model sheet must
+// reflect the choice.
 //
-// The operator: "using Ollama to launch the Codex harness with the model of
-// my choice". So the story is the launch picker's third row, the model list it
-// asks Ollama for, the launch that carries the chosen name to a real control
-// plane and a real shim, and what the operator then reads on the row, in the
-// banner and in the model sheet.
+// Launch Codex through Ollama with the selected model. Both Claude Code and Codex
+// offer model selection at launch. Label locally served models local rather than
+// this computer.
 //
-// Since the launch wheel, the row is the wheel's third: the operator's
-// "this model picker could be generalised to both Claude Code and Codex, so
-// that users can choose from launch", with the row reading "Ollama", the
-// local and cloud models on one wheel, and the tag for a model on this
-// computer the operator's word: "“this computer” could be replaced with
-// “local”".
-//
-// What only the fake Codex's journal can say is asserted there: that the
-// app-server was told its provider is Ollama, and that the chosen model went
-// out on `thread/start` and, after a switch, on `turn/start`. A screen naming
-// the model would pass just as well if the name had never left the phone.
-//
-// Its own file because vitest runs files in parallel.
+// The fake Codex journal verifies provider configuration and the model sent on
+// `thread/start` and, after a switch, `turn/start`. Screen text alone would pass even if
+// the choice never reached the harness. Separate files let vitest run stories in
+// parallel.
 import { test, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -32,31 +24,27 @@ import { walkthroughCanRun } from './prerequisites.js';
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
 
-/** The local Ollama's list, in the order it answers it: a local model that
- *  is not alphabetically first leads, so "opens on the first local" is not
- *  also "opens on the top row", and a cloud model pulled under its run name
- *  that the catalogue also lists. */
+/** The first local model is not alphabetically first, distinguishing initial selection
+ * from the top displayed row. The pulled cloud model is also in the catalogue to check
+ * deduplication by run name. */
 const OLLAMA_LOCAL = ['qwen3:0.6b', 'gemma4:e4b', 'nemotron-3-ultra:cloud'];
-/** Ollama's cloud catalogue, as ollama.com lists it: bare names. */
+/** The cloud catalogue supplies bare names, as ollama.com does. */
 const OLLAMA_CATALOG = ['glm-5.3', 'clef:27b', 'nemotron-3-ultra'];
-/** What the shim offers the session: the local list in Ollama's order, then
- *  each catalogue model not already pulled, under its run name. */
+/** The offered ids list preserves local response order, then lists unpulled catalogue
+ * models under their run names. */
 const OFFERED_IDS = ['qwen3:0.6b', 'gemma4:e4b', 'nemotron-3-ultra:cloud', 'glm-5.3:cloud', 'clef:27b-cloud'];
 
 const OLLAMA_ROW = '[data-harness="codex-ollama"]';
 
-/** Sends a message from the composer, the way a thumb does. */
 function say(phone: Phone, text: string): void {
   phone.typeInto('[data-chat]', text);
   phone.slide('[data-send]');
 }
 
-/** The line under the session bar: folder, harness on Ollama, model. */
 function eyebrow(phone: Phone): string {
   return phone.$('[data-session-context]')?.textContent ?? '';
 }
 
-/** The wheel's rows, top to bottom, as what each shows: its label and its tag. */
 function wheelRows(phone: Phone): string[] {
   return phone.all('[data-wheel-row]').map((row) => {
     const name = row.querySelector('.model-wheel-name')?.textContent ?? '';
@@ -73,7 +61,6 @@ function note(phone: Phone): string {
   return phone.$('[data-ollama-models-note]')?.textContent ?? '';
 }
 
-/** Opens the launch picker on the browse root and picks the Ollama row. */
 async function pickOllama(phone: Phone, folder: string): Promise<void> {
   phone.tap('[data-new-resident]');
   await phone.until('the folder picker is listing', () => phone.$('[data-launch-here]'), 10000);
@@ -82,7 +69,6 @@ async function pickOllama(phone: Phone, folder: string): Promise<void> {
   phone.tap(OLLAMA_ROW);
 }
 
-/** Whether a launch control can be used: drawn, shown, and enabled. */
 function usable(phone: Phone, selector: string): boolean {
   const button = phone.$(selector) as HTMLButtonElement | null;
   return button !== null && !button.hidden && !button.disabled;
@@ -92,17 +78,18 @@ runIf('the Ollama row offers local and cloud models on one wheel, and a cloud mo
   await story('ollama-launch', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    // The operator: the Ollama row says "Ollama".
+    // The Ollama row must be labelled Ollama.
     expect(phone.screen()).not.toContain('Codex on Ollama');
     await pickOllama(phone, 'ollama-alpha');
     expect(phone.$(OLLAMA_ROW)?.closest('label')?.textContent?.trim()).toBe('Ollama');
 
     await phone.until('the wheel is drawn', () => wheelRows(phone).length > 0, 10000);
-    // Alphabetical by what each row shows, each tagged where it runs, and the
-    // pulled cloud model and its catalogue entry one row.
+    // Sort by displayed label and tag each row with where it runs, independently of
+    // initial selection. The pulled cloud model and its catalogue entry produce one row.
     expect(wheelRows(phone), 'the rows are not the local and cloud models, alphabetical, each tagged')
       .toEqual(['clef:27b cloud', 'gemma4:e4b local', 'glm-5.3 cloud', 'nemotron-3-ultra cloud', 'qwen3:0.6b local']);
-    // Opens on the first local model Ollama listed, by the operator's ruling.
+    // Initial selection follows Ollama's local response order rather than displayed
+    // alphabetical order.
     expect(centred(phone), 'the wheel did not open on the first local model').toBe('qwen3:0.6b');
     expect(usable(phone, '[data-create-launch]'), 'the launch is not offered with a model in the band').toBe(true);
 
@@ -116,20 +103,21 @@ runIf('the Ollama row offers local and cloud models on one wheel, and a cloud mo
     say(phone, 'still there');
     await phone.until('the resident answers', () => phone.screen().includes('echo: still there'), 20000);
 
-    // What the client asked the harness for, which no screen can show. The
-    // resident's own process is the one that started the thread.
+    // The journal verifies what the resident's harness process received, beyond what the
+    // screen displays.
     const journal = stack.codexJournal();
     const threadStart = journal.find((e) => e.method === 'thread/start');
     expect((threadStart?.params as { model?: string } | undefined)?.model,
       'the centred model did not reach thread/start under its run name').toBe('glm-5.3:cloud');
     const argv = journal.find((e) => e.argv !== undefined && e.pid === threadStart?.pid)?.argv ?? [];
     expect(argv, 'the app-server was not told its provider is Ollama').toContain('model_provider=ollama');
-    // The catalog Codex reads its model metadata from names every offered id.
+    // Codex reads model metadata from this catalogue. Include every offered id to avoid
+    // fallback-metadata warnings on turns using those models.
     const flag = argv.find((a) => a.startsWith('model_catalog_json='));
     expect(flag, 'the app-server was not given a model catalog').toBeDefined();
     const catalogPath = JSON.parse(flag!.slice('model_catalog_json='.length)) as string;
-    // Written in the stack's own temporary directory, which goes with the
-    // stack, never in the machine's, which nothing here empties.
+    // Keep the generated catalogue in the stack's scratch directory for teardown. The
+    // machine's temporary directory is outside that cleanup.
     expect(path.dirname(catalogPath), 'the catalog was written outside the stack')
       .toBe(path.join(stack.dir, 'tmp'));
     const catalog = JSON.parse(readFileSync(catalogPath, 'utf8')) as { models: { slug: string }[] };
@@ -139,8 +127,8 @@ runIf('the Ollama row offers local and cloud models on one wheel, and a cloud mo
     await phone.until('the banner names the harness on Ollama and the model',
       () => eyebrow(phone).includes('Codex · Ollama') && eyebrow(phone).includes('glm-5.3:cloud'), 20000);
 
-    // The session's own sheet offers the same models, and a switch rides the
-    // next turn.
+    // The session sheet must use the same model list, and a switch must reach a
+    // subsequent turn.
     phone.tap(`[data-model-picker="${modelId}"]`);
     await phone.until('the model sheet opens', () => phone.$(`[data-model-sheet="${modelId}"]`), 5000);
     expect(phone.all('[data-harness-model]').map((b) => b.getAttribute('data-harness-model')).sort(),
@@ -148,8 +136,8 @@ runIf('the Ollama row offers local and cloud models on one wheel, and a cloud mo
     phone.tap('[data-harness-model="qwen3:0.6b"]');
     await phone.until('the sheet closes on the tap that picks',
       () => phone.$('[data-model-sheet-wrap]') === null, 5000);
-    // A chat handled ahead of the switch carries none, so each attempt sends
-    // another message.
+    // Inbound workers can deliver chat before the switch, omitting the new model
+    // parameter. Send another message until a turn includes it.
     const carried = (): (string | undefined)[] => stack.codexJournal()
       .filter((e) => e.method === 'turn/start')
       .map((e) => (e.params as { model?: string } | null)?.model);
@@ -173,7 +161,7 @@ runIf('with no Ollama answering, the picker says so and offers no launch', async
     expect(usable(phone, '[data-create-launch]'), 'a launch was offered with no Ollama').toBe(false);
     expect(usable(phone, '[data-launch-here]'), 'a launch was offered with no Ollama').toBe(false);
 
-    // The other rows are untouched by it: plain Codex launches as it always did.
+    // An Ollama failure must not disable plain Codex launches.
     phone.tap('[data-harness="codex"]');
     expect(phone.$('[data-ollama-models-note]'), 'the Ollama sentence outlived its row').toBeNull();
     expect(usable(phone, '[data-create-launch]')).toBe(true);

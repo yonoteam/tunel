@@ -1,21 +1,9 @@
-//! What the control plane's own trace records actually say, against the type
-//! that declares it.
-//!
-//! The trace body vocabulary is the largest hand-mirrored surface in this
-//! system: the phone holds its own table of the same words, and until this
-//! round the only statement that the two agreed was a sentence of prose on
-//! each side — one of which had already gone stale naming a file that moved.
-//! `lifecycle::MarkerBody` is the Rust half of that statement, and the unit
-//! tests beside it pin what the type writes.
-//!
-//! This file pins the thing a unit test cannot reach: that the **daemon**
-//! writes what the type says. The marker is assembled in `daemon/held_import.rs`
-//! from an obligation the registry hands it, so the type and the writer are two
-//! producers of one shape, and a reader of a stored trace has no way to tell
-//! which of them drifted. Each test below takes the obligation the registry
-//! actually holds, drains it, and compares the record that crossed the link
-//! against the body the type builds from that same obligation — so a field
-//! added, renamed or dropped on either side fails here.
+//! Compare daemon-emitted marks with `lifecycle::MarkerBody`, whose unit
+//! tests alone cannot verify daemon construction. Capture pending registry
+//! marks before draining them, then compare delivered records with typed
+//! bodies built from those marks. Field additions, omissions or renames
+//! therefore fail at the writer boundary. The app maintains its own trace
+//! vocabulary, checked separately through conformance vectors.
 
 use std::sync::Arc;
 
@@ -26,8 +14,8 @@ use tunel_cp::lifecycle::{Event, MarkerBody};
 use tunel_cp::registry::{Obligation, Registry, ResidentState};
 use tunel_cp::testing::{register_resident_with_session as register_at, CpBuilder};
 
-/// Reports every unit gone, so nothing here can be undone by a reconciliation
-/// pass deciding a record's resident is still alive.
+/// The launcher reports gone so reconciliation cannot restore a live state
+/// during trace assertions.
 struct GoneLauncher;
 
 impl ResidentLauncher for GoneLauncher {
@@ -45,8 +33,6 @@ impl ResidentLauncher for GoneLauncher {
     }
 }
 
-/// A bound control plane with a collector on its link, and a registry path a
-/// test can open for itself.
 struct Harness {
     cp: Arc<Cp>,
     link: tunel_cp::testing::CollectedLink,
@@ -69,10 +55,8 @@ fn harness() -> Harness {
     }
 }
 
-/// The obligations a record is currently holding. Read before the drain,
-/// because the drain strikes them off — and read through its own short-lived
-/// `Registry`, since one holds the registry's file lock for its whole
-/// lifetime and the drain needs it.
+/// Read pending marks before the drain removes them. Keep the registry
+/// handle short-lived because its lifetime file lock is also needed by the drain.
 fn owed(registry_path: &std::path::Path, model_id: &str) -> Vec<Obligation> {
     Registry::load_or_create(registry_path)
         .unwrap()
@@ -82,9 +66,8 @@ fn owed(registry_path: &std::path::Path, model_id: &str) -> Vec<Obligation> {
         .clone()
 }
 
-/// Every `tunel` record the link carried, oldest first, whatever its subtype
-/// — so a failure says what did arrive rather than only that something did
-/// not.
+/// The helper includes every `tunel` subtype so failure diagnostics reveal
+/// unexpected records rather than only a missing expected subtype.
 fn tunel_records(link: &tunel_cp::testing::CollectedLink) -> Vec<serde_json::Value> {
     link.bodies("trace")
         .into_iter()
@@ -92,10 +75,8 @@ fn tunel_records(link: &tunel_cp::testing::CollectedLink) -> Vec<serde_json::Val
         .collect()
 }
 
-/// The plain case: a transition that owes a mark and nothing to explain. Every
-/// key, by value — a marker that grew one would be a field the phone has no
-/// rule for, and one that lost `state_since` would put the record at the time
-/// it was drained rather than the time it happened.
+/// Compare every key and value. In particular, losing `state_since`
+/// would substitute drain time for transition time on the app.
 #[test]
 fn a_drained_mark_is_exactly_the_body_its_type_declares() {
     let h = harness();
@@ -122,10 +103,9 @@ fn a_drained_mark_is_exactly_the_body_its_type_declares() {
     );
 }
 
-/// The one cell of the table that carries an account. `reason` is a sentence
-/// this server wrote and a person is shown as it stands, and it is the only
-/// thing that says why a launch which never connected was disbelieved rather
-/// than merely lost — so it has to survive the drain and land under that key.
+/// The daemon preserves the reason from `Event::ConnectionRefused` on a
+/// `Starting` record. It explains why the unverified connection caused
+/// `Stopped`, which state alone cannot distinguish from other endings.
 #[test]
 fn a_drained_mark_carries_its_account_where_the_type_says_it_does() {
     let h = harness();
@@ -158,10 +138,8 @@ fn a_drained_mark_carries_its_account_where_the_type_says_it_does() {
     );
 }
 
-/// A refusal's two machine words sit flat beside `refused`, which is the shape
-/// the phone reads — not the `{"refused":{…}}` its own serde produces for the
-/// registry file it waited in. Reading one of those for the other is what the
-/// two types exist to make impossible, and this is where the two shapes meet.
+/// Serialize refusal command and reason flat beside `subtype` on the wire.
+/// The nested `MarkKind::Refused` representation belongs only in the registry.
 #[test]
 fn a_drained_refusal_is_flat_on_the_wire_and_nested_in_the_registry() {
     let h = harness();
@@ -178,7 +156,6 @@ fn a_drained_refusal_is_flat_on_the_wire_and_nested_in_the_registry() {
     }
     let owed = owed(&h.registry_path, "proj-cccc");
     assert_eq!(owed.len(), 1);
-    // What the registry file holds, which is not what the wire holds.
     assert_eq!(
         serde_json::to_value(owed[0].mark).unwrap(),
         serde_json::json!({
@@ -203,9 +180,8 @@ fn a_drained_refusal_is_flat_on_the_wire_and_nested_in_the_registry() {
     assert_eq!(records[0]["because"], serde_json::json!("unknown_field"));
 }
 
-/// Whatever a mark is, the word it reaches the phone under is one of the eight
-/// this module declares. A subtype outside that list is a record the client
-/// has no rule for at all, which it draws as nothing.
+/// Every emitted marker subtype must belong to `MarkDetail::SUBTYPES` so the
+/// writer cannot introduce an undeclared trace word.
 #[test]
 fn every_subtype_the_daemon_writes_is_one_the_vocabulary_declares() {
     let h = harness();

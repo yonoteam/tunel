@@ -1,16 +1,12 @@
-//! Integration tests for `main.rs`'s CLI, driven against the real compiled
-//! `tunel-updated` binary. `main.rs` had no test coverage of its own before
-//! this file.
+//! Integration tests for the CLI in `main.rs`, run against the compiled
+//! `tunel-updated` binary.
 //!
 //! **Every subprocess this file waits on goes through [`run_with_timeout`],
-//! never a bare `Command::output()`.** A first draft of this file computed
-//! its own timing assertion *after* `Command::output()` had already
-//! returned — which meant that assertion was unreachable in exactly the
-//! case it was meant to guard: a genuine hang blocks `output()` itself, so
-//! `cargo test` (which has no per-test timeout of its own) simply hangs too,
-//! never reaching the assertion, and the process leaks. `run_with_timeout`
-//! bounds every subprocess this file spawns and waits on with a real
-//! deadline, killing it and panicking loudly if it is exceeded.
+//! never a bare `Command::output()`.** A timing assertion made after
+//! `Command::output()` returns cannot fire on a hang, because the hang blocks
+//! `output()` itself. `cargo test` has no per-test timeout, so the test hangs
+//! and the child process is left running. `run_with_timeout` kills the child
+//! and panics when its deadline passes.
 
 use proto::testing::WAIT;
 use std::io::{BufRead as _, Write as _};
@@ -55,10 +51,10 @@ fn run_list(store_dir: &Path, admin_socket: &Path) -> std::process::Output {
     )
 }
 
-/// Connects to `card_socket` and enrolls a fresh candidate key the way a
-/// phone would (a real `deploy_enroll` frame over a real connection),
-/// blocking (this test drives no async runtime of its own). Returns the
-/// 8-character fingerprint the daemon reports.
+/// Enrolls a new candidate key by sending an `enroll` request over
+/// `card_socket`, as a phone's `deploy_enroll` does, with blocking I/O because
+/// this file runs no async runtime. Returns the 8-character hex fingerprint
+/// the daemon reports.
 fn enroll_over_card_sock(card_socket: &Path) -> String {
     use ed25519_dalek::SigningKey;
 
@@ -80,9 +76,8 @@ fn enroll_over_card_sock(card_socket: &Path) -> String {
     line.push('\n');
     writer.write_all(line.as_bytes()).unwrap();
 
-    // Nothing is pending yet at this point (this is the very first thing
-    // done against a freshly provisioned store), so the very first line
-    // back is the Fingerprint reply itself -- no initial Card to drain.
+    // The store is new and nothing is staged, so the daemon sends no initial
+    // card and the first line is the fingerprint reply.
     let mut resp_line = String::new();
     reader
         .read_line(&mut resp_line)
@@ -99,13 +94,12 @@ fn enroll_over_card_sock(card_socket: &Path) -> String {
         .to_string()
 }
 
-/// **The required deliverable**: `trust` (and `list`) must succeed, promptly,
-/// while the daemon is running -- not hang, and not silently fail closed.
+/// Property: `trust` and `list` succeed promptly while the daemon is running,
+/// without hanging and without failing.
 ///
-/// Drives the real built binary as both the daemon (`run`, spawned as a
-/// child process) and the desk commands (`trust`, `list`, run to completion
-/// while that child is still alive) — proving the fix end to end rather
-/// than only at the library level.
+/// The built binary runs as the daemon (`run`, a child process) and as the
+/// desk commands (`trust`, `list`, each run to completion while the daemon is
+/// alive), so the test covers the binary and not only the library.
 #[test]
 fn trust_and_list_succeed_while_the_daemon_is_running() {
     let store_dir = tempfile::tempdir().unwrap();
@@ -130,11 +124,10 @@ fn trust_and_list_succeed_while_the_daemon_is_running() {
 
     let fingerprint = enroll_over_card_sock(&card_socket);
 
-    // THE regression this test exists to close: `trust`, run against a
-    // store the daemon has locked open, must complete promptly with a
-    // clear success -- not hang. Bounded well under `run_with_timeout`'s
-    // own kill-and-panic fallback so a real hang fails loudly rather than
-    // stalling the whole suite.
+    // The regression this test covers: `trust` against a store the daemon
+    // holds locked must succeed promptly instead of hanging. The 5 s bound is
+    // well under `run_with_timeout`'s deadline, so a slow `trust` fails this
+    // assertion before the child is killed.
     let start = Instant::now();
     let trust_output = run_trust(store_dir.path(), &admin_socket, &fingerprint);
     let trust_elapsed = start.elapsed();
@@ -155,8 +148,7 @@ fn trust_and_list_succeed_while_the_daemon_is_running() {
         "expected a promotion confirmation naming {fingerprint}, got {trust_stdout:?}"
     );
 
-    // `list`, same conditions, must also succeed and reflect what `trust`
-    // just did.
+    // `list` under the same conditions must show the key `trust` promoted.
     let list_output = run_list(store_dir.path(), &admin_socket);
     assert!(
         list_output.status.success(),
@@ -169,9 +161,8 @@ fn trust_and_list_succeed_while_the_daemon_is_running() {
         list_text.contains(&fingerprint),
         "`list` should show the newly pinned signer {fingerprint}: {list_text}"
     );
-    // `promote_candidate` MOVES the key from `candidates/` to `signers/`
-    // (`Store::promote_candidate`'s own doc comment), so it should no
-    // longer appear in the candidates section at all once trusted.
+    // `Store::promote_candidate` moves the key from `candidates/` to
+    // `signers/`, so the trusted key is absent from the candidates section.
     let candidates_section = list_text
         .split("candidates awaiting `trust`:")
         .nth(1)
@@ -183,9 +174,9 @@ fn trust_and_list_succeed_while_the_daemon_is_running() {
     );
 }
 
-/// Property: `list` and `trust` against a store with **no** daemon running
-/// at all still work — the direct-`Store::open` fallback path, which must
-/// not regress as the daemon-first routing above it changes.
+/// Property: `list` and `trust` work with **no** daemon running. This covers
+/// the fallback that opens the store directly when no daemon accepts a
+/// connection on `admin.sock` (`AdminOutcome::NotRunning`).
 #[test]
 fn list_and_trust_work_with_no_daemon_running() {
     let store_dir = tempfile::tempdir().unwrap();
@@ -199,7 +190,7 @@ fn list_and_trust_work_with_no_daemon_running() {
     );
     let list_text = String::from_utf8_lossy(&list_output.stdout);
     assert!(list_text.contains("pinned signers:"));
-    assert!(list_text.contains("none")); // an empty, freshly-provisioned store
+    assert!(list_text.contains("none")); // the new store has no signers
 
     let trust_output = run_trust(store_dir.path(), &admin_socket, "deadbeef");
     assert!(
@@ -208,13 +199,11 @@ fn list_and_trust_work_with_no_daemon_running() {
     );
 }
 
-/// Every way `admin.sock` can fail to be a live, answering listener, with
-/// the daemon running and holding the store's lock (all rows this test can
-/// drive without real root), must still leave `trust`/`list` bounded --
-/// never an unbounded hang. `run_with_timeout`
-/// is what turns "hangs forever" into "this test fails, loudly, promptly"
-/// rather than stalling the whole suite the way a first attempt at this
-/// exact scenario once did (documented in the task report).
+/// Property: with the daemon running and holding the store's lock, `trust`
+/// fails and returns for every `admin.sock` state this test can create without
+/// root: the socket removed, replaced by a plain file, or not connectable
+/// (mode `000`). `run_with_timeout` turns a hang into a prompt test failure
+/// instead of a stalled suite.
 #[test]
 fn trust_never_hangs_regardless_of_what_is_at_the_admin_socket_path() {
     let store_dir = tempfile::tempdir().unwrap();
@@ -236,7 +225,7 @@ fn trust_never_hangs_regardless_of_what_is_at_the_admin_socket_path() {
     );
     wait_for_sockets(&mut daemon, &[&admin_socket, &card_socket]);
 
-    // Row: socket unlinked entirely.
+    // Row: the socket file is removed.
     std::fs::remove_file(&admin_socket).unwrap();
     let out = run_trust(store_dir.path(), &admin_socket, "deadbeef");
     assert!(
@@ -246,7 +235,7 @@ fn trust_never_hangs_regardless_of_what_is_at_the_admin_socket_path() {
         String::from_utf8_lossy(&out.stdout)
     );
 
-    // Row: socket replaced by a plain file.
+    // Row: a plain file at the socket path.
     std::fs::write(&admin_socket, b"not a socket").unwrap();
     let out = run_trust(store_dir.path(), &admin_socket, "deadbeef");
     assert!(
@@ -256,8 +245,8 @@ fn trust_never_hangs_regardless_of_what_is_at_the_admin_socket_path() {
     );
     std::fs::remove_file(&admin_socket).ok();
 
-    // Row: a real socket that exists but is unreadable/unwritable
-    // (`chmod 000`) -- connect() itself fails with EACCES.
+    // Row: a bound socket with mode `000`, so `connect()` fails with
+    // `EACCES`.
     let listener = std::os::unix::net::UnixListener::bind(&admin_socket).unwrap();
     std::fs::set_permissions(
         &admin_socket,
@@ -278,8 +267,8 @@ fn trust_never_hangs_regardless_of_what_is_at_the_admin_socket_path() {
     );
 }
 
-/// A second `tunel-updated run` against the same store must report the
-/// conflict and exit, not block silently forever.
+/// Property: a second `tunel-updated run` against the same store exits
+/// non-zero and names the lock conflict instead of blocking.
 #[test]
 fn a_second_run_against_the_same_store_reports_the_conflict_instead_of_hanging() {
     let store_dir = tempfile::tempdir().unwrap();
@@ -301,8 +290,8 @@ fn a_second_run_against_the_same_store_reports_the_conflict_instead_of_hanging()
     );
     wait_for_sockets(&mut first, &[&admin_socket]);
 
-    // A second daemon, same store, different sockets (so it is the store's
-    // own lock being contended, not a socket bind collision).
+    // The second daemon uses different socket paths, so the conflict is on
+    // the store's lock and not on a socket bind.
     let run_dir2 = tempfile::tempdir().unwrap();
     let card_socket2 = run_dir2.path().join("card.sock");
     let stage_socket2 = run_dir2.path().join("stage.sock");
@@ -343,8 +332,8 @@ fn a_second_run_against_the_same_store_reports_the_conflict_instead_of_hanging()
 
 /// Property: `run` without `--operator` exits non-zero and names the flag.
 ///
-/// Mutation: give `--operator` a default. Run: the daemon starts and the
-/// subprocess is killed by the timeout instead of exiting at once.
+/// Mutation: give `--operator` a default. The daemon starts, and the
+/// subprocess is killed at the timeout instead of exiting at once.
 #[test]
 fn run_requires_operator() {
     let mut cmd = Command::new(bin_path());
@@ -357,7 +346,7 @@ fn run_requires_operator() {
 /// Property: a bad account is refused at startup with the updater's own
 /// message naming `--operator`, never a clap "unexpected argument".
 ///
-/// Mutation: skip `Operator::parse` in `main`. Run: the daemon starts.
+/// Mutation: skip `Operator::parse` in `main`. The daemon starts.
 #[test]
 fn run_refuses_a_bad_operator() {
     for bad in ["root", "a b"] {

@@ -1,11 +1,9 @@
-//! Finding Claude Code processes among a unit's processes, against real
-//! processes in the real `/proc`.
+//! These tests exercise found-process scanning against real `/proc` entries. Bound stand-ins with `sleep
+//! 300`, give each its own process group and kill the entire group on guard drop, including
+//! after test failure.
 //!
-//! Operator, 2026-10-25: "the resident isatools has launched several Claude
-//! Code processes … they are not detected by tunel."
-//!
-//! Every process here is `sleep 300` at most, in a process group of its own,
-//! and the whole group is killed when its guard drops, whatever the test did.
+//! Several Claude Code processes launched by a resident were not detected by tunel. Scan
+//! the unit's processes to identify nested Claude sessions for display.
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
@@ -15,14 +13,13 @@ use tunel_cp::found::{
     found_in_unit, start_time, FoundProcess, TranscriptMode, MAX_PROC_LIST_BYTES,
 };
 
-/// No process these tests spawn has pid 1 as its parent: they are children of
-/// the test binary or of each other. Standing in for the unit's main process
-/// where the test is not about it.
+/// A MainPID unrelated to the fixture tree. Every spawned process is a child of the test
+/// binary or another fixture process, never pid 1.
 const UNRELATED_MAIN_PID: i32 = 1;
 
 const PINNED: &str = "/x/isatoks/origs/claude-code/2.1.226";
 
-/// One spawned process group, killed and reaped on drop.
+/// Kill and reap the process group even when the test unwinds.
 struct Group {
     leader: Child,
 }
@@ -44,7 +41,6 @@ impl Group {
         self.leader.id() as i32
     }
 
-    /// The pid the script printed on its first line of output.
     fn printed_pid(&mut self) -> i32 {
         let out = self.leader.stdout.take().expect("stdout is piped");
         let mut line = String::new();
@@ -71,8 +67,7 @@ fn argv0(pid: i32) -> Result<Option<String>, String> {
     Ok(Some(String::from_utf8_lossy(first).into_owned()))
 }
 
-/// Waits until `/proc` shows `pid` running under the name `name`, rather than
-/// the bash that has not exec'd yet.
+/// Wait for exec to replace bash's argv before scanning the stand-in process.
 #[track_caller]
 fn wait_named(pid: i32, name: &str) {
     proto::testing::wait_past(
@@ -97,9 +92,8 @@ fn proc_root() -> &'static Path {
     Path::new("/proc")
 }
 
-// Operator, 2026-10-25: "the resident isatools has launched several Claude
-// Code processes … they are not detected by tunel." Quantity: the pids found,
-// and the start time each is identified by.
+// Several Claude Code processes launched by a resident were not detected by tunel. The
+// scan must identify a Claude-shaped process in the unit and exclude other programs.
 #[test]
 fn a_claude_shaped_process_in_the_unit_is_found() {
     let claude = Group::spawn(&format!("exec -a {PINNED} sleep 300"), |_| {});
@@ -119,13 +113,11 @@ fn a_claude_shaped_process_in_the_unit_is_found() {
     assert_eq!(found[0].session_uuid, None);
 }
 
-// Operator, 2026-10-25: "the resident isatools has launched several Claude
-// Code processes … they are not detected by tunel." Quantity: the pids found
-// when the only Claude is the unit's own harness.
+// Several Claude Code processes launched by a resident were not detected by tunel. The
+// scan must exclude the unit's main process and its already-displayed harness.
 #[test]
 fn the_residents_own_harness_is_not_found() {
-    // The leader stands in for the shim, the unit's main process; its child is
-    // the harness the resident row already shows.
+    // Model the shim as the unit leader and the already-displayed harness as its child.
     let mut unit = Group::spawn(
         &format!("(exec -a {PINNED} sleep 300) & echo $!; wait"),
         |_| {},
@@ -135,8 +127,8 @@ fn the_residents_own_harness_is_not_found() {
     let pids = [unit.pid(), harness];
 
     assert_eq!(found_in_unit(proc_root(), &pids, unit.pid()), vec![]);
-    // The same process tree with a different main pid is found, so the
-    // exclusion above is the main pid's doing.
+    // Change only MainPID to prove exclusion comes from the resident's own harness
+    // relationship.
     let elsewhere = found_in_unit(proc_root(), &pids, UNRELATED_MAIN_PID);
     assert_eq!(
         elsewhere.iter().map(|p| p.pid).collect::<Vec<_>>(),
@@ -144,9 +136,8 @@ fn the_residents_own_harness_is_not_found() {
     );
 }
 
-// Operator, 2026-10-25: "the resident isatools has launched several Claude
-// Code processes … they are not detected by tunel." Quantity: how many rows a
-// Claude with a Claude-shaped child of its own produces.
+// Several Claude Code processes launched by a resident were not detected by tunel. The
+// scan must exclude Claude helpers whose parent is also Claude to avoid duplicate rows.
 #[test]
 fn a_claude_started_by_claude_is_not_found_twice() {
     let child_name = "/x/claude-code/helper";
@@ -167,9 +158,8 @@ fn a_claude_started_by_claude_is_not_found_twice() {
     );
 }
 
-// Operator, 2026-10-25: "the resident isatools has launched several Claude
-// Code processes … they are not detected by tunel." Quantity: what a pid that
-// no longer exists contributes to the list.
+// Several Claude Code processes launched by a resident were not detected by tunel. The
+// scan must skip processes that exit before their metadata can be read.
 #[test]
 fn a_pid_that_has_exited_is_skipped() {
     let mut gone = Command::new("true").spawn().expect("failed to spawn true");
@@ -183,16 +173,15 @@ fn a_pid_that_has_exited_is_skipped() {
     assert_eq!(start_time(proc_root(), pid), None);
 }
 
-// Operator, 2026-10-25: "the resident isatools has launched several Claude
-// Code processes … they are not detected by tunel." Quantity: the working
-// directory and transcript mode read back for a found process.
+// Several Claude Code processes launched by a resident were not detected by tunel. The
+// scan must read the session id, cwd and transcript mode from the process metadata.
 #[test]
 fn the_working_directory_and_environment_are_read_from_proc() {
     let dir = tempfile::tempdir().unwrap();
     let canonical = dir.path().canonicalize().unwrap();
     let uuid = "0f8e2c4a-91b7-4d3e-a5c6-7b8d9e0f1a2b";
-    // `sleep` would refuse the flags, so a bash carries them; two commands
-    // keep it from exec'ing `sleep` in its place.
+    // Use bash to retain the flags that sleep would reject. Two shell commands prevent bash
+    // from replacing itself with sleep.
     let claude = Group::spawn(
         &format!("exec -a {PINNED} bash -c 'sleep 300 & wait' --session-id {uuid}"),
         |cmd| {
@@ -215,25 +204,24 @@ fn the_working_directory_and_environment_are_read_from_proc() {
     );
 }
 
-/// A `/proc` written by hand, for what a live process cannot be made to show:
-/// an environment that cannot be read, a command line past the cap, bytes
-/// that are not UTF-8.
+/// Inject proc files for unreadable environments, oversized command lines and non-UTF-8 bytes
+/// that live fixtures cannot produce reliably.
 struct FakeProc {
     root: tempfile::TempDir,
 }
 
-/// The fake process's parent, which the fake `/proc` does not contain.
+/// The fake parent is absent from the injected proc tree.
 const FAKE_PPID: i32 = 77;
 const FAKE_PID: i32 = 4242;
 const FAKE_START: u64 = 31_337;
 
 impl FakeProc {
-    /// One process, `FAKE_PID`, with this cmdline and (if `Some`) environ.
     fn with(cmdline: &[u8], environ: Option<&[u8]>) -> FakeProc {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join(FAKE_PID.to_string());
         std::fs::create_dir(&dir).unwrap();
-        // Fields 3 to 21 are filler; 4 is the ppid and 22 the start time.
+        // Fill stat fields 3 through 21, then append start time at field 22. Field 4 supplies
+        // the parent pid.
         let mut fields: Vec<String> = (3..=21).map(|_| "0".to_owned()).collect();
         fields[0] = "S".to_owned();
         fields[4 - 3] = FAKE_PPID.to_string();
@@ -259,8 +247,8 @@ fn nul_joined(args: &[&[u8]]) -> Vec<u8> {
         .collect()
 }
 
-// Quantity: the mode of a process whose environment cannot be read, and that
-// its row is still produced.
+// An unreadable environment must retain the found row without claiming default transcript
+// storage.
 #[test]
 fn an_environment_that_cannot_be_read_is_not_the_default_directory() {
     let cmdline = nul_joined(&[PINNED.as_bytes()]);
@@ -271,15 +259,15 @@ fn an_environment_that_cannot_be_read_is_not_the_default_directory() {
     assert_eq!(found.len(), 1, "the row must still be produced: {found:?}");
     assert_eq!(found[0].mode, TranscriptMode::CustomConfigDir);
     assert_eq!(found[0].start_time, FAKE_START);
-    // The control: the same process with an empty, readable environment.
+    // Use an empty readable environment as the control for default transcript mode.
     assert_eq!(
         FakeProc::with(&cmdline, Some(b"")).found()[0].mode,
         TranscriptMode::Default
     );
 }
 
-// Quantity: whether a command line past the cap is judged, and the mode an
-// environment past the cap reads as.
+// Reject oversized command lines and avoid default transcript assumptions for oversized
+// environments.
 #[test]
 fn a_command_line_or_environment_past_the_cap_is_not_trusted() {
     let cap = MAX_PROC_LIST_BYTES as usize;
@@ -296,7 +284,6 @@ fn a_command_line_or_environment_past_the_cap_is_not_trusted() {
     assert_eq!(found[0].mode, TranscriptMode::CustomConfigDir);
 }
 
-// Quantity: the session id read from a command line whose id is not UTF-8.
 #[test]
 fn a_session_id_that_is_not_utf8_is_no_session_id() {
     let uuid = b"0f8e2c4a-91b7-4d3e-a5c6-7b8d9e0f1a2b";
@@ -308,7 +295,7 @@ fn a_session_id_that_is_not_utf8_is_no_session_id() {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].session_uuid, None, "byte {bad:#x}");
     }
-    // The control: the same command line with the id intact.
+    // Use the same command line with valid UTF-8 as a positive control.
     let cmdline = nul_joined(&[PINNED.as_bytes(), b"--session-id", uuid]);
     assert_eq!(
         FakeProc::with(&cmdline, Some(b"")).found()[0]

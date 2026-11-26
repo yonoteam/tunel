@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Download a signed release and run its prebuilt installer as the operator.
+# Run the installer only after verifying the downloaded release signature and checksum.
 set -euo pipefail
 
 TUNEL_MINISIGN_PUBKEY='__TUNEL_MINISIGN_PUBKEY__'
 fail() { printf '%s\n' "$1" >&2; exit 1; }
-# Match the sentinel without repeating it in the emitted release script.
+# Match the unset-key sentinel without duplicating its full text in the release script.
 [[ $TUNEL_MINISIGN_PUBKEY != __TUNEL_* ]] || fail 'This copy of get-tunel.sh has no release key. Download it from a release.'
 [[ ${TUNEL_TEST_ONLY_UID:-$(id -u)} != 0 ]] || fail 'Run get-tunel.sh as your own account, without sudo.'
 
@@ -24,7 +24,7 @@ case $# in
     *) fail 'Usage: get-tunel.sh [--yes]' ;;
 esac
 PREFIX=${PREFIX:-/etc/tunel}
-# Keep the same prefix after changing into the download directory.
+# Preserve a relative prefix across the change to the download directory.
 [[ $PREFIX == /* ]] || PREFIX="$PWD/$PREFIX"
 MODE=first-install
 if [[ -f $PREFIX/vapid_pub.txt && -f $PREFIX/tunneld.toml && -f $PREFIX/cp.toml && -d $PREFIX/state-cp && -z ${REPROVISION:-} ]]; then
@@ -32,7 +32,7 @@ if [[ -f $PREFIX/vapid_pub.txt && -f $PREFIX/tunneld.toml && -f $PREFIX/cp.toml 
 fi
 TTY=${TUNEL_TEST_ONLY_TTY:-/dev/tty}
 HAVE_TTY=0
-# The piped entry point uses stdin for this script, so questions use a separate fd.
+# The piped script occupies stdin, so read operator answers through a separate terminal fd.
 if { exec 3<>"$TTY"; } 2>/dev/null; then
     HAVE_TTY=1
 fi
@@ -68,7 +68,7 @@ if [[ $MODE == first-install ]]; then
     CLAUDE_BIN=$(command -v claude || true)
     CODEX_BIN=$(command -v codex || true)
     [[ -n $CLAUDE_BIN || -n $CODEX_BIN ]] || fail 'Install Claude Code or Codex so claude or codex is on your PATH, then run this again.'
-    # command -v may return a relative PATH entry. Pass absolute paths to sudo.
+    # The command `command -v` can return a relative PATH entry. Pass absolute paths to sudo.
     for name in CLAUDE_BIN CODEX_BIN; do
         value=${!name}
         [[ -z $value || $value == /* ]] || printf -v "$name" '%s/%s' "$PWD" "$value"
@@ -81,7 +81,7 @@ APT=${TUNEL_TEST_ONLY_APT:-apt-get}
 "$SUDO" "$APT" install -y wireguard-tools nftables minisign curl python3 socat apparmor bubblewrap
 
 DOWNLOAD=$(mktemp -d)
-# Keep the verified files available for inspection or a later retry.
+# Retain verified files for inspection or an installation retry.
 trap 'printf "Download directory: %s\n" "$DOWNLOAD"' EXIT
 BASE_URL=${TUNEL_RELEASE_URL:-}
 if [[ -z $BASE_URL ]]; then

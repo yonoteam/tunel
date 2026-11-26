@@ -18,7 +18,7 @@ one-time prerequisites before running the gate:
 
     rustup component add rustfmt clippy
     npm --prefix pwa ci
-    npm --prefix pwa run install:browser  # locked Playwright 1.62.1: chromium-headless-shell, webkit
+    npm --prefix pwa run install:browser  # locked Playwright 1.65.1: chromium-headless-shell, webkit
     sudo npm --prefix pwa run install:browser:ci  # webkit's system libraries (root; not needed by the other browser)
     cargo install cargo-audit --version 0.22.2 --locked
     cargo install cargo-nextest --locked

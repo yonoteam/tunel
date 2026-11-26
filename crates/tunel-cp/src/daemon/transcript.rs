@@ -1,82 +1,80 @@
-//! What was said at a keyboard while the tunnel was not watching.
+//! Imports the conversation typed at a keyboard while the session ran outside
+//! the tunnel.
 //!
-//! A session held outside the tunnel — stopped from the phone, carried on with
-//! `claude --resume` in a terminal, picked back up — leaves no trace here at
-//! all. The tunnel cannot witness a keyboard, so the only account of that
-//! period is the harness's own transcript, and this module reads it.
+//! A session held outside the tunnel (stopped from the phone, continued with
+//! `claude --resume` in a terminal, then picked up again) writes nothing to the
+//! trace store during that period. The only record of the period is the
+//! harness's own transcript, and this module reads it.
 //!
-//! Three properties shape everything below.
+//! Three properties constrain the code below.
 //!
 //! **The file belongs to another program.** Its format is outside this
-//! project's control and can change without warning. So every step degrades to
-//! "we could not read it" and never to a wrong record: a line that will not
-//! parse is skipped and counted, a record whose time cannot be read is
-//! ignored, and a transcript that cannot be found or opened produces one
-//! honest note rather than a reconstruction.
+//! project's control and can change without warning. Every step therefore
+//! fails as "the transcript could not be read" and never produces a wrong
+//! record: a line that does not parse is skipped and counted, a record whose
+//! time cannot be read is skipped, and a transcript that cannot be found or
+//! opened produces one note saying so instead of a reconstruction.
 //!
-//! **What comes out is marked as imported.** Every record this module produces
-//! carries `"type": "imported"` on the wire — its own kind, not the kind a
-//! witnessed record carries with a label added to the text. An agent reading a
-//! trace tells the two apart by reading a field.
+//! **Every produced record is marked as imported.** Each carries
+//! `"type": "imported"` on the wire, a kind of its own, not the kind of a
+//! record the tunnel delivered live with a label added to the text. A reader
+//! of the trace tells the two apart by one field.
 //!
-//! **The path is derived, never supplied.** It is built from the registry's own
-//! `session_id` and the resident's own directory, and deliberately does not
-//! travel through `browse.rs`. That module's contract is device-supplied paths;
-//! widening it to also mean "paths we derived ourselves" is how a containment
-//! check acquires a second meaning and then a bypass.
+//! **The path is derived, never supplied.** It is built from the registry's
+//! `session_id` and the resident's directory, and deliberately does not go
+//! through `browse.rs`. That module checks device-supplied paths. Widening it
+//! to also accept paths the control plane derived would give its containment
+//! check a second meaning, which is how a bypass gets in.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::registry::ImportCursor;
 
-/// How much transcript this will read before giving up on it.
+/// The largest transcript the import reads.
 ///
-/// A bound rather than a limit anyone is expected to reach: the largest
-/// transcript observed while this was written was under a hundred kilobytes,
-/// and a session would have to run for a very long time to approach this. It
-/// exists because the read happens while the resident's lifecycle gate is held,
-/// and an unbounded read there is the shape of defect this round spent a task
-/// removing from the stop path. Over the bound the import degrades to its note,
-/// which is the same answer as any other unreadable file.
+/// No session is expected to reach it: the largest transcript observed when
+/// the bound was set was under a hundred kilobytes. It exists because the read
+/// happens while the resident's lifecycle gate is held, and an unbounded read
+/// under that gate would also delay the resident's stop. A larger transcript
+/// produces the unreadable note, the same result as any other unreadable
+/// file.
 pub(crate) const MAX_TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
 
-/// The wire `type` every record produced here carries. Its own kind, so
-/// witnessed and imported are told apart by reading one field.
+/// The wire `type` of every record produced here, so live and imported
+/// records are told apart by one field.
 ///
-/// A type with one variant rather than a `&str`, because that field is the
-/// whole of the distinction: a record built through these types cannot come
-/// out claiming to be a witnessed one, however the fields around it are
-/// filled in.
+/// It is an enum with one variant and not a `&str`, because that field is the
+/// whole distinction: a record built through these types cannot serialize as
+/// a live record, whatever the other fields hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordKind {
     Imported,
 }
 
-/// Where the words came from. One value today; a field rather than an
-/// assumption because "imported" says only that the tunnel did not see it
-/// happen, and the next thing that is true of will not be a terminal.
+/// Where the imported text came from. There is one value now. It is a field
+/// because "imported" states only that the tunnel did not deliver the record
+/// live, and a future import source need not be a terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Terminal,
 }
 
-/// Whose words these are, where the phone needs telling.
+/// Marks a record as text typed by a person.
 ///
-/// The same marker `deliver_chat` puts on the operator's own typed text, so
-/// the phone has one rule for "this is what the operator said" rather than one
-/// per path.
+/// The `deliver_chat` path applies the same marker to typed text, so the phone uses one
+/// authorship rule for live chat and imported transcripts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
     Operator,
 }
 
-/// Who said it. The transcript's `user` records are two different things —
-/// what a person typed, and what the harness fed back into its own
-/// conversation — and [`HeldRecord::typed`] is what separates them.
+/// The record's author. A transcript's `user` records are of two kinds, text
+/// a person typed and content the harness wrote back into its own
+/// conversation, and [`HeldRecord::typed`] separates them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -85,10 +83,10 @@ pub enum Role {
 }
 
 impl Role {
-    /// The word on the wire, its own method for the reason the lifecycle
-    /// marks' subtypes are: it is written into a durable trace and read back
-    /// later, so it must not move when a variant is renamed here. Tied to the
-    /// derive above by a test, since both produce it.
+    /// The wire word, written by a method as the lifecycle marks' subtypes
+    /// are, because it is stored in a durable trace and read back later and
+    /// must not change when a variant is renamed. A test checks that it equals
+    /// the `Serialize` derive's output, since both produce the word.
     fn as_wire(self) -> &'static str {
         match self {
             Role::User => "user",
@@ -97,31 +95,30 @@ impl Role {
     }
 }
 
-/// The two boundaries an import can put in a trace, and what each is allowed
-/// to carry.
+/// The two boundary records an import can write to a trace, and the fields
+/// each may carry.
 ///
-/// Internally tagged on `subtype`, which makes the degradation structural
-/// rather than a convention: `reason` — the note that stands where the words
-/// would have been — is expressible on [`Boundary::Unreadable`] and nowhere
-/// else, and `unreadable_lines` — how much of a transcript that *was* read
-/// would not parse — only on [`Boundary::KeyboardResume`]. A boundary claiming
-/// both would be claiming the transcript was and was not read.
+/// The enum is internally tagged on `subtype`, so the type system enforces
+/// which fields go with which boundary. `reason`, the note written in place of
+/// the imported records, exists only on [`Boundary::Unreadable`].
+/// `unreadable_lines`, the count of lines that did not parse in a transcript
+/// that was read, exists only on [`Boundary::KeyboardResume`]. A boundary with
+/// both would state that the transcript was and was not read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub enum Boundary {
-    /// The reconstructed boundary: the session was carried on at a keyboard
-    /// from about here. Inferred from the transcript's own timestamps —
-    /// nothing witnessed it — which is why it is an imported record and not a
+    /// The reconstructed boundary: the session continued at a keyboard from
+    /// about this point. It is inferred from the transcript's timestamps, not
+    /// observed by the tunnel, which is why it is an imported record and not a
     /// lifecycle mark.
     KeyboardResume {
-        /// Lines that would not parse. Omitted when there were none: a
-        /// transcript read whole must not claim lines it could not read, and a
-        /// zero written out reads as a claim rather than as silence.
+        /// Lines that did not parse. The key is omitted when the count is
+        /// zero, so a transcript read in full carries no count at all.
         #[serde(default, skip_serializing_if = "is_zero")]
         unreadable_lines: usize,
     },
-    /// The honest failure. The transcript could not be found, opened, or read,
-    /// and this record says so where the words would have been.
+    /// The transcript could not be found, opened or read, and this record
+    /// says so in place of the imported records.
     Unreadable { reason: String },
 }
 
@@ -131,28 +128,25 @@ fn is_zero(n: &usize) -> bool {
 
 /// One imported conversational record, in the shape the phone renders.
 ///
-/// Every field is here because a site writes it today, and this serializes to
-/// exactly those bytes — including the two keys that are omitted rather than
-/// written as `null` or `false`. Porting the construction below onto this type
-/// must not rewrite the protocol, so the tests assert the whole body by value.
+/// The serialized bytes are the protocol, including the two keys that are
+/// omitted instead of written as `null` or `false`, so the tests assert the
+/// whole body by value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportedRecord {
     #[serde(rename = "type")]
     pub kind: RecordKind,
     pub source: Source,
     pub role: Role,
-    /// When it was said, from the record's own timestamp. Never the time of
-    /// the import.
+    /// The record's own timestamp, never the time of the import.
     pub at: u64,
-    /// The harness's own `message` object, carried through rather than
-    /// rewritten, so a tool call held at the keyboard reaches the phone as a
-    /// tool call.
+    /// The harness's own `message` object, copied unchanged, so a tool call
+    /// made at the keyboard reaches the phone as a tool call.
     pub message: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunel_origin: Option<Origin>,
-    /// Written only when true. A `false` on the wire would have the phone draw
-    /// the dangling-message marker's absence as a decision rather than as the
-    /// ordinary case.
+    /// Written only when true. A `false` on the wire would make the phone read
+    /// the absent unanswered marker as a decision, not as the ordinary case of
+    /// an answered message.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unanswered: bool,
 }
@@ -161,43 +155,38 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// One imported item out of a thread a harness handed back, in the shape the
-/// phone renders.
+/// One imported item from a thread the harness returned on resume, in the
+/// shape the phone renders.
 ///
-/// The sibling of [`ImportedRecord`], and it carries an `item` where that
-/// carries a `message` because the two are different things: a transcript's
-/// record *is* a message with a role, and a thread's item is a typed thing that
-/// may be a command that ran, a file that changed, or an approval that was
-/// asked — none of which has a role, and none of which is expressible as one.
-/// Forcing them into the record above would mean either inventing a role for a
-/// command or dropping every item that is not a message, and the second is a
-/// silent loss of most of what a keyboard session does.
+/// It carries an `item` where [`ImportedRecord`] carries a `message`, because
+/// a transcript record is a message with a role, while a thread item is typed
+/// and may be a command that ran, a file that changed, or an approval request,
+/// none of which has a role. Using [`ImportedRecord`] would require inventing a
+/// role for a command or dropping every item that is not a message, and
+/// dropping them would silently lose most of what a keyboard session does.
 ///
-/// The three keys they share mean exactly the same thing in both, which is what
-/// lets the phone tell witnessed from imported by reading one field whichever
-/// harness produced it.
+/// The three keys the two types share have the same meaning in both, so the
+/// phone tells live from imported records by one field for either harness.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportedItem {
     #[serde(rename = "type")]
     pub kind: RecordKind,
     pub source: Source,
-    /// When it was said. The *turn's* time, because an item inside a resumed
-    /// turn carries none of its own — so every item of one turn shares it, and
-    /// the order within a turn is the order they arrived in.
+    /// The *turn's* time, because an item inside a resumed turn has no time of
+    /// its own. Every item of one turn shares it, and items within a turn keep
+    /// their arrival order.
     pub at: u64,
-    /// The harness's own item, carried through rather than rewritten, so
-    /// whatever it was at the keyboard is what reaches the phone.
+    /// The harness's own item, copied unchanged.
     pub item: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunel_origin: Option<Origin>,
-    /// Written only when true, for the reason its neighbour in
-    /// [`ImportedRecord`] is.
+    /// Written only when true, as in [`ImportedRecord`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub unanswered: bool,
 }
 
-/// One imported boundary record: the sentence that explains everything under
-/// it, or the note that stands where the words would have been.
+/// One imported boundary record: the keyboard-resume marker above the
+/// imported records, or the note written in their place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedBoundary {
     #[serde(rename = "type")]
@@ -208,59 +197,58 @@ pub struct ImportedBoundary {
     pub at: u64,
 }
 
-/// The body bytes for one of the types above. Infallible in practice — every
-/// field is plain JSON data — and one place saying so rather than an `expect`
-/// at each construction site.
+/// Serializes [`ImportedRecord`], [`ImportedItem`] or [`ImportedBoundary`].
+/// Every field is plain JSON data, so serialization cannot fail, and this
+/// function holds the one `expect` instead of one per construction site.
 fn body<T: Serialize>(value: &T) -> serde_json::Value {
     serde_json::to_value(value).expect("an imported record is plain JSON data")
 }
 
-/// One conversational record, already filtered and already understood well
-/// enough to place in a trace.
+/// One conversational record, filtered and parsed enough to place in a
+/// trace.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldRecord {
-    /// The transcript's own identity for this record, kept so a later import
-    /// can resume from exactly where this one stopped.
+    /// The transcript's own id for this record, kept so a later import can
+    /// resume exactly after it.
     pub uuid: String,
-    /// When it was said, in ms since the epoch, from the record's own
-    /// timestamp. Never the time of the import.
+    /// The record's own timestamp in ms since the epoch, never the time of
+    /// the import.
     pub at: u64,
     pub role: Role,
     /// Whether a person typed this at the keyboard. True only for a `user`
     /// record whose content is a plain string, which is the shape the harness
-    /// writes for a typed prompt — a `user` record carrying a content *array*
-    /// is the harness feeding a tool result or an injected note back into its
-    /// own conversation, and showing that as the operator's words would be a
-    /// wrong record.
+    /// writes for a typed prompt. A `user` record with a content *array* is a
+    /// tool result or an injected note the harness wrote into its own
+    /// conversation, and must not be shown as the operator's text.
     pub typed: bool,
-    /// The harness's own object for this record, carried through rather than
-    /// rewritten, so a tool call held at the keyboard reaches the phone as a
-    /// tool call. A transcript record's `message`, or a resumed thread's item —
-    /// which of the two is decided by the body function the import is publishing
-    /// through, [`record_body`] or [`item_body`], and never by inspecting this.
-    /// The single exception is a transcript record's string content, normalised
-    /// into one text block so the phone has one shape to render.
+    /// The harness's own object for this record, copied unchanged, so a tool
+    /// call made at the keyboard reaches the phone as a tool call. It is a
+    /// transcript record's `message` or a resumed thread's item. The body
+    /// function the import publishes through ([`record_body`] or
+    /// [`item_body`]) determines which, and this value is never inspected to
+    /// decide. The one change is that a transcript record's string content is
+    /// normalised into one text block, so the phone renders one shape.
     pub message: serde_json::Value,
 }
 
-/// A held period, split into what the phone is shown inline and what sits
-/// behind the gap marker.
+/// A held period, split into the records shown inline and the records behind
+/// the gap marker.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldPeriod {
     pub records: Vec<HeldRecord>,
-    /// Where the inline tail starts. Everything before this index is appended
-    /// to the store without being delivered, so the phone's own gap detection
-    /// draws the marker over it and fetches it only if asked.
+    /// Where the inline tail starts. Every record before this index is
+    /// appended to the store without being delivered, so the phone's gap
+    /// detection draws the marker over those records and fetches them only on
+    /// request.
     pub tail_from: usize,
-    /// The index of a message nobody answered, if the period ends in one.
+    /// The index of the unanswered message the period ends with, if any.
     pub unanswered: Option<usize>,
-    /// Lines that would not parse as JSON. Reported on the boundary record
-    /// rather than swallowed: a transcript this control plane could only
-    /// partly read must say so.
+    /// Lines that did not parse as JSON. The count is written on the boundary
+    /// record, so a partly read transcript is reported as such.
     pub unreadable_lines: usize,
 }
 
-/// Why an import produced nothing but a note.
+/// Why an import produced only the unreadable note.
 #[derive(Debug)]
 pub(crate) struct Unreadable(pub String);
 
@@ -272,15 +260,15 @@ impl std::fmt::Display for Unreadable {
 
 /// Where a previous import stopped.
 ///
-/// `after_ms` is the later of the last import's own end and the moment the
-/// session went down. Both bounds are needed: without the first a second
-/// pick-up re-imports what the first one carried, and without the second the
-/// very first import carries the whole witnessed conversation — which is in
-/// this file too, written by a resident whose words the tunnel already had.
+/// `after_ms` is the later of the last import's end and the time the session
+/// went down. Both bounds are needed. Without the first, a second pick-up
+/// imports again what the first one imported. Without the second, the first
+/// import copies the whole conversation the tunnel already delivered live,
+/// which the transcript also contains.
 ///
-/// `skip` holds the transcript's own identities for every record already
-/// carried across *at* `after_ms`. The millisecond itself is open — see
-/// [`read_after`] for why closing it lost records.
+/// `skip` holds the transcript ids of every record already imported *at*
+/// `after_ms`. The millisecond `after_ms` itself is not excluded. See
+/// [`Since::carried`] for why excluding it lost records.
 #[derive(Debug, Clone)]
 pub(crate) struct Since {
     pub after_ms: u64,
@@ -288,50 +276,48 @@ pub(crate) struct Since {
 }
 
 impl Since {
-    /// Whether the record at `at` identified by `id` has already been carried
-    /// across.
+    /// Whether the record at `at` with id `id` has already been imported.
     ///
-    /// **One comparison, called by both importers**, rather than the same two
-    /// lines written twice. A transcript on disk and a thread's turns handed
-    /// back over the adapter socket arrive by different routes and are read by
-    /// different code, but "has this already been imported" is one question
-    /// with one answer, and two copies of it would be two chances to close the
-    /// millisecond below or drop the name check — either of which is a silent
-    /// loss.
+    /// **Both importers call this one comparison.** A transcript on disk and a
+    /// thread's turns returned over the adapter socket arrive by different
+    /// routes and are read by different code, but whether a record was
+    /// already imported is one question. Two copies of the test would be two
+    /// places to exclude the cursor's millisecond or drop the id check, and
+    /// either change silently loses records.
     ///
-    /// The cursor's own millisecond stays **open**, and what has already been
-    /// carried out of it is named one id at a time.
+    /// The cursor's own millisecond is **not excluded**, and the records
+    /// already imported from it are listed one id at a time.
     ///
-    /// Closing it — `<=` against a cursor naming a single record — is a silent
-    /// loss, and the shape that produces one is ordinary: transcript times have
-    /// millisecond resolution, two records can share one, and the cursor is
-    /// written per record, so an import that stops between two siblings (a
-    /// store write that failed, a process that died mid-loop) leaves the second
-    /// one below a bound that never moves again. Nothing reports it; the words
-    /// are simply not in the account. The trade everywhere else in this import
-    /// is a visible duplicate over a silent loss, and this is the same trade.
+    /// Excluding it (`<=` against a cursor naming a single record) silently
+    /// loses records in an ordinary case. Transcript times have millisecond
+    /// resolution, two records can share one, and the cursor is written per
+    /// record. An import that stops between two records of one millisecond (a
+    /// failed store write, a process that died in the loop) leaves the second
+    /// record at or below a bound that never moves again. Nothing reports the
+    /// loss. Everywhere else this import prefers a visible duplicate to a
+    /// silent loss, and this is the same choice.
     ///
-    /// Which also makes the name check the mechanism rather than a guard: it is
-    /// what keeps the open millisecond from re-importing what came out of it,
-    /// and it covers the case no comparison of times can — a record that
-    /// appears after the last import bearing a time it has already passed.
+    /// The id check is therefore what prevents the cursor's millisecond from
+    /// being imported twice. It also covers a case no time comparison can: a
+    /// record that appears after the last import with a time the cursor has
+    /// already passed.
     pub(crate) fn carried(&self, at: u64, id: &str) -> bool {
         at < self.after_ms || self.skip.iter().any(|carried| carried == id)
     }
 }
 
-/// Folds one record that reached the store into the cursor the next import
+/// Adds one record that the store accepted to the cursor the next import
 /// resumes from.
 ///
-/// **Called by both importers, from the same place in each**: immediately after
-/// a record lands, never after a batch. The cursor is written from what the
-/// store actually took and never from what was intended, so a write that fails
-/// part way leaves the rest owed rather than silently dropped.
+/// **Both importers call this at the same point**: immediately after each
+/// record is appended, never after a batch. The cursor reflects what the
+/// store accepted, not what was attempted, so after a write fails part way
+/// the remaining records are imported next time instead of silently dropped.
 ///
-/// It accumulates every id at its own millisecond rather than only the last,
-/// because two records can share one: a cursor naming a single record forces
-/// its whole millisecond to be excluded by [`Since::carried`], and the sibling
-/// beside it is then lost rather than duplicated.
+/// It keeps every id at the cursor's millisecond, not only the last, because
+/// two records can share a millisecond. A cursor naming a single record would
+/// force [`Since::carried`] to exclude the whole millisecond, and the other
+/// record would be lost instead of duplicated.
 pub(crate) fn advance_cursor(cursor: &mut Option<ImportCursor>, at: u64, id: &str) {
     match cursor {
         Some(cursor) if cursor.at == at => cursor.uuids.push(id.to_string()),
@@ -344,12 +330,13 @@ pub(crate) fn advance_cursor(cursor: &mut Option<ImportCursor>, at: u64, id: &st
     }
 }
 
-/// The project directory name the harness files a session's transcript under.
+/// The project directory name under which the harness stores a session's
+/// transcript.
 ///
-/// Measured rather than derived from documentation: `/`, `_`, `.` and space
-/// each become `-`, and case is preserved. The mapping is lossy — two
-/// different directories can produce one slug — so this is a fast path for
-/// finding a file and never an identity.
+/// The mapping was measured, not taken from documentation: `/`, `_`, `.` and
+/// space each become `-`, and case is preserved. Two different directories
+/// can produce one slug, so the slug is a fast path for finding a file and
+/// never an identity.
 fn project_slug(dir: &Path) -> String {
     dir.to_string_lossy()
         .chars()
@@ -362,18 +349,18 @@ fn project_slug(dir: &Path) -> String {
 
 /// The transcript for `session_id`, or why there is none to read.
 ///
-/// The derived path is tried first and the projects directory is searched only
-/// if it is not there. That order is not an optimisation: a transcript has been
-/// observed to relocate from one project directory to another mid-session, with
-/// no copy left behind under the original slug, so a pure derivation would have
-/// found nothing at all. The search is safe because a session id is a UUID —
-/// across a real corpus no id appeared under two project directories — and
-/// bounded by the number of project directories, which is one per directory the
-/// operator has ever run the harness in.
+/// The derived path is tried first, and the projects directory is searched
+/// only when the file is not there. The search is required, not an
+/// optimisation: a transcript has been observed to move from one project
+/// directory to another during a session, leaving no copy under the original
+/// slug, so derivation alone would find nothing. The search is safe because a
+/// session id is a UUID (in a real corpus no id appeared under two project
+/// directories), and its cost is bounded by the number of project
+/// directories, one per directory the operator has run the harness in.
 ///
-/// `dir` is canonicalized first because the harness resolves symlinks before it
-/// builds the slug, so a registry record naming a path through a symlink would
-/// otherwise derive a directory that does not exist.
+/// `dir` is canonicalized first because the harness resolves symlinks before
+/// it builds the slug. Without that, a registry record naming a path through
+/// a symlink would derive a directory that does not exist.
 pub(crate) fn locate(home: &Path, dir: &Path, session_id: &str) -> Result<PathBuf, Unreadable> {
     let projects = home.join(".claude").join("projects");
     let file = format!("{session_id}.jsonl");
@@ -403,34 +390,33 @@ pub(crate) fn locate(home: &Path, dir: &Path, session_id: &str) -> Result<PathBu
 /// `2026-08-14T13:22:46.236Z` in ms since the epoch, or `None` for anything
 /// else.
 ///
-/// Deliberately strict about the shape and silent about a mismatch: a record
-/// whose time cannot be read cannot be placed in a conversation, and guessing
-/// one would put words in the wrong order — which is a wrong record, the thing
-/// this module must never produce. The caller drops such a record. The one
-/// parser lives beside the Claude identity rules, so the shim and this import
-/// read a harness time the same way.
+/// The parser is strict about the format and returns `None` on a mismatch
+/// without logging. A record whose time cannot be read cannot be placed in a
+/// conversation, and a guessed time would put records in the wrong order,
+/// which this module must never do. The caller drops such a record. The parser
+/// is the one in `claude_native`, so the shim and this import read a harness
+/// time the same way.
 pub(super) fn parse_iso_ms(raw: &str) -> Option<u64> {
     crate::claude_native::timestamp_ms(raw)
 }
 
-/// Whether a record was written by the harness about itself rather than said by
-/// anybody.
+/// Whether the harness wrote a record about its own state, as opposed to a
+/// conversation turn.
 ///
-/// Three shapes, each of which would be a wrong record if it were shown:
+/// Three shapes match, and showing any of them would produce a wrong record:
 ///
-/// - a `user` record marked `isMeta`, which is the "Continue from where you
-///   left off." a resume injects. Nobody typed it.
-/// - an assistant record marked `isApiErrorMessage`, and the same record's
-///   other tell, `message.model` reading `<synthetic>` — the placeholder the
-///   *resuming* process writes to close a turn whose answer was never
-///   persisted. Measured: in the corpus this was written against, that
-///   placeholder carries `isApiErrorMessage: false` and is identifiable only by
-///   the synthetic model, so both are checked. Showing it would make a turn
-///   nobody answered look answered, which is exactly the distinction the
-///   dangling-message mark exists to preserve.
-/// - anything on a sidechain, which is a subagent's own conversation. Folding
-///   one into the main thread would attribute a subagent's words to the model
-///   the operator was talking to.
+/// - a `user` record marked `isMeta`, such as the "Continue from where you
+///   left off." that a resume injects. No person typed it.
+/// - an assistant record marked `isApiErrorMessage`, or with `message.model`
+///   equal to `<synthetic>`. That is the placeholder the *resuming* process
+///   writes to close a turn whose answer was never persisted. In the measured
+///   corpus the placeholder carries `isApiErrorMessage: false` and is
+///   identifiable only by the synthetic model, so both are checked. Showing it
+///   would make an unanswered turn look answered, which is the distinction
+///   the unanswered-message mark exists to show.
+/// - any record on a sidechain, which is a subagent's own conversation.
+///   Including one in the main thread would attribute a subagent's text to
+///   the model the operator was talking to.
 fn is_harness_bookkeeping(rec: &serde_json::Value) -> bool {
     if rec.get("isMeta") == Some(&serde_json::Value::Bool(true)) {
         return true;
@@ -447,14 +433,16 @@ fn is_harness_bookkeeping(rec: &serde_json::Value) -> bool {
         == Some("<synthetic>")
 }
 
-/// One transcript line as a record worth carrying, or nothing.
+/// Converts one transcript line to a record to import, or `None` when the line
+/// is not one.
 fn held_record(rec: &serde_json::Value) -> Option<HeldRecord> {
     let role = match rec.get("type").and_then(serde_json::Value::as_str)? {
         "user" => Role::User,
         "assistant" => Role::Assistant,
-        // Every conversational record carries a type this recognises and a
-        // timestamp; the sidecar types (`file-history-snapshot`, `last-prompt`,
-        // `mode`, and the rest) carry neither and are not an error.
+        // Every conversational record has one of the `type` values matched
+        // above and a timestamp. The sidecar types (`file-history-snapshot`,
+        // `last-prompt`, `mode`, and others) have neither and are not an
+        // error.
         _ => return None,
     };
     if is_harness_bookkeeping(rec) {
@@ -467,12 +455,12 @@ fn held_record(rec: &serde_json::Value) -> Option<HeldRecord> {
         .to_string();
     let message = rec.get("message")?;
     let content = message.get("content")?;
-    // A typed prompt is written as a plain string; anything the harness put
+    // A typed prompt is written as a plain string. Content the harness wrote
     // into its own conversation is written as a block array.
     let typed = matches!(role, Role::User) && content.is_string();
     let message = match content.as_str() {
-        // Normalised to the block shape the live path already carries, so the
-        // phone has one renderer rather than two.
+        // Normalised to the block shape the live path carries, so the phone
+        // needs one renderer.
         Some(text) => serde_json::json!({
             "role": role.as_wire(),
             "content": [{ "type": "text", "text": text }],
@@ -488,12 +476,12 @@ fn held_record(rec: &serde_json::Value) -> Option<HeldRecord> {
     })
 }
 
-/// Everything said after `since`, in the order it was said.
+/// Every conversational record after `since`, in time order.
 ///
-/// **Sorted, never scanned until the times stop increasing.** Records written
-/// by concurrent processes interleave out of order in the file — measured, not
-/// assumed — so a walk that stopped at the first decreasing timestamp would
-/// silently truncate a held period.
+/// **The records are sorted. The scan does not stop when the times stop
+/// increasing.** Records written by concurrent processes are interleaved out
+/// of order in the file (measured), so a scan that stopped at the first
+/// decreasing timestamp would silently truncate a held period.
 pub(crate) fn read_after(path: &Path, since: &Since) -> Result<HeldPeriod, Unreadable> {
     let meta = std::fs::metadata(path)
         .map_err(|e| Unreadable(format!("{} could not be examined ({e})", path.display())))?;
@@ -513,25 +501,25 @@ pub(crate) fn read_after(path: &Path, since: &Since) -> Result<HeldPeriod, Unrea
             continue;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            // A partly-written final line is ordinary in a file another process
-            // is appending to, so one bad line is not a failed import — but it
-            // is counted, and the count reaches the phone.
+            // A partly written final line is normal in a file another process
+            // is appending to, so one bad line does not fail the import. It is
+            // counted, and the count is shown on the phone.
             unreadable_lines += 1;
             continue;
         };
         let Some(rec) = held_record(&value) else {
             continue;
         };
-        // The open millisecond and the names carried out of it, in the one
-        // comparison a thread's resumed turns are filtered by too. See
-        // [`Since::carried`] for why the millisecond stays open.
+        // The same comparison filters a thread's resumed turns. See
+        // [`Since::carried`] for why the cursor's millisecond is not
+        // excluded.
         if since.carried(rec.at, &rec.uuid) {
             continue;
         }
         records.push(rec);
     }
-    // Stable, so two records sharing a millisecond keep the order the file put
-    // them in — which is the only evidence available about which came first.
+    // The sort is stable, so two records sharing a millisecond keep their file
+    // order, which is the only available evidence of which came first.
     records.sort_by_key(|r| r.at);
     let (tail_from, unanswered) = split_tail(&records);
     Ok(HeldPeriod {
@@ -542,16 +530,14 @@ pub(crate) fn read_after(path: &Path, since: &Since) -> Result<HeldPeriod, Unrea
     })
 }
 
-/// Where the inline tail begins, and which message — if any — nobody answered.
+/// Where the inline tail begins, and the index of the unanswered message, if
+/// any.
 ///
-/// The operator's decision is the *last exchange*, not the last message: what
-/// they typed at the keyboard and the model's reply, so they come back to a
-/// conversation rather than to an answer with no visible question. And when the
-/// session was stopped mid-reply the answer was never persisted at all, so the
-/// last exchange sometimes does not exist — in which case the tail is the last
-/// *complete* exchange with the unanswered message below it, marked. Neither
-/// hiding what the operator said, nor returning them to a question with no
-/// context.
+/// Show the last exchange: text typed at the keyboard and the model's reply, so the
+/// inline view pairs a question with its answer. If the session stopped during a reply,
+/// the answer was never persisted and the last exchange is incomplete. The tail then
+/// contains the last complete exchange followed by the marked unanswered message,
+/// preserving the typed text and its context.
 fn split_tail(records: &[HeldRecord]) -> (usize, Option<usize>) {
     let starts: Vec<usize> = records
         .iter()
@@ -560,9 +546,10 @@ fn split_tail(records: &[HeldRecord]) -> (usize, Option<usize>) {
         .map(|(i, _)| i)
         .collect();
     let Some(&last) = starts.last() else {
-        // Nothing a person typed in the whole period — a terminal that only
-        // ran work, say. There is no exchange to show, so the tail is the final
-        // record: something inline beats a gap marker with nothing under it.
+        // No record in the period was typed by a person, for example a
+        // terminal that only ran work. There is no exchange to show, so the
+        // tail is the final record, and the period shows at least one record
+        // inline instead of only a gap marker.
         return (records.len().saturating_sub(1), None);
     };
     let answered = records[last..]
@@ -571,8 +558,8 @@ fn split_tail(records: &[HeldRecord]) -> (usize, Option<usize>) {
     if answered {
         return (last, None);
     }
-    // Dangling. The previous exchange, if there is one, is what gives the
-    // unanswered message its context.
+    // The last typed message is unanswered. The previous exchange, if there
+    // is one, gives it context.
     let start = starts
         .len()
         .checked_sub(2)
@@ -581,15 +568,13 @@ fn split_tail(records: &[HeldRecord]) -> (usize, Option<usize>) {
     (start, Some(last))
 }
 
-/// One item of a period a keyboard held, as the shim forwarded it: the
-/// harness's own item, the turn it belongs to, and that turn's own time in ms
-/// since the epoch.
+/// One item of a held period as the shim forwarded it: the harness's own item,
+/// the turn it belongs to, and that turn's time in ms since the epoch.
 ///
-/// The turn's time and not the item's because a resumed turn's items carry
-/// none. Live ones do — the item notifications are per-item and millisecond
-/// precise — so this coarseness is a property of the import path specifically,
-/// and stating it is cheaper than a reader discovering it from a trace where a
-/// turn's items all share a second.
+/// The time is the turn's because a resumed turn's items have none. Live items
+/// do (the item notifications are per item, with millisecond precision), so
+/// only imported items share their turn's time, and in a trace all of one
+/// turn's imported items show the same second.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldItem {
     pub turn_id: String,
@@ -597,63 +582,64 @@ pub(crate) struct HeldItem {
     pub at: u64,
 }
 
-/// Where in a held period the turns the tunnel already watched stop.
+/// The index in a held period where the turns the tunnel already delivered
+/// live end.
 ///
-/// Answers the index of the first item belonging to a turn *after* `last_seen`,
-/// or `None` when `last_seen` names no turn in the period at all — absent
-/// because nothing has been watched yet, or naming a turn this thread's history
-/// does not carry.
+/// Returns the index of the first item of a turn *after* `last_seen`, or
+/// `None` when `last_seen` names no turn in the period: either it is absent
+/// because no turn was delivered live yet, or it names a turn this thread's
+/// history does not contain.
 ///
-/// **Keyed on a turn and not on an item, and that is not a preference.** The
-/// same message arrives under one id in the live stream and another in resumed
-/// history, so a bound written from a live item id would match nothing on the
-/// next resume and the loss would be silent. A turn id is the one identity
-/// measured to survive that boundary.
+/// **The bound is a turn id, not an item id, out of necessity.** The same
+/// message has one id in the live stream and another in resumed history, so a
+/// bound written from a live item id would match nothing on the next resume
+/// and the loss would be silent. A turn id is the only id measured to be the
+/// same in both.
 ///
-/// **The turn it names is itself excluded**, along with everything before it:
-/// it was watched from beginning to end, which is what a caller writing this
-/// bound is asserting.
+/// **The named turn is excluded**, with everything before it. A caller that
+/// writes this bound asserts that the turn was delivered live from start to
+/// end.
 ///
-/// `None` is deliberately not "carry nothing" and deliberately not "carry
-/// everything" — it is "this bound cannot answer", and the caller falls back to
-/// the time the session went down. A bound that named a turn nobody can find
-/// and was read as "skip nothing" on its own would flood the first pick-up of
-/// an existing resident with the whole conversation the tunnel delivered live.
+/// `None` means neither "import nothing" nor "import everything". It means
+/// this bound cannot decide, and the caller falls back to the time the session
+/// went down. Treating a bound that names a missing turn as "skip nothing"
+/// would make the first pick-up of an existing resident import the whole
+/// conversation the tunnel already delivered live.
 pub(crate) fn after_last_seen_turn(items: &[HeldItem], last_seen: Option<&str>) -> Option<usize> {
     let last_seen = last_seen?;
     let last = items.iter().rposition(|item| item.turn_id == last_seen)?;
     Some(last + 1)
 }
 
-/// One item of a resumed thread as a record worth carrying, or nothing.
+/// Converts one item of a resumed thread to a record to import.
 ///
 /// `nth` is the item's position among the items of *its own turn* within this
-/// period, and is used only when the harness gave the item no id of its own.
-/// The identity it builds is what the cursor holds, so it must be the same
-/// string the next resume produces for the same item: an id the harness minted
-/// is that by construction, and a position is that as long as the thread's
-/// history does not change under it. Skipping an id-less item instead would be
-/// a silent loss, which this import trades away everywhere else.
+/// period, used only when the harness gave the item no id. The id built here
+/// is what the cursor stores, so the next resume must produce the same string
+/// for the same item. An id the harness assigned is stable by construction,
+/// and a position is stable as long as the thread's history does not change.
+/// Skipping an item without an id would lose it silently, which this import
+/// avoids everywhere.
 fn item_record(item: &HeldItem, nth: usize) -> HeldRecord {
     let kind = item
         .item
         .get("type")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    // What a person typed at the keyboard, which is what an exchange starts
-    // with. Every other item kind is the harness's side of one.
+    // A `userMessage` item is text a person typed, which starts an exchange.
+    // Every other item kind is the harness's part of the exchange.
     let typed = kind == "userMessage";
     let id = match item.item.get("id").and_then(serde_json::Value::as_str) {
         Some(id) => id.to_string(),
         None => format!("#{nth}"),
     };
     HeldRecord {
-        // Compound, because the item ids measured on one version of one harness
-        // were thread-scoped and sequential — which is a sample, not a
-        // guarantee, and a per-turn ordinal would collide across turns and
-        // silently swallow every later turn's first item. A turn id is a UUIDv7
-        // and unique by construction, so prefixing costs a few bytes and
-        // removes the whole class.
+        // The id is prefixed with the turn id. The item ids measured on one
+        // version of one harness were thread-scoped and sequential, which is a
+        // sample, not a guarantee, and a per-turn position alone would collide
+        // across turns and silently drop every later turn's first item. A turn
+        // id is a UUIDv7 and unique, so the prefix rules out every such
+        // collision for a few bytes.
         uuid: format!("{}/{}", item.turn_id, id),
         at: item.at,
         role: if typed { Role::User } else { Role::Assistant },
@@ -662,23 +648,21 @@ fn item_record(item: &HeldItem, nth: usize) -> HeldRecord {
     }
 }
 
-/// A held period out of the items a resumed thread gave back, filtered by the
-/// same cursor a transcript is filtered by.
+/// Builds a held period from the items a resumed thread returned, filtered by
+/// the same cursor as a transcript.
 ///
-/// **Arrival order is kept, where [`read_after`] sorts.** That difference is
-/// deliberate and the two situations are opposite. A transcript is a file
-/// several processes append to, whose records interleave out of order, and its
-/// timestamps are the only evidence of what came first. A resumed thread is a
-/// sequence the harness handed back in order, whose items carry no time at all
-/// — every item of a turn wears the turn's — so sorting by that time would
-/// shuffle a turn's items on any sort that is not stable, and could only ever
-/// reorder what the harness had already put in order.
+/// **Arrival order is kept, whereas [`read_after`] sorts.** The two inputs
+/// differ. A transcript is a file several processes append to, its records
+/// are interleaved out of order, and its timestamps are the only evidence of
+/// order. A resumed thread is a sequence the harness returned in order, and
+/// its items have no time of their own (each carries its turn's time). Sorting
+/// by that time would reorder a turn's items under an unstable sort, and could
+/// only move items the harness had already ordered.
 ///
-/// `unreadable_lines` is zero and means it: nothing here was read from a file,
-/// so there are no lines that would not parse. An item this build does not
-/// understand is still carried — the phone draws what it can of it — because
-/// the alternative is dropping the part of a keyboard session that was not
-/// conversation.
+/// `unreadable_lines` is zero because nothing here was read from a file. An
+/// item of a kind this build does not recognise is still imported, and the
+/// phone renders what it can, because dropping it would lose the part of a
+/// keyboard session that was not conversation.
 pub(crate) fn period_from_items(items: &[HeldItem], since: &Since) -> HeldPeriod {
     let mut records = Vec::new();
     let mut nth_in_turn: Vec<(&str, usize)> = Vec::new();
@@ -697,11 +681,11 @@ pub(crate) fn period_from_items(items: &[HeldItem], since: &Since) -> HeldPeriod
         if since.carried(rec.at, &rec.uuid) {
             continue;
         }
-        // The same identity twice in one period is one record. Nothing should
-        // send it twice, and the cursor cannot catch it when it does — a cursor
-        // is written after a period, not during one — so a period whose items
-        // arrived twice would put the same words in the trace twice and then
-        // record both as carried.
+        // The same id twice in one period is one record. The shim should never
+        // send an item twice, and the cursor cannot filter a repeat, because
+        // the cursor is not updated while a period is built. Without this
+        // check a period whose items arrived twice would write the same
+        // records to the trace twice.
         if records
             .iter()
             .any(|seen: &HeldRecord| seen.uuid == rec.uuid)
@@ -719,7 +703,6 @@ pub(crate) fn period_from_items(items: &[HeldItem], since: &Since) -> HeldPeriod
     }
 }
 
-/// One imported record, in the shape the phone renders.
 pub(crate) fn record_body(rec: &HeldRecord, unanswered: bool) -> serde_json::Value {
     body(&ImportedRecord {
         kind: RecordKind::Imported,
@@ -727,33 +710,31 @@ pub(crate) fn record_body(rec: &HeldRecord, unanswered: bool) -> serde_json::Val
         role: rec.role,
         at: rec.at,
         message: rec.message.clone(),
-        // The same marker `deliver_chat` puts on the operator's own words, so
-        // the phone's one rule for "this is what the operator said, not
-        // something the harness fed itself" covers imported records too.
+        // `deliver_chat` puts the same marker on the operator's own text, so
+        // the phone's one rule for operator text, as opposed to content the
+        // harness wrote itself, also covers imported records.
         tunel_origin: rec.typed.then_some(Origin::Operator),
         unanswered,
     })
 }
 
-/// One imported item, in the shape the phone renders. The sibling of
-/// [`record_body`], and the only thing that differs between a transcript
-/// import and a thread import once the period has been built.
+/// The thread counterpart of [`record_body`]. Once the period is built, the
+/// choice between these two functions is the only difference between a
+/// transcript import and a thread import.
 pub(crate) fn item_body(rec: &HeldRecord, unanswered: bool) -> serde_json::Value {
     body(&ImportedItem {
         kind: RecordKind::Imported,
         source: Source::Terminal,
         at: rec.at,
         item: rec.message.clone(),
-        // The same marker `deliver_chat` puts on the operator's own words, so
-        // the phone's one rule for "this is what the operator said" covers an
-        // imported item too.
+        // The same operator marker as in `record_body`.
         tunel_origin: rec.typed.then_some(Origin::Operator),
         unanswered,
     })
 }
 
-/// The reconstructed resume boundary: from here the session was carried on
-/// somewhere this tunnel could not see.
+/// The reconstructed resume boundary: from this point the session continued
+/// outside the tunnel.
 pub(crate) fn boundary_body(at: u64, unreadable_lines: usize) -> serde_json::Value {
     body(&ImportedBoundary {
         kind: RecordKind::Imported,
@@ -763,9 +744,9 @@ pub(crate) fn boundary_body(at: u64, unreadable_lines: usize) -> serde_json::Val
     })
 }
 
-/// The note that stands where the words would have been. A hole the operator
-/// can see beats a conversation that silently resumes as though nothing
-/// happened in between.
+/// The note written in place of the imported records. It shows the operator
+/// that records are missing, instead of a conversation that resumes as if
+/// nothing happened in between.
 pub(crate) fn unreadable_body(at: u64, why: &str) -> serde_json::Value {
     body(&ImportedBoundary {
         kind: RecordKind::Imported,
@@ -781,28 +762,29 @@ pub(crate) fn unreadable_body(at: u64, why: &str) -> serde_json::Value {
 //
 // A Claude Code process a resident started with a shell command writes its
 // conversation to `~/.claude/projects/<dir>/<uuid>.jsonl`, and the phone shows
-// it read-only. Unlike `locate`, nothing here builds a path: the projects
+// it read-only. Unlike `locate`, this code builds no path. The projects
 // directory is opened once and everything below it is opened relative to a
 // descriptor, refusing a symlink at each step, because residents can write
-// under that directory and a path re-resolved later is a path someone else may
-// have moved. The file is then read only through the one descriptor that was
+// under that directory and another process may replace a path between two
+// resolutions. The file is then read only through the one descriptor that was
 // checked.
 
-/// How far into a found transcript its first conversational line is looked
-/// for.
+/// How far into a found transcript the search for its first conversational
+/// line goes.
 ///
-/// Measured on 2026-10-27 across 409 transcripts on this machine: the first
-/// conversational line ended at most 169,213 bytes in, and at 17,226 bytes or
-/// less in 99% of them. Every line before it is the harness's own
-/// bookkeeping. Past this bound the transcript is unreadable, not "not yet",
-/// because lines were written and none of them was conversation.
+/// Measured on 2026-10-27 across 409 transcripts on the development machine:
+/// the first conversational line ended at most 169,213 bytes in, and at
+/// 17,226 bytes or less in 99% of them. Every line before it is the harness's
+/// record of its own state. Past this bound the transcript is reported as
+/// unreadable, not as having no conversation yet, because lines were written
+/// and none of them was conversation.
 const FIRST_LINE_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 
-/// How much is read at a time while looking for a line's edges.
+/// The read size used while searching for line boundaries.
 const SCAN_CHUNK: u64 = 64 * 1024;
 
-/// Where a page of a found transcript is read from. Every offset is a line
-/// start a previous page reported, or zero.
+/// Where a page of a found transcript is read from. Every offset is zero or a
+/// line start that a previous page reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PageCursor {
     /// The newest complete lines.
@@ -820,12 +802,12 @@ pub(crate) struct FoundPage {
     pub records: Vec<serde_json::Value>,
     /// The line start this page begins at.
     pub from: u64,
-    /// The line start just past this page. A line still being written is
-    /// never inside a page, so this stops before it.
+    /// The line start just past this page. A line still being written is never
+    /// inside a page, so `end` stops before it.
     pub end: u64,
     /// The transcript's size when the page was read.
     pub size: u64,
-    /// Records stepped over because one alone exceeds the budget.
+    /// Records skipped because each alone exceeds the budget.
     pub too_large: u64,
     /// Lines that would not parse, and conversational lines without the time
     /// or identity needed to place them.
@@ -843,8 +825,8 @@ fn c_name(name: &str) -> Option<std::ffi::CString> {
     std::ffi::CString::new(name).ok()
 }
 
-/// `openat(dir, name, flags)`, as an owned descriptor. `dir` is a live
-/// descriptor or `AT_FDCWD`.
+/// `openat(dir, name, flags | O_CLOEXEC)` as an owned descriptor. `dir` is an
+/// open descriptor or `AT_FDCWD`.
 fn open_at(
     dir: libc::c_int,
     name: &std::ffi::CStr,
@@ -861,8 +843,8 @@ fn open_at(
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
-/// The names in the directory `dir`, read through a duplicate of that
-/// descriptor rather than by path.
+/// The entry names in the directory `dir`, read through a duplicate of that
+/// descriptor instead of by path.
 fn entry_names(dir: std::os::fd::BorrowedFd<'_>) -> Result<Vec<std::ffi::CString>, Unreadable> {
     use std::os::fd::AsRawFd;
     // SAFETY: duplicating a live descriptor; the duplicate is handed to
@@ -881,8 +863,8 @@ fn entry_names(dir: std::os::fd::BorrowedFd<'_>) -> Result<Vec<std::ffi::CString
     }
     let mut names = Vec::new();
     let result = loop {
-        // SAFETY: errno is thread-local; clearing it is how the end of a
-        // listing is told from a failed read.
+        // SAFETY: errno is thread-local. Clearing it lets the code tell the
+        // end of a listing from a failed read.
         unsafe { *libc::__errno_location() = 0 };
         // SAFETY: `stream` is open until the `closedir` below.
         let entry = unsafe { libc::readdir(stream) };
@@ -907,24 +889,24 @@ fn entry_names(dir: std::os::fd::BorrowedFd<'_>) -> Result<Vec<std::ffi::CString
     result.map(|()| names)
 }
 
-/// The transcript of session `uuid`, opened from `projects` without
-/// following a symlink anywhere below it. `Ok(None)` means no transcript has
-/// been written yet.
+/// The transcript of session `uuid`, opened from `projects` without following
+/// a symlink anywhere below it. `Ok(None)` means no transcript has been
+/// written yet.
 ///
-/// Each project directory is opened with `O_DIRECTORY|O_NOFOLLOW`, so one that
-/// is a symlink is not searched; the leaf is opened with `O_NOFOLLOW` and must
-/// be a regular file, and `O_NONBLOCK` keeps a FIFO of that name from holding
-/// the open. The directory-name encoding is never derived: which project
-/// directory holds the session is whatever the search finds.
+/// Each project directory is opened with `O_DIRECTORY|O_NOFOLLOW`, so a
+/// symlinked one is not searched. The file is opened with `O_NOFOLLOW` and
+/// must be a regular file, and `O_NONBLOCK` prevents a FIFO of that name from
+/// blocking the open. The project directory name is never derived from the
+/// working directory. The session's file is wherever the search finds it.
 pub(crate) fn open_found_transcript(
     projects: &Path,
     uuid: &str,
 ) -> Result<Option<std::fs::File>, Unreadable> {
     use std::os::fd::{AsFd, AsRawFd};
     use std::os::unix::ffi::OsStrExt;
-    // The uuid was validated where it was read; this only keeps it a single
-    // name, so it cannot step out of a project directory whatever a caller
-    // passes.
+    // The uuid was validated where it was read. This check only keeps it a
+    // single path component, so it cannot leave a project directory whatever
+    // a caller passes.
     if uuid.is_empty() || uuid.contains('/') || uuid.starts_with('.') {
         return Err(Unreadable(format!("{uuid:?} is not a session id")));
     }
@@ -952,8 +934,8 @@ pub(crate) fn open_found_transcript(
             &name,
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         ) else {
-            // A symlink, a plain file, or a directory this cannot enter: not
-            // a place a transcript is read from.
+            // A symlink, a plain file, or a directory that cannot be opened
+            // is skipped.
             continue;
         };
         let fd = match open_at(
@@ -985,12 +967,12 @@ pub(crate) fn open_found_transcript(
     Ok(None)
 }
 
-/// What one transcript line is to a found session's conversation.
+/// The classification of one transcript line for a found session.
 enum FoundLine {
     Record(serde_json::Value),
-    /// Bookkeeping the harness wrote about itself, or a sidecar type.
+    /// A record the harness wrote about its own state, or a sidecar type.
     NotConversation,
-    /// A conversational line without the time or identity to place it.
+    /// A conversational line without the time or id needed to place it.
     Unplaceable,
 }
 
@@ -1003,9 +985,9 @@ fn classify(line: &serde_json::Value) -> FoundLine {
         return FoundLine::NotConversation;
     }
     match held_record(line) {
-        // The transcript's own `timestamp`, carried verbatim: the phone draws
-        // a time of day from it, and a record that could not be placed in
-        // time never gets here.
+        // The transcript's own `timestamp`, copied verbatim. The phone shows a
+        // time of day from it, and `held_record` has already rejected a record
+        // whose time cannot be read.
         Some(held) => FoundLine::Record(serde_json::json!({
             "type": held.role.as_wire(),
             "message": held.message,
@@ -1022,19 +1004,19 @@ fn classify(line: &serde_json::Value) -> FoundLine {
 /// command's echo and output, a compaction summary, an interruption note, a
 /// message a program wrote on the harness's stdin.
 ///
-/// Read from the harness's own markers, measured on every transcript on the
-/// machine this was written on (builds 2.1.226 to 2.1.304): a typed prompt
-/// carries `promptSource: "typed"` with `origin.kind: "human"`, a
-/// notification carries `origin.kind: "task-notification"` beside a
-/// `promptSource` of either `"system"` or `"sdk"`, and a program's message
-/// carries `promptSource: "sdk"` with no `origin`. So `origin` decides when it
-/// is present, and `promptSource` otherwise.
+/// The decision uses the harness's own markers, measured on every transcript
+/// on the development machine (builds 2.1.226 to 2.1.304). A typed prompt
+/// carries `promptSource: "typed"` with `origin.kind: "human"`. A notification
+/// carries `origin.kind: "task-notification"` with a `promptSource` of
+/// `"system"` or `"sdk"`. A program's message carries `promptSource: "sdk"`
+/// with no `origin`. So `origin` decides when present, and `promptSource`
+/// otherwise.
 ///
-/// A line with neither is read by its shape, for a build that wrote no
-/// markers: a plain string that is not a compaction summary and does not open
-/// with a tag (`<command-name>`, `<local-command-stdout>`,
-/// `<task-notification>` and their kin). In the builds measured, the
-/// unmarked lines that rule calls typed are `/compact` echoes; every other
+/// A line with neither marker, from a build that wrote none, is classified by
+/// shape: typed when it is a plain string that is not a compaction summary
+/// and does not start with a tag (`<command-name>`, `<local-command-stdout>`,
+/// `<task-notification>` and similar). In the measured builds, the unmarked
+/// lines this rule classifies as typed are `/compact` echoes. Every other
 /// unmarked line was a tag, a summary or a block array.
 fn typed_by_a_person(line: &serde_json::Value) -> bool {
     if let Some(origin) = line.get("origin") {
@@ -1054,12 +1036,12 @@ fn typed_by_a_person(line: &serde_json::Value) -> bool {
 
 /// One transcript line as a live-shaped record:
 /// `{"type": "user"|"assistant", "message": {…}, "timestamp": "<ISO 8601>",
-/// "typed": bool}`, the timestamp as the transcript wrote it, with no
-/// `tunel_origin` — what was typed into a found session is not the
+/// "typed": bool}`, with the timestamp as the transcript wrote it and no
+/// `tunel_origin`, because text typed into a found session is not the
 /// operator's own message. `typed` is [`typed_by_a_person`], and false on
-/// every assistant line. `None` for bookkeeping, sidecar lines and lines that
-/// cannot be placed. The page reader classifies lines itself; this is the
-/// tests' view of one line.
+/// every assistant line. Returns `None` for harness state records, sidecar
+/// lines and lines that cannot be placed. The page reader classifies lines
+/// itself, and this function exposes that classification to the tests.
 #[cfg(test)]
 pub(crate) fn found_record(line: &serde_json::Value) -> Option<serde_json::Value> {
     match classify(line) {
@@ -1076,7 +1058,8 @@ fn read_range(file: &std::fs::File, from: u64, to: u64) -> Result<Vec<u8>, Unrea
     Ok(buf)
 }
 
-/// Just past the last newline before `size`: where the complete lines end.
+/// The offset just past the last newline before `size`, where the complete
+/// lines end.
 fn complete_end(file: &std::fs::File, size: u64) -> Result<u64, Unreadable> {
     let mut pos = size;
     while pos > 0 {
@@ -1091,7 +1074,7 @@ fn complete_end(file: &std::fs::File, size: u64) -> Result<u64, Unreadable> {
 }
 
 /// The complete line starting at `start`, without its newline, and the offset
-/// just past it. `None` when no newline comes before `limit`.
+/// just past it. Returns `None` when no newline comes before `limit`.
 fn line_from(
     file: &std::fs::File,
     start: u64,
@@ -1170,7 +1153,6 @@ fn is_line_start(file: &std::fs::File, at: u64, size: u64) -> Result<bool, Unrea
     Ok(read_range(file, at - 1, at)?[0] == b'\n')
 }
 
-/// A page being filled to a budget.
 struct Filling {
     records: Vec<serde_json::Value>,
     spent: usize,
@@ -1180,8 +1162,9 @@ struct Filling {
 }
 
 impl Filling {
-    /// Takes one line. `false` means its record does not fit beside what the
-    /// page already holds, and the line is not consumed.
+    /// Adds one line to the page. Returns `false` when the line's record does
+    /// not fit beside the records already on the page, and the line is not
+    /// consumed.
     fn take(&mut self, bytes: &[u8]) -> bool {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
             self.unreadable_lines += 1;
@@ -1194,15 +1177,17 @@ impl Filling {
                 true
             }
             FoundLine::Record(rec) => {
-                // Cleaned before it is costed: a screenshot's base64 alone is
-                // past any page's budget, and would otherwise be stepped over
-                // as too long rather than shown as its one line. The cursors
-                // are the raw file's line starts, so a smaller record moves
-                // no page boundary that a later page depends on.
+                // Images are removed before the size is measured. A
+                // screenshot's base64 alone exceeds any page budget, and the
+                // record would otherwise be skipped as too large instead of
+                // shown with its placeholder line. The cursors are line starts
+                // in the raw file, so a smaller record does not move any page
+                // boundary a later page depends on.
                 let rec = crate::trace_images::without_images(rec);
                 let cost = serde_json::to_string(&rec).map_or(usize::MAX, |s| s.len() + 1);
                 if cost > self.budget {
-                    // Stepped over, or no page could ever move past it.
+                    // The record is skipped. Otherwise no page could ever
+                    // move past it.
                     self.too_large += 1;
                     true
                 } else if self.spent + cost > self.budget {
@@ -1219,20 +1204,20 @@ impl Filling {
 
 /// One page of a found transcript, read from `file` alone.
 ///
-/// The size is taken from `fstat` once, at entry, and nothing past it — nor
-/// past [`MAX_TRANSCRIPT_BYTES`] — is read. Only complete lines are served: a
-/// trailing line with no newline is still being written and `end` stops
+/// The size is read from `fstat` once, at entry, and nothing past it (or past
+/// [`MAX_TRANSCRIPT_BYTES`]) is read. Only complete lines are served: a
+/// trailing line with no newline is still being written, and `end` stops
 /// before it. Every image in a record is replaced by its one-line placeholder
-/// ([`crate::trace_images::without_images`]), and records are budgeted as
-/// served, by serialized length plus one for the
-/// separator, and a record that alone exceeds `budget` is counted in
-/// `too_large` and stepped over, so a cursor always advances.
+/// ([`crate::trace_images::without_images`]). Each record is counted against
+/// `budget` as served, by its serialized length plus one for the separator. A
+/// record that alone exceeds `budget` is counted in `too_large` and skipped, so
+/// a cursor always advances.
 ///
 /// The transcript is served only if its **first** conversational line's `cwd`
-/// is `expect_cwd`. Later lines are not compared: measured on real
-/// transcripts, their `cwd` follows the harness's shell into subdirectories
-/// while the process's own directory stays where it started. `Ok(None)` means
-/// no conversational line has been written yet.
+/// is `expect_cwd`. Later lines are not compared: in measured transcripts,
+/// their `cwd` follows the harness's shell into subdirectories while the
+/// process's own directory stays where it started. `Ok(None)` means no
+/// conversational line has been written yet.
 pub(crate) fn found_page(
     file: &std::fs::File,
     cursor: PageCursor,

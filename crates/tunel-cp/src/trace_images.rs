@@ -2,10 +2,10 @@
 //! stored.
 //!
 //! A harness that reads an image file writes the whole file into its record,
-//! base64-encoded. Kept, it is bytes nobody reads on a phone, it is carried to
-//! every device, and it counts against the channel's cap in the trace store.
-//! What the operator needs to know is that an image was read, what kind and
-//! how large, and that sentence is what replaces it.
+//! base64-encoded. Stored as is, those bytes are unreadable on a phone, are
+//! sent to every device, and count against the channel's cap in the trace
+//! store. The replacement sentence states that an image was read, its type and
+//! its size.
 //!
 //! The shapes matched are Claude Code's, as measured for an image `Read`:
 //!
@@ -69,8 +69,6 @@ pub fn without_images(mut record: serde_json::Value) -> serde_json::Value {
     record
 }
 
-/// Replaces `block` with a text block naming it, when it is an inline base64
-/// image; leaves anything else alone.
 fn replace_image_block(block: &mut serde_json::Value) {
     if block.get("type").and_then(serde_json::Value::as_str) != Some("image") {
         return;
@@ -194,8 +192,8 @@ mod tests {
             image_placeholder(Some("image/png"), 1_368, 0),
             "Image (png, 1 KB) not shown."
         );
-        // 1,536 bytes is exactly one and a half KB, which rounds up; one byte
-        // of padding less is just under it, and rounds down.
+        // 1,536 bytes is exactly one and a half KB, which rounds up. One more
+        // byte of padding puts it just under, and it rounds down.
         assert_eq!(
             image_placeholder(Some("image/png"), 2_048, 0),
             "Image (png, 2 KB) not shown."
@@ -210,15 +208,14 @@ mod tests {
             image_placeholder(Some("image/png"), 4_099, 0),
             "Image (png, 3 KB) not shown."
         );
-        // Nothing at all still reads as something.
+        // An empty data string still reports 1 KB, because an image was present.
         assert_eq!(
             image_placeholder(Some("image/png"), 0, 0),
             "Image (png, 1 KB) not shown."
         );
-        // The padding the record carries is counted, at most two: 3,416
-        // characters ending in three `=` decode to 2,562 - 2 = 2,560 bytes,
-        // exactly 2.5 KB, which rounds up; a third `=` counted would round
-        // down.
+        // At most two `=` of padding are counted. 3,416 characters ending in
+        // three `=` decode to 2,562 - 2 = 2,560 bytes, exactly 2.5 KB, which
+        // rounds up. Counting the third `=` would round down.
         assert_eq!(
             image_placeholder(Some("image/png"), 3_416, 3),
             "Image (png, 3 KB) not shown."
@@ -294,7 +291,7 @@ mod tests {
         assert_eq!(without_images(no_image.clone()), no_image);
         let string_content = json!({"type": "user", "message": {"content": "typed words"}});
         assert_eq!(without_images(string_content.clone()), string_content);
-        // An image that is not inline base64 is not this shape.
+        // An image referenced by URL is not inline base64 and is not replaced.
         let by_url = json!({"message": {"content": [
             {"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}},
         ]}});

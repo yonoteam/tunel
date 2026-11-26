@@ -1,5 +1,6 @@
-//! The control plane: everything on the server that knows about resident
-//! models. The tunnel is a dumb secure pipe; this is what it connects to.
+//! The control plane: the server side that launches, tracks and stops resident
+//! models. The tunnel daemon carries frames between the devices and this
+//! crate and makes no decisions about residents.
 
 pub mod adapter;
 pub mod app;
@@ -35,3 +36,4 @@ pub mod store;
 pub mod testing;
 pub mod trace_images;
 pub mod usage;
+pub mod write;

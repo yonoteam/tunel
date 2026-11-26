@@ -1,20 +1,17 @@
-// A resident's name, level with its grey line, in real WebKit at the two
-// narrowest phone widths.
+// Measure resident names and metadata in WebKit at the two narrowest tested
+// phone widths. The reported failures were a vertically wrapped resident name,
+// metadata on a different vertical level, and an isolated final `you`.
 //
-// Operator, verbatim: "sometimes, the name of Petunio (current resident)
-// distortionates to read vertically. That shouldn't happen." and, about the
-// first fix: "the Petunio solution is not aesthetically pleasing. Why doesn't
-// the grey text stay at the same level as 'Petunio'. Also, the orphan 'you'
-// looks ugly all alone."
+// A current resident's name sometimes wrapped vertically. After the first fix,
+// grey metadata was misaligned with the name and left the word `you` alone on a line.
+// Keep names horizontal, metadata level with the name, and metadata phrases intact.
 //
-// Three quantities, read off the engine's own layout: how many lines the name
-// takes, how far the name's vertical centre is from the grey line's, and how
-// many lines each part of the grey line is drawn on. The row is the one that
-// complaint was about: a coordinator with a request waiting for the operator
-// ("Claude Code · Coordinator · Running · waiting for you"), on a card of its
-// own and on a card it shares with two others, with and without Edit open.
+// Read name line count, the name and metadata vertical centers, and each
+// metadata part’s line count. Use a coordinator with a pending request, alone
+// and beside two residents, with Edit open and closed.
 //
-// `afterEach(teardownLiveDeviceStory)` is not optional; see `screen.ts`.
+// Keep `afterEach(teardownLiveDeviceStory)` to clean up on timeout. See
+// `screen.ts`.
 import { test, expect, afterEach } from 'vitest';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -36,10 +33,10 @@ function jsonRecord(pathname: string): Record<string, any> {
 
 interface Seeded { landing: string; shared: string }
 
-/** Two coordinators with a request waiting: `Petunio` alone in its folder (so
- *  its row is on the landing itself) and `Petunia` beside a stopped sibling
- *  and a second (three in a folder, all listed on the landing). The request is written where the control
- *  plane keeps its durable ones, so the activity map reports it waiting. */
+/** Seed one coordinator alone and one beside two stopped siblings. Both layouts
+ * list residents directly on the landing without opening a folder. Store their
+ * pending requests in the control plane’s durable approval file so the
+ * activity map reports both as waiting. */
 async function seedPetunios(stack: Stack, names = { landing: 'Petunio', shared: 'Petunia' }): Promise<Seeded> {
   const landing = await stack.startResident('tunel');
   const shared = await stack.startResident('my_projects');
@@ -75,9 +72,9 @@ async function seedPetunios(stack: Stack, names = { landing: 'Petunio', shared: 
     const approvals = `${registryPath}.approvals`;
     const records = existsSync(approvals) ? JSON.parse(readFileSync(approvals, 'utf8')) as unknown[] : [];
     for (const id of [landing, shared]) {
-      // Mirrors the control plane's durable `PendingRecord`
-      // (`crates/tunel-cp/src/pending.rs`) holding an `ApprovalRequest` with a
-      // `Permission` card (`approval.rs`); `target_kind` is left to its default.
+      // Match `PendingRecord` in `crates/tunel-cp/src/pending.rs` with an
+      // `ApprovalRequest` containing a `Permission` card. Omit `target_kind` to use
+      // its default.
       records.push({
         model_id: id, request_id: `req-${id}`, asked_at: now,
         request: {
@@ -97,16 +94,15 @@ interface Reading {
   meta: string;
   nameLines: number;
   nameWidth: number;
-  /** Name's and grey line's vertical centres, the name's read off its text. */
+  /** Read the name center from its text bounds and the metadata center from its
+   * element bounds. */
   nameMid: number;
   metaMid: number;
   nameBottom: number;
   nameHeight: number;
   metaTop: number;
-  /** Left edge of the name's text and of the grey line's first part. */
   nameLeft: number;
   metaLeft: number;
-  /** The most lines any one part of the grey line is drawn on, and the count of parts. */
   partLines: number;
   parts: number;
 }
@@ -145,15 +141,16 @@ async function read(page: Page, id: string): Promise<Reading> {
 function expectLevel(where: string, width: number, m: Reading, editing: boolean): void {
   const at = `${where} at ${width}px`;
   expect.soft(m.meta, `${at}: the grey line reads`).toContain('Coordinator · Running · waiting for you');
-  // Edit mode adds a part of its own to the end of the line.
+  // Edit mode appends another metadata part, so require at least the four base
+  // parts.
   expect.soft(m.parts, `${at}: parts of the grey line`).toBeGreaterThanOrEqual(4);
   expect.soft(m.nameLines, `${at}: the name takes ${m.nameLines} lines in ${m.nameWidth}px`).toBe(1);
   expect.soft(m.partLines, `${at}: a part of the grey line is split over ${m.partLines} lines`).toBe(1);
   if (editing) {
     expect.soft(m.nameBottom, `${at}: the name ends at ${m.nameBottom}, the grey line starts at ${m.metaTop}`)
       .toBeLessThanOrEqual(m.metaTop + 0.5);
-    // Plain text with no 44px box of its own, and the grey line under it flush
-    // left, so the pair reads as a title over a caption.
+    // In Edit mode, the name is plain text without its own 44px target. It forms a
+    // title above a left-aligned metadata caption.
     expect.soft(m.nameHeight, `${at}: the name's box is ${m.nameHeight}px tall`).toBeLessThan(30);
     expect.soft(Math.abs(m.nameLeft - m.metaLeft), `${at}: name starts at ${m.nameLeft}, grey line at ${m.metaLeft}`).toBeLessThanOrEqual(1);
   } else {
@@ -193,7 +190,6 @@ runIf('a resident waiting for you keeps its name level with its grey line, on it
     await page.locator('[data-bulk-done]').tap();
     await page.locator('[data-edit-residents]').waitFor();
 
-    // The three-resident card lists its residents on the landing itself.
     await page.locator(`[data-resident-open="${seeded.shared}"]`).waitFor();
     for (const width of WIDTHS) {
       await atWidth(screen, width);
@@ -212,9 +208,9 @@ runIf('a resident waiting for you keeps its name level with its grey line, on it
   });
 }, 300_000);
 
-// A long single-word name has no space to break at. It may break inside the
-// word, but its text must stay in its own box, clear of the grey line and the
-// screen's edge, and no part of the grey line may leave the line's box.
+// An unbroken name has no spaces for wrapping. It may split within the word
+// but must stay inside its box, avoid metadata and the viewport edge, and
+// leave metadata parts contained.
 const LONG_NAME = 'reporteragentintegrationtestxyz';
 
 async function longNameReading(page: Page, id: string): Promise<{ over: number; past: number; overlap: boolean; partsOut: number; scrollWidth: number; viewport: number }> {
@@ -266,7 +262,6 @@ runIf('a long unbroken name stays in its box on its own card and on a shared one
     await check('long landing edit', seeded.landing, true);
     await page.locator('[data-bulk-done]').tap();
     await page.locator('[data-edit-residents]').waitFor();
-    // The three-resident card lists its residents on the landing itself.
     await page.locator(`[data-resident-open="${seeded.shared}"]`).waitFor();
     await check('long shared', seeded.shared, false);
     await page.locator('[data-edit-residents]').tap();

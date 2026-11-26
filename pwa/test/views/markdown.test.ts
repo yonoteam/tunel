@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { test, expect } from 'vitest';
 import { renderMarkdown, MAX_NESTING, MAX_TABLE_COLUMNS } from '../../src/views/markdown.js';
 
-// The only elements the renderer may ever create. Kept here rather than
-// exported from the module, so the module cannot widen it and pass its own test.
+// Keep the allowed element set independent of the renderer so widening
+// its output cannot also widen the test's expected set.
 const ALLOWED = new Set(
   'div p br strong em code pre h3 h4 h5 h6 ul ol li blockquote hr table thead tbody tr th td a'.split(' '),
 );
@@ -14,8 +14,7 @@ function tagsOf(root: HTMLElement): string[] {
   return [root, ...root.querySelectorAll('*')].map((e) => e.tagName.toLowerCase());
 }
 
-/** Renders, and fails the calling test at once if any element is outside the
- *  allowed set — so every input in this file is also an allowed-tag check. */
+// Check the element allowlist for every rendered input in this file.
 function render(src: string): HTMLElement {
   const root = renderMarkdown(src);
   const stray = tagsOf(root).filter((t) => !ALLOWED.has(t));
@@ -35,7 +34,7 @@ function depthOf(root: HTMLElement, tag: string): number {
   return deepest;
 }
 
-// A Claude reply as the design's mockup draws it.
+// The fixture represents the reply in the design mockup.
 const REPLY = `## Gate timings after the split
 
 The slow vitest files are now spread over four shards. **All gates pass.**
@@ -55,7 +54,7 @@ Next steps:
 
 > The device gate barely moved: it is bound by WebKit start-up, not by the tests.`;
 
-/** One stored body from the 2026-10-20 capture fixture, by its `_shape`. */
+// Read one stored body by `_shape` from the 20 October 2026 capture.
 function measured(shape: string): Record<string, unknown> {
   const path = join(__dirname, '../fixtures/harness-2026-10-20/trace-records.jsonl');
   for (const line of readFileSync(path, 'utf8').split('\n')) {
@@ -105,14 +104,14 @@ test('raw HTML in a reply is its literal text, never an element', () => {
   expect(root.querySelector('img')).toBeNull();
   expect(root.textContent).toContain('<script>');
   expect(root.textContent).toContain('<img src=x onerror=alert(1)>');
-  // The same in every inline position: a heading, a cell, a list item, a quote.
+  // Check HTML remains literal in headings, cells, list items and quotes too.
   const nested = render(
     '### <script>x</script>\n\n| a |\n| - |\n| <img src=x onerror=alert(1)> |\n\n- <b>x</b>\n\n> <iframe>',
   );
   expect(nested.querySelector('script, img, b, iframe')).toBeNull();
   expect(nested.textContent).toContain('<iframe>');
-  // And inside code, which is the one place the renderer fills an element
-  // with `textContent` directly: a span and a fence.
+  // Code spans and fences use direct `textContent` assignment.
+  // Check both paths keep HTML literal.
   const code = render('a `<img src=x onerror=alert(1)>` b\n\n```\n<script>alert(1)</script>\n```');
   expect(code.querySelector('script, img')).toBeNull();
   expect([...code.querySelectorAll('code')].map((c) => c.textContent)).toEqual([
@@ -126,8 +125,8 @@ test('a link that is not http or https is drawn as its words', () => {
     'JavaScript:alert(1)',
     ' javascript:alert(1)',
     'java\tscript:alert(1)',
-    // These two reach the address check itself: the URL parser strips a
-    // leading control character, and a percent-encoded colon is no scheme.
+    // Reach address validation after the URL parser strips a leading control
+    // character. A percent-encoded colon does not form a scheme.
     '\u0001javascript:alert(1)',
     'javascript%3Aalert(1)',
     'data:text/html,x',
@@ -161,24 +160,21 @@ test('a link whose address holds balanced parentheses opens that whole address',
   const nested = render('[n](https://example.com/a(b(c)d)e)').querySelector('a')!;
   expect(nested.getAttribute('href')).toBe('https://example.com/a(b(c)d)e');
 
-  // An unmatched closing parenthesis after the address is text again.
   const after = render('[x](https://example.com/a)b)');
   expect(after.querySelector('a')!.getAttribute('href')).toBe('https://example.com/a');
   expect(after.textContent).toBe('xb)');
 
-  // An opening parenthesis that is never closed leaves no link at all.
   const open = render('[x](https://example.com/(a)');
   expect(open.querySelector('a')).toBeNull();
   expect(open.textContent).toBe('[x](https://example.com/(a)');
 
-  // No address crosses a space, balanced or not.
   const spaced = render('[x](https://example.com/(a b))');
   expect(spaced.querySelector('a')).toBeNull();
   expect(spaced.textContent).toBe('[x](https://example.com/(a b))');
 });
 
-// Pathological inputs are small and fixed: just above the cap, never a stress
-// size. None exceeds 20 KB and none is built quadratically.
+// Keep pathological inputs fixed and at most 20KB, just beyond parsing
+// caps. Avoid quadratic fixture construction or stress-sized allocations.
 const LIMIT = 20 * 1024;
 
 test('twelve quote markers on one line nest exactly MAX_NESTING deep', () => {
@@ -203,7 +199,6 @@ test('a twelve-level indented list nests exactly MAX_NESTING deep', () => {
 });
 
 test('twelve nested emphasis marks nest at most MAX_NESTING deep, words kept', () => {
-  // `*w _w *w … core … w* w_ w*`: twelve properly nested pairs.
   const marks = Array.from({ length: 12 }, (_, k) => (k % 2 ? '_' : '*'));
   const open = marks.map((m) => m + 'w ').join('');
   const close = [...marks].reverse().map((m) => ' w' + m).join('');
@@ -222,8 +217,8 @@ test('twelve nested emphasis marks nest at most MAX_NESTING deep, words kept', (
 });
 
 test('20 KB runs of emphasis, link and backtick marks return', () => {
-  // Led by a word, so a run that would read as a rule stays a paragraph; the
-  // whole rendered string, prefix included, stays within the limit.
+  // Prefix with a word so emphasis runs remain paragraphs rather than
+  // horizontal rules. Include that prefix in the input-size limit.
   const PREFIX = 'x ';
   const fill = (unit: string): string =>
     PREFIX + unit.repeat(Math.floor((LIMIT - PREFIX.length) / unit.length));
@@ -292,7 +287,7 @@ test('emphasis, bold, code and escapes', () => {
   expect(root.querySelector('code')?.textContent).toBe('x *not em*');
   expect(root.textContent).toContain('*lit*');
   expect(root.textContent).toContain('snake_case_name');
-  // Emphasis that crosses a link does not nest wrongly; it stays legible.
+  // Keep emphasis crossing a link legible without incorrect nesting.
   const crossed = render('*a [b* c](https://example.com)');
   expect(crossed.querySelector('a')?.textContent).toBe('b* c');
 });
@@ -332,7 +327,6 @@ test('headings, rules, lists, quotes and line breaks', () => {
   );
   expect(root.querySelector('h3')?.textContent).toBe('one');
   expect(root.querySelector('h5')?.textContent).toBe('four');
-  // Seven hashes is not a heading.
   expect(root.textContent).toContain('####### seven');
   expect(root.querySelectorAll('hr').length).toBe(1);
   expect(root.querySelector('ul > li > ul > li')?.textContent).toBe('nested');
@@ -344,8 +338,6 @@ test('headings, rules, lists, quotes and line breaks', () => {
   expect(root.querySelectorAll('blockquote').length).toBe(1);
   expect(root.querySelectorAll('blockquote p').length).toBe(2);
 });
-
-// ---------- path links ----------
 
 import { pathCandidates } from '../../src/views/markdown.js';
 

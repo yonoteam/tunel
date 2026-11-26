@@ -1,14 +1,13 @@
 // @vitest-environment jsdom
-//
-// Operator, on the look of the thinking gears: "Approve, mesh the gears" —
-// the teeth interlock and never pass through each other while they turn.
+// Draw the thinking indicator as meshed gears.
+// The gear teeth must interlock without intersecting during rotation.
 import { test, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
   BIG_GEAR, SMALL_GEAR, gearLayout, gearOutline, pitchRadius, tipRadius, thinkingGears, type GearSpec, type Point,
 } from '../../src/views/gears.js';
 
-/** A gear's outline on screen `t` seconds into the animation. */
+// The time `t` is seconds into the animation.
 function placed(g: GearSpec, centre: Point, t: number): Point[] {
   const a = g.direction * 2 * Math.PI * (t / g.periodS);
   const [c, s] = [Math.cos(a), Math.sin(a)];
@@ -46,7 +45,7 @@ test('the two gears are cut to one tooth size and turn at the tooth ratio', () =
   expect(BIG_GEAR.periodS).toBe(2.4);
   expect(SMALL_GEAR.periodS).toBe(1.8);
   expect(BIG_GEAR.direction).toBe(-SMALL_GEAR.direction);
-  // Teeth per second past the contact point are the same on both.
+  // Equal tooth rates prevent relative drift at the contact point.
   expect(BIG_GEAR.teeth / BIG_GEAR.periodS).toBeCloseTo(SMALL_GEAR.teeth / SMALL_GEAR.periodS, 12);
   expect(pitchRadius(BIG_GEAR) / BIG_GEAR.teeth).toBeCloseTo(pitchRadius(SMALL_GEAR) / SMALL_GEAR.teeth, 12);
 });
@@ -55,13 +54,14 @@ test('the centres are the sum of the pitch radii apart, so the teeth interlock',
   const { big, small } = gearLayout();
   const distance = Math.hypot(small.x - big.x, small.y - big.y);
   expect(distance).toBeCloseTo(pitchRadius(BIG_GEAR) + pitchRadius(SMALL_GEAR), 9);
-  // Each tip reaches past the other gear's tip circle: they mesh, not touch.
+  // Overlapping tip circles distinguish interlocking teeth from mere contact.
   expect(distance).toBeLessThan(tipRadius(BIG_GEAR) + tipRadius(SMALL_GEAR) - 2);
 });
 
 test('turning through a whole cycle, the teeth never pass through each other', () => {
   const { big, small } = gearLayout();
-  // 7.2 s brings both back to where they started (3 big turns, 4 small).
+  // Both gears return to their opening angles after 7.2 seconds:
+  // three big-gear turns and four small-gear turns.
   for (let step = 0; step < 1440; step += 1) {
     const t = (7.2 * step) / 1440;
     expect(overlap(placed(BIG_GEAR, big, t), placed(SMALL_GEAR, small, t)), `overlap at t=${t.toFixed(3)}s`).toBe(false);

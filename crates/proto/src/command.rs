@@ -1,21 +1,15 @@
-//! One table of what each phone command is.
+//! Both daemons dispatch device commands from this table.
 //!
-//! Every frame kind a device may send has a [`CommandKind`], and
-//! [`CommandKind::spec`] says, in one `match` with no catch-all arm, how it is
-//! authenticated, whether its nonce may be empty, where it goes, how a direct
-//! answer finds its asker, and which word a refusal of it is filed under. Both
-//! daemons read their dispatch from here, so a command added to the enum and
-//! not described here fails to compile rather than being dropped in one daemon
-//! and handled in the other.
+//! Each [`CommandKind`] has an exhaustive [`CommandKind::spec`] entry naming
+//! its authentication, nonce rule, destination, direct-answer route, and refusal
+//! word. Adding a variant without a specification fails compilation instead of
+//! silently omitting dispatch in one daemon.
 //!
-//! Each [`Spec`] field exists because of the failure written on it. A field
-//! that prevented nothing would be a field to keep in step for no reason, and
-//! is not here.
-//!
-//! What this table does not decide, and must not: the order the boundary
-//! checks a signed command in (verify, parse, re-kind, fresh, spend — see
-//! [`crate::freshness::admit`]), the device (always the session's, never the
-//! payload's), and the target (always from inside the signature).
+//! The fields on [`Spec`] document the failure each prevents. The table does
+//! not set the boundary check order: verify, parse, check the action word,
+//! check freshness, then spend the nonce (see [`crate::freshness::admit`]).
+//! The requester is always the session's device. Signed targets always come
+//! from inside the signature.
 
 use crate::action::SignedAction;
 use crate::link::RefusedCommand;
@@ -23,8 +17,6 @@ use crate::link::RefusedCommand;
 /// A frame kind a device may send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CommandKind {
-    // Signed: the payload is verified against the device's key and read from
-    // inside the signature.
     DictateBegin,
     Stop,
     ApprovalResponse,
@@ -43,7 +35,6 @@ pub enum CommandKind {
     LaunchModels,
     OpenApp,
     RootResponse,
-    // Session: authenticated by the Noise session the frame arrived on.
     Chat,
     Browse,
     Read,
@@ -55,113 +46,93 @@ pub enum CommandKind {
     RenameDevice,
     Notify,
     DeployCommit,
+    WriteFile,
 }
 
-/// The table's description of one command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Spec {
-    /// Signed with which action word, or carried on the session alone.
-    ///
-    /// Prevents a signed kind being added to one daemon's list and not the
-    /// other's, and a payload being accepted under another kind's word: the
-    /// re-kinding check is [`CommandKind::accepts`], and that the words are
-    /// injective is a test over [`CommandKind::ALL`] rather than a comment.
+    /// Both daemons use this authentication rule so their signed-kind sets
+    /// cannot differ. The signed action word is checked by [`CommandKind::accepts`]
+    /// to prevent execution as another kind. Tests over [`CommandKind::ALL`]
+    /// require distinct words for signed kinds.
     pub auth: Auth,
-    /// Which process carries the command out.
-    ///
-    /// Prevents a forwarded kind with no control-plane arm being verified,
-    /// spent and dropped in silence, and a deploy, an enrolment, a root
-    /// approval or a revoke ever reaching the control plane.
+    /// A forwarded kind must have a control-plane handler or receive a refusal.
+    /// Deploys, enrollments, root approvals, and revokes must bypass the control
+    /// plane rather than being verified, spent, and silently dropped there.
     pub route: Route,
-    /// How a direct answer from the control plane finds the connection that
-    /// asked, through `tunneld`'s answer routes. `None` for a command whose
-    /// answer is published, that has none, or whose own route answers it
-    /// (dictation routes its own answers by device and request id).
+    /// Route direct control-plane answers to the requesting connection through
+    /// `tunneld`, rather than the device's newest connection. Published answers,
+    /// commands without answers, and commands with their own answer routing use
+    /// `None`. Dictation routes by device and request id.
     ///
-    /// Prevents a direct answer going to the device's newest connection
-    /// because nobody added its kind to the answer routes, and an echoed nonce
-    /// with no width bound making an answer too big to deliver
-    /// ([`Spec::bounds_nonce_width`]).
+    /// Session commands that echo nonces also require a width bound to keep
+    /// answers deliverable. See [`Spec::bounds_nonce_width`].
     pub direct: Option<Direct>,
-    /// The word a refusal of this command is filed under, when the boundary
-    /// can refuse it.
-    ///
-    /// Prevents a refusal being filed under another command's word, which the
-    /// phone would draw against the wrong request.
+    /// The phone uses this refusal command word to associate a boundary refusal
+    /// with the correct request.
     pub refused_as: Option<RefusedCommand>,
 }
 
-/// How a command is authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Auth {
-    /// Signed by the device's key. `action` is the word the signed payload
-    /// must carry for this kind.
+    /// Verify with the device's key and require this signed action word.
     Signed {
         action: &'static str,
-        /// Whether the payload may carry an empty nonce.
-        ///
-        /// Prevents the next signed kind inheriting the empty-nonce hole: an
-        /// empty nonce spends nothing, so a kind that allowed one would be
-        /// replayable for the whole freshness window. [`crate::freshness::admit`]
-        /// refuses `Required` with an empty nonce even if the action's struct
-        /// forgot to.
+        /// Enforce this rule in [`crate::freshness::admit`] even if an action
+        /// struct omits its empty-nonce check. Allowing an empty nonce would
+        /// permit replay throughout the freshness window.
         nonce: NonceRule,
     },
-    /// Carried on the authenticated session alone.
+    /// Authenticated by the Noise session without a command signature.
     Session,
 }
 
-/// Whether a signed command's nonce may be empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NonceRule {
-    /// Must be non-empty, and is spent.
+    /// A nonempty nonce is required and recorded for single use.
     Required,
-    /// May be absent or empty, which spends nothing and so is not single-use.
-    /// Only `preview`: it mints a URL for a file the same device can already
-    /// `read`, and an app that signs no nonce must still be able to ask.
+    /// Absent or empty nonces provide no single-use protection. Only `preview`
+    /// uses this rule: it mints a file URL for a device that can already `read`
+    /// that file, and clients that omit the nonce must remain compatible.
+    /// A supplied nonce correlates the preview answer.
     Optional,
 }
 
-/// Which process carries a command out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// Forwarded to the control plane.
     ControlPlane,
-    /// Forwarded to the control plane as an app open, which `tunneld` relays.
+    /// The control plane opens the app, and `tunneld` relays its port.
     AppOpen,
-    /// Forwarded to the control plane as an app close.
+    /// Forward app closes to the control plane.
     AppClose,
-    /// Answered by `tunneld` itself.
     Tunneld,
-    /// Handed to the root updater, never to the control plane.
+    /// Send only to the root updater, bypassing the control plane.
     Updater,
-    /// Handed to the WireGuard helper, never to the control plane.
+    /// Send only to the WireGuard helper, bypassing the control plane.
     WgHelper,
-    /// Handed to the dictation service.
+    /// Hand to the dictation service.
     Dictation,
 }
 
-/// How a direct answer finds the connection that asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direct {
-    /// The answer echoes the request's nonce and is routed by it.
+    /// Correlate the requesting connection by the echoed nonce.
     ByNonce,
-    /// The answer carries no nonce; it goes to every connection of the device
-    /// waiting for a usage answer.
+    /// With no nonce, send to every connection of the device waiting for a
+    /// usage answer.
     ToUsageWaiters,
 }
 
 impl Spec {
-    /// Whether the nonce of this command is refused when wider than
-    /// [`crate::payload::MAX_NONCE_BYTES`] at the boundary: a session command
-    /// whose answer echoes its nonce. A signed command's nonce is not
-    /// width-checked at the boundary.
+    /// The result indicates whether session-command nonces echoed in answers need
+    /// a bound of [`crate::payload::MAX_NONCE_BYTES`] to keep those answers
+    /// deliverable.
+    /// Signed-command nonces are not width-checked at this boundary.
     pub const fn bounds_nonce_width(&self) -> bool {
         matches!(self.auth, Auth::Session) && matches!(self.direct, Some(Direct::ByNonce))
     }
 }
 
-/// Shorthand for the table: a signed kind whose nonce is required.
 const fn required(action: &'static str) -> Auth {
     Auth::Signed {
         action,
@@ -170,9 +141,9 @@ const fn required(action: &'static str) -> Auth {
 }
 
 impl CommandKind {
-    /// Every kind. Pinned by `all_lists_every_kind_once` in `tests/command.rs`,
-    /// whose match has no catch-all arm.
-    pub const ALL: [CommandKind; 29] = [
+    /// An exhaustive match in `all_lists_every_kind_once` (`tests/command.rs`)
+    /// checks that this list contains each kind once.
+    pub const ALL: [CommandKind; 30] = [
         CommandKind::DictateBegin,
         CommandKind::Stop,
         CommandKind::ApprovalResponse,
@@ -202,15 +173,14 @@ impl CommandKind {
         CommandKind::RenameDevice,
         CommandKind::Notify,
         CommandKind::DeployCommit,
+        CommandKind::WriteFile,
     ];
 
-    /// The kind a frame's `kind` names, or `None` for a word that is not a
-    /// command (a `subscribe`, say, or nothing this server has).
+    /// Non-command words such as `subscribe`, and unknown words, return `None`.
     pub fn from_wire(word: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.as_wire() == word)
     }
 
-    /// The frame kind on the wire.
     pub const fn as_wire(self) -> &'static str {
         match self {
             CommandKind::DictateBegin => "dictate_begin",
@@ -242,11 +212,11 @@ impl CommandKind {
             CommandKind::RenameDevice => crate::payload::RENAME_DEVICE,
             CommandKind::Notify => "notify",
             CommandKind::DeployCommit => crate::update::DEPLOY_COMMIT,
+            CommandKind::WriteFile => crate::payload::WRITE_FILE,
         }
     }
 
-    /// What this command is. A `match` with no catch-all arm, so a new kind
-    /// is described here or does not compile.
+    /// The exhaustive match requires a specification for each new kind.
     pub const fn spec(self) -> Spec {
         use CommandKind as K;
         use Direct::{ByNonce, ToUsageWaiters};
@@ -281,9 +251,8 @@ impl CommandKind {
                 None,
                 Some(R::CancelNative),
             ),
-            // The one kind whose action word is not its own: the frame kind is
-            // fixed vocabulary on the `update` channel, and what the device
-            // signs is a deploy.
+            // This is the only kind whose signed action word differs from its
+            // frame kind: `deploy` rather than `deploy_response` on `update`.
             K::DeployResponse => (required("deploy"), Updater, None, Some(R::DeployResponse)),
             K::DeployEnroll => (
                 required("deploy_enroll"),
@@ -348,6 +317,12 @@ impl CommandKind {
             K::RenameDevice => (Auth::Session, Tunneld, None, None),
             K::Notify => (Auth::Session, Tunneld, None, Some(R::Notify)),
             K::DeployCommit => (Auth::Session, Updater, None, None),
+            K::WriteFile => (
+                required("write_file"),
+                ControlPlane,
+                Some(ByNonce),
+                Some(R::WriteFile),
+            ),
         };
         Spec {
             auth,
@@ -357,13 +332,9 @@ impl CommandKind {
         }
     }
 
-    /// Whether a verified payload may be carried out under this kind: its
-    /// action word is this kind's. Never true for a session kind, which has no
-    /// signed payload to accept.
-    ///
-    /// This is the re-kinding check. A payload signed for one action must not
-    /// run as another, and the table's words are injective, so a payload is
-    /// accepted under exactly one kind.
+    /// The method rejects payloads signed for another command. Signed action words
+    /// are distinct, so a payload matches exactly one kind. Session kinds accept no
+    /// signed payload.
     pub fn accepts(self, action: &SignedAction) -> bool {
         match self.spec().auth {
             Auth::Signed { action: word, .. } => action.name() == word,

@@ -27,9 +27,8 @@ const body = (over: Record<string, unknown> = {}) => ({ command: 'launch', becau
 test('a refusal on the control channel is what this slice answers to', () => {
   const frame = { channel: 'control', type: 'refused' } as Parameters<typeof isRefusalFrame>[0];
   expect(isRefusalFrame(frame)).toBe(true);
-  // A refusal that named a session rides that session's trace and is drawn
-  // there. Only the homeless ones travel on `control`, and only those collect
-  // on the list.
+  // Session-specific refusals render on that session's trace. Collect only
+  // control-channel refusals on the list to avoid duplicate messages.
   expect(isRefusalFrame({ ...frame, channel: 'trace/m1' })).toBe(false);
   expect(isRefusalFrame({ ...frame, type: 'models' })).toBe(false);
 });
@@ -50,7 +49,6 @@ test('the oldest refusals are dropped rather than growing without bound', () => 
   let s = initialRefusals;
   for (let i = 0; i < MAX_REFUSALS + 3; i++) s = noteRefusal(s, body(), AT + i).state;
   expect(s.refused.length).toBe(MAX_REFUSALS);
-  // The newest survived and the first three are the ones gone.
   expect(s.refused[0]!.at).toBe(AT + MAX_REFUSALS + 2);
   expect(s.refused.at(-1)!.at).toBe(AT + 3);
 });
@@ -65,11 +63,10 @@ test('a body missing either word is not recorded, and says why', () => {
 });
 
 test('a word this app has no sentence for is not shown as itself', () => {
-  // The two words are closed sets on the server, and the words a person reads
-  // are composed here from a table. A word with no entry has no sentence, and
-  // printing the wire word instead would put a fragment of the protocol in
-  // front of the operator — which is the whole reason the record carries no
-  // prose of its own.
+  // Commands and reasons are closed server vocabularies. Unknown words have
+  // no display sentence. Rendering them raw would expose protocol vocabulary
+  // rather than an explanation for the operator. The wire record deliberately
+  // carries no prose, so the app composes the explanation from its own tables.
   expect(noteRefusal(initialRefusals, body({ command: 'defenestrate' }), AT).ok).toBe(false);
   expect(noteRefusal(initialRefusals, body({ because: 'sideways' }), AT).ok).toBe(false);
 });
@@ -86,14 +83,10 @@ test('a refused dictation begin has a command word and remains readable', () => 
 });
 
 test('every word the server can send has a sentence on this side', () => {
-  // The closed sets in `crates/proto/src/link.rs`. A word added there without
-  // one added here reaches the phone as an unreadable frame, so this is the
-  // mirror that has to be updated with it.
-  // This list is kept by hand and can only ever go stale quietly. What cannot
-  // is `pwa/test/vectors.test.ts`, which holds these two tables against one
-  // exemplar per word minted by `RefusedCommand::ALL` and `RefusalReason::ALL`
-  // — so a word added in Rust turns that gate red whether or not anybody
-  // remembers this line.
+  // Update this table with the closed vocabularies in `crates/proto/src/link.rs`
+  // or new words become unreadable frames. This manual list can omit additions;
+  // `vectors.test.ts` detects them using exemplars from `RefusedCommand::ALL`
+  // and `RefusalReason::ALL`.
   for (const w of [
     'stop', 'approval_response', 'launch', 'resume', 'forget', 'chat', 'notify',
     'deploy_response', 'deploy_enroll', 'preview', 'compact', 'set_harness_model',
@@ -110,11 +103,10 @@ test('every word the server can send has a sentence on this side', () => {
 });
 
 test('the three refusals with a remedy say what it is, in the words that were approved', () => {
-  // The exception to the rule `REASON_WORDS` states: these three are not
-  // malformations, and doing the thing again is the answer. The sentences are
-  // the operator's own and are written out here rather than read from the
-  // table, so a rewording is a failing test and not a silent change to what a
-  // person is told.
+  // These requests have valid shapes. A stale command can be signed again
+  // and a missing session can be started again. A replayed command has already
+  // run. Keep the operator's approved sentences literal and independent of
+  // `REASON_WORDS` so rewording fails a test.
   expect(refusalReason('stale')).toBe('it was signed too long ago — send it again');
   expect(refusalReason('replayed')).toBe('it had already been carried out once');
   expect(refusalReason('unknown_model'))
@@ -134,8 +126,8 @@ test('the words are the operator\'s, not the protocol\'s', () => {
 });
 
 test('a surplus field does not stop a refusal being read', () => {
-  // The envelope and every read path stay lenient; strictness belongs where a
-  // field grants authority, and nothing here does.
+  // Extra display fields grant no authority, so keep refusal parsing lenient.
+  // Strict field validation belongs at authority-granting boundaries.
   const t = noteRefusal(initialRefusals, body({ device_id: 'phone-1' }), AT);
   expect(t.ok).toBe(true);
   expect(t.state.refused.length).toBe(1);

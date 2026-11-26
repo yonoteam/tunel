@@ -1,20 +1,22 @@
-//! Answers a `launch_models`: which models one harness row of the launch
-//! picker offers, sent to the asking device alone and never stored.
+//! Answers a `launch_models` request with the models one harness row of the
+//! launch picker offers. The answer goes to the requesting device alone and
+//! is never stored.
 //!
-//! **Nothing here runs on the link reader.** The reader is what services the
-//! heartbeat and the Stop, and every row's answer can wait on something
-//! outside this process: Ollama on a socket, Codex on a process this side
-//! starts. So the reader only decides where the ask goes:
+//! **Nothing here runs on the link reader.** The reader serves the heartbeat
+//! and the Stop, and every row's answer can wait on something outside this
+//! process: Ollama on a socket, or a Codex process that this daemon starts.
+//! The reader only chooses where the request is answered:
 //!
-//! * Claude Code and Ollama are answered on a worker slot, as a `read` is.
-//!   With no slot free the ask is not answered and the phone's own
-//!   deadline speaks, because no answer shape says "busy" and "unreachable"
-//!   would say something untrue about the harness.
-//! * Codex is answered by at most one thread of its own, never a worker slot,
-//!   for the reason the weekly-limits check is (`commands::ask_usage`): it
-//!   starts a harness and can wait out its whole deadline, and a slot held that
-//!   long is one a Stop cannot have. An ask arriving while it runs joins its
-//!   waiters and is answered from the same reading, under its own nonce.
+//! * Claude Code and Ollama rows are answered on a worker slot, as a `read`
+//!   is. With no slot free the request gets no answer and the phone's own
+//!   deadline expires, because no answer shape means "busy", and answering
+//!   "unreachable" would make a false claim about the harness.
+//! * The Codex row is answered by at most one dedicated thread, never a worker
+//!   slot, for the same reason as the weekly-limits check
+//!   (`commands::ask_usage`): it starts a harness and can wait out the whole
+//!   deadline, and a slot held that long is unavailable to a Stop. A request
+//!   that arrives while that thread runs is added to its waiters and answered
+//!   from the same reading, under its own nonce.
 
 use std::sync::Arc;
 
@@ -25,11 +27,11 @@ use proto::payload::{self, LaunchModelsAnswer};
 use super::{frame, Cp, MAX_INBOUND_WORKERS};
 use crate::launch_models::LaunchRow;
 
-/// The row a harness and a provider word name, or `None` for one no launch
-/// can start: a provider word this build does not know, or Ollama under a
-/// harness other than Codex. The one reading of that pair: a `launch_models`
-/// ask, a launch's own check (`launch_provider`) and the recents a launch
-/// records all come here.
+/// Returns the row a harness and a provider word name, or `None` when no
+/// launch can start that row: a provider word this build does not recognise,
+/// or Ollama under a harness other than Codex. This is the only parser of that
+/// pair. A `launch_models` request, a launch's own check (`launch_provider`)
+/// and the recents a launch records all call it.
 pub(crate) fn row_for(harness: Harness, provider: Option<&str>) -> Option<LaunchRow> {
     let provider = match provider {
         None => None,
@@ -41,10 +43,12 @@ pub(crate) fn row_for(harness: Harness, provider: Option<&str>) -> Option<Launch
     Some(LaunchRow { harness, provider })
 }
 
-/// Sends `device_id` the answer to its ask for `row`, off the reader.
+/// Sends `device_id` the answer to its request for `row`, computed off the
+/// link reader.
 ///
-/// `row` is `None` for a row no launch could start; that one is answered at
-/// once as unreachable, which costs nothing and leaves no wheel waiting.
+/// When `row` is `None` (no launch could start it), the request is answered at
+/// once as unreachable. That costs nothing and leaves no model wheel waiting
+/// for its deadline.
 pub(crate) fn ask(cp: &Arc<Cp>, device_id: String, row: Option<LaunchRow>, nonce: String) {
     let Some(row) = row else {
         tracing::warn!("a launch_models named a row no launch can start; answered as unreachable");
@@ -66,7 +70,10 @@ pub(crate) fn ask(cp: &Arc<Cp>, device_id: String, row: Option<LaunchRow>, nonce
     let me = cp.clone();
     std::thread::spawn(move || {
         let _slot = slot;
-        let answer = me.launch_models().answer(row, &nonce, || me.usage_now());
+        let answer = me
+            .usage
+            .launch_models()
+            .answer(row, &nonce, || me.usage_now());
         send(&me, device_id, answer);
     });
 }
@@ -76,14 +83,11 @@ const CODEX: LaunchRow = LaunchRow {
     provider: None,
 };
 
-/// Queues a device for Codex's offer, and starts the one thread that answers
-/// it if none is running.
+/// Adds a device to the waiters for Codex's offer, and starts the answering
+/// thread if none is running.
 fn ask_codex(cp: &Arc<Cp>, device_id: String, nonce: String) {
     let start = {
-        let mut waiters = cp
-            .launch_models_waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut waiters = cp.usage.launch_models_waiters();
         waiters.asks.push((device_id, nonce));
         !std::mem::replace(&mut waiters.running, true)
     };
@@ -93,39 +97,34 @@ fn ask_codex(cp: &Arc<Cp>, device_id: String, nonce: String) {
     }
 }
 
-/// Answers everyone waiting on Codex's offer, until nobody is.
+/// Answers every waiter for Codex's offer, until the waiter list is empty.
 ///
 /// Each pass reads the offer first and only then takes the waiters, so every
-/// ask that arrived while Codex was being asked is answered from that one
-/// reading, each under its own nonce. A pass ends the thread when nobody asked
-/// while it was answering, so no reading is taken for nobody.
+/// request that arrived while Codex was being queried is answered from that
+/// one reading, each under its own nonce. The thread ends after a pass when no
+/// request arrived while it was sending, so it never reads the offer with no
+/// waiter.
 fn answer_codex(cp: &Cp) {
-    // A panic below would otherwise leave the thread marked as running, and
-    // every later ask would join one that never answers. The asks already
-    // waiting stay listed, so the next ask's thread answers them.
+    // Without this guard, a panic below would leave `running` set, and every
+    // later request would be added to the waiters of a thread that no longer
+    // exists. The requests already waiting stay listed, so the thread that
+    // the next request starts answers them.
     struct Release<'a>(&'a Cp);
     impl Drop for Release<'_> {
         fn drop(&mut self) {
             if std::thread::panicking() {
-                self.0
-                    .launch_models_waiters
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .running = false;
+                self.0.usage.launch_models_waiters().running = false;
             }
         }
     }
     let _release = Release(cp);
     loop {
-        // The nonce is each asker's own, written in below.
-        let read = cp.launch_models().answer(CODEX, "", || cp.usage_now());
-        let asks = std::mem::take(
-            &mut cp
-                .launch_models_waiters
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .asks,
-        );
+        // The empty nonce is replaced with each requester's own below.
+        let read = cp
+            .usage
+            .launch_models()
+            .answer(CODEX, "", || cp.usage_now());
+        let asks = std::mem::take(&mut cp.usage.launch_models_waiters().asks);
         for (device_id, nonce) in asks {
             send(
                 cp,
@@ -136,10 +135,7 @@ fn answer_codex(cp: &Cp) {
                 },
             );
         }
-        let mut waiters = cp
-            .launch_models_waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut waiters = cp.usage.launch_models_waiters();
         if waiters.asks.is_empty() {
             waiters.running = false;
             return;
@@ -157,8 +153,8 @@ fn unreachable(nonce: String) -> LaunchModelsAnswer {
     }
 }
 
-/// One device's answer, as a [`CpToTun::Direct`]: never stored and never
-/// published, so it carries no sequence and reaches no other phone.
+/// Queues one device's answer as a [`CpToTun::Direct`]. It is never stored and
+/// never published, so it carries no sequence and reaches no other device.
 fn send(cp: &Cp, device_id: String, answer: LaunchModelsAnswer) {
     let body = match serde_json::to_value(&answer) {
         Ok(body) => body,

@@ -1,9 +1,5 @@
-//! Minting a resident id, and the reservation that makes it unique.
-//!
-//! A model id names three things at once: the record in the registry, the
-//! systemd unit, and the trace channel. Two residents that share one share all
-//! three — so a collision does not merely confuse a listing, it points an
-//! irreversible `forget` at a transcript nobody asked to lose.
+//! Resident ids identify registry records, units and trace channels. Collisions can direct
+//! irreversible removal at another resident's transcript.
 
 use proto::payload::{NativeCapabilities, NativeExecutionScope, NativeState};
 use std::path::{Path, PathBuf};
@@ -22,8 +18,8 @@ impl TestRegistry {
         self.dir.path().join("registry.json")
     }
 
-    /// Drops this registry's file lock and reads the file back, the way the
-    /// one-shot CLI does from another process entirely.
+    /// Release the registry file lock before reloading to model the one-shot CLI's separate
+    /// handle.
     fn reread(self) -> Registry {
         let path = self.path();
         drop(self.reg);
@@ -50,8 +46,7 @@ fn test_registry() -> TestRegistry {
     TestRegistry { dir, reg }
 }
 
-/// The record a reservation inserts. Every field but `model_id` and `dir` is a
-/// value no assertion here depends on.
+/// Only `model_id` and `dir` vary in reservation assertions.
 fn record_in(dir: &Path) -> impl FnMut(&str) -> ResidentRecord + '_ {
     move |model_id: &str| ResidentRecord {
         model_id: model_id.to_string(),
@@ -84,14 +79,12 @@ fn record_in(dir: &Path) -> impl FnMut(&str) -> ResidentRecord + '_ {
     }
 }
 
-/// The suffix, without the stem in front of it.
 fn suffix_of(id: &str) -> &str {
     id.rsplit('-').next().unwrap()
 }
 
-/// Driven through a suffix the test chooses, not through chance: a test that
-/// waits for two random ids to collide is a test that passes for the wrong
-/// reason nearly every time it runs.
+/// Choose colliding suffixes deterministically. Random generation would almost always avoid
+/// the collision path this test must exercise.
 #[test]
 fn a_taken_id_is_never_handed_out_twice() {
     let mut reg = test_registry();
@@ -103,22 +96,18 @@ fn a_taken_id_is_never_handed_out_twice() {
         .reserve_from(&alpha, [suffix], record_in(&alpha))
         .expect("the first reservation of this id");
 
-    // The same stem and the same suffix, offered for a resident that would be
-    // recorded against a different directory — which is what a collision
-    // actually looks like once two projects sanitise to one stem.
+    // Force an id collision between distinct directories whose sanitised stems can match.
     let again = reg
         .reserve_from(&alpha, [suffix], record_in(&beta))
         .expect_err("a second reservation of a held id");
 
     assert!(matches!(again, ReserveError::Taken), "{again:?}");
-    // The refusal did not overwrite the record that owns the id. This is the
-    // consequence that matters: the loser of a collision would otherwise point
-    // at the winner's unit and the winner's trace.
+    // A refused collision must preserve the original record, unit and trace ownership.
     assert_eq!(reg.get(&first).unwrap().dir, alpha);
     assert_eq!(reg.list().len(), 1, "the refused attempt left a record");
 }
 
-/// A collision must cost a retry, not a failed launch.
+/// Retry a collision with another suffix rather than failing launch.
 #[test]
 fn a_reservation_walks_past_a_taken_id_to_a_free_one() {
     let mut reg = test_registry();
@@ -138,9 +127,8 @@ fn a_reservation_walks_past_a_taken_id_to_a_free_one() {
     assert_eq!(reg.list().len(), 2);
 }
 
-/// The id is returned only once its record is written — otherwise the window
-/// between minting and inserting is a window in which a second mint, in the
-/// CLI's process, hands out the same id.
+/// Persist the reservation before returning its id so a second CLI process cannot reserve it
+/// in the gap between generation and insertion.
 #[test]
 fn a_reserved_id_is_already_recorded_when_it_is_returned() {
     let mut reg = test_registry();
@@ -148,8 +136,7 @@ fn a_reserved_id_is_already_recorded_when_it_is_returned() {
     let id = reg.reserve(&alpha, record_in(&alpha)).unwrap();
     assert_eq!(reg.get(&id).expect("the record just reserved").dir, alpha);
 
-    // On disk, not only in memory: the one-shot CLI reads this file in another
-    // process and has nothing else to go on.
+    // Reload from disk because another process has no access to the first registry's memory.
     let reread = reg.reread();
     assert_eq!(reread.get(&id).expect("the record on disk").dir, alpha);
 }
@@ -160,9 +147,8 @@ fn a_model_id_is_wide_enough_to_make_collision_impractical() {
     let alpha = PathBuf::from("/projects/alpha");
     let id = reg.reserve(&alpha, record_in(&alpha)).unwrap();
     let suffix = suffix_of(&id);
-    // Two bytes is about 7% collision after 100 launches in one stem, and a
-    // collision reuses the trace channel and the unit name — so an
-    // irreversible `forget` can destroy the wrong transcript.
+    // A two-byte suffix has about a 7% chance of a collision in 100 launches sharing a stem.
+    // Shared ids reuse unit and trace names, risking removal of the wrong transcript.
     assert!(suffix.len() >= 8, "suffix was {suffix:?}");
     assert!(
         suffix.chars().all(|c| c.is_ascii_hexdigit()),
@@ -170,9 +156,9 @@ fn a_model_id_is_wide_enough_to_make_collision_impractical() {
     );
 }
 
-/// Residents launched in one directory get different ids in practice, not only
-/// in principle. Two hundred of them is where the old two-byte suffix was
-/// almost certain to hand one out twice.
+/// The test exercises repeated reservations sharing one directory-derived stem. At 200 launches a
+/// two-byte random suffix has about a 26% collision probability, so verify distinct ids and
+/// records through reservation.
 #[test]
 fn many_residents_in_one_directory_all_get_distinct_ids() {
     let mut reg = test_registry();
@@ -185,13 +171,9 @@ fn many_residents_in_one_directory_all_get_distinct_ids() {
     assert_eq!(reg.list().len(), 200);
 }
 
-/// The id becomes a systemd unit name and a key a phone may name in a frame,
-/// and both are bounded. A directory name is not, so the stem is what yields.
-///
-/// Measured against the tunnel's own guard rather than a copy of its ceiling,
-/// for the reason `tunneld` is a dev-dependency here at all: an id this crate
-/// mints and the tunnel then refuses is a session no phone can ask to be
-/// notified about, and two constants agreeing today is not a guarantee.
+/// ID reservation bounds the directory-derived stem because ids become both systemd unit names and frame keys.
+/// Check the actual `tunneld` guard rather than a copied constant so a locally minted id
+/// cannot become unusable for phone subscriptions.
 #[test]
 fn an_absurd_directory_name_still_mints_a_usable_id() {
     let mut reg = test_registry();
@@ -211,20 +193,19 @@ fn an_absurd_directory_name_still_mints_a_usable_id() {
         tunel_cp::launcher::validate_unit_name(&tunel_cp::launcher::unit_for(&id)).is_ok(),
         "{id}"
     );
-    // The stem still says which directory it came from, and the suffix is
-    // still whole — a cap that ate the suffix would be a cap that reinstated
-    // the collision.
+    // Truncate the stem rather than the random suffix so the bound does not reduce collision
+    // resistance.
     assert!(id.starts_with("xxxx"), "{id}");
     assert!(suffix_of(&id).len() >= 8, "{id}");
 }
 
-/// A stem cut to length must not end in the separator, or the id reads as
-/// though its suffix were the whole of it.
+/// Trim trailing stem separators so a truncated stem cannot create an ambiguous doubled
+/// separator before the suffix.
 #[test]
 fn a_cut_stem_does_not_leave_a_dangling_separator() {
     let mut reg = test_registry();
-    // Every other character is a separator, so a cut at any cap either lands on
-    // one or immediately after one.
+    // Alternate separators and letters so truncation encounters a separator or its adjacent
+    // boundary.
     let dir = PathBuf::from(format!("/projects/{}", "y-".repeat(200)));
     let id = reg.reserve(&dir, record_in(&dir)).unwrap();
     assert!(!id.contains("--"), "{id}");

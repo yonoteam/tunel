@@ -1,7 +1,5 @@
-// Prepared states for the header's tree removal: a root and its finished
-// native child, the removal signed and still pending. Shared by the
-// composition tests in `model/app-model.test.ts` and the ordering pilot in
-// `model/tree-removal-orderings.test.ts`.
+// Share pending signed header-removal states between composition and
+// ordering tests so both exercise a root with a finished native child.
 import { initialState } from '../../src/model/app-model.js';
 import { beginBulkRequest } from '../../src/model/bulk-removal.js';
 import type { ActivityRow, AppState } from '../../src/model/types.js';
@@ -34,8 +32,6 @@ export function headerTreeRequest(resultNonce = 'header-1'): AppState {
     pendingHeaderRemovalIds: new Map([[resultNonce, [root.id, child.id]]]) };
 }
 
-/** `headerTreeRequest(nonce)` plus a third resident `other` whose removal
- *  confirmation is the open sheet. */
 export function headerTreeRequestWithOtherSheet(resultNonce = 'header-1'): AppState {
   const state = headerTreeRequest(resultNonce);
   return { ...state,

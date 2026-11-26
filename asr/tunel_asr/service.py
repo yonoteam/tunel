@@ -246,10 +246,9 @@ class AsrService:
         self._cleanup_socket()
 
     def _cleanup_socket(self):
-        # ``serve`` and ``shutdown`` may reach this concurrently. Keep the
-        # identity check and unlink in one local critical section so only one
-        # caller can remove the socket we bound. A path replaced before this
-        # section is left alone.
+        # The calls from `serve` and `shutdown` may run concurrently. Keep the
+        # identity check and unlink in one local critical section so only one caller
+        # removes the bound socket. Leave a path replaced before this section alone.
         with self._socket_cleanup_lock:
             identity = self._bound_identity
             if identity is None:

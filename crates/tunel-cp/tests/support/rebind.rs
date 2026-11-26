@@ -1,7 +1,7 @@
 use tunel_cp::daemon::CpConfig;
 
-// Startup App cleanup can retain the singleton after the fixture drops Cp.
-// Only that exact contention is pending; malformed paths and other errors fail.
+// Startup app cleanup can retain the singleton after the fixture drops `Cp`.
+// Retry only the exact contention error. Propagate path and other errors.
 pub fn probe<T>(cfg: &CpConfig, attempt: anyhow::Result<T>) -> Result<Option<T>, String> {
     match attempt {
         Ok(cp) => Ok(Some(cp)),

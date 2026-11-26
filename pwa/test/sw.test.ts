@@ -1,16 +1,16 @@
 import { test, expect, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { notificationFromPush, parsePushPayload, PUSH_KINDS } from '../src/push.js';
 
 const REPO = path.resolve(__dirname, '../..');
+const constants = JSON.parse(readFileSync(path.join(REPO, 'crates/proto/tests/constants.json'), 'utf8'));
 
 test('the words the server actually sends each wake the phone', () => {
-  // The bytes, whole and literal — the same three literals
-  // `crates/tunneld/tests/push.rs` asserts it writes, read here from the other
-  // side of a protocol whose only previous statement was that both ends
-  // happened to spell the same strings. This test used to assert
-  // `approval_pending`, a kind nothing sends and nothing ever sent.
+  // Keep literal push payloads independent of the app table and aligned with
+  // `crates/tunneld/tests/push.rs`. A fabricated kind such as `approval_pending`
+  // would test a word the server never sends.
   expect(notificationFromPush(JSON.parse('{"kind":"resident_exited"}')))
     .toEqual({ title: 'tunel', body: 'wake: resident_exited' });
   expect(notificationFromPush(JSON.parse('{"kind":"approval_requested"}')))
@@ -20,26 +20,18 @@ test('the words the server actually sends each wake the phone', () => {
     .toEqual({ title: 'tunel', body: 'wake: deploy_requested' });
 });
 
-test('this worker names exactly the push kinds the server names', async () => {
-  // The push payload is a protocol of its own — it does not ride a frame, and
-  // it is read here in a worker that holds none of the app's state. Nothing
-  // generates either side, so this reads the enum out of the Rust source, the
-  // way `wire.test.ts` reads `PROTO_V`: a mirror written by hand is the
-  // duplication rather than a check on it.
-  const rust = await readFile(path.join(REPO, 'crates/tunneld/src/push.rs'), 'utf8');
-  const arms = /pub fn as_wire\(self\) -> &'static str \{\s*match self \{([\s\S]*?)\n {8}\}/.exec(rust);
-  expect(arms, 'PushKind::as_wire not found in crates/tunneld/src/push.rs').not.toBeNull();
-  const words = [...arms![1]!.matchAll(/=>\s*"([^"]*)"/g)].map((m) => m[1]!);
-  expect(words.length, 'no wire words parsed out of PushKind::as_wire').toBeGreaterThan(0);
-  expect([...words].sort()).toEqual([...PUSH_KINDS].sort());
+test('this worker names exactly the push kinds the server names', () => {
+  // Push uses its own protocol outside frames, read by a worker without app
+  // state. Compare against the wire words of every `PushKind::ALL` entry, which
+  // Rust writes to `crates/proto/tests/constants.json`, rather than a second
+  // manual list that could repeat the same omission.
+  expect(constants.push_kinds.length).toBeGreaterThan(0);
+  expect([...constants.push_kinds].sort()).toEqual([...PUSH_KINDS].sort());
 });
 
 test('a wake-up that does not say what it is about still wakes the phone', () => {
-  // Every one of these produces the bare wake today, and must keep producing
-  // it: the notification is what makes the operator open the app, and an app
-  // opened for a reason it cannot name is still an app opened. A parser that
-  // dropped the notification instead would be silence — which on this path is
-  // indistinguishable from the server having nothing to say.
+  // Even unreadable payloads must notify. Dropping them would make the
+  // operator unable to distinguish an unknown event from no server activity.
   for (const junk of [
     null, undefined, 'resident_exited', 42, [], ['resident_exited'],
     {}, { kind: 5 }, { kind: null }, { kind: '' }, { kinds: ['resident_exited'] },
@@ -51,23 +43,20 @@ test('a wake-up that does not say what it is about still wakes the phone', () =>
 });
 
 test('a kind newer than this app still reaches the operator, with its word', () => {
-  // The control plane mints these words and is a separate binary; a word this
-  // app does not have is a newer server, not a malformed one. Rejecting it
-  // would cost a real notification to gain nothing — nothing here acts on the
-  // word, it is displayed.
+  // A newer server can add a kind before the app updates. The word is only
+  // displayed and grants no authority, so rejecting it would lose a notification.
   expect(parsePushPayload({ kind: 'resident_disappeared' })).toEqual({ kind: 'resident_disappeared' });
   expect(notificationFromPush({ kind: 'resident_disappeared' }))
     .toEqual({ title: 'tunel', body: 'wake: resident_disappeared' });
-  // And a field beside it costs nothing either, for the same reason.
+  // Extra notification fields also grant no authority and may be ignored.
   expect(parsePushPayload({ kind: 'resident_exited', seen_at: 17 })).toEqual({ kind: 'resident_exited' });
 });
 
 test('a new worker takes over immediately instead of waiting behind the old one', async () => {
-  // Without skipWaiting a freshly installed worker stays in "waiting" while the
-  // previous one keeps controlling the page, so a deploy reaches an installed
-  // app a launch or two later — or, on iOS, not until it is removed and
-  // re-added. That cost several rounds of "force-close and reopen" that
-  // changed nothing.
+  // Without `skipWaiting` the new worker stays waiting while the old one
+  // controls the page, delaying a deploy by a launch or two. On iOS, the
+  // update did not arrive until the app was removed and re-added.
+  // Force-closing and reopening changed nothing.
   const handlers: Record<string, (e: unknown) => void> = {};
   let skipWaiting = false;
   vi.resetModules();
@@ -84,8 +73,8 @@ test('a new worker takes over immediately instead of waiting behind the old one'
   });
 
   await import('../src/sw.js');
-  // `skipWaiting` is the tail of the promise the worker hands to `waitUntil`,
-  // so the install is only finished once that promise is.
+  // Await the install event's `waitUntil` promise because it includes
+  // `skipWaiting` after precaching.
   let installing: Promise<unknown> | undefined;
   handlers.install!({ waitUntil: (p: Promise<unknown>) => { installing = p; } });
   await installing;
@@ -99,10 +88,9 @@ test('the shell caches the stylesheet, so the app is styled offline', async () =
   expect(src).toContain("'/app.css'");
 });
 
-// The preview URL (`/preview/<token>`) is a capability: possession of it is
-// what authorises the fetch, and the server answers it `no-store`. These two
-// tests exercise `handleFetch` directly rather than the `fetch` listener,
-// which is the seam extracted for exactly this purpose.
+// Possession of `/preview/<token>` authorises fetch, and the server returns
+// `no-store`. Test `handleFetch` directly to ensure the worker does not
+// intercept capability URLs.
 function fakeFetchEvent(url: string) {
   const e = {
     request: { url },
@@ -154,10 +142,44 @@ test('still serves the app shell from the cache', async () => {
   const e = fakeFetchEvent('https://10.7.0.1:8443/app.js');
   handleFetch(e as unknown as FetchEvent);
   expect(e.respondWithCalled).toBe(true);
-  // The chain `handleFetch` hands to `respondWith` is still pending; let it
-  // settle against the stubbed `caches`/`fetch` before restoring the real
-  // globals, or the restore races the microtask and the promise resolves
-  // against a real, unmocked `fetch`.
+  // Await the pending response before restoring globals. Otherwise the
+  // promise may call real `fetch` instead of the stub after restoration.
   await e.respondWithPromise;
+  vi.unstubAllGlobals();
+});
+
+test('the editor is precached with the shell', async () => {
+  const handlers: Record<string, (e: unknown) => void> = {};
+  let cached: string[] = [];
+  vi.resetModules();
+  vi.stubGlobal('self', {
+    addEventListener: (k: string, fn: (e: unknown) => void) => { handlers[k] = fn; },
+    skipWaiting: () => Promise.resolve(),
+    clients: { claim: () => Promise.resolve() },
+  });
+  vi.stubGlobal('caches', {
+    open: () => Promise.resolve({ addAll: (urls: string[]) => { cached = urls; return Promise.resolve(); } }),
+    keys: () => Promise.resolve([]),
+    delete: () => Promise.resolve(true),
+    match: () => Promise.resolve(undefined),
+  });
+  await import('../src/sw.js');
+  let installing: Promise<unknown> | undefined;
+  handlers.install!({ waitUntil: (p: Promise<unknown>) => { installing = p; } });
+  await installing;
+  expect(cached).toContain('/editor.js');
+  vi.unstubAllGlobals();
+});
+
+// The PDF viewer frame is an opaque origin, so its own fetches never reach
+// this worker. The app's request for the viewer page is the one that could,
+// and it goes to the network so the server's CSP and revalidation apply.
+test('never intercepts the PDF viewer or pdf.js', async () => {
+  const { handleFetch } = await importSw();
+  for (const p of ['/pdf-viewer.html', '/pdf-viewer.js', '/pdfjs/pdf.min.mjs', '/pdfjs/pdf.worker.min.mjs']) {
+    const e = fakeFetchEvent(`https://10.7.0.1:8443${p}`);
+    handleFetch(e as unknown as FetchEvent);
+    expect(e.respondWithCalled, p).toBe(false);
+  }
   vi.unstubAllGlobals();
 });

@@ -1,42 +1,26 @@
-//! The signed actions, as one type both processes parse.
+//! Both daemons parse signed actions with this type.
 //!
-//! A device signs a JSON string and sends it as `body.payload`; the signature
-//! covers those bytes and nothing else. Everything that decides what the
-//! command does therefore has to be read from inside them — the target above
-//! all, because the target is what says which resident dies, which trace is
-//! destroyed, or which directory a new process may write to.
+//! A device signs the JSON string in `body.payload`. All command parameters,
+//! including the target resident or directory, must come from those signed
+//! bytes. The parser receives no unsigned routing fields, so a handler cannot
+//! substitute another target. A nonce alone cannot prevent target substitution,
+//! even when the nonce log prevents replay.
 //!
-//! Two properties are structural here rather than remembered:
+//! Required fields have no defaults. Defaulting a missing target to an empty
+//! string would execute a command against an id the device did not sign.
 //!
-//! * **There is no outer field to fall back to.** The parser is handed the
-//!   signed bytes and nothing else, so a handler cannot complete a payload
-//!   from the unsigned routing fields of the frame that carried it. A signed
-//!   command whose target sat outside the signature would otherwise be a
-//!   bearer token for stopping anything — the nonce correlates
-//!   acknowledgements and is not replay defence.
-//! * **An absent required field is a refusal, never an empty string.** A
-//!   defaulted target does not fail; it runs against a session id nobody
-//!   signed for.
+//! The daemon `tunneld` verifies and parses at the boundary. The control plane
+//! parses again because its link has no authentication of its own. Both use
+//! [`ActionError::reason`] so the same invalid payload produces the same closed
+//! refusal reason at either boundary.
 //!
-//! Both processes parse with this type. `tunneld` verifies the signature and
-//! refuses at the boundary; the control plane parses again, because the link
-//! between them is unauthenticated and neither may be the only enforcer. They
-//! also both have to say *why* they refused, in the closed words a refusal
-//! record carries, so that answer is [`ActionError::reason`] and lives on the
-//! error rather than in each of them.
+//! ## Signed payloads reject unknown fields
 //!
-//! ## Unknown fields are refused, and only here
-//!
-//! A field the signer wrote and the server ignored **changes the meaning of
-//! what was signed** — the operator authorised one thing and the server did
-//! another. That is the same error as reading a field the signer never
-//! signed, from the other side. So a signed payload is closed.
-//!
-//! Nothing else in this protocol is. The envelope and every read path stay
-//! lenient, because leniency is what allows an additive change without a
-//! version bump, and a version bump is a phone that shows nothing until it is
-//! force-closed. Strictness belongs where a field grants or withholds
-//! authority; applied anywhere else it buys nothing and costs that.
+//! Ignoring a signed field could execute a different command from the one the
+//! operator authorized. Signed action schemas therefore reject unknown fields.
+//! Reserve closed protocol schemas for fields that grant or withhold authority.
+//! Envelopes and read paths accept additive fields to avoid a protocol version
+//! change that would require the phone app to be force-closed.
 
 use crate::link::RefusalReason;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -44,90 +28,66 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// Maximum normalized resident name length, measured in Unicode scalar values.
 pub const MAX_RESIDENT_NAME_CHARS: usize = 80;
 
-/// Maximum number of resident ids accepted in one bulk-forget request.
+/// The ids in one bulk-forget request must fit in a single signed frame.
 ///
-/// Nothing in a removal needs a ceiling; the one thing that does is the
-/// transport. The request is a single signed frame, so its ids have to fit
-/// inside [`crate::frame::MAX_FRAME_BYTES`] — and a frame over that is not
-/// refused with a reason, it is never delivered, and the phone reads silence.
-/// This is the largest count that fits when every id is as long as the tunnel
-/// allows (`tunneld::registry::MAX_MODEL_ID_LEN`), with a few KiB of headroom
-/// for the envelope and the signature. `tunneld`'s session tests build that
-/// worst case, signed, and measure it against the frame ceiling, so raising
-/// this past what fits fails there rather than on a phone.
+/// An oversized frame exceeds [`crate::frame::MAX_FRAME_BYTES`] and is dropped
+/// without a refusal reason. With every id at `tunneld::registry::MAX_MODEL_ID_LEN`,
+/// this cap leaves a few KiB below the frame limit for the envelope and
+/// signature. The session tests in `tunneld` sign that worst-case request and
+/// check its size against the frame limit. Removal itself needs no count limit.
 pub const MAX_FORGET_MANY: usize = 400;
 
-/// Why a signed payload could not be read as a command.
 #[derive(Debug, thiserror::Error)]
 pub enum ActionError {
-    /// The signed envelope had no `payload` string, so there are no signed
-    /// bytes to read. Verifying the signature is the caller's job; this is
-    /// only the observation that there is nothing to verify.
+    /// No payload string is available to parse or verify. The caller remains
+    /// responsible for signature verification.
     #[error("the signed body carries no payload string")]
     NoPayload,
-    /// The signed bytes are not one of the actions [`SignedAction`] lists,
-    /// or one of its fields is missing, wrongly typed, or surplus. The wrapped
-    /// message names the field. The enum is the list; a count written here
-    /// would be a second source of truth that nothing updates.
+    /// The bytes name an unknown action or contain a missing, wrongly typed,
+    /// or surplus field. The source error identifies the field.
     #[error("{source}")]
     Malformed {
-        /// `serde`'s own account, which names the offending field. Useful in a
-        /// log on the machine that holds the bytes already; never sent
-        /// anywhere, because on a surplus field the name *is* the sender's
-        /// bytes verbatim.
+        /// The parser error may be logged on the server but must not be sent to
+        /// the device. An unknown field's name contains sender-supplied bytes.
         #[source]
         source: serde_json::Error,
-        /// Which class of malformation this was. Decided here, at the parse,
-        /// because deciding it needs the signed bytes and this is the last
-        /// place that holds them — see [`ActionError::reason`].
+        /// Classified before the parse returns, while the signed bytes are
+        /// available. The returned error does not retain those bytes. Both
+        /// daemons report this reason through [`ActionError::reason`].
         reason: RefusalReason,
     },
 }
 
 impl ActionError {
-    /// The class of malformation to report, as the closed word a refusal
-    /// carries into the operator's trace.
+    /// Both daemons must report the same refusal reason for the same payload.
     ///
-    /// **Both enforcers answer this question and must answer it identically.**
-    /// `tunneld` refuses at the trust boundary and the control plane refuses
-    /// again on the unauthenticated loopback link; one payload gets one
-    /// account of itself, whichever process saw it first, or the operator
-    /// reads two different stories about the same frame. Living on the error
-    /// itself is what makes disagreeing impossible rather than merely
-    /// discouraged — it was written out twice by hand before this, and the two
-    /// copies were kept in step by hand too.
+    /// The daemon `tunneld` enforces the boundary, and the control plane checks
+    /// again on its unauthenticated link. Storing the classification on the error
+    /// keeps their refusal records consistent.
     ///
-    /// Only the class travels onward, never the field name: on a surplus field
-    /// the name is the sender's own bytes, and a refusal exists to keep those
-    /// out of a trace the operator reads.
+    /// Only the closed reason is written to the trace and sent to the phone.
+    /// An unknown field's name contains sender-supplied bytes and must not enter
+    /// the operator's trace.
     pub fn reason(&self) -> RefusalReason {
         match self {
-            // No payload string at all, so there are no signed bytes that
-            // could have been a command, whatever else the body carried.
             Self::NoPayload => RefusalReason::Malformed,
             Self::Malformed { reason, .. } => *reason,
         }
     }
 }
 
-/// Which class of malformation `serde` has just reported about `payload`.
+/// Classify the payload structure before interpreting the parser error.
 ///
-/// The structural questions are asked of the bytes rather than read out of the
-/// parser's message: whether they are an object at all, and whether the word in
-/// `action` names an action this server has. Only a field-level fault is left
-/// by then, and `serde` states which kind that is in the first two words of
-/// what it says.
+/// Check that the bytes form an object and that `action` names a supported
+/// action. Then use the parser message to classify field errors.
 ///
-/// **The action word has to be settled before the message is read**, because
-/// `serde` reports an unreadable action and an unreadable `mode` in identical
-/// words — both are "unknown variant". Classifying on the message alone files
-/// a stop asking for a mode this server does not have as a command this server
-/// does not have.
+/// The parser reports both an unknown action and an unknown stop mode as
+/// "unknown variant". Checking the action first prevents an unsupported mode
+/// from being reported as [`RefusalReason::UnknownAction`].
 fn classify(payload: &str, err: &serde_json::Error) -> RefusalReason {
     let Ok(serde_json::Value::Object(fields)) = serde_json::from_str::<serde_json::Value>(payload)
     else {
-        // Not JSON, or JSON that is not the shape a command is at all, so no
-        // field of it is worth naming.
+        // Field-level reasons apply only to JSON objects.
         return RefusalReason::Malformed;
     };
     match fields.get("action") {
@@ -147,32 +107,25 @@ fn classify(payload: &str, err: &serde_json::Error) -> RefusalReason {
         || message.starts_with("invalid value")
         || message.starts_with("unknown variant")
     {
-        // A field of the wrong type, or a word this server does not have for a
-        // field whose values are a closed set. The action word is settled
-        // above, so an unknown variant here can only be an inner one — a stop
-        // mode, say, which is refused rather than rounded up to the stronger
-        // stop.
+        // The action is supported, so "unknown variant" refers to an inner
+        // enum such as the stop mode. Reject an unsupported mode rather than
+        // defaulting it to the stronger stop.
         RefusalReason::WrongType
     } else {
-        // A field written twice, and anything else `serde` reports about bytes
-        // that are an object but not a command.
+        // Duplicate fields and other invalid object content are malformed.
         RefusalReason::Malformed
     }
 }
 
-/// Whether a word names one of the actions — asked of [`SignedAction`]
-/// itself, so that there is no second list of the words to drift out of step
-/// with the variants.
+/// Probe [`SignedAction`] instead of maintaining another action list.
 ///
-/// The probe carries the tag and nothing else. A word this server has fails on
-/// the fields that action requires and the probe deliberately omits; a word it
-/// does not have fails on the tag. Those are distinguishable from the message
-/// because the probe holds no other field `serde` could read as an enum, so
-/// "unknown variant" in the answer to this question can only ever be about the
-/// tag — which is exactly what makes the same test unsafe on the real payload.
+/// The probe contains only `action`. A supported action may fail on its missing
+/// fields. An "unknown variant" error can only refer to the action tag because
+/// the probe contains no inner enum fields. That inference is unsafe on the
+/// full payload.
 ///
-/// Deserialized directly rather than through [`SignedAction::from_payload_str`]:
-/// that classifies its own failures, and classifying is what asked this.
+/// Deserialize directly to avoid recursing through
+/// [`SignedAction::from_payload_str`], which calls this classifier on failure.
 fn names_an_action(word: &str) -> bool {
     let probe = serde_json::json!({ "action": word }).to_string();
     match serde_json::from_str::<SignedAction>(&probe) {
@@ -181,13 +134,9 @@ fn names_an_action(word: &str) -> bool {
     }
 }
 
-/// How hard a stop is.
-///
-/// Both words are on the wire; the app only ever asks for `stop`, and
-/// `interrupt` stays for the CLI. A word that is neither is refused rather
-/// than rounded up to the stronger stop: a client asking for a mode this
-/// server does not have has said something this server cannot honour, and
-/// killing the resident outright is not the safe reading of that.
+/// The phone requests `stop`, and the CLI also supports `interrupt`.
+/// Reject any other mode rather than defaulting to [`StopMode::Stop`], which
+/// would leave the harness down when the client requested an unsupported mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopMode {
@@ -198,8 +147,9 @@ pub enum StopMode {
     Stop,
 }
 
-/// Stop a resident. An absent `mode` is the stronger stop, which is what
-/// every client that omits the field has always been given.
+/// Omitting `mode` selects the stronger stop, [`StopMode::Stop`], which kills
+/// the harness and leaves it down. This preserves the behavior for clients
+/// that omit the field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stop {
@@ -210,23 +160,18 @@ pub struct Stop {
     pub nonce: String,
     /// When the phone signed this, in milliseconds since the epoch.
     ///
-    /// Freshness is the half of replay defence a nonce was never doing: the
-    /// signature says who wrote the command and that nothing changed it, and
-    /// says nothing at all about when. Read by
-    /// [`crate::freshness::check_issued_at`], which is also where the tolerance
-    /// for the zero an older app leaves here is written down and argued.
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
 
-/// Ask a resident's harness to summarise the conversation so far and carry on
-/// from that summary.
+/// Ask the harness to summarize the conversation and continue from the summary.
 ///
-/// Signed for the same reason a stop is. What the signed set carries is
-/// authority a Noise session alone does not establish, and an irreversible
-/// mutation of a session's working memory is that: `chat`, `browse` and `read`
-/// are reads, and this is not one. A stopped session, by contrast, resumes with
-/// its context intact, which makes this the less recoverable of the two.
+/// Compaction is signed because it irreversibly changes working context. A
+/// stopped session can resume with its context intact. Session authentication
+/// alone suffices for `chat`, `browse`, and `read`, but not for compaction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Compact {
@@ -235,108 +180,83 @@ pub struct Compact {
     pub nonce: String,
     /// When the phone signed this, in milliseconds since the epoch.
     ///
-    /// Freshness is the half of replay defence a nonce was never doing: the
-    /// signature says who wrote the command and that nothing changed it, and
-    /// says nothing at all about when. Read by
-    /// [`crate::freshness::check_issued_at`], which is also where the tolerance
-    /// for the zero an older app leaves here is written down and argued.
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
 
-/// Change which model a resident's harness runs from now on.
+/// The harness model determines the cost of subsequent turns. The choice is
+/// durable and reapplied on relaunch. Durable resident configuration set from
+/// a phone requires a signature, as with the harness selection in [`Launch`].
+/// Unlike [`Compact`], this change is reversible: another selection can restore
+/// the prior model. Sending `chat` spends at the already configured rate.
 ///
-/// Signed, and neither of the two reasons already written down here is the
-/// one that applies. It is not irreversibility, which is what [`Compact`]
-/// rests on — one more tap puts the old model back. And it is not that it
-/// changes what a resident does or what it costs, which describes `chat`
-/// exactly, and `chat` is deliberately unsigned. The argument that holds is
-/// that `chat` spends at the configured rate and this reconfigures the rate:
-/// a standing change to the terms every later turn runs under, nearer to a
-/// [`Launch`] fixing which harness a resident is than to sending it a
-/// message. It is durable as well — the choice is stored with the resident's
-/// record and re-applied on every relaunch — and durable configuration set
-/// from a phone is signed everywhere else here.
-///
-/// **Two meanings of "model" sit side by side in this struct.** `model_id`
-/// is the *resident*, as it is in every other action; `harness_model` is the
-/// AI model its harness is to run. The two namespaces have been reversed in
-/// this codebase before, which is why nothing new is called `model`.
+/// The field `model_id` identifies the resident. The field `harness_model`
+/// identifies the AI model. These namespaces have been confused before, so do
+/// not name new AI-model fields `model`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetHarnessModel {
     pub model_id: String,
-    /// In the harness's own vocabulary, and never translated on the way: one
-    /// harness offers aliases and reports full ids, so a value mapped between
-    /// the two would be a guess signed as a decision.
+    /// The field holds the harness's exact value. A harness may offer aliases but
+    /// report full ids, so translating between them could sign an inferred choice.
     pub harness_model: String,
     #[serde(deserialize_with = "deserialize_nonempty_nonce")]
     pub nonce: String,
     /// When the phone signed this, in milliseconds since the epoch.
     ///
-    /// Freshness is the half of replay defence a nonce was never doing: the
-    /// signature says who wrote the command and that nothing changed it, and
-    /// says nothing at all about when. Read by
-    /// [`crate::freshness::check_issued_at`], which is also where the tolerance
-    /// for the zero an older app leaves here is written down and argued.
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
 
-/// Answer an approval the resident is waiting on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalResponse {
     pub model_id: String,
     pub request_id: String,
-    /// Which durable request this response targets. Older phones only answer
-    /// harness permission prompts, so omission retains that interpretation.
+    /// Omission targets harness permission requests for compatibility with
+    /// phones that cannot answer other approval classes.
     #[serde(default)]
     pub target_kind: ApprovalTargetKind,
-    /// Deliberately an open string and not a closed set. A word this server
-    /// cannot read is a malfunction, not a decision: it is acknowledged as
-    /// `invalid` and the card stays pending, so the operator can still answer.
-    /// Refusing it here would replace an answerable card with silence.
+    /// The string is open: an unsupported decision is acknowledged as
+    /// `invalid` and leaves the card pending for another answer. Rejecting it at
+    /// parse would leave the phone without an acknowledgement.
     pub decision: String,
-    /// Read only on an answer.
+    /// Read only when the decision is `answer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
-    /// A note about the whole card, on a card that asked more than one
-    /// question. Its own field and not part of `reply`, because `reply` is a
-    /// single joined string that the harness adapters take apart at `", "` to
-    /// work out which tapped label answered which question: a sentence riding
-    /// in there is cut at its commas, and any fragment equal to an option's
-    /// label is filed as a choice the operator never made. A field of its own
-    /// is the only carriage that cannot be confused with an answer.
+    /// A note applies to the whole card when it asks multiple questions.
+    /// Keep it separate from `reply`: adapters split that string at `", "` to
+    /// match labels to questions. Inserting prose there could split at commas
+    /// and treat fragments as choices the operator never made.
     ///
-    /// Absent on a card that asked one question — that card has a field per
-    /// question already — and absent when nothing was written.
+    /// Single-question cards already have a text field. Omit this field for
+    /// those cards and when the operator wrote no note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// The harness's own "don't ask again" offer, carried back unread: the
-    /// control plane forwards only an offer equal to one the request itself
-    /// made, and comparing it means holding the shape that was sent rather
-    /// than a reading of it.
+    /// The field holds the harness's "don't ask again" offer as JSON. The control
+    /// plane forwards it only when it equals an offer in the original request,
+    /// so an interpreted or reconstructed value would break that comparison.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<serde_json::Value>,
     #[serde(deserialize_with = "deserialize_nonempty_nonce")]
     pub nonce: String,
     /// When the phone signed this, in milliseconds since the epoch.
     ///
-    /// Freshness is the half of replay defence a nonce was never doing: the
-    /// signature says who wrote the command and that nothing changed it, and
-    /// says nothing at all about when. Read by
-    /// [`crate::freshness::check_issued_at`], which is also where the tolerance
-    /// for the zero an older app leaves here is written down and argued.
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
 
-/// The distinct approval request classes carried by one signed response.
-///
-/// A write grant is the only non-harness subtype. Keeping the subtype in the
-/// signature prevents a harness permission answer from being re-kinded into a
-/// filesystem grant.
+/// The signed subtype prevents a harness permission answer from being
+/// reinterpreted as a write grant, the only non-harness request class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalTargetKind {
@@ -345,64 +265,60 @@ pub enum ApprovalTargetKind {
     WriteGrant,
 }
 
-/// Ask the harness adapter to cooperatively cancel one native run.
-///
-/// This action is parsed as a closed signed contract here. Its handler also
-/// requires a current generation and persisted measured per-agent capability
-/// before it can reach an adapter route.
+/// Cooperative native cancellation requires a current generation and a
+/// persisted, measured per-agent capability before the handler can route it to
+/// the adapter. The signed fields are parsed as a closed schema.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CancelNative {
     pub model_id: String,
     pub native_generation: u64,
     /// When the phone signed this, in milliseconds since the epoch.
+    ///
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
     #[serde(deserialize_with = "deserialize_nonempty_nonce")]
     pub nonce: String,
 }
 
-/// Start a resident in a directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launch {
     pub path: String,
-    /// Absent creates nothing.
+    /// Omission does not authorize directory creation.
     #[serde(default)]
     pub create: bool,
-    /// Which harness this launch starts. Defaulted rather than required: a
-    /// phone built before this field existed signs a payload without it, and
-    /// the harness it meant is the only one that existed.
+    /// Default to Claude Code so phones that predate this field still start
+    /// the harness their payloads originally selected.
     #[serde(default, skip_serializing_if = "crate::harness::Harness::is_default")]
     pub harness: crate::harness::Harness,
-    /// Display name requested for the new resident, when supplied by a newer
-    /// phone. Older phones omit it and remain valid.
+    /// Optional so phones that omit the requested display name remain valid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Who serves the model, as a word. A string rather than
-    /// [`crate::harness::Provider`] so that a word this build does not know
-    /// reaches the launch path and is refused there with a reason, rather than
-    /// failing to parse at the boundary.
+    /// The field is a string rather than [`crate::harness::Provider`] so an
+    /// unsupported provider reaches the launch handler and receives a reasoned
+    /// refusal, instead of failing to parse at the boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// The model to start the session on, in the provider's own words.
+    /// The field holds the provider's exact model name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_model: Option<String>,
-    /// Whether this resident may coordinate messages to other residents.
+    /// True when this resident may send coordinator messages to other residents.
     #[serde(default, skip_serializing_if = "is_false")]
     pub coordinator: bool,
-    /// Whether this resident may spawn child residents.
+    /// True when this resident may launch child residents.
     #[serde(default, skip_serializing_if = "is_false")]
     pub can_spawn: bool,
     #[serde(deserialize_with = "deserialize_nonempty_nonce")]
     pub nonce: String,
     /// When the phone signed this, in milliseconds since the epoch.
     ///
-    /// Freshness is the half of replay defence a nonce was never doing: the
-    /// signature says who wrote the command and that nothing changed it, and
-    /// says nothing at all about when. Read by
-    /// [`crate::freshness::check_issued_at`], which is also where the tolerance
-    /// for the zero an older app leaves here is written down and argued.
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
@@ -411,23 +327,20 @@ fn is_false(flag: &bool) -> bool {
     !*flag
 }
 
-/// Bring a stopped session back on its own transcript.
+/// Resume with the session's existing transcript.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resume {
     pub model_id: String,
-    /// An optional first message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(deserialize_with = "deserialize_nonempty_nonce")]
     pub nonce: String,
     /// When the phone signed this, in milliseconds since the epoch.
     ///
-    /// Freshness is the half of replay defence a nonce was never doing: the
-    /// signature says who wrote the command and that nothing changed it, and
-    /// says nothing at all about when. Read by
-    /// [`crate::freshness::check_issued_at`], which is also where the tolerance
-    /// for the zero an older app leaves here is written down and argued.
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
@@ -441,11 +354,9 @@ pub struct Forget {
     pub nonce: String,
     /// When the phone signed this, in milliseconds since the epoch.
     ///
-    /// Freshness is the half of replay defence a nonce was never doing: the
-    /// signature says who wrote the command and that nothing changed it, and
-    /// says nothing at all about when. Read by
-    /// [`crate::freshness::check_issued_at`], which is also where the tolerance
-    /// for the zero an older app leaves here is written down and argued.
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
@@ -466,14 +377,12 @@ where
     Ok(model_ids)
 }
 
-/// Reads a nonce, refusing an empty one. Every signed action but [`Preview`]
-/// reads its nonce through this.
+/// Every signed action except [`Preview`] requires a nonempty nonce.
 ///
-/// An empty nonce spends nothing in either daemon's nonce log, so a command
-/// carrying one would pass both single-use checks and could be replayed for
-/// the whole freshness window. Refusing it here makes it a parse failure,
-/// which `classify` files as `Malformed`: the refusal carries no nonce, and
-/// the parse runs before the spend, so nothing is burned.
+/// Reject empty values at parse so the refusal is [`RefusalReason::Malformed`]
+/// and carries no nonce. Parsing precedes nonce spending, so this failure
+/// consumes nothing. Admission also enforces [`crate::command::NonceRule::Required`]
+/// to prevent replay if an action struct omits this deserializer.
 fn deserialize_nonempty_nonce<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -494,35 +403,30 @@ pub struct ForgetMany {
     #[serde(deserialize_with = "deserialize_nonempty_nonce")]
     pub nonce: String,
     /// When the phone signed this, in milliseconds since the epoch.
+    ///
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
 
-/// Approve a staged deploy.
+/// Approve a staged deploy with two independent signatures.
 ///
-/// The outer signature — verified at the same boundary and by the same
-/// device identity key as every other [`SignedAction`] — covers exactly these
-/// five fields. `deploy_sig` is a wholly separate, *inner* signature: by the
-/// device's own deploy-signing key, enrolled through [`DeployEnroll`], over
-/// [`crate::update::deploy_inner_string`]`(request_id, bundle_sha256,
-/// serial)` — a canonical string the verifying updater reconstructs from its
-/// own staging record, never from these fields as a device sent them. This
-/// boundary verifies only the outer signature; `deploy_sig` travels through
-/// unread and unverified here, exactly as every other field does — see
-/// [`crate::update::deploy_inner_string`]'s own doc comment for why a
-/// verifier must never read the inner three values back out of a payload
-/// like this one to feed into it.
+/// The device identity signature covers all fields in this payload.
+/// The field `deploy_sig` contains an inner signature by the deploy key
+/// registered through [`DeployEnroll`]. The updater verifies it over
+/// [`crate::update::deploy_inner_string`]`(request_id, bundle_sha256, serial)`,
+/// reconstructed from its own staging record. Never reconstruct that string
+/// from the device-supplied fields. This boundary verifies only the outer
+/// signature and forwards the inner signature without verifying it.
 ///
-/// The wire tag for this variant is `"deploy"`, not `"deploy_response"`: the
-/// frame kind that carries it is [`crate::update::DEPLOY_RESPONSE`], one of
-/// six words on the `update` channel, while this is a member of the outer
-/// signed-action set. The two vocabularies were never unified and the
-/// mismatch is deliberate, matching
-/// `crates/tunel-updated/src/verify.rs`'s `DEPLOY_ACTION` and the shape
-/// [`crate::update::DeployResponseInner`] documents — a caller comparing
-/// [`SignedAction::name`] against a frame's `kind` for this variant must
-/// account for that difference rather than assume the two always agree, the
-/// way they do for every other variant here.
+/// The signed action word is `deploy`, but its frame kind is
+/// [`crate::update::DEPLOY_RESPONSE`] (`deploy_response`). This is the only signed
+/// kind whose action word differs from its frame kind. Preserve that mapping
+/// when comparing [`SignedAction::name`] with the frame kind. It matches
+/// `DEPLOY_ACTION` in `crates/tunel-updated/src/verify.rs` and the contract of
+/// [`crate::update::DeployResponseInner`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Deploy {
@@ -534,21 +438,17 @@ pub struct Deploy {
     pub nonce: String,
     /// When the phone signed this, in milliseconds since the epoch.
     ///
-    /// Freshness is the half of replay defence a nonce was never doing: the
-    /// signature says who wrote the command and that nothing changed it, and
-    /// says nothing at all about when. Read by
-    /// [`crate::freshness::check_issued_at`], which is also where the tolerance
-    /// for the zero an older app leaves here is written down and argued.
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
 
-/// Register this device's deploy-signing public key, so a later [`Deploy`]'s
-/// inner signature has a key pinned to verify against. Signed by the same
-/// enrolled identity key as every other [`SignedAction`] — the binding
-/// [`crate::update::deploy_inner_string`]'s doc comment says the whole inner
-/// layer rests on: a `deploy_pub` registered from an unsigned or wrongly
-/// verified enrollment is a key nothing ties to an enrolled device.
+/// Bind the deploy-signing key to the enrolled device identity. Enrollment
+/// requires that device's identity signature, as for every [`SignedAction`].
+/// Without that verification, the inner signature on a later [`Deploy`] would
+/// not establish a binding to an enrolled device.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeployEnroll {
@@ -557,33 +457,25 @@ pub struct DeployEnroll {
     pub nonce: String,
     /// When the phone signed this, in milliseconds since the epoch.
     ///
-    /// Freshness is the half of replay defence a nonce was never doing: the
-    /// signature says who wrote the command and that nothing changed it, and
-    /// says nothing at all about when. Read by
-    /// [`crate::freshness::check_issued_at`], which is also where the tolerance
-    /// for the zero an older app leaves here is written down and argued.
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
 
-/// Take an enrolled device's access away, completely.
+/// Revoke access for the target enrolled device.
 ///
-/// **Two devices are involved and they are not the same one.** The signature
-/// over these bytes belongs to the *requester* — the phone in the operator's
-/// hand — and `device_id` names the *target*, the device being removed. That
-/// is the opposite of every other action here, where the target is the
-/// resident the sending device is acting on; a reader who assumes the two
-/// match will write a boundary that refuses every real revoke.
+/// The requesting device signs these bytes, while `device_id` identifies the
+/// target device. Requiring those ids to match at the boundary would reject
+/// valid revocations. The revoke operation separately refuses self-revocation.
 ///
-/// **`device_id` is the target and it lives inside the signature**, which is
-/// the whole reason this is signed rather than authenticated by the session
-/// alone. Read from the frame envelope instead, an approval the operator gave
-/// for one device could be re-aimed at another in transit — including at the
-/// phone they are holding.
+/// Read the target from the signed payload. Reading it from the unsigned frame
+/// would allow approval for one device to revoke another, including the phone
+/// the operator is using. This is why session authentication alone is insufficient.
 ///
-/// Note the namespace: `device_id` here is an *enrolled device*, not a
-/// resident. Every other action's `model_id` is a resident. Nothing in this
-/// module is ever the AI model.
+/// The field `device_id` identifies an enrolled device. In resident actions,
+/// `model_id` identifies a resident, not its AI model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevokeDevice {
@@ -593,28 +485,20 @@ pub struct RevokeDevice {
     pub nonce: String,
     /// When the phone signed this, in milliseconds since the epoch.
     ///
-    /// Freshness is the half of replay defence a nonce was never doing: the
-    /// signature says who wrote the command and that nothing changed it, and
-    /// says nothing at all about when. Read by
-    /// [`crate::freshness::check_issued_at`], which is also where the tolerance
-    /// for the zero an older app leaves here is written down and argued.
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
 
-/// Ask what the account behind each harness has used of its usage limits.
+/// Checking usage starts one process per harness under the operator's
+/// credentials, in a dedicated empty directory, and kills it at a deadline.
+/// It changes no operator data, but unlike `browse` and `read` it creates
+/// processes and therefore requires a signature.
 ///
-/// Signed, though nothing is written and nothing is destroyed: answering it
-/// makes the server **start harness processes** — one per harness, in a
-/// dedicated empty directory, killed at a deadline — and starting a process is
-/// what the signed set is for. A read that is answered by creating processes
-/// is not a read in the sense `browse` and `read` are.
-///
-/// It names nothing. There is no target to sit inside the signature; what the
-/// signature buys here is freshness and single use, so a captured payload
-/// cannot be replayed into a stream of harness starts. The nonce is therefore
-/// required and refused empty: an empty one spends nothing, and a command that
-/// spends nothing is not single-use.
+/// There is no target. Freshness and a required nonempty nonce prevent a
+/// captured payload from repeatedly starting harnesses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageLimits {
@@ -622,24 +506,20 @@ pub struct UsageLimits {
     pub nonce: String,
     /// When the phone signed this, in milliseconds since the epoch.
     ///
-    /// Read by [`crate::freshness::check_issued_at`], as for every other
-    /// signed action.
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
 
-/// Ask which models one harness row offers to launch on.
+/// Fetching the Codex model offer starts a harness process under the
+/// operator's credentials, as [`UsageLimits`] does. A signature, freshness, and
+/// a required nonempty nonce prevent repeated process starts from a captured
+/// payload. The answer is correlated by nonce.
 ///
-/// Signed for the reason [`UsageLimits`] is: answering the Codex row starts a
-/// harness process under the operator's own credentials to ask it, and
-/// unsigned, a captured frame would be a replayable stream of harness starts.
-/// The nonce is therefore required and refused empty, and the answer is
-/// correlated by it.
-///
-/// The row is named the way [`Launch`] names it — a harness, and a provider in
-/// the provider's own word — so a row the launch screen can start is a row it
-/// can ask about. Both default, and the Claude Code row is the one that names
-/// neither.
+/// Identify the row with the same harness and provider values as [`Launch`].
+/// Omitting both selects the default Claude Code row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchModels {
@@ -655,53 +535,46 @@ pub struct LaunchModels {
     pub issued_at: u64,
 }
 
-/// Mint a viewer URL for a file inside a resident's own working directory.
+/// Mint a preview URL for a file inside the resident's working directory.
+/// The URL is a bearer credential: its holder can read the file without the
+/// authenticated Noise session required for `read`. Minting it therefore
+/// requires a signature.
 ///
-/// The URL a preview mints is a bearer credential — whoever holds it can read
-/// the file it names, without the Noise session a `read` answer already rides
-/// — which is why this joins the signed set rather than travelling like
-/// `read` on the strength of the link alone.
-///
-/// `nonce` is optional, unlike every other action here: a preview mints a URL
-/// rather than acknowledging a command run against the resident, so there is
-/// no in-flight request for a correlation token to match up with. Still read
-/// from inside the signature like every other field, so a phone that does
-/// send one is free to.
+/// The nonce remains optional for clients that omit it: preview mints a file
+/// URL for a device that can already `read` that file. When present, the nonce
+/// stays inside the signed payload and correlates the preview answer. An
+/// absent or empty nonce provides no single-use protection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preview {
     pub model_id: String,
     pub path: String,
-    /// Accepted and ignored. It once asked for a previewed page's own
-    /// scripts to run; a preview is now only ever a PDF, which has no such
-    /// state. The field stays because this struct refuses unknown fields and
-    /// an installed app that predates the change still signs it: removing it
-    /// would turn that app's every preview into a refused signature.
+    /// Accepted and ignored for compatibility with installed apps that sign
+    /// this field. Preview serves only PDFs, so it has no script-execution mode.
+    /// Removing the field would make those payloads fail `deny_unknown_fields`.
     #[serde(default)]
     pub scripts: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
     /// When the phone signed this, in milliseconds since the epoch.
     ///
-    /// Freshness is the half of replay defence a nonce was never doing: the
-    /// signature says who wrote the command and that nothing changed it, and
-    /// says nothing at all about when. Read by
-    /// [`crate::freshness::check_issued_at`], which is also where the tolerance
-    /// for the zero an older app leaves here is written down and argued.
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
 }
 
-/// Open a resident's app: start its process and relay a port to it.
+/// Opening an app starts its process and relays a port to it. The process has
+/// write authority over a folder, so opening requires a signature.
 ///
-/// Signed because it starts a process with write authority over a folder.
-/// `screen` is the phone's app-screen id, 128 random bits in hex, made once
-/// when the operator opens an app and reused by every automatic reopen of that
-/// screen, so a late `close_app` from an older screen cannot stop a newer one.
+/// The field `screen` is a phone app-screen id: 128 random bits in hex,
+/// generated once per screen and reused on automatic reopens. A late
+/// `close_app` from an older screen must not stop a newer one.
 ///
-/// The nonce is required and refused empty, though the field is an `Option`
-/// like [`Preview`]'s: the answer echoes it, and an absent one would make the
-/// open both unanswerable and replayable.
+/// Although typed as an `Option` like [`Preview::nonce`], the nonce must be
+/// present and nonempty. The answer echoes it, and accepting its absence would
+/// prevent correlation and allow replay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenApp {
@@ -711,8 +584,97 @@ pub struct OpenApp {
     #[serde(deserialize_with = "deserialize_required_nonce")]
     pub nonce: Option<String>,
     /// When the phone signed this, in milliseconds since the epoch.
+    ///
+    /// A signature authenticates bytes, not their age.
+    /// The check in [`crate::freshness::check_issued_at`] rejects stale commands,
+    /// including the zero produced when this field is absent.
     #[serde(default)]
     pub issued_at: u64,
+}
+
+/// One part of a whole-file save into a resident's working directory.
+///
+/// Signed because it changes a file the operator owns. Every field comes
+/// from inside the signature, the target above all: a path or resident read
+/// from the unsigned frame would let a signature over one save write another
+/// file.
+///
+/// A save is one upload, cut into `parts` signed commands that share
+/// `upload_id`. Each part is its own command with its own nonce, because
+/// `tunneld` routes an answer by nonce and drops that route after the first
+/// answer, and every part is answered. The control plane writes the file once,
+/// after the last part, and only if the file on disk still hashes to
+/// `base_sha256`, the hash of the bytes the device loaded. A file changed
+/// since is never overwritten.
+///
+/// The shape is checked at parse, so both enforcers refuse the same payload
+/// the same way: `upload_id` is 1 to 64 lower-case hex characters,
+/// `base_sha256` is 64, `parts` is at least one and `part` is below it.
+/// An empty file is one part with empty `text`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "WriteFileFields")]
+pub struct WriteFile {
+    pub model_id: String,
+    /// Relative to the resident's working directory, as a `read` names it.
+    pub path: String,
+    pub upload_id: String,
+    /// Zero-based.
+    pub part: u32,
+    pub parts: u32,
+    pub base_sha256: String,
+    pub text: String,
+    pub nonce: String,
+    /// When the phone signed this, in milliseconds since the epoch. Read by
+    /// [`crate::freshness::check_issued_at`], as for every other signed action.
+    pub issued_at: u64,
+}
+
+/// The fields as they arrive, before [`WriteFile`]'s checks across them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteFileFields {
+    model_id: String,
+    path: String,
+    upload_id: String,
+    part: u32,
+    parts: u32,
+    base_sha256: String,
+    text: String,
+    #[serde(deserialize_with = "deserialize_nonempty_nonce")]
+    nonce: String,
+    #[serde(default)]
+    issued_at: u64,
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl TryFrom<WriteFileFields> for WriteFile {
+    type Error = String;
+
+    fn try_from(f: WriteFileFields) -> Result<Self, String> {
+        if f.upload_id.is_empty() || f.upload_id.len() > 64 || !is_lower_hex(&f.upload_id) {
+            return Err("upload_id must be 1 to 64 lower-case hex characters".into());
+        }
+        if f.base_sha256.len() != 64 || !is_lower_hex(&f.base_sha256) {
+            return Err("base_sha256 must be 64 lower-case hex characters".into());
+        }
+        if f.parts == 0 || f.part >= f.parts {
+            return Err("part must be below parts, and parts at least one".into());
+        }
+        Ok(WriteFile {
+            model_id: f.model_id,
+            path: f.path,
+            upload_id: f.upload_id,
+            part: f.part,
+            parts: f.parts,
+            base_sha256: f.base_sha256,
+            text: f.text,
+            nonce: f.nonce,
+            issued_at: f.issued_at,
+        })
+    }
 }
 
 fn deserialize_required_nonce<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -722,15 +684,11 @@ where
     deserialize_nonempty_nonce(deserializer).map(Some)
 }
 
-/// One signed command, read from the bytes the signature covers.
-///
-/// Tagged by `action` on the wire. Each variant's fields are closed, so a
-/// payload signed for one action carries nothing a handler for another could
-/// read — the handler still compares [`SignedAction::name`] against the kind
-/// it was reached by, because a payload signed for one action must not be
-/// re-kinded into another. [`Deploy`]'s own doc comment is the one exception
-/// to "against the kind": that comparison needs a translation for it, not an
-/// equality.
+/// Each action's closed fields come from the bytes covered by its signature.
+/// Handlers must still compare the signed action word against the frame kind
+/// to prevent execution as a different action. The check in
+/// [`crate::command::CommandKind::accepts`] accounts for the `deploy` action's
+/// `deploy_response` frame kind.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum SignedAction {
@@ -752,10 +710,11 @@ pub enum SignedAction {
     LaunchModels(LaunchModels),
     OpenApp(OpenApp),
     RootResponse(RootResponse),
+    WriteFile(WriteFile),
 }
 
-/// Begin a bounded dictation upload. Signed because this admits memory and
-/// inference work; subsequent audio uses a separate single-session capability.
+/// Dictation admission reserves memory and inference work, so it requires a
+/// signature. Subsequent audio uses a separate single-session capability.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DictateBegin {
@@ -772,8 +731,8 @@ pub struct DictateBegin {
     pub issued_at: u64,
 }
 
-/// The phone's answer to a root request. `root_sig` is the inner signature
-/// under the deploy key, present on an approval and absent on a decline.
+/// An approval carries `root_sig`, the inner signature under the deploy key.
+/// A decline omits it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootResponse {
@@ -794,12 +753,9 @@ pub enum RootDecision {
 }
 
 impl SignedAction {
-    /// Reads a command from the exact bytes a signature covers.
-    ///
-    /// The signed string is parsed directly rather than through a
-    /// `serde_json::Value`, so a field written twice is refused instead of
-    /// silently resolving to the last one. Two different targets under one
-    /// signature is not a command.
+    /// Parse the signed string directly. Parsing through `serde_json::Value`
+    /// would collapse duplicate fields to the last value and accept conflicting
+    /// targets under one signature.
     pub fn from_payload_str(payload: &str) -> Result<Self, ActionError> {
         serde_json::from_str(payload).map_err(|source| ActionError::Malformed {
             reason: classify(payload, &source),
@@ -807,11 +763,9 @@ impl SignedAction {
         })
     }
 
-    /// Reads a command from a signed envelope — `{"payload": …, "sig": …}` —
-    /// by taking the payload string out of it.
-    ///
-    /// This verifies nothing. The caller establishes that the signature is
-    /// good over that same string; see [`crate::identity::verify_body`].
+    /// The caller must verify the signature over this exact payload string.
+    /// Parsing the signed envelope does not verify it. See
+    /// [`crate::identity::verify_body`].
     pub fn from_signed_body(body: &serde_json::Value) -> Result<Self, ActionError> {
         let payload = body
             .get("payload")
@@ -820,8 +774,9 @@ impl SignedAction {
         Self::from_payload_str(payload)
     }
 
-    /// The wire word for this action, for comparing against the frame kind
-    /// that carried it.
+    /// The caller uses the signed action word for the frame-kind check, accounting
+    /// for the `deploy` to `deploy_response` mapping in
+    /// [`crate::command::CommandKind::accepts`].
     pub fn name(&self) -> &'static str {
         match self {
             Self::DictateBegin(_) => "dictate_begin",
@@ -842,16 +797,15 @@ impl SignedAction {
             Self::LaunchModels(_) => "launch_models",
             Self::OpenApp(_) => "open_app",
             Self::RootResponse(_) => "root_response",
+            Self::WriteFile(_) => "write_file",
         }
     }
 
-    /// When the device says it signed this command, in milliseconds since the
-    /// epoch — the value [`crate::freshness::check_issued_at`] judges.
+    /// The device's signing timestamp in milliseconds since the epoch, checked
+    /// by [`crate::freshness::check_issued_at`].
     ///
-    /// Answered by matching rather than by a shared field, for the reason
-    /// [`SignedAction::nonce`] is: each variant is a closed struct and a field
-    /// hoisted into the enum would be a field outside the per-action schema
-    /// that `deny_unknown_fields` is enforcing.
+    /// Match the per-action field rather than moving it to the enum. Each closed
+    /// struct must retain the field inside its `deny_unknown_fields` schema.
     pub fn issued_at(&self) -> u64 {
         match self {
             Self::DictateBegin(a) => a.issued_at,
@@ -872,13 +826,13 @@ impl SignedAction {
             Self::LaunchModels(a) => a.issued_at,
             Self::OpenApp(a) => a.issued_at,
             Self::RootResponse(a) => a.issued_at,
+            Self::WriteFile(a) => a.issued_at,
         }
     }
 
-    /// The token that correlates this command with its acknowledgement. Every
-    /// action but [`Preview`] carries one; it is not replay defence. A preview
-    /// with no nonce reads as an empty correlation token rather than a
-    /// missing one — there is no acknowledgement for it to correlate with.
+    /// Correlate answers and enforce single use through the nonce log.
+    /// Every action except [`Preview`] requires a nonce. A preview without one
+    /// returns an empty string and cannot be checked for single use.
     pub fn nonce(&self) -> &str {
         match self {
             Self::DictateBegin(a) => &a.nonce,
@@ -899,6 +853,7 @@ impl SignedAction {
             Self::LaunchModels(a) => &a.nonce,
             Self::OpenApp(a) => a.nonce.as_deref().unwrap_or(""),
             Self::RootResponse(a) => &a.nonce,
+            Self::WriteFile(a) => &a.nonce,
         }
     }
 }

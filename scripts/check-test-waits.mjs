@@ -1,27 +1,21 @@
-// A test waits on a condition, never on the clock. The only sleeps allowed are
-// the named "nothing happens" intervals — `window(…)` in Rust, `testWindow(…)`
-// in the PWA — and the wait cores themselves: crates/proto/src/testing.rs and
-// crates/tunel-cp/src/testing.rs (outside every path scanned here), the body
-// of `testWindow`, and the walkthrough's poll tick. A raw sleep or a
-// hand-rolled deadline anywhere else is a wait that cannot say what it was
-// waiting for, and a deadline someone will raise instead of reading why it
-// expired.
+// Tests must wait on a condition so a timeout identifies the unmet condition,
+// rather than adding a delay or a local deadline that can be raised without
+// diagnosing the failure. Sleeps are allowed only in named "nothing happens"
+// intervals (`window(…)` in Rust, `testWindow(…)` in the PWA) and wait cores:
+// crates/proto/src/testing.rs and crates/tunel-cp/src/testing.rs (outside this
+// scan), the `testWindow` body, and the walkthrough polling tick.
 //
-// The same pass refuses the other thing a test must never do: reach the
-// machine's real system manager. A test that sets the process-wide PATH to
-// shadow a binary with a fake falls through to the real one whenever the fake
-// cannot be executed, and a real `systemctl` run from a desktop session asks
-// polkit, which shows a password dialog on the operator's desktop. So no test
-// may set PATH for its whole process, and none may name `/usr/bin/systemctl`
-// (or `/bin/systemctl`). A seam that takes the command by injection is the
-// way to fake one. Child-scoped environments (`Command::env`, `spawnSync`'s
-// `env`) are not process state and are not flagged here. This rule also
-// covers each crate's in-source test modules, under any module name. They are
-// found by walking the module tree from each crate root the way rustc reads
-// it: an inline one (`#[cfg(test)] mod x {`) is scanned from that line on, and
-// one kept in its own file (`#[cfg(test)] mod x;`, with or without `#[path]`)
-// is scanned whole, with every module declared below it. The shim's test
-// module, wherever its files are, also gets the sleep and deadline rules.
+// Tests must not reach the real system manager. A process-wide PATH override
+// can fall through to a real binary when a fake cannot execute. Running the
+// real `systemctl` from a desktop session invokes polkit and can show the
+// operator a password dialog. Inject the fake command instead of changing
+// process-wide PATH or naming `/usr/bin/systemctl` or `/bin/systemctl`.
+// Child-only environments (`Command::env`, `spawnSync`'s `env`) are permitted.
+// Follow the Rust module tree to apply the system-manager rule to in-source
+// test modules under any name. Scan inline `#[cfg(test)]` modules from their
+// declaration onward and external test modules, including `#[path]` modules,
+// in full with their descendants. Apply sleep and deadline rules to the shim's
+// test modules as well, wherever their files are located.
 //
 // usage: node scripts/check-test-waits.mjs [--list] [repo-root]
 //   --list  print each in-source test file scanned, with its rules, and exit
@@ -38,10 +32,9 @@ const PWA = {
   allow: /\btestWindow\(/,
 };
 
-// Applies to every scanned file, Rust and PWA alike, with no exemption. Matched
-// against the whole text, not line by line: rustfmt wraps a long call as
-// `set_var(` on one line and `"PATH",` on the next, which a line-based rule
-// never sees. A finding is reported at the line where its match starts.
+// Apply these rules to every scanned file without exemptions. Match the whole
+// text because rustfmt can split `set_var(` and `"PATH",` across lines, which
+// a line-based rule would miss. Report the line where each match starts.
 const SYSTEM = [
   /\b(set_var|remove_var)\s*\(\s*"PATH"/g,
   /process\.env(\.PATH\b|\[\s*['"`]PATH['"`]\s*\])\s*(\+?=(?!=))/g,
@@ -51,18 +44,17 @@ const SYSTEM = [
   /(^|[^\w.-])\/(usr\/)?bin\/systemctl\b/gm,
 ];
 
-// The lines from a function's head to its closing `}` at column 0.
+// The end marker assumes a top-level function's closing brace is at column zero.
 function body(lines, head) {
   const start = lines.findIndex((l) => head.test(l));
   const end = lines.findIndex((l, i) => i > start && l === '}');
   return (i) => start >= 0 && i >= start && i <= end;
 }
 
-// Per file, which lines are a wait core rather than a test.
+// Exempt wait implementations from rules intended for their callers.
 const CORES = {
   'pwa/test/helpers/test-window.ts': (lines) => body(lines, /^export async function testWindow\(/),
-  // The tick `until` polls on: the `sleep` definition is exempt only while
-  // every call to it is inside `until`.
+  // Exempt the polling `sleep` definition only if all calls remain in `until`.
   'pwa/test/walkthrough/server.ts': (lines) => {
     const inUntil = body(lines, /^export async function until\b/);
     const def = lines.findIndex((l) => /^const sleep = /.test(l));
@@ -88,15 +80,15 @@ const targets = [
     .map((path) => ({ path, rules: PWA, from: 0 })),
 ];
 
-// In-source test modules. A test module is a `mod` item under `#[cfg(test)]`;
-// a `#[cfg(test)]` function beside it is product code compiled for tests, and
-// a module declared without the attribute is product code.
+// Only a `mod` item under `#[cfg(test)]` identifies a test module here.
+// A test-only function does not make adjacent product code a test module.
+// Modules without the attribute are product code unless nested in a test module
+// or reached through an external test module's declarations.
 const MOD = /^(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*([{;])/;
 const PATH_ATTR = /^#\[path\s*=\s*"([^"]+)"\]/;
-// Every `mod` item in a file, with the attributes written directly above it
-// and the inline modules it is written inside. An inline module ends at the
-// `}` on a line of its own at the indentation it opened with, which is where
-// rustfmt puts it.
+// Associate each `mod` with its attributes and enclosing inline modules.
+// Assume rustfmt's closing-brace layout: a standalone `}` at the indentation
+// where the inline module opened.
 function modItems(lines) {
   const items = [];
   const open = [];
@@ -128,20 +120,18 @@ function modItems(lines) {
   return items;
 }
 
-// path -> { from, rust }: the first test line of each in-source test file, and
-// whether the sleep and deadline rules apply to it as well as the system rule.
+// Each entry records the first test line and whether sleep and deadline rules
+// apply in addition to the system-manager rule.
 const inSource = new Map();
 const unresolved = [];
 const scan = (path, from, rust) => {
   const had = inSource.get(path);
   inSource.set(path, { from: Math.min(from, had?.from ?? from), rust: rust || (had?.rust ?? false) });
 };
-// The module tree, as rustc reads it. One file can be included more than once
-// and differently each time, so what is known about it belongs to the
-// inclusion: whether its child modules are beside it (a crate root, a
-// `mod.rs`, or any file named by `#[path]`) or in the directory named after
-// it, and whether it was reached through a test module. A file reached that
-// way is a test from its first line.
+// Track each inclusion separately: one file can be included with different
+// module directories or test rules. Children are beside crate roots, `mod.rs`
+// and `#[path]` files, or under the directory named after other modules.
+// A file included through a test module is test code from its first line.
 const resident = join(root, 'crates/tunel-cp/src/bin/tunel-resident.rs');
 const visited = new Set();
 function visit(file, ownsDir, test, rust) {

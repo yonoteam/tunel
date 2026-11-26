@@ -1,16 +1,12 @@
-// A model's formatted reply, and the thinking gears, measured in real WebKit.
-//
-// Operator, verbatim: "change those messages to a little animation of two
-// engines rotating in just above the text-box on the right" and "the messages
-// that the agents send tend to be in markdown. However, tunel displays them
-// plainly and reading the tables the agents make is difficult."
-//
-// jsdom measures no layout, so three things are proven only here: that a table
-// wider than the bubble scrolls inside the bubble on a 320px phone instead of
-// widening the page; that the gears occupy a box while the model thinks and
-// none once the reply lands; and that Settings' "?" opens its line.
-// A pass is `confirmed in simulator (WebKit, iPhone metrics)`, not
-// `confirmed on device`.
+// Replace content-free thinking messages with two rotating gears just above the
+// composer's right side. Replies commonly contain Markdown, but plain rendering made
+// their tables difficult to read. Render Markdown so those tables remain readable.
+// Measure table overflow and thinking-indicator geometry in WebKit. A table
+// wider than its bubble must scroll internally at 320px without widening the page.
+// The thinking indicator must occupy space only while the model is thinking.
+// Also check that each Conversation help button opens its explanation.
+// The jsdom tests cannot measure layout. A pass is `confirmed in simulator
+// (WebKit, iPhone metrics)`, not `confirmed on device`.
 import { test, expect, afterEach } from 'vitest';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
@@ -24,7 +20,7 @@ const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
 const GEARS = '.composer [data-thinking]';
 
-/** The gears' laid-out box. A hidden element has none, which is the claim. */
+// A hidden thinking indicator must occupy no layout space.
 async function gearsBox(screen: Screen): Promise<{ width: number; height: number }> {
   return screen.page.evaluate((sel) => {
     const r = (document.querySelector(sel) as HTMLElement).getBoundingClientRect();
@@ -103,8 +99,8 @@ runIf('Settings: the "?" beside each Conversation switch opens its line', async 
       formatMessages: "Shows tables, lists and headings in the model's messages.",
       thinkingAnimation: 'Turning gears above the message box while the model thinks.',
     };
-    // At 320 first, then 390: each "?" opens its line and closes it again, so
-    // the second width starts from the same closed state.
+    // Close each help line after measuring at 320px so the 390px check starts closed.
+    // Leave the lines open at 390px for the screenshot.
     for (const width of [320, 390]) {
       await screen.resize(width, 844);
       for (const [key, words] of Object.entries(lines)) {

@@ -9,22 +9,19 @@ import {
 } from './helpers/conn-fixture.js';
 import { testWindow } from './helpers/test-window.js';
 
-// The deploy-key tests here are about signing and refusing, not the
-// derivation, and the real Argon2id was most of this file's time.
-// `deploy-identity.test.ts` keeps the real one.
+// Use fast key derivation for signing and refusal tests. Real Argon2id dominated this
+// file's runtime and remains covered in `deploy-identity.test.ts`.
 vi.mock('@vendor/@noble/hashes/argon2.js', async () => (await import('./helpers/fast-argon2.js')).fastArgon2Module());
 
-// A fake-timer test that fails part-way never reaches its own restore.
+// Restore real timers even when a test fails before its own cleanup.
 afterEach(() => { vi.useRealTimers(); });
 
-// ------------------------------------------------------------- root card
 
 const textEnc = new TextEncoder();
 
-// Property: an approval signs `rootInnerString` over the card's own argv and
-// cwd exactly as they arrived, under the deploy key, inside an outer envelope
-// signed with the enrolment key. Mutation: signing the escaped text the card
-// draws (`argv.map(displaySafe)`) fails the inner verify below.
+// Sign raw card argv and cwd through `rootInnerString` with the deploy key, then sign
+// the outer envelope with the device enrolment key. Signing display-escaped argv would
+// fail inner signature verification.
 test('sendRootResponse approves with the deploy key over the card\'s own argv and cwd', async () => {
   const { conn, sent, feed, serverSession } = pairedConn();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -72,10 +69,10 @@ test('sendRootResponse sends nothing on a wrong PIN or for a card it does not ho
   conn.dispose();
 }, 20_000);
 
-// Property: an answer that draws neither a result nor a refusal within the
-// approval deadline is reported once as unanswered; one settled in time is
-// not. Mutation: drop the timer in `answerRoot` — no `root-unanswered`
-// arrives and the first expectation fails.
+// A decline with no result is reported once after its approval deadline. A timely
+// result cancels that deadline.
+// Mutation: omit the timer in `answerRoot`. No `root-unanswered` event arrives, failing
+// the event assertion after the deadline.
 test('a root answer with no result inside the approval deadline is reported unanswered', async () => {
   const { conn, events, feed, serverSession } = pairedConn({ approvalAckTimeoutMs: 15_000 });
   serverSend(feed, serverSession, { op: 'frame', frame: rootFrame(3, 'root_card', ROOT_CARD) });
@@ -89,7 +86,6 @@ test('a root answer with no result inside the approval deadline is reported unan
       { kind: 'root-unanswered', requestId: 'rr-1', nonce },
     ]);
 
-    // Settled by a result in time: nothing more is reported.
     await conn.sendRootResponse(SNAP, 'decline');
     serverSend(feed, serverSession, {
       op: 'frame', frame: rootFrame(4, 'root_result', { request_id: 'rr-1', outcome: 'declined' }),
@@ -102,13 +98,12 @@ test('a root answer with no result inside the approval deadline is reported unan
   }
 });
 
-// Property: an approval is never given up on by the phone: no
-// `root-unanswered` follows it, however long the updater takes, because the
-// command may be running. Mutation: arm the deadline for approvals too — the
-// event arrives and the expectation fails.
+// Never time out a sent approval because the root command may still be running.
+// Mutation: arm the decline-style deadline for approvals too. A `root-unanswered` event
+// arrives, failing the empty-event assertion.
 test('an approval is not reported unanswered while the command may run', async () => {
-  // A deadline far shorter than the window watched below: a decline under
-  // it would be reported well inside the window.
+  // Use a deadline shorter than the observation window so an incorrectly armed approval
+  // timer would fire during the test.
   const { conn, events, feed, serverSession } = pairedConn({ approvalAckTimeoutMs: 20 });
   await saveDeployKey(await wrapDeployKey(generateDeployKey().signPriv, '2468'));
   serverSend(feed, serverSession, { op: 'frame', frame: rootFrame(3, 'root_card', ROOT_CARD) });
@@ -119,8 +114,8 @@ test('an approval is not reported unanswered while the command may run', async (
   conn.dispose();
 }, 20_000);
 
-// Property: `answerRoot` says why nothing went out, so only a PIN that did not
-// unwrap the key reads as a wrong PIN.
+// Return distinct unsent reasons so a changed card cannot be displayed as an incorrect
+// PIN.
 test('answerRoot tells a changed card and a wrong PIN apart', async () => {
   const { conn, sent, feed, serverSession } = pairedConn();
   serverSend(feed, serverSession, { op: 'frame', frame: rootFrame(3, 'root_card', ROOT_CARD) });
@@ -131,9 +126,27 @@ test('answerRoot tells a changed card and a wrong PIN apart', async () => {
   conn.dispose();
 }, 20_000);
 
-// Property: a homeless refusal naming `root_response`, while this device has
-// one outstanding, is that answer turned away; with none outstanding, or once
-// a result has settled it, the same record is somebody else's.
+// The app approves through `answerRoot` on the connection, so the PIN it is given must
+// reach the deploy key. A missing PIN reads as a wrong one and nothing is sent.
+// Mutation: drop `pin` from the connection's `answerRoot`. The result is
+// `{ notSent: 'wrong-pin' }` and no frame is sent.
+test('answerRoot on the connection approves with the PIN it was given', async () => {
+  const { conn, sent, feed, serverSession } = pairedConn();
+  await saveDeployKey(await wrapDeployKey(generateDeployKey().signPriv, 'right'));
+  serverSend(feed, serverSession, { op: 'frame', frame: rootFrame(3, 'root_card', ROOT_CARD) });
+  expect(await conn.answerRoot(SNAP, 'approve', 'right')).toEqual({ nonce: expect.any(String) });
+  expect(sent).toHaveLength(1);
+  const frame = lastSentFrame(sent, serverSession);
+  expect(frame.type).toBe('root_response');
+  const payload = JSON.parse((frame.body as { payload: string }).payload) as { decision: string; root_sig?: string };
+  expect(payload.decision).toBe('approve');
+  expect(payload.root_sig).toEqual(expect.any(String));
+  conn.dispose();
+}, 20_000);
+
+// A control-channel `refused` naming `root_response` can settle this device's
+// outstanding response. Without one pending, or after settlement, it must not produce
+// another outcome.
 test('a refused root_response is correlated with the answer this device sent', async () => {
   const { conn, events, feed, serverSession } = pairedConn();
   serverSend(feed, serverSession, { op: 'frame', frame: rootFrame(3, 'root_card', ROOT_CARD) });
@@ -154,13 +167,13 @@ test('a refused root_response is correlated with the answer this device sent', a
   conn.dispose();
 });
 
-// Property: the phone signs only the command it showed. A second card under
-// the same request id with a different command, arriving after the card was
-// drawn (before the tap, or while the PIN is being unwrapped), is never
-// signed: not the shown snapshot, not the replacement, and not anything later
-// under that id. Mutations: signing the held card instead of the snapshot, or
-// dropping the check after the unwrap, sends a frame in the second case;
-// keeping the replacement as the held card lets the third case sign.
+// Sign only the command snapshot displayed to the operator. If a request id is reused
+// for different argv or cwd before the tap or during unwrap, reject all versions under
+// that id thereafter.
+// Mutation: omit the post-unwrap check. A frame is sent in the during-unwrap case.
+// Retain a replacement as signable instead of rejecting its id and the later re-send
+// checks under that id can sign it. Signing held contents alone cannot bypass the
+// before/after snapshot checks while those checks remain intact.
 describe('a root card replaced under the same id', () => {
   const SWAPPED = { ...ROOT_CARD, argv: ['sh', '-c', 'touch /root/UNAPPROVED'] };
 
@@ -182,12 +195,12 @@ describe('a root card replaced under the same id', () => {
     serverSend(feed, serverSession, { op: 'frame', frame: rootFrame(3, 'root_card', { ...ROOT_CARD, argv: ['/usr/bin/id'] }) });
     const shown = { request_id: 'rr-1', argv: ['/usr/bin/id'], cwd: ROOT_CARD.cwd };
     const pending = conn.sendRootResponse(shown, 'approve', '1357');
-    // Arrives during the unwrap: the feed is synchronous, so this lands
-    // before the derivation's promise settles, however fast it is.
+    // Deliver synchronously before the unwrap promise settles to guarantee the
+    // replacement arrives during unwrap.
     serverSend(feed, serverSession, { op: 'frame', frame: rootFrame(4, 'root_card', SWAPPED) });
     expect(await pending).toBeNull();
     expect(sent).toHaveLength(0);
-    // Neither version, nor a re-send of either, is ever signable again.
+    // Keep the reused id rejected even when either command version is sent again.
     serverSend(feed, serverSession, { op: 'frame', frame: rootFrame(5, 'root_card', SWAPPED) });
     expect(await conn.sendRootResponse({ ...shown, argv: SWAPPED.argv }, 'approve', '1357')).toBeNull();
     serverSend(feed, serverSession, { op: 'frame', frame: rootFrame(6, 'root_card', { ...ROOT_CARD, argv: ['/usr/bin/id'] }) });

@@ -1,11 +1,6 @@
-//! An app's own origin: a TLS listener on this daemon's host at the app's
-//! public port, carrying bytes unchanged to the app's loopback port.
-//!
-//! Nothing is parsed or rewritten. The relay terminates TLS with the daemon's
-//! own certificate and copies both directions; the app speaks HTTP/1.1 to
-//! whoever dialled, exactly as it would on loopback. What the relay decides is
-//! only *who* may dial (a tunnel peer or loopback) and *which* ports may be
-//! listened on at all (the app range).
+//! Each app uses a TLS listener on its public port as its origin. The relay
+//! copies bytes unchanged to the app's loopback port, without HTTP parsing.
+//! It admits only tunnel or loopback peers and listens only in the app range.
 
 use proto::app::{app_ports, loopback_port, AppRefusal};
 use std::collections::HashMap;
@@ -19,59 +14,45 @@ use tokio::task::{JoinHandle, JoinSet};
 
 type PeerCheck = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
-/// The relay's own ceiling on a TLS handshake: an admitted peer that connects
-/// and sends no ClientHello is dropped after this, rather than holding a
-/// descriptor and a task in the daemon that holds every device key. The
-/// value is axum-server's default for the HTTPS listener, the same threat on
-/// the neighbouring port.
+/// A peer that sends no ClientHello must not retain a descriptor and task
+/// indefinitely. This matches axum-server's default HTTPS handshake timeout.
 pub const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The relay's own ceiling on connections open at once to one app. Past it a
-/// new connection is dropped at accept. A browser opens at most six HTTP/1.1
-/// connections to one origin, so an app page loading its assets in parallel
-/// uses six, and a few tabs, frames or WebSockets on top stay far below this;
-/// what reaches it is a peer opening sockets on purpose, which would otherwise
-/// spend the descriptor limit `tunneld` shares with every phone's link.
+/// The per-app connection limit protects the descriptor budget shared with
+/// phone links. Browser asset requests, tabs, frames and WebSockets should
+/// remain below this limit.
 pub const MAX_RELAYED_CONNECTIONS_PER_PORT: usize = 64;
 
-/// How long a listener waits after a failed accept before the next one. A
-/// failure such as running out of descriptors repeats on every call, and
-/// retrying at once spins a runtime thread and floods the log; hyper and
-/// axum-server pause the same way.
+/// Accept failures such as descriptor exhaustion can repeat immediately.
+/// Pause between attempts to avoid a busy loop and repeated log messages,
+/// as hyper and axum-server do.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(500);
 
-/// [`RELAY_HANDSHAKE_TIMEOUT`] and [`MAX_RELAYED_CONNECTIONS_PER_PORT`], held
-/// per relay set so a test can shorten them.
+/// Each relay set holds its own limits so tests can reduce them.
 #[derive(Clone, Copy)]
 struct Limits {
     handshake_timeout: Duration,
     max_per_port: usize,
 }
 
-/// The listeners for every app currently open, by public port.
 pub struct AppRelays {
     bind: IpAddr,
     acceptor: Arc<openssl::ssl::SslAcceptor>,
     ports: RangeInclusive<u16>,
     peer_allowed: PeerCheck,
     limits: Limits,
-    /// Each held port's accept task. Aborting it drops the listener and every
-    /// relayed connection on that port with it.
+    /// Aborting a port's accept task drops its listener and relayed connections.
     held: Mutex<HashMap<u16, JoinHandle<()>>>,
-    /// Ports released whose task may not have been dropped yet. Abort is
-    /// asynchronous, so an `ensure` for the same port right after a `release`
-    /// (an app restarted on its port) awaits the old task first, or its bind
-    /// would meet the listener still being torn down.
+    /// Aborting is asynchronous. A subsequent `ensure` must await the released
+    /// port's task before binding, or the old listener may still hold the port.
     closing: Mutex<HashMap<u16, JoinHandle<()>>>,
-    /// One `ensure` at a time, so two for the same port cannot both bind.
+    /// Serialize `ensure` calls so two callers cannot bind the same port.
     ensuring: tokio::sync::Mutex<()>,
 }
 
 impl AppRelays {
-    /// Listeners on `bind` (the host of `https_listen`), serving the
-    /// certificate and key the HTTPS listener serves, for the ports
-    /// [`app_ports`] allows, admitting peers in `<subnet_base>.0/24` or on
-    /// loopback.
+    /// The relay uses the HTTPS listener's certificate on the allowed app
+    /// ports. It admits peers in `<subnet_base>.0/24` and loopback.
     pub fn new(
         bind: IpAddr,
         cert_pem: &[u8],
@@ -94,9 +75,8 @@ impl AppRelays {
         })
     }
 
-    /// Relays on loopback for `ports`, under a certificate made for the
-    /// occasion: for a test that builds an [`crate::App`] by hand and must not
-    /// touch the compiled app range. Behind `testing`.
+    /// The test constructor uses test-specific ports and a generated
+    /// certificate to construct an app without binding the compiled app range.
     #[cfg(feature = "testing")]
     pub fn for_test(ports: RangeInclusive<u16>) -> Self {
         let ca = crate::provision::generate_ca("127.0.0.1").expect("a test CA");
@@ -113,8 +93,8 @@ impl AppRelays {
         relays
     }
 
-    /// Replaces the peer check, so a test on loopback can watch a refused
-    /// peer. Behind `testing`: a daemon cannot be built with a wider one.
+    /// The peer-check override lets a loopback test exercise peer refusal.
+    /// Production builds cannot replace this check.
     #[cfg(feature = "testing")]
     pub fn with_peer_check(
         mut self,
@@ -124,9 +104,8 @@ impl AppRelays {
         self
     }
 
-    /// Replaces the handshake window and the per-port ceiling, so a test can
-    /// watch both without waiting out the real window or opening the real
-    /// number of sockets. Behind `testing`.
+    /// Reduce limits in tests to exercise timeouts and capacity refusals
+    /// without waiting the production timeout or opening as many sockets.
     #[cfg(feature = "testing")]
     pub fn with_limits(mut self, handshake_timeout: Duration, max_per_port: usize) -> Self {
         self.limits = Limits {
@@ -136,9 +115,8 @@ impl AppRelays {
         self
     }
 
-    /// Listens on `port`, relaying to its loopback port. Idempotent for a
-    /// port already held. A port outside the app range is refused without a
-    /// bind; a bind that fails (the port is taken) is `PortUnavailable`.
+    /// Repeated calls for a held port succeed. Refuse ports outside the app
+    /// range and failed binds as `PortUnavailable`.
     pub async fn ensure(&self, port: u16) -> Result<(), AppRefusal> {
         if !self.ports.contains(&port) {
             tracing::error!(
@@ -174,8 +152,9 @@ impl AppRelays {
         Ok(())
     }
 
-    /// Stops listening on `port` and drops its relayed connections. A port
-    /// not held is nothing to do.
+    /// Releasing a port drops relayed connections, so they cannot reach a
+    /// different app that later binds its loopback port. Releasing an unheld
+    /// port has no effect.
     pub fn release(&self, port: u16) {
         let Some(task) = self.held.lock().unwrap().remove(&port) else {
             return;
@@ -196,9 +175,8 @@ impl Drop for AppRelays {
     }
 }
 
-/// The acceptor the HTTPS listener would build from the same PEM bytes, but
-/// selecting `http/1.1` or nothing: never `h2`, which a byte relay to an
-/// HTTP/1 app cannot carry.
+/// Offer only HTTP/1.1 through ALPN. An HTTP/1 app cannot receive HTTP/2
+/// through a byte relay.
 fn acceptor(cert_pem: &[u8], key_pem: &[u8]) -> anyhow::Result<openssl::ssl::SslAcceptor> {
     use openssl::ssl::{select_next_proto, AlpnError, SslAcceptor, SslMethod};
     let cert = openssl::x509::X509::from_pem(cert_pem)?;
@@ -220,7 +198,7 @@ async fn accept_loop(
     peer_allowed: PeerCheck,
     limits: Limits,
 ) {
-    // Owned here so that aborting this task drops every relayed connection.
+    // Keep connections in this task so aborting it drops every relay.
     let mut relays = JoinSet::new();
     loop {
         tokio::select! {
@@ -237,8 +215,7 @@ async fn accept_loop(
                     tracing::warn!(port, %peer, "dropped a connection to an app from outside the tunnel");
                     continue;
                 }
-                // Reaped first, so a connection that has finished but not yet
-                // been joined does not count against the ceiling.
+                // Reap completed tasks before counting them against the connection limit.
                 while relays.try_join_next().is_some() {}
                 if relays.len() >= limits.max_per_port {
                     tracing::warn!(
@@ -294,16 +271,14 @@ async fn relay(
     let _ = tokio::io::copy_bidirectional(&mut tls, &mut app).await;
 }
 
-/// `"10.7.0"` as three octets; `None` when it is not one, which admits
-/// loopback alone.
+/// An invalid subnet base admits loopback only.
 fn parse_subnet_base(subnet_base: &str) -> Option<[u8; 3]> {
     let mut octets = subnet_base.split('.').map(|o| o.parse::<u8>().ok());
     let base = [octets.next()??, octets.next()??, octets.next()??];
     octets.next().is_none().then_some(base)
 }
 
-/// Whether `ip` is a tunnel peer (`<subnet>.0/24`) or loopback. An
-/// IPv4-mapped IPv6 address is read as the IPv4 address it carries.
+/// Interpret IPv4-mapped IPv6 addresses as IPv4 for the peer check.
 fn peer_in_subnet_or_loopback(ip: IpAddr, subnet: Option<[u8; 3]>) -> bool {
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
@@ -318,10 +293,9 @@ fn peer_in_subnet_or_loopback(ip: IpAddr, subnet: Option<[u8; 3]>) -> bool {
     }
 }
 
-/// The host part of this daemon's origin, as an app origin carries it (an IPv6
-/// host in brackets). Read through [`proto::app::app_origin`] so that the
-/// policy admitting an app's frame and the origin the phone is handed can
-/// never name different hosts.
+/// The function uses [`proto::app::app_origin`] so the frame policy and the
+/// origin sent to the phone use the same host, including brackets around IPv6
+/// hosts.
 pub fn app_host(tunel_origin: &str) -> Option<String> {
     let origin = proto::app::app_origin(tunel_origin, 0)?;
     let host = origin.strip_prefix("https://")?.strip_suffix(":0")?;
@@ -345,7 +319,6 @@ mod tests {
         assert!(!ok("192.168.1.20"));
         assert!(!ok("::ffff:192.168.1.20"));
         assert!(!ok("fe80::1"));
-        // A subnet that does not parse admits loopback and nothing else.
         let none =
             |s: &str| peer_in_subnet_or_loopback(s.parse().unwrap(), parse_subnet_base("10.7"));
         assert!(none("127.0.0.1"));

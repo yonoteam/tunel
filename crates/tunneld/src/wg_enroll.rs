@@ -1,18 +1,15 @@
-//! WireGuard client enrollment helpers: allocate the next free tunnel address
-//! and render the peer block appended to the server's `wg0.conf`. These are
-//! pure so the allocation logic is unit-testable without touching the
-//! interface; the CLI subcommand performs the privileged `wg set` and append.
+//! Allocate addresses and render peer blocks without interface access so
+//! tests need no privilege. The CLI applies the config append and `wg set`.
 
 use std::collections::HashSet;
 
-/// Lowest unused host octet in `<subnet_base>.0/24`, scanning the addresses
-/// already present in an existing `wg0.conf` (`Address` and `AllowedIPs`
-/// lines). `.1` is the server and always taken; devices count up from `.2`.
-/// Errors if the `/24` is full.
+/// Reserve `.1` for the server and allocate from `.2` through `.254`.
+/// Read used addresses from both `Address` and `AllowedIPs` lines in the
+/// configured `/24`. Refuse when no device address remains.
 pub fn next_free_host(conf_text: &str, subnet_base: &str) -> anyhow::Result<u8> {
     let prefix = format!("{subnet_base}.");
     let mut used: HashSet<u8> = HashSet::new();
-    used.insert(1); // server always holds .1
+    used.insert(1);
     for line in conf_text.lines() {
         let line = line.trim();
         let value = line
@@ -34,20 +31,12 @@ pub fn next_free_host(conf_text: &str, subnet_base: &str) -> anyhow::Result<u8> 
         .ok_or_else(|| anyhow::anyhow!("wg subnet {subnet_base}.0/24 is full"))
 }
 
-/// The `[Peer]` block appended to `wg0.conf` for a freshly enrolled device.
-///
-/// Two comment lines sit above the section header, and their **order is
-/// load-bearing**. `enrolled_at_ms` is the whole input to the address-reuse
-/// guard that decides whether a peer may be removed for a given record
-/// (`tunel_wg_helper::verify::enrolment_allows_removal`), and the reader that
-/// feeds it — `proto::wg_conf::peer_enrolled_at` — takes the first comment
-/// above the block that parses as a number after the word `enrolled`. `label`
-/// is operator-supplied text: a device called `enrolled 1 long ago` would
-/// otherwise date its own block to the epoch, and a peer dated before every
-/// record is a peer any revoke may remove. Writing the date first means the
-/// label can never be read as one.
-///
-/// `label` is recorded for operator legibility, and for nothing else.
+/// Write the enrolment timestamp before the operator's label. The
+/// address-reuse guard uses `proto::wg_conf::peer_enrolled_at`, which
+/// reads the first numeric `enrolled` comment above the block. A label
+/// such as `enrolled 1 long ago` must not override that timestamp and
+/// allow revocation of a peer newer than the target device record.
+/// The label is for operator reference only.
 pub fn render_peer_block(
     client_pub: &str,
     host: u8,
@@ -61,20 +50,14 @@ pub fn render_peer_block(
     )
 }
 
-/// What a `--dry-run` peer removal says it would do.
+/// Describe both live-interface removal and config-file removal for
+/// `--dry-run`, with testable output independent of command execution.
 ///
-/// Rendered rather than printed inline so the sentences are testable without
-/// running the command, and so the two halves an operator has to check — the
-/// live interface and the file on disk — are always both named. They are two
-/// separate places a peer can exist, and a removal that mentioned only one
-/// would leave the other unaccounted for.
-///
-/// `block_present` is the answer to "does the config file name this key",
-/// asked before anything is touched. A key the interface holds and the file
-/// never named is an ordinary state — a peer added with `wg set` by hand, or
-/// one whose block a previous removal already took — and it has to be said out
-/// loud, because an operator who is told a file will change and then finds it
-/// identical has no way to tell that from a command that did nothing.
+/// The `block_present` flag records whether the file contains the key
+/// before removal. A peer added by `wg set`, or one whose block was
+/// already removed, can exist only on the interface. Report that the
+/// file will remain unchanged so the operator can distinguish this
+/// case from a command that did nothing.
 pub fn render_peer_removal(iface: &str, peer_pub: &str, conf: &str, block_present: bool) -> String {
     let file_line = if block_present {
         format!("# would remove the [Peer] block naming {peer_pub} from {conf}")

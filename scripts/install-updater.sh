@@ -1,29 +1,24 @@
 #!/usr/bin/env bash
-# install-updater.sh — install tunel-updated onto a server that is ALREADY
-# provisioned, without re-provisioning it.
+# Install or replace the updater on an already provisioned server.
 #
-# install.sh installs this daemon as part of whole-host provisioning and
-# preserves an existing server identity unless REPROVISION is set.
-# update-deploy.sh and phone bundles deliberately leave tunel-updated itself
-# alone. This narrower script bootstraps or replaces only the updater daemon
-# and the single tunneld config key that turns the feature on.
+# The provisioning script install.sh installs this daemon and preserves server
+# identity unless REPROVISION is set. The script update-deploy.sh and phone
+# bundles leave tunel-updated unchanged. This script installs the updater and
+# enables its card socket.
 #
 # Run as root. Idempotent: re-running installs the current binary and leaves an
 # already-correct config untouched.
 #
 #   sudo scripts/install-updater.sh
 #
-# The updater restarts tunel-cp in the operator's own user manager, so it has
-# to be told which account that is. OPERATOR comes from the environment, else
-# from SUDO_USER; it must be a non-root account:
+# The updater needs the operator's non-root account to restart tunel-cp in
+# that account's user manager. Set OPERATOR or inherit SUDO_USER:
 #
 #   sudo OPERATOR=alice scripts/install-updater.sh
 #
-# There is no CP_PEER_CHECK variable any more. The cp.sock peer check is on
-# unless tunneld.toml says `cp_peer_check = false`, and that default lives in
-# the daemon binary, so nothing here has to write it. To check what the live
-# machine would do before deploying a build that enforces it, run
-# scripts/preflight-cp-peer-check.sh.
+# The daemon enables the cp.sock peer check unless tunneld.toml sets
+# `cp_peer_check = false`. Run scripts/preflight-cp-peer-check.sh before
+# deploying a build that enforces the check. No config write is needed here.
 set -euo pipefail
 
 PREFIX="${PREFIX:-/etc/tunel}"
@@ -41,8 +36,7 @@ OPERATOR="${OPERATOR:-${SUDO_USER:-}}"
 [ -n "$OPERATOR" ] || { echo "error: OPERATOR is not set and \$SUDO_USER is empty — run: sudo OPERATOR=<account> $0" >&2; exit 1; }
 [ "$OPERATOR" != "root" ] || { echo "error: OPERATOR must not be root: it is the account that runs tunel-cp" >&2; exit 1; }
 printf '%s' "$OPERATOR" | grep -Eq '^[A-Za-z0-9._][A-Za-z0-9._-]{0,31}$' || { echo "error: OPERATOR=$OPERATOR is not a valid account name" >&2; exit 1; }
-# An updater built before --operator existed would restart a different
-# account's manager than the one named here.
+# Require --operator support to avoid restarting another account's manager.
 "$BIN_SRC" run --help 2>&1 | grep -q -- '--operator' || { echo "error: $BIN_SRC does not accept --operator — rebuild it: cargo build --release -p tunel-updated" >&2; exit 1; }
 
 echo "-- installing binary to /usr/local/bin/tunel-updated"
@@ -59,14 +53,9 @@ chmod 0644 "$PREFIX/tunel-updated.service"
 echo "-- installing /etc/systemd/system/tunel-updated.service"
 install -m 0644 -o root -g root "$PREFIX/tunel-updated.service" /etc/systemd/system/tunel-updated.service
 
-# --- tunneld.toml -------------------------------------------------------------
-# Every top-level key MUST sit ABOVE the [wg] table header: in TOML a table
-# header captures every key that follows it, so a key appended at the end would
-# be parsed as wg.<key> and Config would fail to load with a missing field.
-# That is why this inserts before [wg] rather than appending.
-# Inserts a top-level key above the [wg] table header. Anchors on the WireGuard
-# banner comment when it is there, so the key does not land under a heading that
-# says the opposite of what it is; falls back to the [wg] line itself.
+# TOML keys after [wg] belong to that table. Appending a top-level key would
+# make Config fail to load. Prefer insertion before the WireGuard banner to
+# keep the key outside that heading, falling back to the [wg] header.
 insert_top_level() {
     local file="$1" line="$2"
     if grep -qE '^# --- WireGuard params' "$file"; then
@@ -90,36 +79,28 @@ else
     toml_changed=1
 fi
 
-# cp_peer_check is deliberately never written here. An absent key means the
-# check is on at "tunel-cp.service"; the only thing a config file can say is
-# `false` (off) or a different unit name, and both are the operator's decision
-# rather than a side effect of installing the updater. A key already present is
-# left exactly as it is.
+# Installing the updater must preserve `cp_peer_check`. Absence enables the
+# check for `tunel-cp.service`. An explicit value can disable the check or
+# select a unit name, including `tunel-cp.service`.
 if grep -qE '^[[:space:]]*cp_peer_check[[:space:]]*=' "$TOML"; then
     echo "-- cp_peer_check: set in the config, left alone"
 else
     echo "-- cp_peer_check: absent, which means ON at \"tunel-cp.service\""
 fi
 
-# --- bring it up --------------------------------------------------------------
 echo "-- systemctl daemon-reload"
 systemctl daemon-reload
 
 echo "-- enabling and starting tunel-updated"
 systemctl enable tunel-updated.service
-# `enable --now` is NOT enough on a re-run: it starts a stopped unit and does
-# nothing at all to a running one, so a second invocation installs new bytes
-# on disk and leaves the OLD process serving them. That is not theoretical --
-# it happened, and the deploy that followed silently exercised the previous
-# binary while every check said the install had landed. Restart
-# unconditionally.
+# Restart unconditionally. On a re-run, `enable --now` leaves an active
+# process running the old binary after its on-disk executable is replaced.
+# This failure caused a subsequent deploy to run the previous updater binary
+# despite successful installation checks.
 systemctl restart tunel-updated.service
 
-# Assert the running process really is the binary just installed. `systemctl
-# is-active` cannot tell the difference -- the old process is perfectly
-# active -- so compare the unit's start time against the binary's mtime. The
-# whole point of this script is defeated if it reports success over a stale
-# process.
+# An active unit may still run the old binary. Require its process start
+# time to be at least the installed binary's mtime before reporting success.
 bin_mtime=$(stat -c %Y /usr/local/bin/tunel-updated)
 started_epoch=$(date -d "$(systemctl show tunel-updated.service -p ExecMainStartTimestamp --value)" +%s 2>/dev/null || echo 0)
 if [ "$started_epoch" -lt "$bin_mtime" ]; then
@@ -134,8 +115,8 @@ echo "-- tunel-updated is running the binary just installed"
 echo "-- restarting tunneld (picks up card_socket)"
 systemctl restart tunneld.service
 
-# A bad config key makes tunneld fail to load and the phone link dies. Roll the
-# config back rather than leaving the operator with a dead tunnel to diagnose.
+# Restore the config if tunneld fails to restart: a bad key can take down
+# the phone link needed to recover remotely.
 sleep 2
 if ! systemctl is-active --quiet tunneld.service; then
     echo "!! tunneld did not come back up" >&2

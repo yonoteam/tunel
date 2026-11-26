@@ -1,164 +1,150 @@
-//! `stage.sock` — the one door a resident is allowed to knock on.
+//! `stage.sock`: the socket residents use to stage a build and to ask for a
+//! root command.
 //!
-//! Every other socket this daemon owns speaks to something that already
-//! authenticates itself (`tunneld`, on `card.sock`) or to the desk (the
-//! `trust`/`list` CLI). This one is deliberately open to the operator's own
-//! UID, which — a resident is not sandboxed from the
-//! operator — means it is open to every resident, because residents are
-//! what build the software this daemon installs. Nothing on this socket is
-//! authenticated. Everything read from it is attacker-influenced input, and
-//! this module treats it that way: bytes are hashed and validated by
-//! [`crate::bundle::validate_bundle`] before anything durable happens to
-//! them, `request_id` is minted here from an OS random source and never
-//! accepted from the wire, and the one-pending-stage invariant is enforced
-//! both by [`crate::store::Store::record_stage`]'s own on-disk check and by
-//! a mutex in this module that closes the TOCTOU window a shared, long-lived
-//! `Store` opens between two connections handled concurrently in this same
-//! process (see [`Shared`]).
+//! The daemon's other two sockets are reachable only by `tunneld`
+//! (`card.sock`) and by root (`admin.sock`, used by the desk CLI). This one
+//! is open to the operator's UID, and every resident runs as the operator,
+//! so every resident can connect. That is intended: residents build the
+//! software this daemon installs. Nothing on this socket is authenticated,
+//! and this module treats every byte read from it as attacker-influenced.
+//! Bytes are hashed and validated by [`crate::bundle::validate_bundle`]
+//! before anything durable happens to them. `request_id` is minted here from
+//! an OS random source and never accepted from the wire. The
+//! one-pending-stage invariant is enforced both by
+//! [`crate::store::Store::record_stage`]'s on-disk check and by a mutex in
+//! this module, which closes the check-then-write race between two
+//! connections handled concurrently on one long-lived `Store` (see
+//! [`Shared`]).
 //!
-//! Being open to any caller also means being open to a caller that never
-//! means to finish: nothing here trusts a connection to behave, and every
-//! bound below (a per-I/O-call timeout, a per-connection deadline, a cap on
-//! concurrent connections) exists because this daemon — the operator's
-//! only remote update channel — could otherwise be wedged indefinitely by
-//! a handful of sockets that simply never send anything. See "Bounding a
-//! connection" below.
+//! A caller may also never finish. Every bound below (a per-I/O-call
+//! timeout, a per-connection deadline, a cap on concurrent connections)
+//! exists because otherwise a few sockets that never send anything could
+//! block this daemon, the operator's only remote update channel,
+//! indefinitely. See "Bounding a connection" below.
 //!
-//! ## The wire shape
+//! ## The wire format
 //!
-//! Nothing upstream of this module specifies a framing for `stage.sock`, so
-//! this is where it is decided — the repository stager
-//! (`scripts/tunel-stage.sh`) is the consumer and must match it. One
-//! connection is one request:
+//! This module defines the framing for `stage.sock`, and the repository
+//! stager (`scripts/tunel-stage.sh`) and the resident's root client must
+//! match it. One connection is one request:
 //!
-//! 1. A single newline-terminated JSON line, [`StageHeader`]: `{"verb":
-//!    "stage"}`, or `{"verb":"cancel","request_id":"…"}`. Capped at
-//!    [`MAX_HEADER_BYTES`] so a caller that never sends a newline cannot
-//!    hold a worker forever waiting for one, and closed with `#[serde(
-//!    deny_unknown_fields)]` — an unrecognised field refuses the whole
-//!    connection rather than being silently ignored, which matters because
-//!    a field silently ignored today is a field silently *honoured* the day
-//!    a later change gives it meaning. `request_id` is meaningful only for
-//!    `cancel` (see [`handle_cancel`]); a `stage` request that includes one
-//!    anyway has it parsed and then ignored — `do_stage` always mints its
-//!    own, never reads the header's.
-//! 2. For `stage`: every byte that follows, to end of stream (the caller
-//!    shuts down its write half or closes once the bundle is sent), is fed
-//!    straight through to [`crate::bundle::validate_bundle`] — this module
-//!    does not parse tar itself. The same bytes are teed to a scratch file
-//!    as they are read (see [`TeeToFile`]), so quarantine and hashing happen
-//!    in the same pass over the same bytes, the way [`crate::bundle::
-//!    HashingReader`]'s own doc comment describes for the layer below this
-//!    one. For `cancel`: nothing follows the header line.
-//! 3. A single JSON response line, [`StageAck`], then the connection closes.
+//! 1. A single newline-terminated JSON line, [`StageHeader`]:
+//!    `{"verb":"stage"}`, `{"verb":"cancel","request_id":"…"}`, or
+//!    `{"verb":"root","argv":[…],"cwd":"…"}`. The line is read under
+//!    [`MAX_ROOT_HEADER_BYTES`], and a `stage` or `cancel` header longer than
+//!    [`MAX_HEADER_BYTES`] is then refused, so a caller that never sends a
+//!    newline cannot hold a worker waiting for one. The type has
+//!    `#[serde(deny_unknown_fields)]`: an unknown field refuses the whole
+//!    connection instead of being ignored, because a field ignored today
+//!    would be acted on the day a later change gives it a meaning.
+//!    `request_id` is used only by `cancel` (see [`handle_cancel`]). A
+//!    `stage` header that carries one is parsed and the value ignored,
+//!    because `do_stage` always mints its own.
+//! 2. For `stage`: every byte that follows, up to end of stream (the caller
+//!    shuts down its write half or closes after sending the bundle), is
+//!    passed to [`crate::bundle::validate_bundle`]. This module does not
+//!    parse tar itself. The same bytes are copied to a scratch file as they
+//!    are read (see [`TeeToFile`]), so quarantine and hashing happen in one
+//!    pass over the same bytes, as `crate::bundle::HashingReader`'s doc
+//!    comment describes for the layer below. For `cancel` and `root`,
+//!    nothing follows the header line.
+//! 3. A single JSON response line ([`StageAck`], or `RootAck` for `root`),
+//!    then the connection closes.
 //!
 //! ## What a stage does, and does not, prove
 //!
-//! A stage records **best-effort** provenance from `SO_PEERCRED` — read with
-//! the same raw `libc` pattern `crates/tunel-cp/src/launcher.rs`'s `Peer::of`
-//! uses, reimplemented here rather than imported because this crate is
-//! root-owned and deliberately does not depend on `tunel-cp` (see `crates/
-//! tunel-updated/src/bundle.rs`'s module doc for the same rule stated about
+//! A stage records **best-effort** provenance from `SO_PEERCRED`, read with
+//! the same raw `libc` call as `crates/tunel-cp/src/launcher.rs`'s
+//! `Peer::of`. It is duplicated rather than imported because this
+//! root-owned crate does not depend on `tunel-cp` (see
+//! `crates/tunel-updated/src/bundle.rs`'s module doc for the same rule about
 //! `tar`). Unlike `Peer::of`'s callers in `tunel-cp`, nothing here calls
-//! `verify_resident_peer` or anything like it: there is no unit whose
-//! `MainPID` a stager is expected to be, because staging is not scoped to
-//! one resident's identity at all — any process running as the operator's
-//! UID may stage. The cgroup (and peer uid) read is a hint for the honest
-//! case, labelled as one on every [`StagedMeta::provenance`] this module
-//! writes, never a credential a caller must present. It is captured once,
-//! immediately after accept — before the header is even read, let alone the
-//! bundle body — because the pid `SO_PEERCRED` names can be reused by an
-//! unrelated process by the time a slow upload finishes; reading `/proc/
-//! <pid>/cgroup` late would risk describing whoever now holds that pid, not
-//! whoever actually connected.
+//! `verify_resident_peer` or anything like it. No unit's `MainPID` is
+//! expected, because staging is not tied to one resident: any process with
+//! the operator's UID may stage. The cgroup and peer uid are a hint for an
+//! honest caller, labelled as one in every [`StagedMeta::provenance`] this
+//! module writes, and never a credential. They are read once, immediately
+//! after accept and before the header, because the pid `SO_PEERCRED` reports
+//! can be reused by an unrelated process by the time a slow upload finishes.
+//! Reading `/proc/<pid>/cgroup` later could describe whichever process then
+//! holds that pid.
 //!
-//! ## What this module owns of the `request_id` contract
+//! ## This module's part of the `request_id` contract
 //!
-//! `crates/tunel-updated/src/store.rs`'s module doc states plainly that the
-//! store's at-most-one-pending check is not what makes a `request_id`
-//! single-use across its whole lifetime — a store handed the same id twice,
-//! staged and consumed and staged again, will accept it both times. What a
-//! phone's signature actually depends on is that the id is **unguessable**,
-//! so a captured or replayed `deploy_response` cannot be walked onto a
-//! bundle nobody showed the operator. [`mint_request_id`] is the whole of
-//! that: 128 bits from [`rand::rngs::OsRng`], hex encoded, and —
-//! structurally, not by convention — the only place a `request_id` value can
-//! originate for a `stage`, because `do_stage` never reads one from the
-//! header even when a caller sends it (see the wire-shape section above).
-//! There is no counter and no timestamp anywhere near this value.
+//! `crates/tunel-updated/src/store.rs`'s module doc states that the store's
+//! at-most-one-pending check does not make a `request_id` single-use for
+//! its whole lifetime: a store given the same id twice (staged, consumed,
+//! staged again) accepts it both times. A phone's signature depends on the
+//! id being **unguessable**, so that a captured or replayed
+//! `deploy_response` cannot be applied to a bundle the operator was not
+//! shown. [`mint_request_id`] provides that: 128 bits from
+//! [`rand::rngs::OsRng`], hex encoded. It is the only source of a `stage`'s
+//! `request_id`, because `do_stage` never reads one from the header even
+//! when a caller sends it (see "The wire format"). No counter or timestamp
+//! contributes to the value.
 //!
 //! ## Bounding a connection
 //!
-//! Four separate bounds, none of which was here in this module's first
-//! draft, and all four measured missing by the same review: four sockets
-//! that connected and sent nothing occupied every thread in a small
-//! `spawn_blocking` pool, and an ordinary `cancel` — nothing to do with
-//! those four connections at all — got no answer within five seconds.
-//! `spawn_blocking` tasks are not cancellable, so a wedged one never returns
-//! the thread; with Tokio's production default of 512 blocking threads, the
-//! same shape of attack costs a hostile caller three lines of shell and
-//! costs the operator their only remote update channel, recoverable only by
-//! a restart at the desk.
+//! Without the four bounds below, four sockets that connected and sent
+//! nothing occupied every thread of a small `spawn_blocking` pool, and an
+//! unrelated `cancel` got no answer within five seconds (measured).
+//! `spawn_blocking` tasks cannot be cancelled, so a blocked one never
+//! returns its thread. With Tokio's production default of 512 blocking
+//! threads, the same attack takes a hostile caller three lines of shell and
+//! removes the operator's only remote update channel until a restart at the
+//! desk.
 //!
-//! - **[`StageConfig::io_timeout`]**, applied via `set_read_timeout` /
-//!   `set_write_timeout` right after the stream leaves nonblocking mode —
-//!   bounds any single blocking I/O call, so a connection that never sends
-//!   a byte cannot hold its thread past this.
+//! - **[`StageConfig::io_timeout`]**, set with `set_read_timeout` and
+//!   `set_write_timeout` once the stream leaves nonblocking mode, bounds each
+//!   blocking I/O call, so a connection that never sends a byte cannot hold
+//!   its thread longer than that.
 //! - **[`StageConfig::connection_deadline`]**, an absolute deadline checked
-//!   inside [`read_header`]'s own loop and inside [`TeeToFile::read`] —
-//!   bounds the *whole* connection even against a caller that trickles one
-//!   byte just under `io_timeout` at a time forever, which `io_timeout`
-//!   alone cannot catch.
-//! - **[`StageConfig::max_concurrent_connections`]**, a [`tokio::sync::
-//!   Semaphore`] acquired in the async [`handle_connection`] *before* the
-//!   connection is ever handed to a blocking thread — so a caller opening
-//!   far more connections than the cap queues cheaply at the async layer
-//!   instead of exhausting the blocking pool one thread at a time.
-//!   `connection_deadline` bounds the permit's read/upload phase — every
-//!   `read_header` call and every `TeeToFile::read` call checks it — but
-//!   **not** the commit that follows a successful upload: `Store::
-//!   record_stage`'s own file move (a cross-device copy plus three fsyncs
-//!   when the scratch file and the store are on different filesystems, up
-//!   to the same 512 MiB) runs with the permit still held and answers to no
-//!   deadline of this module's. A permit is therefore bounded by
-//!   `connection_deadline` for everything up to a successful commit, and
-//!   by however long that commit's own I/O takes beyond it — the queue
-//!   still always drains (nothing here can hold a permit forever), just not
-//!   provably within `connection_deadline` alone.
-//! - **A startup sweep of stale scratch files** ([`sweep_stale_scratch_files`]),
-//!   because the same bug had a second, quieter half: a connection that
-//!   sends a complete valid bundle and then never closes its write half
-//!   held a thread *and* a scratch file — up to [`crate::bundle::
-//!   MAX_BUNDLE_BYTES`] (512 MiB) in `std::env::temp_dir()`, normally
-//!   tmpfs, i.e. RAM — indefinitely; nothing else in this module ever swept
-//!   `staged/`'s scratch siblings, only `staged/` itself. Age-gated (see
-//!   [`SCRATCH_STALE_AGE`]) so it only ever removes a file old enough that
-//!   no connection still bound by `connection_deadline` could have written
-//!   it, never a scratch file genuinely mid-upload.
+//!   in [`read_header`]'s loop and in [`TeeToFile::read`], bounds the whole
+//!   connection, including a caller that sends one byte just inside
+//!   `io_timeout` each time, which `io_timeout` alone does not stop.
+//! - **[`StageConfig::max_concurrent_connections`]**, a
+//!   [`tokio::sync::Semaphore`] acquired in the async [`handle_connection`]
+//!   before the connection is passed to a blocking thread, so a caller
+//!   opening many more connections than the cap waits at the async layer
+//!   instead of using up the blocking pool. `connection_deadline` bounds the
+//!   permit's read and upload phase (every `read_header` and
+//!   `TeeToFile::read` call checks it) but **not** the commit after a
+//!   successful upload. `Store::record_stage`'s file move (a cross-device
+//!   copy plus three fsyncs when the scratch file and the store are on
+//!   different filesystems, up to 512 MiB) runs with the permit held and has
+//!   no deadline here. A permit is therefore held for at most
+//!   `connection_deadline` up to a successful commit, plus the commit's own
+//!   I/O time. The queue always drains, because nothing here holds a permit
+//!   forever, but not necessarily within `connection_deadline`.
+//! - **A startup sweep of stale scratch files**
+//!   ([`sweep_stale_scratch_files`]). A connection that sent a complete
+//!   valid bundle and then never closed its write half held a thread and a
+//!   scratch file of up to [`crate::bundle::MAX_BUNDLE_BYTES`] (512 MiB) in
+//!   `std::env::temp_dir()`, normally a tmpfs and so RAM, indefinitely.
+//!   Nothing else in this module removes those scratch files. The other
+//!   sweeps cover only `staged/`. The sweep removes only files older than
+//!   [`SCRATCH_STALE_AGE`], which no connection still bound by
+//!   `connection_deadline` can have written, so a file still being uploaded
+//!   is never removed.
 //!
-//! [`serve_stage_with_config_and_gate`] with [`StageConfig::default`]'s
-//! production values is the shape `main.rs` runs; `StageConfig` is exposed
-//! as its own parameter so a test can drive the real spawned sweep task and
-//! the real connection cap without waiting on
-//! production-scale durations, the same reason [`sweep_expired_stage`] takes
-//! `now_ms` as a parameter rather than reading the clock itself.
+//! `main.rs` runs [`serve_stage_with_config_and_gate`] with
+//! [`StageConfig::default`]'s production values. `StageConfig` is a
+//! parameter so a test can drive the real sweep task and the real
+//! connection cap with short durations, for the same reason
+//! [`sweep_expired_stage`] takes `now_ms` as a parameter.
 //!
-//! ## The expiry clock is monotonic, not wall clock, once a stage is known
+//! ## Expiry uses a monotonic clock once a stage is known
 //!
-//! [`StagedMeta::expires_at`] is a wall-clock value — it is what a phone
-//! displays as a countdown, and wall clocks are the right thing to show a
-//! human. They are the wrong thing for *this process* to keep re-deciding
-//! "has this expired?" against for fifteen minutes at a time: a backward NTP
-//! step would park a stage past its window, and a forward step would expire
-//! a card out from under a tap in progress — in the one daemon whose whole
-//! job is keeping the machine's software trustworthy. [`GateState::deadline`]
-//! holds a monotonic [`std::time::Instant`] instead, set once when a stage is
-//! recorded (or, on the first sweep after this process starts with a stage
-//! already on disk from a previous run, seeded once from that stage's
-//! wall-clock `expires_at` — the one place this module still reads wall
-//! clock for this decision, and only when no monotonic reference yet
-//! exists). Every sweep after that compares against the monotonic instant,
-//! never against wall clock again, for as long as this process runs.
+//! [`StagedMeta::expires_at`] is a wall-clock value, which a phone shows as
+//! a countdown. Re-deciding "has this expired?" against the wall clock for
+//! fifteen minutes would let a backward NTP step keep a stage past its
+//! window, and a forward step expire a card while the operator is
+//! approving it. [`GateState::deadline`] holds a monotonic
+//! [`std::time::Instant`] instead. It is set when a stage is recorded, or,
+//! when this process starts with a stage already on disk, seeded once from
+//! that stage's wall-clock `expires_at` on the first sweep. That seeding is
+//! the only wall-clock read for this decision. Every later sweep compares
+//! against the monotonic instant for as long as the process runs.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -182,15 +168,14 @@ use crate::bundle::{self, BundleError};
 use crate::root::{self, PeerSession, PendingRoot, RegisterError, RootAnswer, RootSlot};
 use crate::store::{StagedMeta, Store};
 
-/// How long a staged bundle stays pending before an expiry sweep clears it,
-/// matching the approval broker's own window of 15 minutes for an unanswered
+/// How long a staged bundle stays pending before an expiry sweep clears it.
+/// 15 minutes, the same window the approval broker gives an unanswered
 /// approval.
 pub const STAGE_EXPIRY_MS: u64 = 15 * 60 * 1000;
 
-/// [`StageConfig::default`]'s sweep interval. Well under the 15-minute
-/// expiry itself, so the window during which an expired-but-uncleared stage
-/// blocks a fresh one is small without polling so often it costs anything
-/// measurable.
+/// [`StageConfig::default`]'s sweep interval. It is far below the 15-minute
+/// expiry, so an expired stage that has not been cleared blocks a new one
+/// for at most 30 seconds.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// [`StageConfig::default`]'s per-I/O-call timeout. See the module doc's
@@ -203,72 +188,60 @@ const CONNECTION_DEADLINE: Duration = Duration::from_secs(30);
 
 /// [`StageConfig::default`]'s cap on connections handled at once.
 ///
-/// Two, not the original four: the honest workload is exactly one stager
-/// at a time, and a second slot is enough headroom for a `cancel` to reach
-/// the daemon without waiting behind a whole upload — a stager that is
-/// actually staging never needs a third. Measured against a real daemon
-/// with the original value of four: `MAX_CONCURRENT_CONNECTIONS` bounds
-/// blocking-pool exhaustion correctly, but each connection admitted before
-/// its own upload is refused can independently hold a scratch file up to
-/// [`crate::bundle::MAX_BUNDLE_BYTES`] (512 MiB) in `std::env::temp_dir()`
-/// — tmpfs in production, i.e. RAM — for as long as it is streaming; four
-/// concurrent stagers therefore cost up to four times that (measured: four
-/// simultaneous 512 MiB-capable uploads, up to 2 GiB of tmpfs at once), open
-/// to any resident by this socket's own design. Halving the cap halves that
-/// worst case; the occupancy pre-check in [`do_stage`] (below) is the other
-/// half of the same fix — it refuses a caller that cannot possibly win the
-/// slot before it ever streams a byte, rather than only after.
+/// The normal workload is one stager at a time, and a second slot lets a
+/// `cancel` reach the daemon without waiting behind an upload. Each admitted
+/// connection can hold a scratch file of up to
+/// [`crate::bundle::MAX_BUNDLE_BYTES`] (512 MiB) in `std::env::temp_dir()`,
+/// a tmpfs (RAM) in production, while it streams, and any resident can
+/// connect. With a cap of four, measured against a real daemon, four
+/// simultaneous uploads used up to 2 GiB of tmpfs at once. A cap of two
+/// halves that worst case. The occupancy pre-check in [`do_stage`] is the
+/// other half of the fix: it refuses a caller that cannot get the slot
+/// before it streams any bytes.
 const MAX_CONCURRENT_CONNECTIONS: usize = 2;
 
-/// The header line's own cap. Wide enough for a `cancel` naming a 128-bit
-/// hex `request_id` many times over; a caller sending more than this before
-/// a newline is refused rather than read indefinitely.
+/// The cap on a `stage` or `cancel` header line. It fits a `cancel` naming a
+/// 128-bit hex `request_id` many times over.
 const MAX_HEADER_BYTES: u64 = 256;
 
 /// The header cap for the `root` verb, whose header carries a whole argument
-/// list. The line is read under this cap; a `stage` or `cancel` header longer
-/// than [`MAX_HEADER_BYTES`] is then refused as before.
+/// list. Every header line is read under this cap, and a `stage` or `cancel`
+/// header longer than [`MAX_HEADER_BYTES`] is then refused.
 pub const MAX_ROOT_HEADER_BYTES: u64 = 32 * 1024;
 
-/// A scratch file older than this at [`serve_stage_with_config_and_gate`] startup is
-/// certainly a leftover from a previous run, never a connection this
-/// process itself is still serving — no connection this process ever
-/// accepts can hold a scratch file open past [`StageConfig::
-/// connection_deadline`], and this is many times that.
+/// A scratch file older than this when [`serve_stage_with_config_and_gate`]
+/// starts is a leftover from a previous run, not one a current connection is
+/// writing: no connection can keep a scratch file open past
+/// [`StageConfig::connection_deadline`], and this is ten times the default
+/// deadline.
 const SCRATCH_STALE_AGE: Duration = Duration::from_secs(300);
 
 const SCRATCH_PREFIX: &str = "tunel-updated-stage-";
 const SCRATCH_SUFFIX: &str = ".incoming";
 
-// ------------------------------------------------------------- wire types
-
-/// The first line of a `stage.sock` connection. See the module doc's "wire
-/// shape" section. `#[serde(deny_unknown_fields)]` is load-bearing: see the
-/// same section for why a silently-ignored field is worse than a refused
-/// connection.
+/// The first line of a `stage.sock` connection (module doc, "The wire
+/// format", which also says why `#[serde(deny_unknown_fields)]` is
+/// required).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StageHeader {
     verb: String,
-    /// Meaningful for `cancel` only — see [`handle_cancel`]. Present on
-    /// `StageHeader` (rather than a second, cancel-only type) because one
-    /// small header type for the whole socket is simpler than two, and
-    /// `deny_unknown_fields` still refuses anything neither verb expects.
+    /// Used by `cancel` only (see [`handle_cancel`]). It is a field of this one
+    /// header type rather than of a separate `cancel` type, and
+    /// `deny_unknown_fields` still refuses any field no verb expects.
     #[serde(default)]
     request_id: Option<String>,
-    /// Meaningful for `root` only: the command, exactly as it will run.
+    /// Used by `root` only: the command, exactly as it will run.
     #[serde(default)]
     argv: Option<Vec<String>>,
-    /// Meaningful for `root` only: the absolute folder it runs in.
+    /// Used by `root` only: the absolute folder it runs in.
     #[serde(default)]
     cwd: Option<String>,
 }
 
-/// The single response line this module ever writes back. Plain and
-/// non-generic rather than a tagged enum: an internal protocol with exactly
-/// two operations does not need the ceremony `proto::update`'s phone-facing
-/// types carry, and every field here is either absent or exactly what the
-/// operation produced.
+/// The single response line for `stage` and `cancel`. A plain struct rather
+/// than a tagged enum: this internal protocol has two operations, and each
+/// field is either absent or the value the operation produced.
 #[derive(Debug, Serialize, PartialEq)]
 struct StageAck {
     ok: bool,
@@ -324,25 +297,21 @@ impl StageAck {
     }
 }
 
-// ---------------------------------------------------------------- serving
-
-/// The timing and concurrency knobs [`serve_stage_with_config_and_gate`] runs under.
-/// [`Default`] gives the production values; a test builds one with much
-/// shorter durations to drive the real spawned sweep task and the real
-/// connection cap without production-scale waits. Not part of the interface
-/// the brief names; every field is `pub` for the same reason [`sweep_expired_stage`]
-/// is, since an integration test cannot reach a crate-private item.
+/// The timing and concurrency settings [`serve_stage_with_config_and_gate`]
+/// runs with. [`Default`] gives the production values. A test uses much
+/// shorter durations to drive the real sweep task and the real connection
+/// cap. Every field is `pub`, as [`sweep_expired_stage`] is, because an
+/// integration test cannot reach a crate-private item.
 #[derive(Debug, Clone, Copy)]
 pub struct StageConfig {
     pub sweep_interval: Duration,
     pub io_timeout: Duration,
     pub connection_deadline: Duration,
     pub max_concurrent_connections: usize,
-    /// How long a newly recorded stage stays pending before it is due for
-    /// the sweep, in milliseconds. [`StageConfig::default`] is
-    /// [`STAGE_EXPIRY_MS`]; a test shrinks this (alongside `sweep_interval`)
-    /// to drive a real stage through the real spawned sweep task without
-    /// waiting fifteen minutes.
+    /// How long a newly recorded stage stays pending before the sweep clears it,
+    /// in milliseconds. [`StageConfig::default`] uses [`STAGE_EXPIRY_MS`]. A test
+    /// shortens it, with `sweep_interval`, to send a real stage through the real
+    /// sweep task without waiting fifteen minutes.
     pub stage_expiry_ms: u64,
 }
 
@@ -358,127 +327,105 @@ impl Default for StageConfig {
     }
 }
 
-/// Every connection handled by [`serve_stage_with_config_and_gate`] shares one
-/// `Store` and one gate around the calls that mutate it, plus this
-/// process's own monotonic view of when the pending stage (if any) is
-/// actually due — see the module doc's closing section.
+/// State shared by every connection [`serve_stage_with_config_and_gate`]
+/// accepts: one `Store`, one gate around the calls that change it, and this
+/// process's monotonic deadline for the pending stage, if any (module doc,
+/// "Expiry uses a monotonic clock once a stage is known").
 ///
-/// `Store::record_stage`'s own occupancy check is a read of `staged/`
-/// followed later by a write into it — safe against a second *process*
-/// racing it, because that process would need this store's `flock`, but
-/// **not** safe against a second call from a different thread of this same
-/// process holding the same open `Store`, which is exactly what two
-/// concurrent connections on this listener are. `gate` closes that window:
-/// every call that mutates the store (`record_stage`, `clear_pending`) runs
-/// with `gate` held, so "check pending, then write" and "cancel" can never
-/// interleave with each other, however many connections are in flight.
-/// Downloading, hashing and validating a bundle — the slow part — happens
-/// with `gate` free, so two stagers uploading at once do not block each
-/// other's transfer, only the instant where one of them would actually
-/// claim the slot.
+/// `Store::record_stage`'s occupancy check reads `staged/` and later writes
+/// into it. Another process cannot interleave, because it would need the
+/// store's `flock`. A second thread of this process using the same open
+/// `Store`, which is what two concurrent connections on this listener are,
+/// can. `gate` closes that window: every call that changes the store
+/// (`record_stage`, `clear_pending`) runs with `gate` held, so "check
+/// pending, then write" and "cancel" never interleave. Downloading, hashing
+/// and validating a bundle, the slow part, run with `gate` free, so two
+/// uploads do not block each other until one of them claims the slot.
 ///
-/// `Self::gate` closes races among `stage.sock` callers only. The separate
-/// `cross_socket_gate` is shared with `card.sock`: cancel and expiry take it
-/// around `clear_pending`, while the card handler holds it across verify,
-/// serial minting, `consume_pending`, and install. Without that second gate a
-/// cancel could remove the stage metadata between the bundle relocation and
-/// metadata cleanup, leaving a consumed bundle reported as an internal error.
+/// `gate` orders `stage.sock` callers only. The separate `cross_socket_gate`
+/// is shared with `card.sock`: cancel and expiry take it around
+/// `clear_pending`, and the card handler holds it across verify, serial
+/// minting, `consume_pending` and install. Without it, a cancel could remove
+/// the stage metadata between the bundle's move and the metadata's removal,
+/// and the consumed bundle would be reported as an internal error.
 ///
-/// `gate` is locked with [`std::sync::Mutex::lock`]'s poisoning recovered
-/// from (`unwrap_or_else(|e| e.into_inner())`), never `.expect(..)`: the
-/// data it guards is a plain on-disk-mirroring record with no invariant that
-/// a panic mid-update could leave *worse* than losing the in-memory
-/// monotonic deadline (which just re-seeds from wall clock, once, on the
-/// next sweep) — a poisoned, permanently unusable gate would instead be a
-/// single panic away from killing every future stage, cancel and sweep in a
-/// daemon meant to run indefinitely, which costs far more than the poisoning
-/// protects.
+/// `gate` is locked with poisoning recovered
+/// (`unwrap_or_else(|e| e.into_inner())`), never `.expect(..)`. The worst a
+/// panic during an update can do to the guarded data is lose the in-memory
+/// monotonic deadline, which the next sweep seeds again from the wall clock
+/// once. A poisoned gate would instead make every later stage, cancel and
+/// sweep fail in a daemon meant to run indefinitely.
 struct Shared {
     store: Arc<Store>,
     gate: Mutex<GateState>,
-    /// This server's configured expiry window, in milliseconds — see
-    /// [`StageConfig::stage_expiry_ms`]. Read by `do_stage` instead of the
-    /// [`STAGE_EXPIRY_MS`] constant directly, so a test-configured server
-    /// actually uses its own shorter window end to end.
+    /// This server's expiry window in milliseconds (see
+    /// [`StageConfig::stage_expiry_ms`]). `do_stage` reads it instead of
+    /// [`STAGE_EXPIRY_MS`], so a server configured by a test uses its shorter
+    /// window throughout.
     stage_expiry_ms: u64,
-    /// The cross-socket lock this module shares with `card.sock`'s own
-    /// `Shared::install_gate` — see [`serve_stage_with_config_and_gate`]'s
-    /// doc comment for the corruption window this closes, and `crate::
-    /// card`'s own module doc ("Closing the race between `consume_pending`
-    /// and `stage.sock`'s `cancel`") for the matching half.
-    /// **Distinct from [`Self::gate`] above**: `gate` serializes this
-    /// module's own callers against each other (record_stage/cancel/sweep,
-    /// none of which ever needs to wait on a `card.sock` caller); this field
-    /// is the one and only thing [`handle_cancel`] and [`sweep_due`] hold
-    /// across their own call to [`Store::clear_pending`], so that call can
-    /// never run concurrently with `card.sock`'s `Store::consume_pending`.
+    /// The lock this module shares with `card.sock`'s `Shared::install_gate`.
+    /// [`serve_stage_with_config_and_gate`]'s doc comment describes the
+    /// corruption window it closes, and `crate::card`'s module doc ("The race
+    /// between `consume_pending` and `stage.sock`'s `cancel`") describes the
+    /// `card.sock` side. It is separate from [`Self::gate`], which orders this
+    /// module's own callers (record, cancel, sweep), none of which waits on a
+    /// `card.sock` caller. [`handle_cancel`] and [`sweep_due`] hold this lock
+    /// only across their call to [`Store::clear_pending`], so that call never
+    /// runs concurrently with `card.sock`'s `Store::consume_pending`.
     cross_socket_gate: Arc<std::sync::Mutex<()>>,
-    /// The one root request slot, shared with `card.sock`.
+    /// The single root-request slot, shared with `card.sock`.
     root: Arc<RootSlot>,
 }
 
-/// The state [`Shared::gate`] actually protects: this process's own
-/// monotonic view of the pending stage's deadline, if it has one. `None`
-/// means either nothing is pending or this process has not yet observed
-/// (and seeded a deadline for) whatever is pending — [`sweep_due`] tells the
-/// two apart by asking the store.
+/// The state [`Shared::gate`] protects: this process's monotonic deadline
+/// for the pending stage, if it has one. `None` means either nothing is
+/// pending or this process has not yet seeded a deadline for what is
+/// pending. [`sweep_due`] tells the two apart by reading the store.
 #[derive(Debug, Default)]
 struct GateState {
-    /// The request_id and monotonic instant of whatever stage this process
-    /// itself last recorded or observed as pending.
+    /// The `request_id` and monotonic deadline of the stage this process last
+    /// recorded or found pending.
     deadline: Option<(String, Instant)>,
 }
 
-/// [`StageConfig`]'s own doc comment covers the timing and concurrency
-/// knobs this exposes.
+/// Serves `stage.sock`. [`StageConfig`] documents the timing and concurrency
+/// settings.
 ///
-/// **The only entry point into this server — no config-defaults or
-/// private-gate convenience wrappers exist beside it.** An earlier version
-/// had `serve_stage`/`serve_stage_with_config` siblings that minted their
-/// own private, unshared cross-socket gate; each was a route `main.rs`
-/// could have been rewired through by mistake, silently un-sharing the
-/// gate this function's own doc comment (below) explains is load-bearing —
-/// the same posture `crate::store::Store`'s own module doc records for why
-/// `retain_installed` was made private rather than merely documented
-/// against, taken one step further here since a `pub(crate)` version would
-/// still have been unreachable from `main.rs` (a separate crate) while
-/// remaining dead code inside this one. Every caller, production and test
-/// alike, now names its own gate explicitly: `main.rs` its one real shared
-/// `Arc`, and each test in `tests/stage.rs` that needs a private one
-/// constructs `Arc::new(std::sync::Mutex::new(()))` itself.
+/// This is the only entry point into the server, with no wrapper that
+/// supplies a default config or a private gate. A wrapper that created its
+/// own cross-socket gate would be a way for `main.rs` to stop sharing the
+/// gate, which this comment explains below is required. Every caller passes
+/// its gate explicitly: `main.rs` the shared `Arc`, and a test in
+/// `tests/stage.rs` that needs a private one passes
+/// `Arc::new(std::sync::Mutex::new(()))`.
 ///
-/// **Why a lock shared with `card.sock` is required, not merely a good
-/// idea:** `crate::store::Store::consume_pending`'s own doc comment states
-/// its crash-safety precisely — the quarantined bundle is moved to
-/// `installed/<serial>.bundle` *before* its `.meta` is removed — but says
-/// nothing about a *concurrent caller in this same process* reading
-/// `staged/` in between those two steps. [`handle_cancel`] and [`sweep_due`]
-/// both call [`Store::clear_pending`], which lists whatever is currently in
-/// `staged/` and removes it; if that runs in the exact window after
-/// `consume_pending` has moved the bundle out but before it has removed the
-/// `.meta`, `clear_pending` sees and removes the now-orphaned `.meta` itself,
-/// and `consume_pending`'s own trailing `fs::remove_file(&meta_path)` then
-/// fails with `NotFound` — `consume_pending` returns `Err`, the phone is told
-/// "an internal error", the serial that was already minted is never freed for
-/// reuse, and `installed/<serial>.bundle` is left on disk with no `Installed`
-/// log entry and nothing that ever sweeps it (`Store::sweep_orphaned_bundles`
-/// only looks at `staged/`). This is a real, if narrow, corruption path —
-/// not merely the
-/// "robustness gap, not corruption" `clear_pending`'s own transient-I/O-error
-/// framing describes for the ordinary case where nothing gets orphaned.
+/// **Why the lock must be shared with `card.sock`:**
+/// `crate::store::Store::consume_pending` moves the quarantined bundle to
+/// `installed/<serial>.bundle` before it removes the `.meta`. That order is
+/// crash-safe, but it does not stop another caller in this process from
+/// reading `staged/` between the two steps. [`handle_cancel`] and
+/// [`sweep_due`] both call [`Store::clear_pending`], which lists `staged/`
+/// and removes what it finds. If that runs after `consume_pending` has moved
+/// the bundle and before it has removed the `.meta`, `clear_pending` removes
+/// the `.meta`, and `consume_pending`'s final `fs::remove_file(&meta_path)`
+/// fails with `NotFound`. `consume_pending` then returns `Err`, the phone is
+/// told "an internal error", the minted serial is not reused, and
+/// `installed/<serial>.bundle` stays on disk with no `Installed` log entry
+/// and nothing that removes it (`Store::sweep_orphaned_bundles` reads only
+/// `staged/`). That is a narrow but real corruption, unlike the transient
+/// I/O failures `clear_pending`'s doc comment describes, which orphan
+/// nothing.
 ///
-/// The shared gate is the cross-server fix: [`handle_cancel`] and
-/// [`sweep_due`] acquire `cross_socket_gate` around
-/// their own `clear_pending` call, and `card.rs`'s `run_response` holds the
-/// *same* `Arc` (as its `Shared::install_gate`) around its whole
-/// verify -> mint -> consume -> install sequence — so a `cancel` or a sweep
-/// tick arriving at any point during an in-flight install now waits for the
-/// whole sequence to finish (not just the narrow internal window) before it
-/// can even begin `clear_pending`. `main.rs` is what constructs one
-/// `Arc<Mutex<()>>` and hands it to both servers; see its own doc comment.
+/// [`handle_cancel`] and [`sweep_due`] therefore take `cross_socket_gate`
+/// around their `clear_pending` call, and `card.rs`'s `run_response` holds
+/// the same `Arc` (its `Shared::install_gate`) across the whole verify,
+/// mint, consume and install sequence. A `cancel` or sweep tick during an
+/// install waits until the whole sequence finishes before it starts
+/// `clear_pending`. `main.rs` constructs the one `Arc<Mutex<()>>` and passes
+/// it to both servers.
 ///
-/// `root` is the one root-request slot; `main.rs` hands the same `Arc` to
-/// `card.sock`'s server, which answers the cards this socket registers.
+/// `root` is the single root-request slot. `main.rs` passes the same `Arc`
+/// to `card.sock`'s server, which answers the cards this socket registers.
 pub async fn serve_stage_with_config_and_gate(
     store: Arc<Store>,
     listener: UnixListener,
@@ -488,14 +435,12 @@ pub async fn serve_stage_with_config_and_gate(
 ) {
     sweep_stale_scratch_files();
 
-    // `store` is an `Arc` because it is shared with `card.sock`'s own
-    // server (`crate::card::serve_card_with_config_and_gate`, a sibling consumer that answers a
-    // `deploy_response` against the same pending stage this module
-    // creates) — this module never assumes it is the only holder. `gate`
-    // only ever needs to serialize this module's own callers against each
-    // other; see `Shared`'s doc comment. `cross_socket_gate` is the
-    // narrower, additional lock shared with that sibling — see this
-    // function's own doc comment.
+    // `store` is an `Arc` because `card.sock`'s server
+    // (`crate::card::serve_card_with_config_and_gate`) answers
+    // `deploy_response` against the same pending stage this module creates.
+    // `gate` orders only this module's callers (see `Shared`), and
+    // `cross_socket_gate` is the additional lock shared with `card.sock` (see
+    // this function's doc comment).
     let shared = Arc::new(Shared {
         store,
         gate: Mutex::new(GateState::default()),
@@ -513,8 +458,8 @@ pub async fn serve_stage_with_config_and_gate(
             interval.tick().await;
             let shared = Arc::clone(&sweep_shared);
             let swept = tokio::task::spawn_blocking(move || {
-                // A root slot held for a unit found at startup is freed here
-                // once that unit has ended.
+                // Frees a root slot held for a unit found at startup once that unit has
+                // ended.
                 shared.root.sweep();
                 sweep_due(&shared)
             })
@@ -552,16 +497,15 @@ pub async fn serve_stage_with_config_and_gate(
     }
 }
 
-/// Clears the pending stage if it exists and its `expires_at` is at or
-/// before `now_ms`. Returns whether it actually cleared something.
+/// Clears the pending stage if its `expires_at` is at or before `now_ms`.
+/// Returns whether it cleared a stage.
 ///
-/// A pure, stateless, wall-clock function — not what [`serve_stage_with_config_and_gate`]'s
-/// own background loop actually runs (that is [`sweep_due`], which tracks a
-/// monotonic deadline once a stage is known; see the module doc's closing
-/// section for why). Kept as its own function and still `pub` because it is
-/// independently useful — a test, or a future desk tool wanting a stateless
-/// deterministic check against a `Store` it already has open, has no reason
-/// to need `Shared`'s monotonic bookkeeping.
+/// This is a stateless wall-clock check, not what
+/// [`serve_stage_with_config_and_gate`]'s background loop runs. The loop runs
+/// [`sweep_due`], which uses a monotonic deadline once a stage is known
+/// (module doc, "Expiry uses a monotonic clock once a stage is known"). This
+/// function stays `pub` so a test, or another caller with an open `Store`,
+/// can make a deterministic check without `Shared`'s monotonic state.
 pub fn sweep_expired_stage(store: &Store, now_ms: u64) -> anyhow::Result<bool> {
     match store.pending() {
         Some(meta) if meta.expires_at <= now_ms => {
@@ -572,15 +516,14 @@ pub fn sweep_expired_stage(store: &Store, now_ms: u64) -> anyhow::Result<bool> {
     }
 }
 
-/// What [`serve_stage_with_config_and_gate`]'s background sweep task actually runs,
-/// gate-held so it cannot interleave with a concurrent `stage` commit or
-/// `cancel`. Tracks a monotonic deadline in `shared.gate`'s [`GateState`]
-/// rather than comparing wall-clock time on every tick — see the module
-/// doc's closing section. `now_ms()` is read only when this process has not
-/// yet recorded a monotonic deadline for whatever is currently pending (a
-/// fresh restart finding a stage already on disk, or the pending stage
-/// having changed since this process last looked), and even then only to
-/// seed the monotonic instant once.
+/// The expiry check [`serve_stage_with_config_and_gate`]'s background task
+/// runs, with `gate` held so it cannot interleave with a `stage` commit or a
+/// `cancel`. It compares against a monotonic deadline in `shared.gate`'s
+/// [`GateState`] rather than the wall clock (module doc, "Expiry uses a
+/// monotonic clock once a stage is known"). `now_ms()` is read only when
+/// this process has no monotonic deadline for the pending stage (after a
+/// restart that finds a stage on disk, or when the pending stage has
+/// changed), and then only to seed the monotonic deadline once.
 fn sweep_due(shared: &Shared) -> anyhow::Result<bool> {
     let mut state = shared.gate.lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = shared.store.pending() else {
@@ -598,9 +541,9 @@ fn sweep_due(shared: &Shared) -> anyhow::Result<bool> {
         state.deadline = Some((meta.request_id.clone(), instant));
         return Ok(false);
     }
-    // Held around `clear_pending` alone, not around the whole function: see
-    // `Shared::cross_socket_gate`'s own doc comment for the corruption
-    // window this closes against a concurrent `card.sock` `consume_pending`.
+    // Held around `clear_pending` only, not the whole function (see
+    // `Shared::cross_socket_gate` for the race with `card.sock`'s
+    // `consume_pending`).
     let _cross_guard = shared
         .cross_socket_gate
         .lock()
@@ -613,10 +556,11 @@ fn sweep_due(shared: &Shared) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Tells every connected phone that the staged build `request_id` is gone
-/// without being installed. Replaying the card alone would leave it on a
-/// phone's screen for ever: the poll never pushes a change to nothing, and
-/// the tunnel's ring replays the last card on every reconnect.
+/// Tells every connected phone that the staged build `request_id` was
+/// removed without being installed. Without this frame the card would stay
+/// on a phone's screen indefinitely: the poll sends nothing when the state
+/// becomes empty, and the tunnel's ring replays the last card on every
+/// reconnect.
 fn publish_withdrawn(shared: &Shared, request_id: &str, serial: u64) {
     shared
         .root
@@ -633,20 +577,18 @@ fn publish_withdrawn(shared: &Shared, request_id: &str, serial: u64) {
         ));
 }
 
-/// Bridges one accepted `tokio` connection into the blocking, synchronous
-/// world the rest of this module works in: `bundle::validate_bundle` reads
-/// a `std::io::Read`, and `SO_PEERCRED` is read with a raw `libc` call
-/// against a real file descriptor, neither of which has an async form worth
-/// having here for a socket this low in traffic. `into_std` hands back a
-/// stream in nonblocking mode (its own doc comment says so); `set_nonblocking
-/// (false)` undoes that before the blocking task ever touches it, or every
-/// read would spuriously fail with `WouldBlock`.
+/// Moves one accepted `tokio` connection onto a blocking thread, where the
+/// rest of this module runs: `bundle::validate_bundle` reads a
+/// `std::io::Read`, and `SO_PEERCRED` is read with a raw `libc` call on a
+/// file descriptor. Neither needs an async form for a socket with this
+/// little traffic. `into_std` returns the stream in nonblocking mode, and
+/// `set_nonblocking(false)` changes that before the blocking task reads,
+/// because otherwise every read would fail with `WouldBlock`.
 ///
-/// The semaphore permit is acquired **before** the (cheap) conversion to a
-/// blocking-capable stream and held across the whole `spawn_blocking` call —
-/// see the module doc's "Bounding a connection" section for why the permit
-/// has to be acquired at this async layer rather than inside the blocking
-/// work it bounds.
+/// The semaphore permit is acquired before the conversion and held across
+/// the whole `spawn_blocking` call. The module doc's "Bounding a connection"
+/// section says why the permit is acquired at the async layer rather than
+/// inside the blocking work it limits.
 async fn handle_connection(
     shared: Arc<Shared>,
     permits: Arc<Semaphore>,
@@ -667,8 +609,8 @@ async fn handle_connection(
 }
 
 /// `permit` is held for the whole connection, except by a registered `root`
-/// request, which gives it back: that connection is held open until the
-/// phone answers, and must not starve staging.
+/// request, which releases it: that connection stays open until the phone
+/// answers and must not block staging meanwhile.
 fn handle_connection_blocking(
     shared: &Shared,
     stream: StdUnixStream,
@@ -679,9 +621,8 @@ fn handle_connection_blocking(
     stream.set_read_timeout(Some(io_timeout))?;
     stream.set_write_timeout(Some(io_timeout))?;
     let deadline = Instant::now() + connection_deadline;
-    // Captured immediately, before the header or the body — see the module
-    // doc's "what a stage does, and does not, prove" section for why late
-    // is wrong for this specific field.
+    // Read now, before the header or the body, because the peer's pid can be
+    // reused later (module doc, "What a stage does, and does not, prove").
     let provenance = capture_provenance(&stream);
 
     let mut writer = stream.try_clone()?;
@@ -689,9 +630,9 @@ fn handle_connection_blocking(
 
     let ack = match read_header(&mut reader, deadline) {
         Ok(header) if header.verb == "root" => {
-            // The permit leaves only with a request that was put on the
-            // phone. A refused request keeps it through its answer and the
-            // drain below, so held-open refusals can never occupy more than
+            // The permit is released only for a request that was put on the phone.
+            // A refused request keeps it through its answer and the drain below, so
+            // refused connections held open never occupy more than
             // `max_concurrent_connections` blocking workers.
             let mut permit = Some(permit);
             let (answer, registered) = handle_root(shared, header, &writer, &mut permit);
@@ -700,8 +641,8 @@ fn handle_connection_blocking(
             if !registered {
                 drain_to_deadline(&mut reader, deadline);
             }
-            // A registered request's connection has already been held past
-            // its deadline without a permit; it is closed now, undrained.
+            // A registered request's connection was held past its deadline without a
+            // permit. It is closed now without draining.
             drop(permit);
             return Ok(());
         }
@@ -713,14 +654,11 @@ fn handle_connection_blocking(
         Err(err) => StageAck::error(err.to_string()),
     };
 
-    // Logged here, before the write below can fail, so a refusal is on
-    // record even if the ack never actually reaches the caller (which is
-    // exactly the failure mode this round's fix, just below, closes —
-    // before it, a refused connection could leave nothing in this log at
-    // all: `handle_stage` returns a `StageAck`, never an `Err`, so the
-    // `tracing::warn!` around this function's own caller in
-    // `serve_stage_with_config_and_gate` never sees a refusal, only an I/O
-    // failure).
+    // Logged here, before the ack is written, so a refusal is recorded even
+    // if the write fails. `handle_stage` returns a `StageAck` rather than an
+    // `Err`, so the `tracing::warn!` around this function's caller in
+    // `serve_stage_with_config_and_gate` runs only on I/O failures, never on
+    // a refusal.
     if !ack.ok {
         tracing::warn!(
             error = ack.error.as_deref().unwrap_or("<no reason given>"),
@@ -729,34 +667,30 @@ fn handle_connection_blocking(
     }
     write_ack(&mut writer, &ack)?;
 
-    // The ack is written, but the caller may still be mid-upload — a
-    // refusal decided before the whole bundle has arrived (an oversized or
-    // disallowed entry, the pending-slot pre-check above, any validation
-    // failure that fires before end of stream) is exactly this shape, and
-    // the caller has no way to know the connection is already effectively
-    // over. Simply dropping `writer`/`reader` here would race that: a
-    // `close` while the kernel still holds unread input for this socket
-    // sends an abortive `RST` rather than a clean `FIN`, and an `RST`
-    // discards *this process's own* unacknowledged send buffer along with
-    // it — the ack just written can be exactly what never arrives. Measured
-    // against a real daemon and a real oversized-entry bundle: the caller
-    // saw a bare connection reset and never the refusal reason inside it.
-    // Shutting down the write half first (a half-close, not a `close`) lets
-    // whatever was already sent be delivered normally; draining whatever
-    // the caller still sends — bounded by the same `deadline` as every
-    // other read on this connection — then lets its own write finish
-    // (or time out) rather than break.
+    // The ack is written, but the caller may still be uploading: a refusal
+    // decided before the whole bundle arrived (an oversized or disallowed
+    // entry, the pending-slot pre-check, any validation failure before end of
+    // stream) has this shape, and the caller cannot tell the connection is
+    // over. Dropping `writer` and `reader` here would race it: a `close`
+    // while the kernel still holds unread input for this socket sends `RST`
+    // instead of `FIN`, and an `RST` discards this process's unacknowledged
+    // send buffer, so the ack just written may never arrive. Measured against
+    // a real daemon with a real bundle containing an oversized entry: the
+    // caller saw a connection reset and never the refusal reason. Shutting
+    // down the write half first (a half-close, not a `close`) delivers what
+    // was already sent. Draining what the caller still sends, bounded by the
+    // same `deadline` as every other read on this connection, then lets the
+    // caller's write finish or time out instead of failing.
     let _ = writer.shutdown(std::net::Shutdown::Write);
     drain_to_deadline(&mut reader, deadline);
     Ok(())
 }
 
-/// Reads `reader` to end of stream, or until `deadline`, discarding
-/// everything. See the call site in [`handle_connection_blocking`] for why
-/// this exists. Bounded two ways: `deadline`, checked before each read, and
-/// the read timeout already set on the underlying stream (so a caller that
-/// falls silent mid-upload — as opposed to one still genuinely sending —
-/// cannot hold this open past that either).
+/// Reads and discards `reader` until end of stream or `deadline`. The call
+/// site in [`handle_connection_blocking`] says why. Two bounds apply:
+/// `deadline`, checked before each read, and the read timeout already set on
+/// the stream, so a caller that stops sending mid-upload cannot hold the
+/// connection open past it either.
 fn drain_to_deadline(reader: &mut impl Read, deadline: Instant) {
     let mut buf = [0u8; 8192];
     loop {
@@ -782,17 +716,14 @@ fn write_line(writer: &mut impl Write, value: &impl Serialize) -> anyhow::Result
     Ok(())
 }
 
-/// Reads the header line under [`MAX_HEADER_BYTES`] and `deadline`, bounded
-/// with [`Read::take`] the same way `bundle::read_capped` bounds
-/// `meta.json` — so a caller that never sends a newline is refused rather
-/// than read from forever, and the amount ever buffered for this purpose is
-/// capped regardless of what the caller actually sends. Builds a `Vec<u8>`
-/// rather than pushing into a `String` directly: a header byte is not known
-/// to be a single-byte UTF-8 character until the whole line has been read
-/// and validated as UTF-8 together, and widening it as Latin-1 (`byte as
-/// char`) — an earlier version of this function did exactly that — mangles
-/// any non-ASCII byte and reports it as invalid JSON, which is not what
-/// went wrong.
+/// Reads the header line under [`MAX_ROOT_HEADER_BYTES`] and `deadline`,
+/// bounded with [`Read::take`] as `bundle::read_capped` bounds `meta.json`.
+/// A caller that never sends a newline is refused, and the bytes buffered
+/// are capped whatever the caller sends. A `stage` or `cancel` header longer
+/// than [`MAX_HEADER_BYTES`] is refused after parsing. The line is collected
+/// as a `Vec<u8>` and decoded as UTF-8 once complete. Converting each byte
+/// to a `char` (`byte as char`, Latin-1) would corrupt every non-ASCII byte
+/// and report the result as invalid JSON, which misstates the error.
 fn read_header<R: BufRead>(reader: &mut R, deadline: Instant) -> anyhow::Result<StageHeader> {
     let mut limited = reader.take(MAX_ROOT_HEADER_BYTES + 1);
     let mut line = Vec::new();
@@ -818,18 +749,17 @@ fn read_header<R: BufRead>(reader: &mut R, deadline: Instant) -> anyhow::Result<
         .map_err(|e| anyhow::anyhow!("header line is not valid UTF-8: {e}"))?;
     let header: StageHeader = serde_json::from_str(text.trim())
         .map_err(|e| anyhow::anyhow!("header line is not valid JSON: {e}"))?;
-    // Only `root` carries an argument list; the other verbs keep their cap.
+    // Only `root` carries an argument list. The other verbs keep the smaller
+    // cap.
     if header.verb != "root" && len > MAX_HEADER_BYTES {
         anyhow::bail!("header line exceeds {MAX_HEADER_BYTES} bytes");
     }
     Ok(header)
 }
 
-// ------------------------------------------------------------------- root
-
-/// The one answer line a `root` connection is sent. Every answer carries
-/// `outcome`; an older updater's error line has none, which is how the
-/// resident's client tells the two apart.
+/// The single answer line a `root` connection is sent. Every answer carries
+/// `outcome`. An older updater's error line has no `outcome`, which is how
+/// the resident's client tells the two apart.
 #[derive(Debug, Serialize)]
 struct RootAck {
     ok: bool,
@@ -888,13 +818,16 @@ impl RootAck {
     }
 }
 
-/// A resident asks to run one command as root. The request is checked,
-/// registered as the one card on the phone, and the connection is then held
-/// (outside the connection deadline, without its semaphore permit) until
-/// the phone answers, the card expires, or the caller hangs up.
+/// A resident asks to run one command as root. The request is checked and
+/// registered as the single root card on the phone, and the connection is
+/// then held (outside the connection deadline, without its semaphore
+/// permit) until the phone answers, the card expires, or the caller hangs
+/// up.
 ///
-/// `permit` is taken (released) only once the request is registered; every
-/// refusal leaves it with the caller. The `bool` says whether it was.
+/// `permit` is taken out of the `Option` and released only once the request
+/// is registered.
+/// Every refusal leaves it with the caller. The returned `bool` says whether
+/// the request was registered.
 fn handle_root(
     shared: &Shared,
     header: StageHeader,
@@ -910,7 +843,7 @@ fn handle_root(
     }
 }
 
-/// The checks and the registration of a `root` request; a refusal is the
+/// Checks and registers a `root` request. A refusal is returned as the
 /// answer line.
 fn register_root(
     shared: &Shared,
@@ -967,9 +900,9 @@ fn register_root(
         })
 }
 
-/// Waits for the phone, checking the caller and the card's expiry every
-/// [`root::LIVENESS_TICK`]. A read timeout is never consulted: silence is
-/// not a hang-up.
+/// Waits for the phone's answer, checking the caller and the card's expiry
+/// every [`root::LIVENESS_TICK`]. The read timeout is not used, because a
+/// silent caller has not hung up.
 fn wait_for_root_answer(
     shared: &Shared,
     stream: &StdUnixStream,
@@ -983,9 +916,9 @@ fn wait_for_root_answer(
                 return RootAck::answer(RootAnswer::Withdrawn);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // Either call is a no-op once the slot has moved on (a
-                // command running for this request keeps running whatever
-                // the caller does); the answer arrives on the channel.
+                // Both calls do nothing once the slot has moved on (a command running
+                // for this request keeps running whatever the caller does). The answer
+                // arrives on the channel.
                 if Instant::now() >= registration.deadline {
                     shared.root.expire(&id);
                 } else if root::hung_up(stream) {
@@ -995,8 +928,6 @@ fn wait_for_root_answer(
         }
     }
 }
-
-// ------------------------------------------------------------------ stage
 
 fn handle_stage(
     shared: &Shared,
@@ -1011,30 +942,25 @@ fn handle_stage(
 }
 
 /// Streams the bundle body from `reader` into a root-owned scratch file,
-/// hashing and validating it in the same pass, and — only on success —
-/// commits it as the pending stage. The scratch file is removed on every
-/// path that does not end in a successful commit, so a hostile or merely
-/// truncated upload never leaves a stray copy of its bytes on disk, and
-/// never occupies the one pending slot.
+/// hashing and validating it in the same pass, and commits it as the
+/// pending stage only on success. The scratch file is removed on every path
+/// that does not end in a successful commit, so a hostile or truncated
+/// upload never leaves its bytes on disk and never takes the pending slot.
 fn do_stage(
     shared: &Shared,
     reader: &mut impl Read,
     provenance: String,
     deadline: Instant,
 ) -> anyhow::Result<StagedMeta> {
-    // A cheap occupancy pre-check: if a stage is already pending, this
-    // attempt cannot possibly win the slot — `Store::record_stage`'s own
-    // occupancy check (run again, unconditionally, after the upload below)
-    // refuses it either way. Checking first means a caller that cannot win
-    // is told so before it streams up to `bundle::MAX_BUNDLE_BYTES`
-    // (512 MiB) into a scratch file for nothing: measured against a real
-    // daemon, six concurrent stagers left five of six streamed in full
-    // before ever being refused "already pending". Advisory, not
-    // authoritative — this can race a concurrent stage that commits between
-    // this check and the real one below, in which case the real, gate-held
-    // check after the upload is what actually refuses it, exactly as it
-    // always has; this pre-check only ever narrows how often that slower
-    // path is reached, never replaces it.
+    // An occupancy pre-check: if a stage is already pending, this attempt
+    // cannot get the slot, and `Store::record_stage`'s own check after the
+    // upload would refuse it anyway. Checking first refuses the caller before
+    // it streams up to `bundle::MAX_BUNDLE_BYTES` (512 MiB) into a scratch
+    // file. Measured against a real daemon without it: of six concurrent
+    // stagers, five streamed in full before being refused "already pending".
+    // The pre-check is advisory. A concurrent stage can commit between this
+    // check and the gate-held check after the upload, and that later check
+    // then refuses. The pre-check only makes that slower path rarer.
     if shared.store.pending().is_some() {
         anyhow::bail!("a stage is already pending; clear it before staging another");
     }
@@ -1052,11 +978,10 @@ fn do_stage(
     };
 
     let parsed = bundle::validate_bundle(&mut tee);
-    // Whether or not it validated, every byte read so far is on disk at
-    // `scratch_path` (or the attempt to write one there is what failed).
-    // Fsync before either committing it or deleting it: a crash right after
-    // a successful validation must not be able to lose the very bytes the
-    // manifest's hash describes.
+    // Whether or not the bundle validated, every byte read so far is in
+    // `scratch_path`, or writing it there is what failed. The file is fsynced
+    // before it is committed or deleted, so a crash right after a successful
+    // validation cannot lose the bytes the manifest's hash describes.
     if let Err(err) = tee.file.sync_all() {
         let _ = fs::remove_file(&scratch_path);
         return Err(err.into());
@@ -1101,38 +1026,30 @@ fn do_stage(
     Ok(meta)
 }
 
-/// A refusal reason a stager is told, distinguishing a bundle that failed
-/// its own format rules from every other kind of failure this function can
-/// hit (an I/O error writing the scratch file, say) only by the string a
-/// caller sees — nothing downstream branches on which one this was, so one
-/// error type is enough.
+/// The refusal a stager receives for a bundle that broke the format rules.
+/// The `bundle refused:` prefix is the only difference from other failures
+/// (an I/O error writing the scratch file, for example). No caller branches
+/// on the kind, so one error type is enough.
 fn stage_refusal(err: BundleError) -> anyhow::Error {
     anyhow::anyhow!("bundle refused: {err}")
 }
 
-// ----------------------------------------------------------------- cancel
-
-/// Clears the pending stage, but only for a caller that names it: `cancel`
-/// with no `request_id`, or the wrong one, while a stage is pending is
-/// refused outright rather than treated as "clear whatever is there."
+/// Clears the pending stage only for a caller that names it. A `cancel` with
+/// no `request_id`, or the wrong one, while a stage is pending is refused,
+/// not treated as "clear whatever is there".
 ///
-/// This closes a real hole, measured end to end: an
-/// id-less `cancel` used to clear whatever was currently pending
-/// unconditionally, which let any caller on this open socket clear the
-/// stage the operator was actively looking at on a card and put different
-/// bytes under a fresh id moments later. The operator's stale card still
-/// cannot be *installed* against new bytes — the signature binds
-/// `(request_id, bundle_sha256, serial)` — but the damage was a card
-/// corresponding to nothing, and an unbounded denial-of-card: a cancel loop
-/// meant an honest stager's bundle never stayed in front of the operator
-/// long enough to be shown at all. Requiring the id closes both: a caller
-/// can only clear a stage it was actually told the id of (an honest stager
-/// gets it back in its own `stage` ack), and a stage nobody has told this
-/// caller about is simply not this caller's to clear.
+/// Measured end to end: a `cancel` without an id that cleared whatever was
+/// pending let any caller on this open socket clear the stage the operator
+/// was looking at on a card and stage different bytes under a new id
+/// moments later. The stale card still could not install the new bytes,
+/// because the signature covers `(request_id, bundle_sha256, serial)`. But
+/// the card then matched nothing, and a loop of cancels kept an honest
+/// stager's bundle from staying pending long enough to be shown at all.
+/// Requiring the id prevents both: a caller can clear only a stage whose id
+/// it was given (an honest stager receives it in its `stage` ack).
 ///
-/// `cancel` with nothing pending remains a harmless no-op regardless of
-/// what `request_id` (if any) was supplied — there is no card for a
-/// mismatched id to protect when nothing is pending at all.
+/// `cancel` with nothing pending does nothing, whatever `request_id` was
+/// supplied, because there is no card to protect.
 fn handle_cancel(shared: &Shared, request_id: Option<&str>) -> StageAck {
     let mut state = shared.gate.lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = shared.store.pending() else {
@@ -1140,8 +1057,7 @@ fn handle_cancel(shared: &Shared, request_id: Option<&str>) -> StageAck {
     };
     match request_id {
         Some(id) if id == meta.request_id => {
-            // Held around `clear_pending` alone — see
-            // `Shared::cross_socket_gate`'s own doc comment.
+            // Held around `clear_pending` only (see `Shared::cross_socket_gate`).
             let _cross_guard = shared
                 .cross_socket_gate
                 .lock()
@@ -1165,32 +1081,27 @@ fn handle_cancel(shared: &Shared, request_id: Option<&str>) -> StageAck {
     }
 }
 
-// ------------------------------------------------------------- request_id
-
 /// Mints a `request_id`: 128 bits from the OS random source, hex encoded.
-/// See the module doc's closing section for why this is the only place this
-/// value may come from. Matches the pattern `crates/tunneld/src/registry.rs`
-/// uses for its own tokens (`rand::rngs::OsRng.fill_bytes` then
-/// `hex::encode`), not `rand::thread_rng()` — a userspace PRNG reseeded from
-/// the OS source is an unnecessary extra hop for a value this security
-/// property depends on when the OS source is available directly.
+/// The module doc's section "This module's part of the `request_id`
+/// contract" says why this is the only source of the value. It reads
+/// `rand::rngs::OsRng` directly, as `crates/tunneld/src/registry.rs` does
+/// for its tokens (`rand::rngs::OsRng.fill_bytes` then `hex::encode`),
+/// rather than `rand::thread_rng()`, a userspace PRNG seeded from the OS
+/// source, because the security of this value depends on its randomness and
+/// the OS source is available directly.
 fn mint_request_id() -> String {
     let mut raw = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut raw);
     hex::encode(raw)
 }
 
-// ------------------------------------------------------------ scratch I/O
-
-/// A path in the system temp directory, named from 128 bits of its own
-/// randomness so two concurrent stagers never collide on it — matches the
-/// precedent `crates/tunel-cp/src/bin/tunel-resident.rs` already sets for a
-/// scratch file this daemon does not want to route through `Store`'s own
-/// (private) root before a bundle has validated. `create_new` below (not
-/// `create`) is what makes the random name load-bearing rather than
-/// decorative: opening fails outright if anything — including a symlink an
-/// attacker managed to pre-place at this exact 128-bit name — already sits
-/// there, rather than silently following or truncating it.
+/// A path in the system temp directory, named with 128 random bits so two
+/// concurrent stagers never share it. This follows
+/// `crates/tunel-cp/src/bin/tunel-resident.rs`'s scratch files: the bytes
+/// are kept out of `Store`'s private directory until the bundle has
+/// validated. The caller opens the path with `create_new`, not `create`, so
+/// the open fails if anything already exists at that name, including a
+/// symlink an attacker placed there, instead of following or truncating it.
 fn scratch_path() -> anyhow::Result<PathBuf> {
     let mut raw = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut raw);
@@ -1200,21 +1111,19 @@ fn scratch_path() -> anyhow::Result<PathBuf> {
     )))
 }
 
-/// Removes any `tunel-updated-stage-*.incoming` scratch file older than
-/// [`SCRATCH_STALE_AGE`] from the system temp directory. Called once at
-/// [`serve_stage_with_config_and_gate`] startup, never on a timer — see the module
-/// doc's "Bounding a connection" section for why this exists at all
-/// (nothing else in this module ever sweeps a scratch file, only `staged/`
-/// itself) and why the age gate matters: a fresh scratch file belongs to a
-/// connection this process might itself still be serving (impossible at
-/// true startup, before any connection has been accepted — but this
-/// function is also what a test calls directly, where several servers can
-/// share one system temp directory), while a file old enough predates
-/// anything `connection_deadline` could still be holding open.
+/// Removes every `tunel-updated-stage-*.incoming` scratch file older than
+/// [`SCRATCH_STALE_AGE`] from the system temp directory. Called once when
+/// [`serve_stage_with_config_and_gate`] starts, never on a timer (module doc,
+/// "Bounding a connection": nothing else removes these files). The age check
+/// matters because a newer file can belong to a connection still being
+/// served. That cannot happen at real startup, before any connection is
+/// accepted, but tests call this function with several servers sharing one
+/// temp directory. A file older than the limit predates anything
+/// `connection_deadline` could still hold open.
 ///
-/// Best-effort throughout: a directory that cannot be listed, or one entry
-/// that cannot be inspected or removed, is skipped rather than failing the
-/// whole sweep — the daemon must still start.
+/// Best-effort: a directory that cannot be listed, or an entry that cannot
+/// be inspected or removed, is skipped, because the daemon must still
+/// start.
 pub fn sweep_stale_scratch_files() {
     let dir = std::env::temp_dir();
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -1253,17 +1162,14 @@ pub fn sweep_stale_scratch_files() {
     }
 }
 
-/// A [`Read`] wrapper that copies every byte it yields into `file` as it is
-/// read, so quarantining the bytes and hashing/validating them
-/// (`bundle::validate_bundle`, reading through this wrapper) happen in the
-/// same pass over the same bytes — the connector is never in a position to
-/// change what it sent between the moment this module hashed it and the
-/// moment it landed in `staged/`, because there is no such moment: they are
-/// the same read. Also enforces `deadline` on every call — see the module
-/// doc's "Bounding a connection" section: `set_read_timeout` alone bounds a
-/// single call, not the whole transfer, and a hostile sender trickling one
-/// byte just under that timeout at a time would otherwise hold this thread
-/// (and this scratch file) indefinitely.
+/// A [`Read`] wrapper that copies every byte it returns into `file`, so the
+/// bytes are quarantined and hashed (`bundle::validate_bundle` reads through
+/// this wrapper) in the same read. The sender cannot change the bytes
+/// between hashing and quarantine, because both happen on one read. It also
+/// checks `deadline` on every call (module doc, "Bounding a connection"):
+/// `set_read_timeout` bounds one call, not the whole transfer, so a sender
+/// sending one byte just inside that timeout each time would otherwise hold
+/// this thread and this scratch file indefinitely.
 struct TeeToFile<R> {
     inner: R,
     file: File,
@@ -1286,20 +1192,17 @@ impl<R: Read> Read for TeeToFile<R> {
     }
 }
 
-// --------------------------------------------------------------- identity
-
-/// Kernel-reported identity of the peer of `stream`. Every field best-effort
-/// — `None` rather than an error, because a provenance hint that cannot be
-/// determined must not fail an otherwise-valid stage.
+/// The kernel-reported identity of `stream`'s peer. Each field is
+/// best-effort and `None` when unknown, because a provenance hint that
+/// cannot be read must not fail a valid stage.
 struct PeerIdentity {
     pid: Option<i32>,
     uid: Option<u32>,
 }
 
-/// Reads `SO_PEERCRED` off `stream`. Infallible by signature, not just in
-/// practice: every branch is a `PeerIdentity`, never a propagated error, so
-/// a caller cannot mistake "no peer identity" for a reason to refuse the
-/// connection.
+/// Reads `SO_PEERCRED` from `stream`. It returns a `PeerIdentity` on every
+/// path and never an error, so a caller cannot treat a missing identity as a
+/// reason to refuse the connection.
 fn read_peer_identity(stream: &StdUnixStream) -> PeerIdentity {
     let mut cred = libc::ucred {
         pid: 0,
@@ -1307,10 +1210,10 @@ fn read_peer_identity(stream: &StdUnixStream) -> PeerIdentity {
         gid: 0,
     };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `stream`'s descriptor is owned by `stream` and outlives this
-    // call; `cred` is a `ucred` and `len` names exactly its size, matching
-    // `crates/tunel-cp/src/launcher.rs`'s `Peer::of`, which this reimplements
-    // rather than imports (see the module doc for why).
+    // SAFETY: `stream` owns the descriptor, which outlives this call. `cred`
+    // is a `ucred` and `len` is exactly its size, as in
+    // `crates/tunel-cp/src/launcher.rs`'s `Peer::of`, which this duplicates
+    // rather than imports (see the module doc).
     let rc = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
@@ -1332,13 +1235,12 @@ fn read_peer_identity(stream: &StdUnixStream) -> PeerIdentity {
     }
 }
 
-/// A human-legible, explicitly best-effort account of what staged this
-/// bundle: the peer's cgroup membership (a resident unit vs. an interactive
-/// session) and its uid — this socket is documented as open to the
-/// operator's own UID, so naming *which* uid actually connected is worth a
-/// caller seeing even though nothing here enforces it. Never a claim of
-/// authentication — see the module doc's "what a stage does, and does not,
-/// prove" section.
+/// A best-effort, human-readable description of what staged this bundle:
+/// the peer's cgroup (a resident unit or an interactive session) and its
+/// uid. Any process with the operator's UID can connect, so the uid that
+/// actually connected is worth showing even though nothing enforces it. It
+/// is never authentication (module doc, "What a stage does, and does not,
+/// prove").
 fn capture_provenance(stream: &StdUnixStream) -> String {
     let identity = read_peer_identity(stream);
     let cgroup_desc = match identity.pid {
@@ -1355,14 +1257,8 @@ fn capture_provenance(stream: &StdUnixStream) -> String {
     format!("{cgroup_desc}; {uid_desc}; best-effort, unauthenticated")
 }
 
-/// Reads a resident unit's name out of `cgroup` text (the same shape
-/// `/proc/<pid>/cgroup` and `crates/tunel-cp/src/launcher.rs`'s
-/// `cgroup_names_unit` both read), or reports an interactive session when no
-/// segment matches `resident-*.service`. The "best-effort, unauthenticated"
-/// caveat is added once, centrally, by [`capture_provenance`] — this
-/// function only classifies.
 /// The resident a cgroup belongs to: `<id>` from a `resident-<id>.service`
-/// path segment. A label for the card, not a boundary.
+/// path segment. A label for the card, not a security boundary.
 pub fn resident_model_id(cgroup: &str) -> Option<String> {
     for line in cgroup.lines() {
         let path = line.rsplit_once(':').map_or(line, |(_, path)| path);
@@ -1392,6 +1288,11 @@ impl PeerSession for CgroupPeerSession {
     }
 }
 
+// Names the resident unit in `cgroup` text (the format of
+// `/proc/<pid>/cgroup`, which `crates/tunel-cp/src/launcher.rs`'s
+// `cgroup_names_unit` also reads), or reports an interactive session when
+// no segment matches `resident-*.service`. `capture_provenance` adds the
+// "best-effort, unauthenticated" caveat.
 fn classify_cgroup(cgroup: &str) -> String {
     for line in cgroup.lines() {
         let path = line.rsplit_once(':').map_or(line, |(_, path)| path);
@@ -1406,8 +1307,6 @@ fn classify_cgroup(cgroup: &str) -> String {
     }
     "interactive session (no resident-*.service in its cgroup)".to_string()
 }
-
-// --------------------------------------------------------------- in-module tests
 
 #[cfg(test)]
 mod tests {
@@ -1424,10 +1323,9 @@ mod tests {
         );
     }
     // Mutation: in `classify_cgroup`, change `strip_prefix("resident-")` to
-    // `strip_prefix("nonexistent-")` so no segment ever matches. Run: this
-    // fixture (which does have a `resident-abc123.service` segment) falls
-    // through to the "interactive session" branch instead, and the
-    // assertion above fails. Reverted after confirming the failure.
+    // `strip_prefix("nonexistent-")` so no segment matches. Run: this
+    // fixture, which has a `resident-abc123.service` segment, falls through
+    // to the "interactive session" branch, and the assertion above fails.
 
     #[test]
     fn classify_cgroup_reports_interactive_for_a_session_scope() {
@@ -1442,12 +1340,11 @@ mod tests {
             "expected no resident unit named in {label:?}"
         );
     }
-    // Mutation: in `classify_cgroup`, change the loop's condition so it
-    // matches any segment ending in `.service` rather than specifically
-    // `resident-*.service` (e.g. `segment.ends_with(".service")`). Run: this
-    // fixture's `user@1000.service` segment now matches, the function
-    // returns a "resident unit" label naming `user@1000`, and both
-    // assertions above fail. Reverted after confirming the failure.
+    // Mutation: in `classify_cgroup`, match any segment ending in `.service`
+    // rather than only `resident-*.service` (for example
+    // `segment.ends_with(".service")`). Run: this fixture's
+    // `user@1000.service` segment matches, the function returns a "resident
+    // unit" label naming `user@1000`, and both assertions above fail.
 
     #[test]
     fn mint_request_id_is_128_bits_of_lowercase_hex() {
@@ -1474,37 +1371,30 @@ mod tests {
             );
         }
     }
-    // This test alone does *not* defend against a predictable generator: a
-    // monotonically increasing counter never repeats either, which is
-    // provable directly — an `AtomicU64` counter formatted as
-    // `format!("{:032x}", n)` is the same length, the same character set,
-    // never repeats, and passed this test (and every other test in this
-    // crate) unchanged. That is what
+    // This test alone does not detect a predictable generator. A
+    // monotonically increasing counter never repeats either: an `AtomicU64`
+    // counter formatted as `format!("{:032x}", n)` has the same length and
+    // character set, never repeats, and passed this test and every other test
+    // in this crate. The test
     // `mint_request_id_output_is_not_distinguishable_from_a_counter_by_shape_alone`
-    // below exists to catch — see its own comment.
+    // below detects it.
 
     #[test]
     fn mint_request_id_output_is_not_distinguishable_from_a_counter_by_shape_alone() {
-        // The property `mint_request_id_is_128_bits_of_lowercase_hex` and
-        // `mint_request_id_does_not_repeat_across_many_calls` check —
-        // correct length, correct alphabet, no repeats — is *shape*, and a
-        // plausible, deliberately predictable generator can have the exact
-        // same shape: replacing this function's body with a
-        // monotonically increasing `AtomicU64` counter, hex-padded to 32
-        // characters, passes the whole crate's suite (this file included,
-        // before this test existed). What a counter — or
-        // a millisecond timestamp, or any other "nicer" sequential id —
-        // cannot fake is *distribution*: its outputs are close together in
-        // value and arrive in sorted order. This is the property this
-        // crate's replay defence actually rests on (`crates/tunel-updated/
-        // src/store.rs`'s module doc: the store does not itself enforce
-        // one-shot use of a `request_id`; unpredictability is the whole of
-        // that contract, and until this test existed it was checked by
-        // exactly zero tests).
+        // `mint_request_id_is_128_bits_of_lowercase_hex` and
+        // `mint_request_id_does_not_repeat_across_many_calls` check shape:
+        // length, alphabet, no repeats. A predictable generator can have the same
+        // shape. A body replaced by a monotonically increasing `AtomicU64`
+        // counter, hex-padded to 32 characters, passed the whole crate's suite
+        // before this test was added. A counter, a millisecond timestamp, or any
+        // other sequential id differs in distribution: consecutive outputs are
+        // close in value and sorted. The replay defence depends on that
+        // difference (`crates/tunel-updated/src/store.rs`'s module doc: the store
+        // does not enforce single use of a `request_id`, so unpredictability is
+        // the whole contract).
         //
-        // Two independent, deterministic-not-statistical checks on a
-        // sample of consecutive calls — the same call pattern `do_stage`
-        // actually uses, one mint per stage attempt:
+        // Two deterministic checks on consecutive calls, the pattern `do_stage`
+        // uses (one mint per stage attempt):
         const N: usize = 24;
         let ids: Vec<u128> = (0..N)
             .map(|_| {
@@ -1513,11 +1403,10 @@ mod tests {
             })
             .collect();
 
-        // 1. Not monotonic, in either direction. A plain counter (up or
-        // down) fails this on every run, deterministically. A genuinely
-        // random sequence of N independent 128-bit values comes out sorted
-        // by chance with probability 1/N! — on the order of 10^-24 for
-        // N=24, which will not flake in this suite's lifetime.
+        // 1. Not monotonic in either direction. A counter, increasing or
+        // decreasing, fails on every run. N independent random 128-bit values
+        // come out sorted with probability 1/N!, about 10^-24 for N=24, so the
+        // test does not flake in practice.
         let increasing = ids.windows(2).all(|w| w[0] < w[1]);
         let decreasing = ids.windows(2).all(|w| w[0] > w[1]);
         assert!(
@@ -1525,16 +1414,13 @@ mod tests {
             "mint_request_id's output must not be monotonic across {N} consecutive calls              (increasing={increasing}, decreasing={decreasing}): {ids:x?}"
         );
 
-        // 2. Not close together in value. Any practical sequential
-        // generator — a counter, a millisecond timestamp, a serial number —
-        // advances by a small amount between consecutive calls; the
-        // sequential generator's counter advances by exactly 1 every time. For 128-bit
-        // values actually drawn from `OsRng`, the largest gap among 23
-        // consecutive pairs is all but certain to exceed 2^32 (a smaller
-        // gap has probability on the order of 2^32 / 2^128 per pair — again
-        // not a real flake risk), while a generator that never advances by
-        // more than a few billion per call — true of every adversary named
-        // above — fails this on every single pair, not just on average.
+        // 2. Not close together in value. A sequential generator (a counter, a
+        // millisecond timestamp, a serial number) advances by a small amount per
+        // call, and the counter above advances by exactly 1. For 128-bit values
+        // drawn from `OsRng`, the largest of 23 consecutive gaps exceeds 2^32
+        // with near certainty (a smaller gap has probability about
+        // 2^32 / 2^128 per pair). A generator that never advances by more than a
+        // few billion per call fails on every pair.
         let max_gap = ids
             .windows(2)
             .map(|w| w[1].abs_diff(w[0]))
@@ -1545,19 +1431,16 @@ mod tests {
             "expected at least one gap between consecutive ids to exceed 2^32, largest              observed was {max_gap} — a sequential generator (counter, timestamp, or similar)              never produces a gap this large: {ids:x?}"
         );
     }
-    // Property: `mint_request_id`'s output is not merely correctly shaped
-    // but distributed like unpredictable bits, which is the actual
-    // property this crate's replay defence depends on (see the test's own
-    // comment above and the module doc's "request_id contract" section).
-    // Mutation (performed and reverted; see the task report): replace
-    // `mint_request_id`'s body with
-    // `format!("{:032x}", COUNTER.fetch_add(1, Ordering::Relaxed))` off a
-    // `static COUNTER: AtomicU64` — the exact adversary that proves this
-    // gap exists. Run: `ids` comes out
-    // strictly increasing (`increasing = true`), so the first assertion
-    // fails immediately; independently, every consecutive gap is exactly
-    // `1`, so the second assertion (`max_gap > 2^32`) would also fail on
-    // its own. Reverted after confirming the failure.
+    // Property: `mint_request_id`'s output is distributed like unpredictable
+    // bits, not merely correctly shaped. The replay defence depends on this
+    // (see the comments in the test above and the module doc's section "This
+    // module's part of the `request_id` contract").
+    // Mutation: replace `mint_request_id`'s body with
+    // `format!("{:032x}", COUNTER.fetch_add(1, Ordering::Relaxed))` from a
+    // `static COUNTER: AtomicU64`. Run: `ids` is strictly increasing
+    // (`increasing = true`), so the first assertion fails. Every consecutive
+    // gap is exactly `1`, so the second assertion (`max_gap > 2^32`) would
+    // also fail on its own.
 
     struct NeverActive;
     impl crate::root::RootRunner for NeverActive {
@@ -1631,15 +1514,14 @@ mod tests {
         let (dir, shared) = temp_shared();
         let bytes_path = dir.path().join("incoming.bundle");
         fs::write(&bytes_path, b"bytes").unwrap();
-        // Wall clock says this is already long expired (`expires_at: 1`) --
-        // if `sweep_due` read wall-clock time for its decision, it would
-        // clear this immediately.
+        // By wall clock this stage expired long ago (`expires_at: 1`). If
+        // `sweep_due` used the wall clock for its decision, it would clear it at
+        // once.
         shared
             .store
             .record_stage(stage_meta("req-1", 1), &bytes_path)
             .unwrap();
-        // A monotonic deadline far in the future: what `sweep_due` must
-        // actually honour instead.
+        // A monotonic deadline an hour away, which `sweep_due` must follow.
         shared.gate.lock().unwrap().deadline = Some((
             "req-1".to_string(),
             Instant::now() + Duration::from_secs(3600),
@@ -1675,24 +1557,22 @@ mod tests {
         }
     }
 
-    // Property: once a monotonic deadline is recorded, `sweep_due`'s
-    // decision comes from it, not from `StagedMeta::expires_at`. Mutation:
-    // in `sweep_due`, drop the `Some((id, instant)) if *id ==
-    // meta.request_id => *instant` arm and always recompute `instant` fresh
-    // from `meta.expires_at` (i.e. revert to wall-clock comparison every
-    // tick). Run: this fixture's `expires_at: 1` is long in the past, so
-    // the reverted code clears it immediately and
-    // `shared.store.pending().is_some()` fails. Reverted after confirming
-    // the failure.
+    // Property: once a monotonic deadline is recorded, `sweep_due` decides
+    // from it, not from `StagedMeta::expires_at`. Mutation: in `sweep_due`,
+    // drop the `Some((id, instant)) if *id == meta.request_id => *instant`
+    // arm and always compute `instant` from `meta.expires_at` (a wall-clock
+    // comparison on every tick). Run: this fixture's `expires_at: 1` is long
+    // past, so the mutated code clears it at once and
+    // `shared.store.pending().is_some()` fails.
 
     #[test]
     fn sweep_due_seeds_a_missing_monotonic_deadline_from_the_wall_clock_once() {
         let (dir, shared) = temp_shared();
         let bytes_path = dir.path().join("incoming.bundle");
         fs::write(&bytes_path, b"bytes").unwrap();
-        // Not yet expired by wall clock (an hour out), and this process has
-        // no monotonic record for it -- simulates a daemon restart finding
-        // a stage already on disk from a previous run.
+        // Not expired by wall clock (an hour away), and this process has no
+        // monotonic deadline for it, as after a daemon restart that finds a
+        // stage on disk.
         shared
             .store
             .record_stage(stage_meta("req-2", now_ms() + 3_600_000), &bytes_path)
@@ -1709,14 +1589,12 @@ mod tests {
             "a monotonic deadline must now be recorded for it"
         );
     }
-    // Property: a stage found pending with no monotonic record yet (a
-    // restart) is seeded rather than either cleared unconditionally or
-    // left forever unswept. Mutation: in `sweep_due`, change the fallback
-    // arm to always treat a missing/mismatched record as "already due"
-    // (`Instant::now()`, i.e. immediately expired) rather than seeding from
-    // `meta.expires_at`. Run: this fixture's not-yet-expired stage is
-    // cleared on the very first sweep after being discovered, and the
-    // second assertion fails. Reverted after confirming the failure.
+    // Property: a stage found pending with no monotonic deadline (after a
+    // restart) is seeded, neither cleared at once nor left unswept. Mutation:
+    // in `sweep_due`, make the fallback arm treat a missing or mismatched
+    // record as already due (`Instant::now()`) instead of seeding from
+    // `meta.expires_at`. Run: this fixture's unexpired stage is cleared on
+    // the first sweep, and the second assertion fails.
 
     #[test]
     fn sweep_due_clears_once_the_monotonic_deadline_has_passed() {

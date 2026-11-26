@@ -19,14 +19,13 @@ use crate::usage::{codex_initialize, UsageProbeConfig};
 /// The folder tag a model-list start runs under, inside `usage-probe/`.
 const FOLDER_TAG: &str = "codex-models";
 
-/// What Codex offered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexModels {
     /// The visible models' ids, in the order Codex listed them.
     pub ids: Vec<String>,
-    /// Whether Codex answered with a list at all. `false` with no ids means
-    /// it was not asked or gave no readable answer, which is not the same
-    /// claim as offering nothing.
+    /// Whether Codex answered with a list. `false` with no ids means Codex was
+    /// not asked or gave no readable answer, which differs from Codex offering
+    /// no models.
     pub read: bool,
 }
 
@@ -39,8 +38,8 @@ impl CodexModels {
     }
 }
 
-/// The offer in a `model/list` reply — the whole JSON-RPC line — or `None`
-/// when it carries no list.
+/// Reads the offer from a `model/list` reply (the whole JSON-RPC line).
+/// Returns `None` when the reply carries no list.
 ///
 /// A row marked `hidden` is left out, and the row's `id` is what is offered:
 /// `id` is the string `turn/start` takes as `model`, while `displayName` is
@@ -55,9 +54,9 @@ pub fn parse_model_list(reply: &Value) -> Option<Vec<String>> {
     )
 }
 
-/// Codex's offer: from an answer younger than `cfg.cache_ms` if there is one,
-/// from the ask already running on `flight` if there is one, and otherwise
-/// from a new start, which this caller runs.
+/// Returns Codex's offer from an answer younger than `cfg.cache_ms` when one
+/// exists, otherwise from the request already running on `flight`, and
+/// otherwise from a new Codex start that this caller runs.
 ///
 /// A config that cannot be read, or names an MCP server that cannot be turned
 /// off, starts nothing and reads as unread. `now` is the clock in unix
@@ -85,8 +84,8 @@ fn ask(cfg: &UsageProbeConfig, now: &impl Fn() -> i64) -> CodexModels {
             now,
             &[codex_initialize()],
             |_| CodexModels::unread(),
-            // A line carrying `method` is the server's own request or
-            // notification, whose ids are its own: only replies are read.
+            // A line carrying `method` is a request or notification from Codex,
+            // and its id is in Codex's own numbering. Only replies are read.
             |line, stdin| match line.get("method").map_or(line["id"].as_u64(), |_| None) {
                 Some(1) if line.get("error").is_some() => Some(CodexModels::unread()),
                 Some(1) => {
@@ -111,11 +110,11 @@ fn ask(cfg: &UsageProbeConfig, now: &impl Fn() -> i64) -> CodexModels {
     })
 }
 
-/// The model a Codex start with no `model` of its own runs, as its
-/// `config.toml` in `codex_home` says: the `model` of the profile a top-level
+/// The model Codex runs when started without a `model` argument, read from
+/// `config.toml` in `codex_home`: the `model` of the profile that a top-level
 /// `profile` key selects (`[profiles.<name>]`) when that profile names one,
-/// otherwise the top-level `model`. `None` when neither is there, or the file
-/// is absent or cannot be read.
+/// otherwise the top-level `model`. Returns `None` when neither is set, or the
+/// file is absent or cannot be read.
 pub fn configured_model(codex_home: &Path) -> Option<String> {
     let text = std::fs::read_to_string(codex_home.join("config.toml")).ok()?;
     let table: toml::Table = toml::from_str(&text).ok()?;

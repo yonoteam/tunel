@@ -1,9 +1,6 @@
-// Bundled as an IIFE by check-targets.mjs and inlined into a throwaway HTML
-// page — not run under vitest/jsdom, because jsdom's layout engine returns
-// zero for every getBoundingClientRect() and cannot fail this check no matter
-// what the CSS says. This exercises the real views against the real
-// stylesheet in a real (headless) browser, at the phone width the 44px rule
-// is about.
+// Bundle as an IIFE into an isolated HTML page through check-targets.mjs.
+// Measure real views and styles at phone width in headless Chromium:
+// jsdom returns zero geometry and cannot validate the 44px layout rule.
 import { renderSettings, type DevicesView, type SettingsHandlers } from '../src/views/settings.js';
 import { renderPairing, type PairingDeps } from '../src/views/pairing.js';
 import { renderModelList } from '../src/views/list.js';
@@ -21,6 +18,13 @@ import { renderSession, type SessionState } from '../src/views/session.js';
 import { renderFiles, type FilesHandlers, type FilesView } from '../src/views/files.js';
 import { renderPreview, type PreviewHandlers, type PreviewView } from '../src/views/preview.js';
 import { renderAppFrame, type AppFrameHandlers } from '../src/views/app-frame.js';
+import {
+  clearEditor, renderEditorScreen, type EditorModule, type EditorScreenHandlers, type EditorScreenView,
+} from '../src/views/editor-screen.js';
+import { mountEditor, langFor } from '../src/editor/editor.js';
+import type { EditorDoc } from '../src/model/types.js';
+
+const editorModule: EditorModule = { mountEditor, langFor };
 import type { AppScreenState } from '../src/model/types.js';
 import { renderFoundConversation, type FoundConversationState } from '../src/views/found-conversation.js';
 import { assertTargets } from '../src/views/parts.js';
@@ -36,20 +40,14 @@ const noop: Handlers = {
   onExpandGap: () => {}, onSetNotify: () => {},
   onOpenBrowser: () => {}, onBrowse: () => {}, onLaunch: () => {}, onCloseBrowser: () => {},
   onOpenSettings: () => {}, 
-  // Present so the folder button in a session header is actually rendered here
-  // and therefore actually measured. `onOpenFiles` is optional on `Handlers`,
-  // and `renderSession` draws no button when it is absent — so a stub without
-  // it silently exempts that control from the 44px rule this gate exists to
-  // enforce, which is the same silent-exemption shape `assertTargets` already
-  // warns about for non-native controls.
+  // Provide optional Files support so `renderSession` draws its button
+  // and the gate measures it. Missing handlers silently exclude controls
+  // from the 44px check.
   onOpenFiles: () => {},
-  // The same reasoning, for the other two optional handlers a session header
-  // reads. `renderSession` draws no context ring without `onOpenContext` and no
-  // model picker without `onOpenModelPicker`, so a stub missing either exempts
-  // that control from the 44px rule while the gate still reports a pass — the
-  // failure this file's own comment above describes, which happened twice more
-  // after it was written. Every optional handler `renderSession` gates a
-  // control on belongs here; if you add one there, add it here.
+  // Provide every optional handler that enables a session control. Missing
+  // context or model-picker handlers suppress those targets while the gate
+  // still passes. Add new optional control handlers here as they are added
+  // to `renderSession`.
   onCompact: () => {},
   onOpenContext: () => {},
   onCloseCompact: () => {},
@@ -58,45 +56,38 @@ const noop: Handlers = {
   onSetHarnessModel: () => {},
   onOpenSpawnedPane: () => {}, onShowConversationPane: () => {},
   onOpenSpawnedChild: () => {}, onCancelNative: () => {}, onAskParentRelay: () => {},
-  // A found row's open control is drawn only with this handler, so without it
-  // the row would be measured nowhere; the other two are the found screen's.
+  // Enable the found-row opener so its target is measured, along with
+  // the found screen's earlier/latest controls.
   onOpenFoundProcess: () => {}, onFoundEarlier: () => {}, onFoundLatest: () => {},
-  // The app screen's way in, its back bar, and its App switch.
-  // Optional on `Handlers`, so a stub without them would exempt them from the
-  // 44px rule.
-  onOpenApp: () => {}, onCloseApp: () => {}, onOpenAppSource: () => {}, onCloseAppSource: () => {},
-  // A path in a reply is a button only with this; the reply above carries one.
+  // Enable optional app opening, Back and source-switch controls so they
+  // are included in the 44px check.
+  onOpenApp: () => {}, onCloseApp: () => {},
+  // Enable path-link buttons in the reply fixture.
   onOpenPathLink: () => {},
-  // The launch picker draws its Ollama row and every row's model wheel only
-  // with this.
+  // Enable the Ollama choice and each launch row's model wheel.
   onAskLaunchModels: () => {},
   onResume: () => {},
   onToggleEdit: () => {}, onConfirmForget: () => {}, onForget: () => {}, onApproval: () => {},
   onBulkEdit: () => {}, onBulkToggle: () => {}, onBulkSelectAll: () => {},
   onBulkConfirm: () => {}, onBulkCancel: () => {}, onBulkExit: () => {}, onBulkSend: () => {},
   onDraftChanged: () => {}, onDeployApprove: () => {}, onDeployEnroll: () => {},
-  // The root card's Decline and PIN submit are wired only with these.
+  // Wire root Decline and PIN submission as in the app.
   onRootApprove: () => {}, onRootDecline: () => {}, onRootResultDismissed: () => {},
-  // K5's Send again and K4's Done are drawn without them all the same, but
-  // wired here so what is measured is what the app draws.
+  // Wire Send again and Done as in the app, even though both render
+  // without these handlers.
   onDeployResend: () => {}, onDeployKeyDone: () => {},
 };
 
-/** The settings screen's own optional handler, on `onOpenFiles`'s footing and
- *  for exactly the reason the comment above `onCompact` gives: `renderSettings`
- *  draws no revoke control where `onRevoke` is absent, so a stub without it
- *  exempts that slider's knob — a 44px disc, the minimum rather than
- *  comfortably over it — from the rule this gate exists to enforce, while the
- *  gate still reports a pass. */
+/** Enable revoke controls in Settings. Without the optional handler,
+ * `renderSettings` omits the slider and the gate passes without measuring
+ * its knob, whose 44px diameter is exactly the minimum. */
 const settingsNoop: SettingsHandlers = {
   ...noop, onRevoke: () => {}, onSetDisplayPref: () => {}, onCheckLimits: () => {}, onRenameDevice: () => {},
 };
 
-/** A listing with one of each kind of row: the phone in the operator's hand,
- *  which is offered no control at all; one that can be revoked from here; and
- *  one that cannot, which carries the desk instruction instead. The middle one
- *  is the only row with a target to measure, and it is why this fixture exists.
- */
+/** Cover this device, a revocable peer and a desk-only peer. Include a
+ * revocable row so the gate has a revoke target to measure. The current
+ * device has no revoke control, and the desk-only row cannot be revoked here. */
 const devicesView: DevicesView = {
   rows: [
     {
@@ -118,35 +109,26 @@ const devicesView: DevicesView = {
   lastError: null,
 };
 
-/** The explorer's own handler surface. `renderFiles` does not take `Handlers`,
- *  so a stub for one renders none of the other — which is why this gate saw
- *  neither the explorer nor the reader until they were added here. */
+/** Supply the explorer-specific handlers required by `renderFiles`.
+ * A generic session stub would omit explorer and reader controls. */
 const filesNoop: FilesHandlers = {
-  onListDir: () => {}, onReadFile: () => {}, onJumpTo: () => {},
+  onListDir: () => {}, onOpenFile: () => {}, onReaderBack: () => {}, onJumpTo: () => {},
   onReadWindow: () => {}, onReaderIdle: () => {},
   onOpenPath: () => {}, onCloseFiles: () => {}, onPreview: () => {},
-  // A page row and a manifest row open the app when tapped.
+  // Enable page and app-manifest row navigation.
   onOpenApp: () => {},
 };
 
-/** The preview screen's own handler, for `filesNoop`'s reason: it does not
- *  take `FilesHandlers` either, and a screen rendered with the wrong stub
- *  draws none of the controls this gate exists to measure. */
+/** Supply preview-specific handlers rather than `FilesHandlers`, so its
+ * controls are rendered and measured. */
 const previewNoop: PreviewHandlers = {
-  onClosePreview: () => {},
+  onClosePreview: () => {}, onPdfFailed: () => {},
 };
 
-/** The file's size has to be **on the screen**, not merely in the document.
- *
- *  This is the check the gate could not make for itself: an ellipsis produces
- *  no overflow, so a size clipped off the end of the path line measures as a
- *  screen that fits. Measured here rather than reasoned about, at the 390px
- *  the rest of this file is about, and on the box rather than on the string —
- *  the number can be lost by shrinking as well as by clipping.
- *
- *  The crowded case is the path line by itself: a path long enough to elide,
- *  with the size holding the end of it. Source sits in the nav row above and
- *  shares no width with either. */
+/** Check the size box remains visible beside an elided long path at
+ * 390px. Ellipsis can hide the size without causing overflow, so a
+ * containment check alone would pass. Check for shrinking as well as
+ * clipping. Source is in the navigation bar and shares no path-line width. */
 function previewSizeOnScreen(root: HTMLElement): string[] {
   const size = root.querySelector('[data-preview-size]') as HTMLElement | null;
   if (!size) return ['the path line carries no size element at all'];
@@ -162,11 +144,9 @@ function previewSizeOnScreen(root: HTMLElement): string[] {
   return failures;
 }
 
-/** The App switch sits at the right end of the app's bar, on the bar's own
- *  line, and Back at the left — with the switch on over the app and off over
- *  the source alike, since the one bar moves with what is shown. A 44px box
- *  that wrapped under the title, or slid to the left of it, passes every size
- *  check; so does a bar left behind in the hidden column. */
+/** Check bar placement in both app and source modes. A 44px switch can
+ * pass target-size checks while wrapping below the title, moving beside
+ * Back, or remaining in a hidden column. */
 function switchAtTheRight(root: HTMLElement, on: boolean): string[] {
   const bars = root.querySelectorAll('[data-app-bar]');
   const sw = root.querySelectorAll('[data-app-switch]');
@@ -206,19 +186,84 @@ const filesView = (over: Partial<FilesView> = {}): FilesView => ({
   modelId: 'tunel-2f3a', path: 'crates/tunel-cp/src', entries: FILE_ENTRIES, ...over,
 });
 
-/** An app screen, before its answer: the back bar and the pending line. */
 const appView = (over: Partial<AppScreenState> = {}): AppScreenState => ({
   modelId: 'tunel-2f3a', path: 'drafts/exercises/runtime_monitoring.html', screen: 'ab'.repeat(16),
   openNonce: 'n1', generation: 0, returnTo: 'files', ...over,
 });
 
-/** The app screen's handlers: Back, the App switch off and on, and the
- *  reader's own asks while the source is shown — `renderAppFrame` takes these, not
- *  `Handlers`, so a stub missing one draws a screen the gate never measured. */
-const appNoop: AppFrameHandlers = {
-  onCloseApp: () => {}, onOpenAppSource: () => {}, onCloseAppSource: () => {},
-  onJumpTo: () => {}, onReadWindow: () => {}, onReaderIdle: () => {},
+/** The app stub supplies `AppFrameHandlers` for Back, source toggling and
+ * reader requests.
+ * Omitting these app-specific handlers would leave controls unmeasured. */
+const editorNoop: EditorScreenHandlers = {
+  onEditorBack: () => {}, onEditorSwitch: () => {}, onEditorDirty: () => {}, onEditorPath: () => {},
+  onEditorLink: () => {}, onEditorRetry: () => {}, onEditorConflict: () => {}, onPdfFailed: () => {},
 };
+
+const appNoop: AppFrameHandlers = {
+  onCloseApp: () => {},
+  onJumpTo: () => {}, onReadWindow: () => {}, onReaderIdle: () => {},
+  ...editorNoop,
+};
+
+const EDITOR_TEXT = `# Weekly review tool
+
+Rough skeleton. Build on this, do not rewrite it. The grouping is in \`src/main.rs\`.
+
+## Open questions
+
+1. Where does the paragraph live: a file, or the page?
+2. Should it read the trace store directly?
+`;
+
+/** A file in the editor, loaded whole, with the real editor module. */
+const editorDoc = (over: Partial<EditorDoc> = {}): EditorDoc => ({
+  modelId: 'tunel-2f3a', path: 'notes/ideas.md', from: { kind: 'listing', folder: 'notes' },
+  total: EDITOR_TEXT.length, loaded: EDITOR_TEXT, bytes: EDITOR_TEXT.length, complete: true,
+  baseSha256: 'a'.repeat(64), ...over,
+});
+const editorScreenView = (over: Partial<EditorScreenView> = {}): EditorScreenView => ({
+  modelId: 'tunel-2f3a', path: 'notes/ideas.md', resident: 'weekly', back: 'Files',
+  doc: editorDoc(), rendered: false, switchable: true, module: editorModule, ...over,
+});
+const conflictOf = (over: Partial<NonNullable<EditorDoc['conflict']>> = {}): NonNullable<EditorDoc['conflict']> => ({
+  diskSha256: 'b'.repeat(64), base: 'a'.repeat(64), leaveTo: { kind: 'back' },
+  save: { text: `${EDITOR_TEXT}3. A third question.\n`, textSha256: 'c'.repeat(64), uploadId: 'd'.repeat(32), parts: [''] },
+  ...over,
+});
+
+/** The bar's right end holds exactly one of the App switch and Undo. */
+function rightOfBar(root: HTMLElement, want: 'switch' | 'undo' | 'none'): string[] {
+  const label = (root.querySelector('[data-file-switch]')?.closest('label') ?? null) as HTMLElement | null;
+  const undo = root.querySelector('[data-file-undo]') as HTMLElement | null;
+  const shown = (e: HTMLElement | null) => e !== null && e.getBoundingClientRect().height > 0;
+  const have = shown(label) ? (shown(undo) ? 'both' : 'switch') : shown(undo) ? 'undo' : 'none';
+  const failures = have === want ? [] : [`the bar's right end shows ${have}, want ${want}`];
+  const bar = root.querySelector('.filesnav') as HTMLElement;
+  const at = want === 'switch' ? label : want === 'undo' ? undo : null;
+  if (at && bar) {
+    const b = bar.getBoundingClientRect();
+    const r = at.getBoundingClientRect();
+    if (b.right - r.right > 24) failures.push(`it ends ${Math.round(b.right - r.right)}px short of the bar's right edge`);
+    if (r.top < b.top - 0.5 || r.bottom > b.bottom + 0.5) failures.push('it is not on the bar\'s own line');
+  }
+  return failures;
+}
+
+/** The bottom bar holds the microphone alone, centred. */
+function micCentred(root: HTMLElement): string[] {
+  const bar = root.querySelector('[data-edit-bar]') as HTMLElement | null;
+  if (!bar) return ['no bottom bar'];
+  const controls = bar.querySelectorAll('button, input, [role="button"]');
+  const mic = bar.querySelector('[data-dictate]') as HTMLElement | null;
+  if (controls.length !== 1 || !mic) return [`the bottom bar holds ${controls.length} controls`];
+  const b = bar.getBoundingClientRect();
+  const m = mic.getBoundingClientRect();
+  const failures: string[] = [];
+  if (Math.abs((m.left + m.right) / 2 - (b.left + b.right) / 2) > 1) failures.push('the microphone is not centred');
+  if (Math.round(m.height) !== 52) failures.push(`the microphone is ${Math.round(m.height)}px, not 52px`);
+  if (Math.round(b.height) !== 52 + 20 + 1) failures.push(`the bar is ${Math.round(b.height)}px high, not 73px`);
+  return failures;
+}
 
 const LONG_LINE = 'pub fn resolve_within(root: &Path, requested: &str) -> anyhow::Result<PathBuf> {';
 const READER_TEXT = Array.from({ length: 14 }, (_, i) => (i % 3 === 0 ? LONG_LINE : `    let x${i} = ${i};`)).join('\n');
@@ -242,26 +287,17 @@ const detailFrames: Frame[] = [
   },
 ];
 
-// A tool call whose summary is the bare tool name — the shortest possible
-// disclosure line, and the one this gate must actually measure: the frame
-// above wraps to two lines on its own from the command text's own length,
-// which makes its summary tall enough to clear 44px whether or not the
-// disclosure has a min-height at all. Without a short-summary scenario like
-// this one, "add `summary` to assertTargets and give it min-height" could
-// both be reverted and this gate would still say 11/11 — decorative for
-// exactly the control it was added to measure.
+// Use the shortest tool summary so wrapping cannot conceal a missing
+// minimum height. The longer command fixture wraps to two lines and
+// passes 44px even without a summary height rule or target-selector entry.
 const shortToolFrame: Frame = {
   v: 1, channel: 'trace/tunel-2f3a', seq: 1, ts: NOW, type: 'trace', content_type: 'application/json',
   body: { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Ls', input: null }] } },
 };
 
-// Long enough, together with a full six-line draft below, to push the
-// document past a phone's viewport height — the trace tail itself never
-// does that on its own; it is bounded (`max-height: 55vh`, `overflow-y:
-// auto`) and scrolls inside itself regardless of how many rows it holds.
-// It is the composer, the sliders and the status slots stacked beneath the
-// tail that make the *page* taller than the screen, which is what actually
-// carries the back button off with it.
+// Fill the conversation pane and use a six-line draft to reproduce
+// layout pressure that could move Back off screen. The fixed session
+// column must keep overflow inside the trace rather than the document.
 const longConversationFrames: Frame[] = Array.from({ length: 40 }, (_, i) => ({
   v: 1, channel: 'trace/tunel-2f3a', seq: i + 1, ts: NOW - (40 - i) * 60_000, type: 'trace', content_type: 'application/json',
   body: {
@@ -271,11 +307,8 @@ const longConversationFrames: Frame[] = Array.from({ length: 40 }, (_, i) => ({
   },
 }));
 
-/** The three approval cards, as the trace store hands them over. This is the
- *  one row on the session screen that is a control rather than a record, and
- *  it carries more controls than anything else in the app: two decisions, one
- *  button per harness suggestion, and one per answer option. Nothing else here
- *  measures a wrapping row of buttons at phone width. */
+/** The helper supplies trace records for measuring approval controls at
+ * phone width, including decisions, harness suggestions and wrapping answer options. */
 const approvalFrame = (seq: number, record: unknown): Frame => ({
   v: 1, channel: 'trace/tunel-2f3a', seq, ts: NOW - 30_000, type: 'trace',
   content_type: 'application/json', body: record,
@@ -352,9 +385,8 @@ const questionCard = approvalFrame(5, {
     card: 'question',
     questions: [{
       header: 'Rollout', question: 'Which of these should the deploy touch?', multi_select: true,
-      // The shape both harnesses actually send: options, and permission to say
-      // something else. The field and its Send are drawn beside the options, so
-      // this screen is what measures them against a phone's width.
+      // Both harnesses can offer options plus free text. Include its field
+      // and Send control so phone-width measurements cover them too.
       is_other: true,
       options: [
         { label: 'Binaries', description: 'tunneld and tunel-cp' },
@@ -367,10 +399,9 @@ const questionCard = approvalFrame(5, {
   suggestions: [],
 });
 
-/** Two questions on one card, each offering the same words. The card keys a
- *  choice on the question's position as well as the label — nothing here is
- *  unique on its own — and this is the screen where that has to lay out: eight
- *  option buttons and a Send at phone width. */
+/** Repeat labels across two questions so choices require both question
+ * position and label identity. Measure four option buttons and Send at
+ * phone width with the questions kept visually separate. */
 const twoQuestionCard = approvalFrame(7, {
   type: 'tunel', subtype: 'approval_request', request_id: 'r4', tool_name: 'AskUserQuestion',
   display_name: 'Question',
@@ -400,14 +431,10 @@ const planCard = approvalFrame(6, {
   suggestions: [],
 });
 
-/** The case the 44px/right-edge rules exist for, and the one every fixture
- *  above dodges: text with nothing in it to break a line on.
- *
- *  A resident does not ask permission in short strings — a signed artifact
- *  URL, a deep path, a base64 payload. The summary line, the `<pre>` and the
- *  suggestion button each fail differently on it: the first two by pushing the
- *  row past the bezel, the third by growing a button wider than the screen it
- *  wraps inside. `cargo test --workspace` cannot show any of that. */
+/** The unbroken tokens expose summary, input and suggestion-button
+ * overflow. Short commands cannot exercise these failures. Long URLs,
+ * paths and base64 values can push the summary or input past the screen
+ * and make a suggestion button wider than its wrapping row. */
 const LONG_TOKEN = 'a0f3c9d2b7'.repeat(24);
 const LONG_COMMAND =
   `curl -sSL https://artifacts.internal.invalid/builds/${LONG_TOKEN}/tunel-cp.tar.zst`
@@ -419,22 +446,14 @@ const longInputCard = approvalFrame(8, {
   type: 'tunel', subtype: 'approval_request', request_id: 'r5', tool_name: 'Bash',
   display_name: 'Bash', description: 'Run a command in the working directory', reason: 'rule',
   card: { card: 'permission', input: { command: LONG_COMMAND, file_path: LONG_PATH } },
-  // The harness builds this label out of the rule content, so a long rule is a
-  // long button — the widest control the card can be asked to draw.
+  // Suggestions use rule text as labels, so long rules stress button width.
   suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: `curl -sSL https://artifacts.internal.invalid/builds/${LONG_TOKEN}:*` }] }],
 });
 
-/** Options whose labels run past the screen. Three kinds, because they break
- *  differently and only the last one is hard: a long phrase wraps at its
- *  spaces; a long path wraps too, since a browser takes a break opportunity
- *  after `/` (which is why a path fixture alone would pass while proving
- *  nothing); an artifact id has neither, and nothing but an explicit rule will
- *  break it.
- *
- *  An option is a `<button>` inside a wrapping flex row at `flex:1 1 40%`, and
- *  a flex item does not shrink below its own min-content width unless
- *  something says it may — which is exactly how a control ends up a legal 44px
- *  tall with its right half under the bezel. */
+/** Cover phrases, paths and artifact ids: spaces and slashes offer natural
+ * break points, while an id needs explicit wrapping. Option buttons are
+ * flex items at `flex:1 1 40%`, whose default min-content size can exceed
+ * the screen even while they pass the 44px height check. */
 const longOptionCard = approvalFrame(9, {
   type: 'tunel', subtype: 'approval_request', request_id: 'r6', tool_name: 'AskUserQuestion',
   display_name: 'Question',
@@ -458,14 +477,9 @@ const longOptionCard = approvalFrame(9, {
   suggestions: [],
 });
 
-/** A question the harness offered no options for — a Codex `requestUserInput`
- *  asking for words rather than a choice. Every other question fixture in this
- *  file carries options, so without this screen the text field and the Send
- *  beside it are drawn here exactly never, and this gate reports every screen
- *  clean while measuring neither.
- *
- *  The question is long on purpose: it is the only thing above the field, and
- *  a label that pushes the card wider takes the field with it. */
+/** Cover Codex `requestUserInput` without options so the text field and
+ * Send are measured rather than omitted by choice-only fixtures. A long
+ * question also tests whether its width pushes the field outside the card. */
 const openQuestionCard = approvalFrame(10, {
   type: 'tunel', subtype: 'approval_request', request_id: 'r7', tool_name: 'requestUserInput',
   display_name: 'Question',
@@ -480,10 +494,8 @@ const openQuestionCard = approvalFrame(10, {
   suggestions: [],
 });
 
-/** The same card with the field that does not echo, and the line under it.
- *  Two things only a real browser answers: whether a `type="password"` field
- *  still measures as a 44px target once the platform has styled it, and
- *  whether the sentence beneath it is drawn at a height anyone can read. */
+/** The card supplies a platform-styled password field for measurement against 44px
+ * and verification that its explanatory line has readable height in a real browser. */
 const secretQuestionCard = approvalFrame(11, {
   type: 'tunel', subtype: 'approval_request', request_id: 'r8', tool_name: 'requestUserInput',
   display_name: 'Question',
@@ -539,7 +551,7 @@ const foundPage = {
   model_id: foundRow.id, from: 0, end: 900, size: 900,
   records: [
     { type: 'user', timestamp: '2026-10-27T10:00:00.000Z', typed: true, message: { content: [{ type: 'text', text: 'Change the retry limit to five.' }] } },
-    // What the harness fed itself: folded as context, its disclosure measured.
+    // Harness-generated input is folded as context. Measure that disclosure.
     { type: 'user', timestamp: '2026-10-27T10:00:02.000Z', typed: false, message: { content: [{ type: 'text', text: '<task-notification>A background task finished.</task-notification>' }] } },
     { type: 'assistant', timestamp: '2026-10-27T10:00:04.000Z', message: { content: [{ type: 'text', text: 'Reading the config before changing it.' }] } },
     { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'cat config.toml' } }] } },
@@ -590,8 +602,8 @@ const spawnedRows = [
     parent_id: 'spawned-parent', origin: 'tunel-spawned',
   }),
 ];
-// A stopped root over a finished subtree, beside a stopped root held back by
-// a live native task, for the landing's nested Edit screen.
+// Exercise landing Edit with both a removable finished subtree and
+// a stopped root blocked by a live native descendant.
 const treeRows = [
   activityRow('tree-root', 'Stopped root', 'tree-workspace', 'stopped'),
   activityRow('tree-kid', 'Stopped child', 'tree-workspace', 'stopped', { parent_id: 'tree-root', origin: 'tunel-spawned' }),
@@ -608,12 +620,9 @@ const treeRows = [
     execution_owner_id: 'tree-blocked', authority_owner_id: 'tree-blocked', native_state: 'running',
   }),
 ];
-// The landing the operator described: a stopped coordinator called
-// "reporter" with sub-agents of both kinds, beside residents in the same
-// folder. Operator, verbatim: "if the name of the agent is relatively large,
-// e.g “reporter” the box to be ticked makes the name go to new lines and it
-// looks ugly." Mirrors the round's approved scene, so this gate measures the
-// rows that picture was drawn from.
+// A relatively long coordinator name wrapped onto new lines when a selection
+// checkbox was added. Reproduce that layout with mixed sub-agents and
+// same-folder residents so the gate checks that names fit beside checkboxes.
 const reporterRows = [
   activityRow('tunel-771588d811', 'tunel', 'tunel'),
   activityRow('reporter-1a2b', 'reporter', 'my_projects', 'stopped', { capabilities: { coordinator: true } }),
@@ -639,22 +648,17 @@ const reporterSelection = (() => {
 })();
 const spawnedScope: BulkRemovalScope = { kind: 'children', parentId: 'owner-1' };
 const spawnedSelection = selectAllFor(spawnedScope, spawnedRows);
-// The one Codex row in this file, and deliberately not a seventh scenario: it
-// rides the rows every list screen already draws, so the badge is measured
-// beside a Claude one on the populated list, inside the confirmation sheet,
-// and in the six-state screen. All-Claude fixtures drew the Codex badge in a
-// real browser exactly never.
+// Include Codex beside Claude in existing list, confirmation and
+// lifecycle scenarios rather than a separate scenario, so the Codex badge
+// is measured wherever those rows appear.
 const stoppedRow: ModelRow = {
   id: 'dotfiles-b70a', state: 'stopped', last_activity: NOW - 7_200_000,
   dir: '/home/op/dotfiles', created_at: NOW - 9_000_000,
   harness: 'codex',
 };
-// The four states the action slot's Stop/Pick-up split cannot tell apart on
-// its own, and the reason the list row and the session header both carry a
-// state pill beyond that split. `starting` and `running` share a control
-// (Stop) and a `stopped` reading; `handing-off` and `unreachable` also share
-// Stop but are neither `running` nor `stopped`; `handed-off` shares Pick-up
-// with `stopped` but is not the same fact.
+// State pills distinguish lifecycle states that share action controls.
+// Starting and running offer Stop, as do handing-off and unreachable.
+// Handed-off and stopped offer Pick up but describe different states.
 const startingRow: ModelRow = {
   id: 'tunel-start1', state: 'starting', last_activity: NOW - 4_000,
   dir: '/home/op/Programs/my_projects/tunel', created_at: NOW - 4_000,
@@ -676,11 +680,9 @@ const unreachableRow: ModelRow = {
   harness: 'claude-code',
 };
 
-// The deploy card's fixture, sized to stress the two things a fixed-size box
-// cannot grow to fit: a full SHA-256 (64 hex characters, no natural break
-// point) and a claimed summary long enough to wrap several lines. A second
-// target (`pwa`) is included so the target list is not measured with only
-// one row ever on screen.
+// Stress card width with an unbroken SHA-256 and a multiline claimed
+// summary. Include several targets so layout is measured beyond a
+// single-row target list.
 const deployCard: DeployCardView = {
   request_id: 'req-9f2a1c3e',
   bundle_sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff',
@@ -700,15 +702,10 @@ const deployCard: DeployCardView = {
     + 'no protocol or API surface changed.',
 };
 
-/** Drives the real slide gesture in the real browser this harness runs in —
- *  unlike the jsdom-based unit tests, headless Chromium does implement
- *  `PointerEvent` and (a version of) pointer capture, so this is closer to
- *  the genuine gesture than `test/gesture.ts`'s jsdom stand-in is. A
- *  synthetic pointer id has no real platform pointer behind it, though, so
- *  `knob.setPointerCapture` still throws here exactly as it does under
- *  jsdom, and the control falls through to the same document-fallback path
- *  either way — which is the only path this harness, or the unit tests, can
- *  exercise. Real capture is the device layer's job. */
+/** Dispatch a synthetic slider gesture in Chromium, which provides
+ * `PointerEvent` and pointer capture. Synthetic ids lack real platform
+ * pointers, so capture throws and the slider uses its document fallback
+ * just as in jsdom. Real pointer capture is tested by the device layer. */
 function armDeploySlider(root: HTMLElement, selector = '[data-deploy-slide]'): void {
   const track = root.querySelector(selector) as HTMLElement | null;
   const knob = track?.querySelector('[data-slider-knob]') as HTMLElement | null;
@@ -716,7 +713,7 @@ function armDeploySlider(root: HTMLElement, selector = '[data-deploy-slide]'): v
   const trackRect = track.getBoundingClientRect();
   const knobRect = knob.getBoundingClientRect();
   const startX = knobRect.left + knobRect.width / 2;
-  const endX = trackRect.right; // well past SLIDE_THRESHOLD
+  const endX = trackRect.right; // Pass `SLIDE_THRESHOLD`.
   const base = { bubbles: true, pointerId: 1 } as const;
   knob.dispatchEvent(new PointerEvent('pointerdown', { ...base, clientX: startX }));
   knob.dispatchEvent(new PointerEvent('pointermove', { ...base, clientX: endX }));
@@ -733,11 +730,8 @@ const loadedView: BrowseView = {
   resident_names: [], occupied_workspace: false,
 };
 const loadingView: BrowseView = { path: '', parent: null, entries: [] };
-// The folder the operator most often reaches for: one that already has a
-// resident in it. There is no launch control here at all — the daemon refuses
-// a second resident on the same predicate that produces this count — so the
-// only control on the screen below the crumbs is the way to the session that
-// holds it, and it is the one this scenario measures.
+// Cover an occupied folder with a link to its existing resident, while
+// retaining the launch form for another resident in that workspace.
 const occupiedView: BrowseView = {
   path: '/home/op/Programs/my_projects/tunel', parent: '/home/op/Programs/my_projects',
   root: '/home/op', entries, here_sessions: 1, occupied_workspace: true,
@@ -745,20 +739,15 @@ const occupiedView: BrowseView = {
 };
 const noRootView: BrowseView = { path: '/home/op', parent: null, entries };
 
-/** A session screen with nothing going on, so each scenario below names only
- *  the one thing it is here to measure. `stateWord` defaults to match `mode`
- *  the way `mode` itself did before this field existed — a scenario that
- *  sets `mode: 'stopped'` and forgets `stateWord` would otherwise draw
- *  whatever `offersPickUp(undefined)` happens to return, not the control the
- *  scenario's name says it measures. */
+/** Start with an idle running session so scenarios specify only the
+ * state they exercise. A stopped-mode scenario must also set `stateWord`:
+ * its default remains running and controls follow lifecycle state. */
 const session = (over: Partial<SessionState> = {}): SessionState => ({
   mode: 'running', stateWord: 'running', frames: [], gap: null, stop: null, resume: null, chat: null, ...over,
 });
 
-/** How many lines a piece of text occupies: the distinct tops of the line
- *  boxes its text was laid out in, read off a Range over the element alone,
- *  so a row that is tall for another reason (a 44px box beside it) does not
- *  count as a wrapped name. */
+/** The line count measures text line boxes rather than element height.
+ * A neighbouring 44px control can make a row tall without wrapping the name. */
 function textLines(node: Element | null): number {
   if (!node) return 0;
   const range = document.createRange();
@@ -769,13 +758,11 @@ function textLines(node: Element | null): number {
   return tops.size;
 }
 
-/** Operator, verbatim: "sometimes, the name of Petunio (current resident)
- *  distortionates to read vertically. That shouldn't happen." and "Why doesn't
- *  the grey text stay at the same level as 'Petunio'. Also, the orphan 'you'
- *  looks ugly all alone." Three numbers off the engine: the name's line count,
- *  the name's vertical centre against the grey line's, and the lines each part
- *  of the grey line is drawn on. In edit mode the grey line sits under the name
- *  instead, so the name must end where the grey line begins. */
+/** The current resident's name sometimes wrapped vertically, with grey metadata
+ * on a separate line and the final word of waiting for you alone on a line.
+ * Check the name's line count and text centre against the metadata. Keep
+ * the name on one line and each metadata part unbroken. In Edit, metadata
+ * belongs below the name rather than beside it. */
 function nameLevelWithMeta(root: HTMLElement, id: string, editing: boolean): string[] {
   const name = root.querySelector<HTMLElement>(`[data-resident-open="${id}"]`);
   const meta = name?.parentElement?.querySelector<HTMLElement>('.resident-meta') ?? null;
@@ -791,8 +778,8 @@ function nameLevelWithMeta(root: HTMLElement, id: string, editing: boolean): str
     const firstPart = meta.querySelector('.meta-part')?.getBoundingClientRect();
     if (firstPart && Math.abs(firstPart.left - n.left) > 1) failures.push(`edit mode: the name starts at ${Math.round(n.left)} and the grey line at ${Math.round(firstPart.left)}`);
   } else {
-    // The name is centred in its own 44px box while the grey line may be two
-    // lines tall, so the centre is read off the first line of text.
+    // Measure the name text, not its 44px target box. The adjacent metadata
+    // can span two lines.
     const range = document.createRange();
     range.selectNodeContents(name);
     const nameBox = range.getBoundingClientRect();
@@ -808,9 +795,9 @@ function nameLevelWithMeta(root: HTMLElement, id: string, editing: boolean): str
   if (meta.querySelectorAll('.meta-part').length === 0) failures.push('the grey line has no parts');
   return [...failures, ...pastTheRightEdge(root, root, 'button')];
 }
-/** A long single-word name beside the same grey line. The name may break
- *  inside the word, but its text must stay inside its own box and the screen,
- *  clear of the grey line, and no part of the grey line may leave its box. */
+/** The check allows long single-word names to wrap within their own box, without
+ * overlapping metadata or overflowing the phone. Keep metadata within
+ * its own box in both ordinary and edit layouts. */
 function longNameFits(root: HTMLElement, id: string, editing: boolean): string[] {
   const name = root.querySelector<HTMLElement>(`[data-resident-open="${id}"]`);
   const meta = name?.parentElement?.querySelector<HTMLElement>('.resident-meta') ?? null;
@@ -846,16 +833,14 @@ const petunioEditing = enterBulkSelection({
   active: false, selected: new Set(), confirming: false, outcomes: new Map(),
 }, { kind: 'all' });
 
-/** How many rows a set of controls is laid out in: their distinct tops. A
- *  control the stylesheet hides is not on the screen, so it holds no row. */
+/** The row count is the number of distinct visible control tops.
+ * Hidden controls contribute no row. */
 function rowsOf(nodes: Iterable<Element>): number {
   return new Set(Array.from(nodes)
     .filter((n) => getComputedStyle(n).display !== 'none' && n.getBoundingClientRect().width > 0)
     .map((n) => Math.round(n.getBoundingClientRect().top))).size;
 }
 
-/** Every dismiss control on the screen: at least `min` of them, each a 44px
- *  square, inside the line it closes and at that line's right end. */
 function dismissControlsFit(root: HTMLElement, min: number): string[] {
   const failures: string[] = [];
   const controls = Array.from(root.querySelectorAll<HTMLElement>('[data-dismiss]'));
@@ -870,9 +855,8 @@ function dismissControlsFit(root: HTMLElement, min: number): string[] {
   return failures;
 }
 
-/** A small drawn choice over a native input that keeps the whole 44px: the
- *  input (transparent, laid over the drawing) is the target, the drawing at
- *  most 24px. */
+/** The check measures the transparent native input as the 44px target while allowing
+ * the visible mark to be at most 24px. */
 function smallChoices(root: HTMLElement, wrapper: string, drawn: string, min: number): string[] {
   const failures: string[] = [];
   const wrappers = Array.from(root.querySelectorAll<HTMLElement>(wrapper));
@@ -889,16 +873,14 @@ function smallChoices(root: HTMLElement, wrapper: string, drawn: string, min: nu
 interface Scenario {
   name: string;
   render: (root: HTMLElement) => void;
-  /** Anything else about this screen that only a real browser can answer.
-   *  Returns a description per failure, like `assertTargets`. */
+  /** Add browser-layout checks beyond target sizing, returning a description
+   * for each failure as `assertTargets` does. */
   inspect?: (root: HTMLElement) => string[];
 }
 
-/** Where the composer's focus ring is drawn, which is a question about the
- *  cascade and therefore has no answer in jsdom. The global `:focus-visible`
- *  rule draws on whatever holds focus — the bare input, a rectangle the height
- *  of one line of text sitting inside a 22px-radius field — so the ring has to
- *  be cleared there and drawn on the field around it. */
+/** Check the computed cascade places focus on the rounded field and
+ * clears the bare input's one-line outline. jsdom cannot measure that
+ * layout and cascade result. */
 function composerFocusRing(root: HTMLElement): string[] {
   const input = root.querySelector('[data-chat]') as HTMLInputElement | null;
   if (!input) return ['no composer input to focus'];
@@ -919,12 +901,8 @@ function composerFocusRing(root: HTMLElement): string[] {
   return failures;
 }
 
-/** Whether anything on a row is pushed off the right-hand edge.
- *
- *  `assertTargets` measures heights and the left edge; a trailing edge that
- *  has gained a control fails the other way — the row's contents overflow the
- *  screen and the last of them sits half under the bezel, at a perfectly legal
- *  44px. Only answerable where layout is real. */
+/** Check the right edge as well as target height. An extra trailing
+ * control can overflow the phone while retaining a legal 44px target. */
 function rowsFitTheWidth(root: HTMLElement): string[] {
   const bounds = root.getBoundingClientRect();
   const failures: string[] = [];
@@ -938,12 +916,8 @@ function rowsFitTheWidth(root: HTMLElement): string[] {
   return failures;
 }
 
-/** Whether anything inside one card is pushed off the screen's right-hand
- *  edge, and whether the card itself is.
- *
- *  Measured against the screen rather than against the card, because a card
- *  that has itself overflowed would otherwise judge its contents against its
- *  own widened box and find them all comfortably inside it. */
+/** Compare card and content bounds with the screen. Using the card as
+ * the bound would miss content fitting an already oversized card. */
 function pastTheRightEdge(root: HTMLElement, card: HTMLElement, selector: string): string[] {
   const bounds = root.getBoundingClientRect();
   const failures: string[] = [];
@@ -960,14 +934,9 @@ function pastTheRightEdge(root: HTMLElement, card: HTMLElement, selector: string
   return failures;
 }
 
-/** Whether every button on a card draws the whole of its own label.
- *
- *  The right-edge check above is not enough on its own, and this is not a
- *  belt-and-braces addition: `min-width:0` narrows a button's *box* to the
- *  screen while leaving the label spilling out of it, so the box measures as
- *  fitting and the words — which are the entire meaning of the tap — are
- *  unreadable. Comparing scroll size against client size asks the other
- *  question: whether the content fits the box it was given. */
+/** Check label content, not only button bounds. A `min-width:0` button
+ * can fit on screen while its label overflows and remains unreadable.
+ * Compare scroll size with client size to detect that case. */
 function labelsAreWhollyDrawn(card: HTMLElement): string[] {
   const failures: string[] = [];
   for (const b of Array.from(card.querySelectorAll('.btn'))) {
@@ -1034,22 +1003,22 @@ function coordinatorAppearance(root: HTMLElement): string[] {
   return failures;
 }
 
-/** Pairing stubs that never answer, so a screen stays as first drawn. */
+/** The pairing stub leaves promises pending so the first screen remains available
+ * for layout measurement. */
 const pairingAtRest: PairingDeps = {
   fetchServerKey: () => new Promise(() => {}),
   pairByCode: () => new Promise(() => {}),
   pairByPaste: () => new Promise(() => {}),
   onPaired: async () => {},
   newCode: () => '482913',
-  // The code screen runs only in the app opened from the Home Screen; this
-  // headless page is neither, so it says which screen it means.
+  // Select the Home Screen code-pairing route explicitly in this
+  // non-standalone headless page.
   standalone: () => true,
 };
 
-/** The operator's rule for every white box in a column: it is the column's
- *  width. Measured as the computed width of each box against the content
- *  width of the box that holds it, so a panel narrower than the button above
- *  it fails here rather than reading as "fits on the screen". */
+/** Compare boxes with their column's content width to enforce the
+ * operator's full-width rule. Merely fitting on screen would allow
+ * a panel narrower than its button. */
 function fullColumnWidth(column: HTMLElement | null, boxes: readonly (readonly [string, HTMLElement | null])[]): string[] {
   if (!column) return ['the column was not drawn'];
   const cs = getComputedStyle(column);
@@ -1065,7 +1034,6 @@ function fullColumnWidth(column: HTMLElement | null, boxes: readonly (readonly [
   return failures;
 }
 
-/** The deploy-key group and its parts, for `fullColumnWidth`. */
 function deployKeyBoxes(root: HTMLElement) {
   const q = (sel: string) => root.querySelector(sel) as HTMLElement | null;
   return {
@@ -1075,9 +1043,8 @@ function deployKeyBoxes(root: HTMLElement) {
   };
 }
 
-/** The operator's layout rules for the pairing screens: every box the
- *  column's width inside a margin on each side, and the computer's text at
- *  least three lines tall. */
+/** Enforce full-column pairing boxes within side margins. The computer
+ * text's separate scenario also requires at least three lines. */
 function pairingLayout(root: HTMLElement, selectors: string[]): string[] {
   const failures: string[] = [];
   const col = root.getBoundingClientRect();
@@ -1132,9 +1099,8 @@ const scenarios: Scenario[] = [
     },
   },
   { name: 'list: populated', render: (r) => renderModelList(r, [runningRow, stoppedRow], 'live', noop, undefined, undefined, NOW) },
-  // The settings screen's own controls are measured nowhere else: this gate
-  // renders one screen at a time from this list, so a screen nobody adds here
-  // is a screen whose touch targets are checked in no browser at all.
+  // This gate measures only listed screens. Include Settings explicitly
+  // to cover controls absent from the list screen.
   {
     name: 'settings: at rest',
     render: (r) => renderSettings(r, {
@@ -1144,11 +1110,9 @@ const scenarios: Scenario[] = [
     }, noop),
   },
   {
-    // The devices list, with the one control it can carry. The slider's knob
-    // is the target here — the track passes trivially at its own width — and
-    // the desk note beside it is the longest string on this screen, so this is
-    // also where a device name and a fingerprint would first run off the side
-    // of the phone.
+    // Measure the revoke knob rather than relying on its wider track to
+    // pass 44px. Include long device names and fingerprint text to exercise
+    // Settings width as well.
     name: 'settings: the devices list',
     render: (r) => renderSettings(r, {
       display: { formatMessages: true, thinkingAnimation: true },
@@ -1156,24 +1120,22 @@ const scenarios: Scenario[] = [
       deployEnroll: { hasKey: true, busy: false, progress: null, error: null, fingerprint: null },
       devices: devicesView,
     }, settingsNoop),
-    // `assertTargets` measures whatever it finds and passes a screen that
-    // draws nothing — so the control this scenario exists for is asserted
-    // present here rather than assumed. A revoke slider that stopped being
-    // drawn at all would otherwise leave this line reading `ok`.
+    // Require the revoke knob to exist. A generic target scan passes when
+    // no controls render, which would conceal a removed slider.
     inspect: (root) => {
       const failures: string[] = [];
       const knob = root.querySelector('[data-revoke="bb"] [data-slider-knob]') as HTMLElement | null;
       if (!knob) return ['the revoke slider drew no knob, so nothing here was measured'];
       const r = knob.getBoundingClientRect();
       if (r.height < 44 || r.width < 44) failures.push(`revoke knob is ${Math.round(r.width)}x${Math.round(r.height)}`);
-      // Rename, drawn as the landing's Edit button, on the device in hand only.
       const rename = root.querySelector('[data-device="aa"] [data-rename]') as HTMLElement | null;
       if (!rename) failures.push('the device in hand drew no Rename');
       if (root.querySelectorAll('[data-rename]').length !== 1) failures.push('Rename is on more than one row');
-      // Closed until Rename is tapped: an author `display` outranks `[hidden]`.
+      // Author display rules can defeat `[hidden]`. Keep the editor closed
+      // until Rename is tapped.
       const editor = root.querySelector('[data-rename-editor]') as HTMLElement | null;
       if (editor && editor.getBoundingClientRect().height > 0) failures.push('the rename field is open before Rename is tapped');
-      // The slider is the column's width, as every box in a column is.
+      // Enforce full-column slider width, as required for boxes in a column.
       failures.push(...fullColumnWidth(root.querySelector('[data-device="bb"] [data-device-tail]'),
         [['the revoke slider', root.querySelector('[data-revoke="bb"]')]]));
       if ((root.textContent ?? '').includes('tunneld revoke')) failures.push('the desk note is drawn');
@@ -1181,8 +1143,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // Rename open on the device in hand: the name field is the column's width,
-    // Save is a real target, and the error line under it fits.
+    // Measure an open rename editor with its full-width field, Save target
+    // and validation error together.
     name: 'settings: renaming this device',
     render: (r) => {
       renderSettings(r, {
@@ -1206,10 +1168,8 @@ const scenarios: Scenario[] = [
       return [...failures, ...pastTheRightEdge(root, editor, '.field, .btn, [data-rename-error]'), ...labelsAreWhollyDrawn(editor)];
     },
   },
-  // The Weekly limits group, in each of the states its one button can be in.
-  // The button is the group's only control and the inspect asserts it was
-  // drawn, so a group that stopped drawing it fails here rather than passing
-  // with nothing measured.
+  // Cover each weekly-limit button state and require the button to exist,
+  // so removing it cannot pass with no target measured.
   ...([
     ['answered', {
       state: 'answered', at: Date.now() - 3 * 60_000,
@@ -1254,7 +1214,7 @@ const scenarios: Scenario[] = [
       },
     }, settingsNoop),
   },
-  // The gear itself lives on the list, so it is measured there rather than here.
+  // Measure the Settings opener on the list where it appears.
   {
     name: 'list: with the way into settings',
     render: (r) => renderModelList(
@@ -1325,10 +1285,10 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // The question and nothing else: "Remove N residents?", N counting the
-    // residents ticked, over Cancel and one commit. Rendered where the two
-    // counts differ — reporter ticked with its three sub-agents, archivist
-    // alone: two residents, five records — so a count of records fails here.
+    // Distinguish selected-root count from total removed records. Reporter
+    // with three sub-agents plus archivist means two residents and five
+    // records. Confirmation must ask only about the two selected residents,
+    // with Cancel and one commit control.
     name: 'bulk removal: the confirmation asks only the question',
     render: (r) => renderWorkspaces(r, groupWorkspaces(reporterRows), noop, {
       connState: 'live', allModels: reporterRows,
@@ -1358,9 +1318,10 @@ const scenarios: Scenario[] = [
       if (!root.querySelector('[data-bulk-select="spawned-independent"]')) failures.push('independent leaf control is absent');
       if (!root.querySelector('[data-bulk-select="spawned-native"]')) failures.push('native leaf control is absent');
       if (!(root.querySelector('[data-bulk-select="spawned-parent"]') as HTMLInputElement | null)?.disabled) failures.push('parent with descendant is not disabled');
-      // Operator: "Small green or red circle to the left to indicate which
-      // spawned agents are active?" Every row leads with one, and the three
-      // words a reader hears are not on the screen.
+      // Each spawned row leads with a small status dot: green for active,
+      // red for inactive, and neutral when status is unknown.
+      // Keep Active, Inactive and Status unknown accessible without displaying
+      // those words beside the dots.
       const rows = Array.from(root.querySelectorAll('[data-spawned-child]'));
       if (rows.some((row) => !row.firstElementChild?.hasAttribute('data-status-dot'))) failures.push('a Spawned row does not lead with its status dot');
       if (/\b(Active|Inactive|Status unknown)\b/.test(Array.from(root.querySelectorAll('[data-spawned-child] *:not(.vh)'))
@@ -1369,10 +1330,10 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // Operator: "We should be able to remove all stopped residents." A
-    // stopped root ticks with its whole subtree, but the landing does not list
-    // that subtree ("for that we have the spawn tab"): the root's meta says
-    // how many go with it, and a root held back says why in visible words.
+    // All stopped residents must be removable when their descendants permit it.
+    // Stopped roots select their removable subtree without listing it on the
+    // landing. Show descendant count in root metadata and a visible reason
+    // when live descendants block removal. Inspect children in the Spawned pane.
     name: 'workspaces: landing Edit counts the sub-agents that go, and a blocked root says why',
     render: (r) => renderWorkspaces(r, groupWorkspaces(treeRows), noop, {
       connState: 'live', allModels: treeRows,
@@ -1421,11 +1382,9 @@ const scenarios: Scenario[] = [
     inspect: (root) => nameLevelWithMeta(root, 'petunio-1', true),
   },
   {
-    // The operator's two complaints about this screen, measured on the row
-    // and the toolbar they were about: "the box to be ticked makes the name go
-    // to new lines", and the toolbar's boxes "forcing a “new line” and
-    // stacking them". The name is measured alone; the toolbar by the distinct
-    // tops of the buttons it draws.
+    // Reproduce the operator's name and toolbar wrapping complaints.
+    // Measure reporter's text separately from its row and count distinct
+    // button tops to detect a stacked toolbar.
     name: 'workspaces: landing Edit keeps "reporter" on one line and the toolbar on one row',
     render: (r) => renderWorkspaces(r, groupWorkspaces(reporterRows), noop, {
       connState: 'live', allModels: reporterRows, bulkRemoval: reporterSelection,
@@ -1439,7 +1398,8 @@ const scenarios: Scenario[] = [
       if (lines !== 1) failures.push(`"reporter" takes ${lines} lines`);
       const toolbarRows = rowsOf(root.querySelectorAll('[data-home-bulk] .bulk-removal-toolbar button'));
       if (toolbarRows !== 1) failures.push(`the toolbar's buttons take ${toolbarRows} rows`);
-      // One row of one button is no toolbar: both actions are drawn.
+      // Require both toolbar actions: one remaining button would also
+      // appear to fit on one row.
       for (const sel of ['[data-select-all]', '[data-forget-many]']) {
         if (rowsOf(root.querySelectorAll(`[data-home-bulk] ${sel}`)) !== 1) failures.push(`${sel} is not drawn in the toolbar`);
       }
@@ -1450,10 +1410,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // Every red line the landing can carry at once, each with its dismiss
-    // control: a launch that did not start, a removal the server refused
-    // after the selection closed, alerts that cannot arrive, and updates the
-    // app could not read.
+    // Measure dismiss controls together for failed launch, refused removal
+    // after selection closes, blocked alerts and unreadable update frames.
     name: 'workspaces: red lines on the landing, each with a 44px dismiss',
     render: (r) => {
       const refused = settleBulkRequest(
@@ -1544,21 +1502,18 @@ const scenarios: Scenario[] = [
       { editing: true, confirming: null, notify: new Set() }),
   },
   {
-    // The bell in both of its states, and the width question it raises: on a
-    // row in edit mode the trailing edge carries the bell *and* a Remove, and
-    // "Stop first" is the widest that Remove ever gets. A running row is what
-    // produces it, so this scenario has one with its bell on.
+    // In edit mode bell and Remove share the trailing width. Use a running
+    // row with notifications enabled to exercise Stop first, the widest
+    // removal label, beside the bell.
     name: 'list: bells on and off, beside a refused Remove',
     render: (r) => renderModelList(r, [runningRow, stoppedRow], 'live', noop, undefined, undefined, NOW,
-      // With the line that says a lit bell cannot reach this device, since it
-      // is drawn above these rows and shares their gutter.
+      // Include the blocked-alert line because it shares the rows' gutter.
       { editing: true, confirming: null, notify: new Set([runningRow.id]), canReceiveAlerts: false }),
     inspect: rowsFitTheWidth,
   },
   {
-    // Both of the sheet's buttons and the refusal it can be carrying, measured
-    // together: the sheet is the one screen in the app where a mis-sized
-    // control sits under a tap that cannot be taken back.
+    // Measure both confirmation buttons with refusal text. Their sizing
+    // matters because removal cannot be undone after confirmation.
     name: 'list: confirming a removal, refused',
     render: (r) => renderModelList(r, [runningRow, stoppedRow], 'live', noop, undefined, undefined, NOW, {
       editing: true, confirming: stoppedRow.id, notify: new Set(),
@@ -1566,10 +1521,9 @@ const scenarios: Scenario[] = [
     }),
   },
   {
-    // Every state a row can carry, in one screen, so the pill's six labels
-    // (`parts.ts`) and the running/stopped grouping (`isLive`, which counts
-    // `handing-off` and `unreachable` as running) are both measured together
-    // rather than one state at a time.
+    // Measure the starting, running, handing-off, handed-off, stopped and
+    // unreachable labels together with their live/stopped grouping. The
+    // `isLive` predicate includes handing-off and unreachable.
     name: 'list: a row in each of the six states',
     render: (r) => renderModelList(
       r,
@@ -1592,11 +1546,9 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // The armed-PIN state: a real slide (see `armDeploySlider`) followed by
-    // digits typed into the field, so the knob (now `[data-tap]`, see
-    // `slider.ts`), the enabled PIN input, and the enabled submit button are
-    // all measured in the state a phone actually shows mid-approval, not
-    // only at rest.
+    // Arm the slider, then type a PIN so the knob, enabled field and
+    // enabled submit are measured during approval as well as at rest.
+    // The knob opts into target checks through `[data-tap]` in slider.ts.
     name: 'list: deploy card, armed for a PIN',
     render: (r) => {
       const deploy: DeployOverlayView = { card: deployCard };
@@ -1623,10 +1575,9 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // The root card, armed for a PIN, under a deploy card, with the longest
-    // command shape it meets: one unbroken argument, a quoted one with an
-    // escaped bidi override, and a folder with a space. Decline, the knob,
-    // the PIN field and the submit are all measured in the armed state.
+    // Stress the armed root card beneath a deploy card with an unbroken
+    // argument, a quoted bidi override and spaces in the working directory.
+    // Measure Decline, knob, PIN and submit together.
     name: 'list: root card, armed for a PIN, under a deploy card',
     render: (r) => {
       const deploy: DeployOverlayView = { card: deployCard };
@@ -1661,7 +1612,6 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // A root result replaces the card: one line and its ×.
     name: 'list: root card, settled as refused',
     render: (r) => {
       const rootView: RootOverlayView = {
@@ -1680,9 +1630,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // The settled state: the slide-then-PIN control is gone entirely and
-    // replaced by an outcome banner — a different subtree, so it needs its
-    // own pass rather than being inferred safe from the armed scenario above.
+    // A settled card replaces approval controls with an outcome subtree.
+    // Measure that layout independently of the armed card.
     name: 'list: deploy card, settled',
     render: (r) => {
       const deploy: DeployOverlayView = {
@@ -1706,8 +1655,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // The card with the audit facts opened, led by an earlier failed rollback
-    // and drawn for an updater that arms the watchdog: the longest the card gets.
+    // Open audit details with watchdog support and a failed-rollback
+    // warning to exercise the longest card layout.
     name: 'list: deploy card, details open, after a failed rollback',
     render: (r) => {
       const deploy: DeployOverlayView = { card: { ...deployCard, watchdog: true, previous_rollback_failed: true } };
@@ -1735,8 +1684,8 @@ const scenarios: Scenario[] = [
     },
   },
   ...(['awaiting_commit', 'rolled_back', 'rollback_failed'] as const).map((outcome) => ({
-    // Each new settled state, with the standing warning where one rides along,
-    // because a banner that wraps differently is a different subtree to measure.
+    // Measure each outcome's distinct banner wrapping, including a
+    // standing rollback warning where applicable.
     name: `list: deploy card, ${outcome}`,
     render: (r: HTMLElement) => {
       const deploy: DeployOverlayView = {
@@ -1759,9 +1708,9 @@ const scenarios: Scenario[] = [
     },
   })),
   {
-    // K7 at rest, never tapped: no panel takes space while closed (a CSS rule
-    // can outrank the UA's `[hidden]`, and once did), and the command under
-    // the button is a code box the column's width.
+    // Keep an untouched no-key panel out of layout despite author CSS
+    // overriding the browser's hidden rule. Measure the full-column command
+    // box under the enrolment button too.
     name: 'settings: deploy key, none (K7)',
     render: (r) => {
       const deployEnroll: DeployEnrollView = { hasKey: false, busy: false, progress: null, error: null, fingerprint: null, stage: 'none' };
@@ -1783,8 +1732,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // K1, the PIN form, mid-entry. Panel, fields and button all the column's
-    // width (the operator's rule 7).
+    // Measure the partially entered PIN form against the operator's
+    // full-column width rule for panel, fields and button.
     name: 'settings: deploy key, choosing a PIN (K1)',
     render: (r) => {
       const deployEnroll: DeployEnrollView = { hasKey: true, busy: false, progress: null, error: null, fingerprint: null, stage: 'set' };
@@ -1807,9 +1756,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // K4: the fingerprint to type at the computer, in a code box. The one
-    // string here a clipped box would make a security failure rather than a
-    // cosmetic one.
+    // Keep the fingerprint code box readable for comparison at the computer.
+    // Clipping this identifier can affect key trust, beyond cosmetic layout.
     name: 'settings: deploy key, fingerprint to type (K4)',
     render: (r) => {
       const deployEnroll: DeployEnrollView = {
@@ -1831,9 +1779,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // K5: a key the server has not echoed. The operator's rule 7 was written
-    // about exactly this screen: the box below the button the same width as
-    // the button.
+    // For an unsent key, enforce the operator's requirement that the
+    // panel below the button has the same width as the button.
     name: 'settings: deploy key, not on the server yet (K5)',
     render: (r) => {
       const deployEnroll: DeployEnrollView = { hasKey: true, busy: false, progress: null, error: null, fingerprint: null, stage: 'unsent' };
@@ -1864,16 +1811,14 @@ const scenarios: Scenario[] = [
       const a = act.getBoundingClientRect();
       const m = main.getBoundingClientRect();
       const failures: string[] = [];
-      // The banner sits above the listing, so its height is taken straight out
-      // of what the operator can see. It measured 536px when the action was a
-      // full-width button: as a flex sibling it claimed the row and wrapped the
-      // sentence into a narrow column. Two lines and a control is the shape.
+      // A full-width flex action squeezed the banner text into a narrow
+      // column, making the banner 536px tall and hiding the listing. Keep
+      // the occupied warning near two lines plus its control.
       if (b.height > 120) {
         failures.push(`the occupied banner is ${Math.round(b.height)}px tall, pushing the listing off the screen`);
       }
-      // The other half of the same failure, and the one that explains it: the
-      // text must keep most of the width rather than being squeezed by its
-      // neighbour.
+      // Check the text retains most of the banner width, directly detecting
+      // the action-induced squeeze rather than only its height consequence.
       if (m.width < b.width * 0.55) {
         failures.push(`the banner's text has only ${Math.round((m.width / b.width) * 100)}% of the width`);
       }
@@ -1883,8 +1828,8 @@ const scenarios: Scenario[] = [
   },
   { name: 'browse: no root', render: (r) => renderBrowser(r, noRootView, noop, NOW) },
   {
-    // Every launch choice and the final action now live in the same form. This
-    // screen measures the actual pre-launch composition, not a modal state.
+    // Measure launch choices and the final action together in their
+    // actual pre-launch form.
     name: 'browse: launch options',
     render: (r) => {
       renderBrowser(r, loadedView, noop, NOW);
@@ -1903,8 +1848,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // The Ollama row chosen and its wheel drawn, with names as long as the
-    // ones Ollama really lists and both tags, so each wheel row is measured.
+    // Use realistic long Ollama model names and local/cloud tags to
+    // measure every selected-row wheel target.
     name: 'browse: launch wheel (Ollama)',
     render: (r) => {
       renderBrowser(r, loadedView, noop, NOW);
@@ -1927,7 +1872,6 @@ const scenarios: Scenario[] = [
       ? [] : ['the Ollama wheel is missing rows']),
   },
   {
-    // The Claude Code row chosen and its wheel drawn on the harness default.
     name: 'browse: launch wheel (Claude Code)',
     render: (r) => {
       renderBrowser(r, loadedView, noop, NOW);
@@ -1979,8 +1923,8 @@ const scenarios: Scenario[] = [
       if (!root.querySelector('[data-coordinator]')) failures.push('coordinator choice is missing');
       if (root.querySelector('[data-overwrite-acceptance]')) failures.push('a shared-workspace consent tick is drawn');
       if (root.querySelector('[data-can-spawn]')) failures.push('phone launch unexpectedly offers can_spawn');
-      // The two harness rings and the coordinator box are drawn small over
-      // native inputs that keep the whole 44px.
+      // Keep harness and coordinator native inputs at 44px despite smaller
+      // visible rings and checkbox marks.
       return [...failures, ...smallChoices(root, '.launch-radio', 'i', 2),
         ...smallChoices(root, '.launch-coordinator .bulk-row-select', '.bulk-row-box', 1)];
     },
@@ -2098,7 +2042,7 @@ const scenarios: Scenario[] = [
     inspect: (root) => {
       const failures: string[] = [];
       if (!root.querySelector('[data-spawned-unidentified] [data-open-spawned-child]')) failures.push('the unidentified row has no control to open it');
-      if (root.querySelector('[data-back]')?.textContent !== '‹ Conversation') failures.push('Back does not return from Spawned to Conversation');
+      if (root.querySelector('[data-back]')?.textContent !== 'Conversation') failures.push('Back does not return from Spawned to Conversation');
       if (!root.querySelector('[data-session-pane="conversation"]')) failures.push('Conversation pane switch is absent');
       if (!root.querySelector('[data-edit-residents]')) failures.push('Spawned pane has no Edit control');
       return failures;
@@ -2106,18 +2050,15 @@ const scenarios: Scenario[] = [
   },
   { name: 'session: a bare tool disclosure summary', render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [shortToolFrame] }), noop, NOW) },
   {
-    // On the device every tool row rendered as a blank hairline: present,
-    // tappable, but its summary carried no visible text and no height. This
-    // scenario measures the summary itself, not just the row's outer
-    // `details`, because that is the element whose contents went missing.
+    // On device, tool summaries were tappable hairlines with invisible
+    // text. Measure the summary and its text rather than only the outer
+    // details element.
     name: 'session: a tool disclosure summary lays out its contents',
     render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: detailFrames }), noop, NOW),
     inspect: (root) => {
       const failures: string[] = [];
-      // A tool disclosure is a control: it is the only way to read what a resident
-      // actually did. Measured, because its summary carries min-height:44px and on
-      // the device that rule was not taking effect at all — the row rendered as a
-      // hairline with its text invisible.
+      // Require actual summary height: on device a declared 44px minimum
+      // did not prevent the invisible hairline layout.
       const row = root.querySelector('details.tool');
       const summary = row?.querySelector('summary');
       const h = summary?.getBoundingClientRect().height ?? 0;
@@ -2128,10 +2069,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // The two slide-to-confirm controls, measured for real. They are divs
-    // rather than buttons, so `assertTargets` only reaches them through its
-    // `[role=button]` clause — and the knob inside each is the 44px disc the
-    // thumb actually lands on, which nothing else in this suite measures.
+    // Slider tracks are divs included through `[role=button]`, but track
+    // width alone does not prove usable knobs. Measure each 44px knob too.
     name: 'session: the slide-to-confirm controls, with nothing typed',
     render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [] }), noop, NOW),
     inspect: (root) => {
@@ -2145,9 +2084,8 @@ const scenarios: Scenario[] = [
         if (k.height < 44 || k.width < 44) {
           failures.push(`${sel} knob is ${Math.round(k.width)}x${Math.round(k.height)}, under 44px`);
         }
-        // The knob has to fit inside its track with room to travel, or the
-        // gesture has nowhere to go — the failure mode a percentage-based
-        // transform produced, only from the other direction.
+        // Require travel room and vertical containment. A percentage-based
+        // transform previously left the knob without usable travel.
         const t = control.getBoundingClientRect();
         if (t.width - k.width < 60) {
           failures.push(`${sel}: only ${Math.round(t.width - k.width)}px of travel, too little to slide`);
@@ -2156,7 +2094,8 @@ const scenarios: Scenario[] = [
           failures.push(`${sel}: the knob sits outside its own track`);
         }
       }
-      // Both of them below the box, which is the whole point of the move.
+      // Keep both confirmation gestures below the message box to reduce
+      // accidental activation while reaching for it.
       const field = root.querySelector('[data-chat]');
       const send = root.querySelector('[data-send]');
       const stop = root.querySelector('[data-stop]');
@@ -2196,20 +2135,17 @@ const scenarios: Scenario[] = [
     inspect: (root) => {
       const marker = root.querySelector('.gapmark') as HTMLElement | null;
       if (!marker) return ['no gap marker on a session holding records back'];
-      // Below a page there is one thing to do and one control to do it with.
       if (marker.querySelectorAll('button').length !== 1) {
         return ['a gap smaller than one page draws more than one control'];
       }
-      // The failed stop is a red line, and closes with the same 44px ×.
+      // Measure the failed-stop line's dismiss control as a 44px target too.
       return [...pastTheRightEdge(root, marker, 'button'), ...dismissControlsFit(root, 1)];
     },
   },
   {
-    // The two-choice marker: two pill buttons and two rules on one row at
-    // 390px, which is the shape that has put a control under the bezel
-    // before. The counts are the widest they realistically get — a
-    // four-figure conversation — so this measures the labels at full length
-    // rather than at "18".
+    // Stress both gap choices and separator rules on one 390px row using
+    // a four-figure record count. Short labels would not expose a control
+    // pushed off screen.
     name: 'session: a gap offering both a page and the whole conversation',
     render: (r) => renderSession(r, 'tunel-2f3a', session({
       frames: detailFrames, gap: { count: 1180 },
@@ -2223,14 +2159,13 @@ const scenarios: Scenario[] = [
       if (!some) failures.push('no control for another page of records');
       if (!all) failures.push('no control for the whole conversation');
       if (!some || !all) return failures;
-      // Side by side, not stacked one behind the other: two controls sharing a
-      // row must each be reachable, and a wrap that hides one is invisible to
-      // a height check.
+      // Require separate reachable choices. Height checks alone do not
+      // detect overlap within a row.
       if (some.getBoundingClientRect().right > all.getBoundingClientRect().left + 0.5) {
         failures.push('the two choices overlap');
       }
-      // A label cut off by its own box is a tap whose meaning cannot be read,
-      // and the box still measures as fitting.
+      // Check full labels too: a correctly sized box can still clip the
+      // text that explains its action.
       for (const b of [some, all]) {
         if (b.scrollWidth > b.clientWidth + 1) {
           failures.push(`"${b.textContent}" is cut off by ${Math.round(b.scrollWidth - b.clientWidth)}px`);
@@ -2315,9 +2250,8 @@ const scenarios: Scenario[] = [
     }), noop, NOW),
   },
   {
-    // `handed-off` shares its mode ('stopped') with `stopped` itself — the
-    // action slot alone cannot tell them apart, which is what the header pill
-    // is for. Offers Pick up, the same as a plain `stopped` session.
+    // Handed-off and stopped share stopped mode and Pick up. Require a
+    // state pill to distinguish their different lifecycle meanings.
     name: 'session: handed off, offers Pick up',
     render: (r) => renderSession(r, 'tunel-hoff2', session({
       mode: 'stopped', stateWord: 'handed-off', frames: detailFrames, stoppedAt: handedOffRow.last_activity,
@@ -2334,9 +2268,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // `handing-off` renders in `mode: 'running'` — the kill is still in
-    // flight, so the composer and trace stay live — but `isLive` counts it as
-    // live, so the action slot still offers Stop rather than Pick up.
+    // While handing-off termination is in progress, retain running-mode
+    // trace and composer plus Stop. The `isLive` predicate includes this state.
     name: 'session: handing off, still offers Stop',
     render: (r) => renderSession(r, 'tunel-hoff1', session({
       mode: 'running', stateWord: 'handing-off', frames: detailFrames,
@@ -2353,10 +2286,9 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // `unreachable` gets its own `mode`, distinct from both `running` and
-    // `stopped`: the resident's death is unproven, so it is not settled
-    // history the way `stopped` and `handed-off` are, and Stop stays offered
-    // because a stop on it is what settles the record.
+    // Unreachable means termination is unconfirmed, not settled history.
+    // Keep its separate mode and Stop control so the operator can establish
+    // termination before picking up.
     name: 'session: unreachable, still offers Stop',
     render: (r) => renderSession(r, 'tunel-unrch1', session({
       mode: 'unreachable', stateWord: 'unreachable', frames: detailFrames,
@@ -2373,8 +2305,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // Every control the permission card offers, at phone width: two decisions
-    // and one button per offer the harness made, in a row that wraps.
+    // Measure wrapping permission decisions and harness suggestions
+    // together at phone width.
     name: 'session: an approval card waiting on a decision',
     render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [...detailFrames, permissionCard] }), noop, NOW),
     inspect: (root) => {
@@ -2384,9 +2316,8 @@ const scenarios: Scenario[] = [
       for (const sel of ['[data-approve]', '[data-decline]', '[data-suggest="0"]']) {
         if (!card.querySelector(sel)) failures.push(`${sel}: not on the card at all`);
       }
-      // The input the operator is being asked about has to be legible, not
-      // merely present: a card that shows a tool name and hides the command
-      // is asking someone to grant authority over something they cannot read.
+      // Require readable command input before granting authority. Showing
+      // only the tool name would hide the operation being approved.
       const pre = card.querySelector('pre');
       const h = pre?.getBoundingClientRect().height ?? 0;
       if (h === 0) failures.push('the card shows the tool input nowhere with any height');
@@ -2395,8 +2326,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // Four options and a Send, each carrying a description under its label —
-    // the tallest, most crowded control group in the app.
+    // Measure described options and Send together in a crowded multi-select
+    // control group.
     name: 'session: an approval card asking a multi-select question',
     render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [questionCard] }), noop, NOW),
     inspect: (root) => {
@@ -2405,8 +2336,7 @@ const scenarios: Scenario[] = [
       if (!card) return ['no approval card on a session with a pending question'];
       if (card.querySelectorAll('[data-option]').length !== 4) failures.push('not every option is on the card');
       if (!card.querySelector('[data-answer]')) failures.push('a multi-select question has no Send');
-      // Wrapping is what keeps four options on a phone; anything past the
-      // right edge is a control nobody can tap.
+      // Require wrapping to keep every option and Send reachable on the phone.
       const bounds = root.getBoundingClientRect();
       for (const o of Array.from(card.querySelectorAll('[data-option], [data-answer]'))) {
         const rect = (o as HTMLElement).getBoundingClientRect();
@@ -2418,10 +2348,9 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // A plan is model-authored text on a screen that grants authority, so it
-    // is shown as text. This measures that it is shown at all — and, since
-    // this renders in a real browser, that the `<pre>` wraps rather than
-    // running off the side.
+    // Keep the model-authored plan as text on this authority-granting
+    // card. Verify it renders and wraps within the screen rather than
+    // scrolling sideways.
     name: 'session: an approval card carrying a plan',
     render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [planCard] }), noop, NOW),
     inspect: (root) => {
@@ -2435,9 +2364,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // Two questions offering the same words: eight buttons and a Send, and the
-    // one screen where a choice under one question must be visibly separate
-    // from the same word under the other.
+    // Repeat Yes/No across two questions and keep their four buttons
+    // visibly separate so one question's choice cannot imply the other's.
     name: 'session: an approval card asking two questions at once',
     render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [twoQuestionCard] }), noop, NOW),
     inspect: (root) => {
@@ -2447,8 +2375,8 @@ const scenarios: Scenario[] = [
       if (card.querySelectorAll('[data-option-key]').length !== 4) {
         failures.push('not every option is on the card under its own question');
       }
-      // The same word under two questions must be two controls, or the choice
-      // is being made for a question nobody answered.
+      // Address repeated labels by question as well as word, or a choice
+      // can apply to a question the operator did not answer.
       const first = card.querySelector('[data-option-key="0:Yes"]') as HTMLElement | null;
       const second = card.querySelector('[data-option-key="1:Yes"]') as HTMLElement | null;
       if (!first || !second) return [...failures, 'the two Yes options are not separately addressable'];
@@ -2459,19 +2387,16 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // A tool input with nothing to break a line on. Three separate places can
-    // carry it off the screen — the summary line, the `<pre>` under it, and a
-    // suggestion button built from the same string — and every fixture above
-    // uses text short enough that none of them is exercised.
+    // Exercise unbroken tool input in the summary, full input and derived
+    // suggestion button. Shorter fixtures do not test these width failures.
     name: 'session: an approval card carrying a long tool input',
     render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [longInputCard] }), noop, NOW),
     inspect: (root) => {
       const card = root.querySelector('[data-approval="r5"]') as HTMLElement | null;
       if (!card) return ['no approval card on a session with a pending request'];
       const failures = pastTheRightEdge(root, card, '.toolrow, pre, .btn, .approval-when');
-      // A `<pre>` that scrolls sideways hides the tail of the command the
-      // operator is being asked to authorise — the interesting end of a URL is
-      // the end of it.
+      // Wrap the full input rather than hiding the end of an authorised
+      // command or URL in horizontal scrolling.
       for (const pre of Array.from(card.querySelectorAll('pre'))) {
         const p = pre as HTMLElement;
         if (p.scrollWidth > p.clientWidth + 1) {
@@ -2485,11 +2410,9 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // Long option labels. An option is a flex item at `flex:1 1 40%`, and a
-    // flex item does not shrink below its own min-content width on its own —
-    // an unbreakable label is how a control ends up a legal 44px tall with its
-    // right half under the bezel, which is the one failure `assertTargets`
-    // (heights and the left edge) cannot see.
+    // Unbroken option labels can preserve a 44px height while their
+    // min-content width exceeds the phone. Measure the right edge in
+    // addition to `assertTargets`' height and left-edge checks.
     name: 'session: an approval card whose option labels run long',
     render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [longOptionCard] }), noop, NOW),
     inspect: (root) => {
@@ -2501,10 +2424,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // A question with nothing to tap. The controls here are an `<input>` and a
-    // Send, and every other question fixture in this file offers options — so
-    // before this screen existed the gate drew neither of them on any screen
-    // and went green having measured nothing about either.
+    // Include free-text input and Send when a question has no options.
+    // Option-only scenarios would never measure these controls.
     name: 'session: an approval card asking a question with no options',
     render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [openQuestionCard] }), noop, NOW),
     inspect: (root) => {
@@ -2515,13 +2436,12 @@ const scenarios: Scenario[] = [
       if (!input) failures.push('a question with no options offers nothing to type an answer into');
       if (!card.querySelector('[data-answer]')) failures.push('a typed answer has no Send');
       if (input) {
-        // The same size `.field input` sets for the composer, and measured
-        // here rather than read off the stylesheet: a rule further down the
-        // cascade can win, and the computed value is the only answer.
+        // Inspect the computed size rather than the source rule because
+        // later cascade rules can override the 16px input minimum.
         const size = parseFloat(getComputedStyle(input).fontSize);
         if (size < 16) failures.push(`the answer field's text computes to ${size}px, under the 16px .field input sets`);
-        // A flex child with no `min-width:0` collapses to nothing rather than
-        // overflowing, which `pastTheRightEdge` cannot see at all.
+        // Check for an unusably narrow input too. Right-edge checks cannot
+        // detect a field that fits by collapsing.
         if (input.getBoundingClientRect().width < 100) {
           failures.push(`the answer field is only ${Math.round(input.getBoundingClientRect().width)}px wide`);
         }
@@ -2530,8 +2450,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // The field that does not echo, and the one line under it. Both are drawn
-    // nowhere else in this file.
+    // Measure the password input and its explanatory line, which
+    // ordinary question fixtures omit.
     name: 'session: an approval card asking for an answer it will not echo',
     render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [secretQuestionCard] }), noop, NOW),
     inspect: (root) => {
@@ -2550,10 +2470,9 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // The longest sentence any card carries, and the one that has to be read
-    // rather than skimmed: the request is still open, and only a stop settles
-    // it. Measured because a block that overflows its card is a sentence
-    // nobody finishes.
+    // Require the unreachable-session explanation to remain readable
+    // within its card. The request remains unresolved until Stop, so the
+    // reason decisions are unavailable must not overflow.
     name: 'session: an approval card on a session that cannot be reached',
     render: (r) => renderSession(r, 'tunel-unrch1', session({
       mode: 'unreachable', stateWord: 'unreachable', frames: [permissionCard],
@@ -2571,10 +2490,9 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // A resident that ends while it is waiting takes its questions with it and
-    // no outcome is recorded for them, so this card stays pending forever.
-    // Live controls on it would be wired to a request the control plane has
-    // already forgotten.
+    // A stopped resident no longer has the control plane's pending
+    // request, even if its stored approval has no outcome. Do not offer
+    // controls for that unanswered historical card.
     name: 'session: an approval card on a session that has stopped',
     render: (r) => renderSession(r, 'dotfiles-b70a', session({
       mode: 'stopped', stateWord: 'stopped', frames: [permissionCard], stoppedAt: stoppedRow.last_activity,
@@ -2588,15 +2506,10 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // The back button used to be a plain in-flow child of the shell, so a
-    // long enough conversation pushed the *document* past the viewport and
-    // carried the button off the top of the screen with it. The session
-    // screen is now a fixed column that never scrolls the document
-    // (`.session-column`, app.css): a long conversation has to land in the
-    // trace pane's own scroller. This scenario keeps guarding the property
-    // the stickiness was for — with a conversation that outgrows a phone,
-    // the way out is still on screen — under the new mechanism. Only a real
-    // browser can tell: jsdom returns zero for every measurement.
+    // Keep Back visible with an overflowing conversation and full draft.
+    // An in-flow session previously scrolled it off screen. The fixed
+    // `.session-column` must confine overflow to the trace pane. This needs
+    // real geometry rather than jsdom's zero measurements.
     name: 'session: the way back stays on screen when the trace outgrows the viewport',
     render: (r) => renderSession(r, 'tunel-2f3a', session({
       frames: longConversationFrames,
@@ -2610,16 +2523,14 @@ const scenarios: Scenario[] = [
       if (before.height < 44 || before.width < 44) {
         failures.push(`back button is ${Math.round(before.width)}x${Math.round(before.height)}, under the 44px minimum`);
       }
-      // The conversation has to have genuinely outgrown the pane for this
-      // scenario to mean anything — a short trace would pass everything
-      // below while proving nothing.
+      // Require actual pane overflow so a short fixture cannot pass without
+      // exercising the navigation failure.
       const tail = root.querySelector('[data-tail]') as HTMLElement | null;
       if (!tail || tail.scrollHeight <= tail.clientHeight + 1) {
         failures.push('the long conversation did not overflow the trace pane, so nothing here is proven');
       }
-      // And it must have gone *into the pane*, not into the page: a document
-      // taller than the viewport is one that scrolls, and the way out leaves
-      // the top of the screen with it.
+      // Confine overflow to the pane. A document taller than the viewport
+      // can scroll Back off screen.
       if (document.documentElement.scrollHeight > window.innerHeight) {
         failures.push(
           `the conversation pushed the document to ${document.documentElement.scrollHeight}px against a ` +
@@ -2636,11 +2547,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // An absolute path is one token with no spaces, so there is nothing for
-    // the browser to wrap it at: it runs straight off the edge and most of
-    // what the line says cannot be read. Only a real browser can answer this —
-    // jsdom measures every box as zero — and it is the same class as the tool
-    // rows that shipped as blank strips.
+    // Use a long unbroken folder component to expose context-line overflow
+    // that jsdom's zero measurements cannot detect.
     name: 'session: a long working directory in the header',
     render: (r) => renderSession(r, 'tunel-2f3a', session({
       dir: '/home/op/Programs/my_projects/tunel/notes/evidence/averylongsinglewordfoldernamewithnobreakopportunities',
@@ -2655,9 +2563,8 @@ const scenarios: Scenario[] = [
       if (r.right > bounds.right + 0.5) {
         failures.push(`the folder line ends ${Math.round(r.right - bounds.right)}px past the screen's right edge`);
       }
-      // The box can fit the screen while the text spills out of the box, which
-      // is the same distinction the card labels are measured on: a line the
-      // reader cannot finish is the defect, not a wide element.
+      // Check text overflow independently of box width, as for card labels.
+      // A fitting box can still leave the path's end unreadable.
       if (ctx.scrollWidth > ctx.clientWidth + 1) {
         failures.push(
           `the folder line draws ${Math.round(ctx.scrollWidth - ctx.clientWidth)}px more text than its box shows`,
@@ -2681,9 +2588,8 @@ const scenarios: Scenario[] = [
   {
     name: 'files: reading a file, with the rail',
     render: (r) => renderFiles(r, filesView({
-      // A file large enough to have a rail at all: the ball appears above one
-      // window's worth of bytes, and this scenario is the only place the 44px
-      // rule is measured on it.
+      // Use more than one window's byte capacity so the rail renders and
+      // its ball's target is actually measured.
       file: {
         path: 'crates/tunel-cp/src/browse.rs', total: 412_000,
         windows: [{ offset: 98_304, length: 24_576, text: READER_TEXT, first_line: 36 }],
@@ -2691,18 +2597,12 @@ const scenarios: Scenario[] = [
       },
     }), filesNoop, NOW),
   },
-  // The preview's screens. `check:targets` renders one at a time and
-  // measures only what it is told to open, so a screen absent from this list
-  // is a screen where the 44px rule is enforced nowhere: the device story
-  // visits some of them, and nothing else measures geometry at all.
+  // Include preview states explicitly: this gate measures only listed
+  // screens, while the device story visits only some preview states.
   {
-    // What a PDF reaches only when it could not be handed to the engine's own
-    // viewer: one control, the way back alone in the bar, and no prose, over
-    // a path long enough to need cutting. It is the only geometry measurement
-    // of that control anywhere — the device story hands off successfully and
-    // never draws it — so this scenario is load-bearing despite measuring in
-    // Chromium.
-    name: 'preview: a PDF that could not be handed off, one control',
+    // A PDF in the in-app viewer under a shortened long path: Back is the
+    // screen's one control, and the size stays beside the path.
+    name: 'preview: a PDF in the in-app viewer, under a long path',
     render: (r) => renderPreview(r, previewView({
       path: 'drafts/evidence/2026-08-21-phone-approved-deploy-on-device/report.pdf',
       kind: 'pdf',
@@ -2723,8 +2623,8 @@ const scenarios: Scenario[] = [
       kind: undefined, token: undefined, unanswered: true,
     }), previewNoop),
   },
-  // A folder that is an app and a page: no control of their own, each row
-  // tapped whole opens the app.
+  // App folders, manifests and pages use the whole row as the open
+  // target, rather than adding a separate control.
   {
     name: 'files: a folder that is an app, and a page row',
     render: (r) => renderFiles(r, filesView({
@@ -2736,17 +2636,15 @@ const scenarios: Scenario[] = [
       ],
     }), filesNoop, NOW),
   },
-  // The app screen. The frame itself is not rendered here: its `src` would
-  // reach for a network address in the middle of a geometry check, and the
-  // bar above it — Back at the left, the App switch at the right — is the
-  // same bar in every state.
+  // Omit a live app iframe to avoid network requests during geometry
+  // checks. Measure the shared Back/App bar in every screen state instead.
   {
     name: 'app: starting, under the back bar, the App switch on at its right',
     render: (r) => renderAppFrame(r, appView(), appNoop, 'https://10.7.0.1:8443/'),
     inspect: (r) => switchAtTheRight(r, true),
   },
-  // The switch off: the reader under the same bar, the app's shell hidden
-  // rather than removed.
+  // With App off, retain the hidden app shell while measuring the
+  // source reader under the shared bar.
   {
     name: 'app: the App switch off, the page read in the reader',
     render: (r) => renderAppFrame(r, appView({
@@ -2776,6 +2674,57 @@ const scenarios: Scenario[] = [
     }), appNoop, 'https://10.7.0.1:8443/'),
   },
   {
+    name: 'file: a Markdown file in the editor, the App switch at the right, the microphone centred below',
+    render: (r) => renderEditorScreen(r, editorScreenView(), editorNoop),
+    inspect: (r) => [...rightOfBar(r, 'switch'), ...micCentred(r)],
+  },
+  {
+    name: 'file: changes since it was opened, Undo where the switch was',
+    render: (r) => renderEditorScreen(r, editorScreenView({ doc: editorDoc({ dirty: true }) }), editorNoop),
+    inspect: (r) => rightOfBar(r, 'undo'),
+  },
+  {
+    name: 'file: code, no switch',
+    render: (r) => renderEditorScreen(r, editorScreenView({
+      path: 'src/main.rs', switchable: false,
+      doc: editorDoc({ path: 'src/main.rs', loaded: READER_TEXT, total: READER_TEXT.length, bytes: READER_TEXT.length }),
+    }), editorNoop),
+    inspect: (r) => [...rightOfBar(r, 'none'), ...micCentred(r)],
+  },
+  {
+    name: 'file: the rendered Markdown, with a resolved link, no bottom bar',
+    render: (r) => renderEditorScreen(r, editorScreenView({
+      rendered: true, links: new Map([['src/main.rs', 'src/main.rs']]),
+    }), editorNoop),
+    inspect: (r) => [
+      ...rightOfBar(r, 'switch'),
+      ...((r.querySelector('[data-edit-bar]') as HTMLElement).getBoundingClientRect().height > 0 ? ['the rendered view has a bottom bar'] : []),
+    ],
+  },
+  {
+    name: 'file: a save that failed, and a window that got no answer',
+    render: (r) => renderEditorScreen(r, editorScreenView({ doc: editorDoc({ failed: true, unanswered: true }) }), editorNoop),
+  },
+  {
+    name: 'file: the conflict sheet',
+    render: (r) => renderEditorScreen(r, editorScreenView({ doc: editorDoc({ conflict: conflictOf() }) }), editorNoop),
+  },
+  {
+    name: 'file: the compare sheet',
+    render: (r) => renderEditorScreen(r, editorScreenView({
+      doc: editorDoc({ conflict: conflictOf({ diskText: EDITOR_TEXT.replace('directly', 'on its own') }) }),
+    }), editorNoop),
+  },
+  {
+    name: 'app: the App switch off, the page in the editor',
+    render: (r) => renderAppFrame(r, appView({ name: 'runtime monitoring' }), appNoop, 'https://10.7.0.1:8443/',
+      editorScreenView({
+        path: 'drafts/exercises/runtime_monitoring.html', switchable: false, back: 'Back',
+        doc: editorDoc({ path: 'drafts/exercises/runtime_monitoring.html', from: { kind: 'app' } }),
+      })),
+    inspect: (r) => switchAtTheRight(r, false),
+  },
+  {
     name: 'files: a file that is not text',
     render: (r) => renderFiles(r, filesView({
       file: {
@@ -2794,9 +2743,9 @@ function run(): ScenarioResult[] {
   const expected = (window as typeof window & { __TARGET_EXPECTED_SCHEME__?: 'light' | 'dark' })
     .__TARGET_EXPECTED_SCHEME__;
   if (expected === 'dark') {
-    // The bundled headless shell ignores --force-dark-mode for the CSS media
-    // feature. Enable the exact dark-color-scheme rule in this isolated page's
-    // CSSOM rather than copying its declarations into test-only CSS.
+    // The bundled headless shell ignores `--force-dark-mode` for CSS media
+    // queries. Activate the actual stylesheet rule in this isolated page's
+    // CSSOM instead of copying declarations into test-only CSS.
     let activated = false;
     for (const sheet of Array.from(document.styleSheets)) {
       for (const rule of Array.from(sheet.cssRules)) {
@@ -2813,30 +2762,27 @@ function run(): ScenarioResult[] {
   }
   for (const s of scenarios) {
     const wrap = document.createElement('div');
-    // The iPhone viewport width the 44px rule is measured against —
-    // independent of whatever window size headless Chromium happens to
-    // launch with, since px-based CSS wrapping depends on the containing
-    // block, not the viewport.
+    // Use a 390px phone containing block independently of Chromium's
+    // launch size, since wrapping depends on the containing block.
     wrap.style.width = '390px';
     wrap.style.boxSizing = 'border-box';
-    // A transform makes this wrapper the containing block for `position:fixed`
-    // descendants — CSS's own rule, not a trick. The session screen is a fixed
-    // column sized against the viewport (`.session-column`, app.css); without
-    // this it escapes the 390px box, lays out at headless Chromium's own
-    // window width, and every measurement below is of a screen no phone
-    // shows. On a phone the viewport *is* the 390px box, so containing it
-    // here is what makes the geometry match.
+    // A transform makes this wrapper the containing block for fixed
+    // descendants. Otherwise `.session-column` escapes to Chromium's
+    // window width and measurements no longer represent a phone. On the
+    // phone the viewport itself supplies this containing width.
     wrap.style.transform = 'translateZ(0)';
     document.body.appendChild(wrap);
-    // Per scenario, because a throw anywhere in here otherwise takes the whole
-    // page's results with it and the runner can only report that something,
-    // somewhere, went wrong.
+    // Report exceptions per scenario so one throw cannot discard all
+    // results and leave the runner without a failing screen's identity.
     try {
       s.render(wrap);
       results.push({ name: s.name, failures: [...assertTargets(wrap, true), ...(s.inspect?.(wrap) ?? [])] });
     } catch (err) {
       results.push({ name: s.name, failures: [`threw: ${(err as Error).message}`] });
     }
+    // A mounted editor keeps listeners and frames on the document. Destroy
+    // it with its screen.
+    clearEditor(wrap);
     wrap.remove();
   }
   return results;

@@ -3,20 +3,14 @@ use std::collections::HashMap;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
-/// Minimal `App` for driving `handle_cp` and `run_unix` without a whole
-/// daemon around them — mirrors `cardlink.rs`'s own `app_for_test`.
+/// Construct handler state without starting a daemon, as in `cardlink` tests.
 fn app_for_test() -> Arc<App> {
     let dir = tempfile::tempdir().unwrap();
     app_rooted_at(dir.path())
 }
 
-/// `app_for_test` for a test that needs the registry file to outlive the
-/// constructor. `app_for_test`'s temporary directory is removed as it
-/// returns, so the `App` it hands back has a `registry_path` under a
-/// directory that no longer exists — fine for everything that never opens
-/// it, and useless for anything that does.
-/// A nonce log under the test's own directory. Fresh per `App`, so no test
-/// here can spend a nonce another one is about to use.
+/// The helper uses a per-app nonce log so tests cannot spend each other's
+/// nonces.
 fn nonce_log(dir: &std::path::Path) -> std::sync::Arc<proto::freshness::NonceLog> {
     std::sync::Arc::new(
         proto::freshness::NonceLog::open(
@@ -79,29 +73,18 @@ fn frame(text: &str) -> proto::frame::Frame {
     }
 }
 
-/// `frame` with an explicit `channel`, so a test can pin exactly whether
-/// a frame's own channel field agrees with an outer one — necessary for
-/// telling apart "this arm checks the value" from "this arm checks
-/// equality," which `frame`'s always-`"control"` default cannot do.
+/// Vary the frame channel independently of the outer channel to
+/// distinguish value checks from equality checks.
 fn frame_on(channel: &str, text: &str) -> proto::frame::Frame {
     let mut f = frame(text);
     f.channel = channel.to_string();
     f
 }
 
-/// Both halves of "per-device" in one test, because each alone passes an
-/// implementation that is wrong in the other direction: an arm that sends
-/// nothing at all satisfies "the other device heard nothing", and an arm
-/// that sends to every device in the map satisfies "the named device heard
-/// it". Only the pair says the frame went where it was addressed.
-///
-/// This is what makes `Direct` worth having over `Deliver`. `Deliver` is
-/// broadcast by the hub to every device subscribed to `control`, so a file
-/// window answered that way would cross the link of every other enrolled
-/// phone.
-/// An app answer goes to the connection whose open carried the nonce,
-/// with the origin built from this daemon's own, and to nobody else of the
-/// same device.
+/// Check both delivery to the requester and absence on the other route.
+/// Either alone permits an implementation that drops or broadcasts
+/// every reply. App answers must reach the opening connection, even
+/// when the same device has a newer connection.
 #[tokio::test]
 async fn an_app_answer_reaches_the_connection_that_opened_it() {
     let app = app_for_test();
@@ -165,7 +148,6 @@ async fn an_app_refusal_carries_its_word_and_an_unrouted_one_reaches_nobody() {
         reason: proto::app::AppRefusal::BadManifest,
         detail: Some("command is empty".into()),
     };
-    // No open was stamped for this nonce: nobody asked, so nobody hears it.
     handle_cp(&app, refusal("unasked")).await;
     assert!(opener_rx.try_recv().is_err() && newest_rx.try_recv().is_err());
 
@@ -228,10 +210,8 @@ async fn a_direct_frame_reaches_the_device_it_names_and_no_other() {
     );
 }
 
-/// A device that is not in the map is not an error and not a panic: it is
-/// a phone that disconnected between asking and being answered, which is
-/// ordinary. The assertion is that the answer is not handed to whoever
-/// happens to be connected instead.
+/// A phone may disconnect before its answer arrives. Drop that reply
+/// rather than send it to whichever device remains connected.
 #[tokio::test]
 async fn a_direct_frame_for_an_absent_device_reaches_nobody() {
     let (present_tx, mut present_rx) = mpsc::channel(4);
@@ -253,10 +233,9 @@ async fn a_direct_frame_for_an_absent_device_reaches_nobody() {
     );
 }
 
-/// A device can have the installed app and a Safari tab connected at the
-/// same time. The request-scoped route must beat the device's newest
-/// connection, or that other page discards a final it never requested and
-/// the speaking page waits until its local deadline.
+/// Installed apps and Safari tabs can share a device id. Route dictation
+/// results to the requesting connection, or another tab discards them
+/// while the requesting page waits until its deadline.
 #[tokio::test]
 async fn a_dictation_final_returns_to_the_connection_that_began_it() {
     let (asking_tx, mut asking_rx) = mpsc::channel(4);
@@ -325,13 +304,9 @@ async fn a_dictation_result_without_its_origin_does_not_fall_back_to_another_tab
     );
 }
 
-/// A minted preview reaches the device the control plane named, as a
-/// `preview_ready` carrying the token — and reaches no other device.
-///
-/// Both halves for `a_direct_frame_reaches_the_device_it_names_and_no_other`'s
-/// reason, and it matters more here: what is being routed is a capability.
-/// A URL delivered to the wrong phone is that phone able to read a file in
-/// a resident's working directory, on a plain GET, with no session.
+/// Check intended delivery and isolation together for capabilities.
+/// A preview URL sent to another phone authorizes a plain GET of the
+/// resident's file without a Noise session.
 #[tokio::test]
 async fn a_minted_preview_reaches_the_device_it_was_minted_for_and_no_other() {
     let app = app_for_test();
@@ -374,11 +349,9 @@ async fn a_minted_preview_reaches_the_device_it_was_minted_for_and_no_other() {
     );
 }
 
-/// An older control plane still writes `scripts` on a mint, and its PDF
-/// previews must still reach the phone. A line this link cannot parse is
-/// dropped with a warning, and a dropped mint is the ten-second silence a
-/// preview failure already cannot explain — so this is the deploy window's
-/// shape, where `tunneld` has been restarted and `tunel-cp` has not.
+/// The daemon accepts the legacy `scripts` field during mixed-version restarts.
+/// Dropping an otherwise valid mint leaves the phone waiting for its
+/// preview-answer deadline without a specific refusal.
 #[tokio::test]
 async fn a_mint_from_a_control_plane_that_still_writes_scripts_still_sends() {
     let app = app_for_test();
@@ -388,8 +361,8 @@ async fn a_mint_from_a_control_plane_that_still_writes_scripts_still_sends() {
         .await
         .insert("asked".to_string(), asked_tx);
 
-    // Built by adding the field to what this build writes, so the literal
-    // cannot drift away from the real shape of a line.
+    // Derive the legacy example from current serialization so all fields
+    // except the deliberately added legacy field stay current.
     let mut line = serde_json::to_value(CpToTun::PreviewMinted {
         device_id: "asked".to_string(),
         model_id: "m1".to_string(),
@@ -420,9 +393,8 @@ async fn a_mint_from_a_control_plane_that_still_writes_scripts_still_sends() {
     }
 }
 
-/// A mint of any kind but `pdf` is one the phone refuses and no route serves,
-/// so no frame is built for it, and the refusal is counted. An older control
-/// plane minting a page is where this comes from.
+/// A legacy HTML mint is unservable and rejected by the phone. Count
+/// the refusal and send no unusable frame.
 #[tokio::test]
 async fn a_minted_preview_of_kind_html_is_refused_rather_than_sent() {
     let app = app_for_test();
@@ -456,9 +428,8 @@ async fn a_minted_preview_of_kind_html_is_refused_rather_than_sent() {
     );
 }
 
-/// A mint naming no token builds `preview/` — a URL for something else
-/// entirely — so no frame is built at all, and the refusal is counted like
-/// every other thing this link would not carry.
+/// An empty token would produce `preview/`, not a usable capability URL.
+/// Count the refusal without building a frame.
 #[tokio::test]
 async fn a_minted_preview_with_no_token_is_refused_rather_than_sent() {
     let app = app_for_test();
@@ -492,13 +463,9 @@ async fn a_minted_preview_with_no_token_is_refused_rather_than_sent() {
     );
 }
 
-/// Property: every fenced refusal bumps `App::cp_link_refusals`, and an
-/// ordinary message that passes the fence does not. This is the counter
-/// a review asked for: nothing today carries a fenced refusal
-/// into a trace the operator's phone can read (see the field's own doc
-/// comment for why), but this at least makes it observable to a test —
-/// and, since the field is `pub`, to any future operational check —
-/// rather than existing only as a log line nothing counts.
+/// The test checks control-link refusal counts independently of logs, with no
+/// increment for admitted messages. These refusals have no phone-readable trace
+/// record.
 ///
 /// Mutation: delete the `note_cp_link_refusal(app)` call from the
 /// `Deliver` arm's channel-value check — the counter stays at 0 after
@@ -544,12 +511,8 @@ async fn a_fenced_refusal_increments_the_counter_and_an_ordinary_message_does_no
     );
 }
 
-/// Property: a `Deliver` naming the `update` channel is never stored, so
-/// it can never be replayed or broadcast to a phone; the identical shape
-/// on an ordinary channel is stored as usual. Both fields are set to the
-/// same value in each half here on purpose, so this test isolates the
-/// value check from the equality check the next test covers — see that
-/// test's own doc comment for why the two must be separate.
+/// The test keeps both channel fields equal to isolate the `update` value
+/// check. It also verifies an ordinary channel still publishes.
 ///
 /// Mutation: delete the `is_update_channel` checks from the `Deliver` arm
 /// of `handle_cp` (leaving the equality check in place) — the first half
@@ -592,19 +555,13 @@ async fn a_deliver_naming_update_is_never_stored() {
     );
 }
 
-/// Property: a `Deliver` whose outer `channel` names an ordinary channel
-/// but whose *frame* carries `channel: "update"` is refused just the
-/// same — the exact shape a forger on the cp link can send, since
-/// `Hub::ingest` stores and the hub broadcasts by the frame's own
-/// channel, never by this outer field. Checking only the outer field (an
-/// earlier version of this fence did exactly that) would store this
-/// frame on `update` and broadcast it to every device subscribed there.
+/// A forged outer ordinary channel must not hide an `update` frame:
+/// the hub stores and broadcasts by the frame's own channel. Checking
+/// only the outer value admits this forgery.
 ///
-/// Every other fence test in this file sets both channel fields to the
-/// same value, which is exactly the blindness that let the mismatch bug
-/// ship — a test that can't tell "checks the outer field" from "checks
-/// the frame's field" can't catch a fence that checks the wrong one.
-/// This test is the one that can.
+/// Removing equality alone does not fail this case because the inner
+/// `update` value check still rejects it. The non-update mismatch test
+/// separately proves equality is enforced.
 ///
 /// Mutation: revert the whole arm to checking only
 /// `is_update_channel(&channel)`, the exact shape of the original bug —
@@ -644,20 +601,9 @@ async fn a_deliver_whose_frame_channel_disagrees_with_its_outer_channel_is_refus
     );
 }
 
-/// Property, isolated from the value check above: a `Deliver` whose two
-/// channel fields disagree is refused **even when neither one is
-/// `update`**. Refusing any disagreement outright, rather than checking
-/// only whether either field happens to say `update`, closes the whole
-/// class of mismatch rather than only the one channel a value check can
-/// name. This is the one test in the file where deleting only the
-/// equality check (and nothing else) changes the outcome, because with
-/// both fields naming ordinary channels, `is_update_channel` never fires
-/// on either one.
-///
-/// Mutation: delete the `channel != frame.channel` check from the
-/// `Deliver` arm, leaving the `is_update_channel` value checks in place
-/// — this frame is then stored under `trace/m2` (the frame's own
-/// channel; `Hub::ingest` keys off it), and the assertion below fails.
+/// The test uses two non-update channels to isolate equality enforcement.
+/// Removing only `channel != frame.channel` stores the frame on `trace/m2` and
+/// fails this test, while either `update` value check remains inactive.
 #[tokio::test]
 async fn a_deliver_with_mismatched_channel_fields_is_refused_even_when_neither_is_update() {
     let app = app_for_test();
@@ -689,10 +635,9 @@ async fn a_deliver_with_mismatched_channel_fields_is_refused_even_when_neither_i
     );
 }
 
-/// Property: a `History` reply naming `update` never reaches the device
-/// it was addressed to; the identical reply on an ordinary channel does.
-/// Every frame carries the same channel as the outer field on purpose —
-/// see the mismatch test below for the case where they disagree.
+/// Equal inner and outer `update` channels isolate the value check.
+/// Retain the ordinary-channel
+/// case to reject an implementation that drops every history answer.
 ///
 /// Mutation: delete the `is_update_channel` checks from the `History` arm
 /// (leaving the equality check in place) — the first half fails, because
@@ -734,11 +679,10 @@ async fn a_history_reply_naming_update_never_reaches_a_device() {
     );
 }
 
-/// Property: a `History` reply whose outer `channel` claims an ordinary
-/// channel but whose frames carry `channel: "update"` is refused just
-/// the same — the exact shape a forger can send, reproducing the same
-/// class of bug the `Deliver` mismatch test names, on the arm that also
-/// answers a device directly (`app.direct`) rather than through the hub.
+/// The test exercises the channel-forgery case on direct history routing.
+/// Checking only the ordinary outer channel would deliver an `update` frame to
+/// the device. Removing equality alone is insufficient to fail this case
+/// because the frame-channel value check also rejects it.
 ///
 /// Mutation: revert the whole arm to checking only
 /// `is_update_channel(&channel)`, the original bug's shape — the forged
@@ -770,12 +714,8 @@ async fn a_history_reply_whose_frame_channel_disagrees_with_its_outer_channel_is
     );
 }
 
-/// Property, isolated from the value check above: a `History` reply
-/// whose frames disagree with its outer channel is refused **even when
-/// neither one is `update`**. Deleting only the equality check does not
-/// change the outcome of the sibling test above (the value check on
-/// `frames` still catches an `update`-shaped forgery independently); this
-/// is the test where it does.
+/// The test uses mismatched ordinary channels so only the equality check can
+/// refuse the reply.
 ///
 /// Mutation: delete the `frames.iter().any(|f| f.channel != channel)`
 /// check from the `History` arm, leaving the `is_update_channel` value
@@ -805,12 +745,9 @@ async fn a_history_reply_with_mismatched_channel_fields_is_refused_even_when_nei
     );
 }
 
-/// Property: a `Tail` reply naming `update` never reaches the device it
-/// was addressed to; the identical reply on an ordinary channel does.
-/// `Tail`'s relay runs on its own spawned task, so this sleeps briefly
-/// to give it a chance to run before either assertion. Every frame
-/// carries the same channel as the outer field on purpose — see the
-/// mismatch test below for the case where they disagree.
+/// The test keeps channel fields equal to isolate the `update` value check.
+/// Allow the spawned tail relay to run before assertions. The ordinary-channel
+/// case rejects implementations that drop every reply.
 ///
 /// Mutation: delete the `is_update_channel` checks from the `Tail` arm
 /// (leaving the equality check in place) — the first half fails, because
@@ -858,11 +795,10 @@ async fn a_tail_reply_naming_update_never_reaches_a_device() {
     );
 }
 
-/// Property: a `Tail` reply whose outer `channel` claims an ordinary
-/// channel but whose frames carry `channel: "update"` is refused just the
-/// same — the third arm of the same reproduction, and the one whose
-/// relay runs on a spawned task, so this also proves the mismatch check
-/// runs *before* that task is ever spawned rather than being raced by it.
+/// The handler rejects a forged inner `update` channel before spawning the
+/// relay. Checking only the ordinary outer channel admits the forgery. Removing
+/// equality alone still leaves the inner `update` check, so the separate
+/// non-update mismatch case is required to prove equality enforcement.
 ///
 /// Mutation: revert the whole arm to checking only
 /// `is_update_channel(&channel)`, the original bug's shape — the forged
@@ -896,9 +832,9 @@ async fn a_tail_reply_whose_frame_channel_disagrees_with_its_outer_channel_is_re
     );
 }
 
-/// Property, isolated from the value check above: a `Tail` reply whose
-/// frames disagree with its outer channel is refused **even when neither
-/// one is `update`**.
+/// The test uses two ordinary channels to isolate equality enforcement.
+/// Removing the frame/outer mismatch check delivers this tail even while
+/// `update` value checks remain.
 ///
 /// Mutation: delete the `frames.iter().any(|f| f.channel != channel)`
 /// check from the `Tail` arm, leaving the `is_update_channel` value
@@ -930,11 +866,8 @@ async fn a_tail_reply_with_mismatched_channel_fields_is_refused_even_when_neithe
     );
 }
 
-/// Property: a `Direct` frame whose own `frame.channel` is `update` never
-/// reaches the device it was addressed to — `Direct` carries no separate
-/// channel field, so the fence must read `frame.channel` rather than a
-/// sibling like the other three arms have. The identical frame on an
-/// ordinary channel is delivered.
+/// The frame channel is `Direct`'s only channel field. Also verify an
+/// ordinary frame still reaches the device.
 ///
 /// Mutation: delete the `is_update_channel` check from the `Direct` arm
 /// — the first half fails, because the deploy-shaped frame reaches the
@@ -974,9 +907,8 @@ async fn a_direct_frame_on_update_never_reaches_a_device() {
     );
 }
 
-/// Property: `check_cp_peer` refuses a peer whose (injected) cgroup names
-/// a completely different unit, and accepts one whose cgroup names
-/// exactly the configured one.
+/// The test retains the matching control-plane case to check valid admission
+/// too.
 ///
 /// Mutation: change `check_cp_peer`'s `cgroup_names_unit(&cgroup, unit)`
 /// to always return `true` — the resident-shaped cgroup is then accepted
@@ -999,21 +931,10 @@ fn check_cp_peer_matches_only_the_configured_unit() {
     );
 }
 
-/// Property: a unit whose name merely *contains* the configured unit as
-/// a substring — e.g. a resident's own transient unit
-/// `resident-tunel-cp.service-x.service`, which a crafted `model_id` of
-/// `"tunel-cp.service-x"` produces — is refused. This is exactly the case
-/// a naive `cgroup.contains(unit)` comparison accepts and the whole-
-/// segment comparison `cgroup_names_unit` performs does not; the previous
-/// test's two cases (a completely unrelated unit, and an exact match)
-/// cannot distinguish "checks the whole segment" from "checks a
-/// substring," because neither of its cgroups contains the configured
-/// unit as a substring without also being an exact segment match (or a
-/// non-match at all) — this test is the one that can.
-///
-/// Mutation: change `check_cp_peer` back to `cgroup.contains(unit)` —
-/// this test fails, because the substring is present even though no path
-/// segment equals `tunel-cp.service`.
+/// A crafted `model_id` of `tunel-cp.service-x` produces a resident unit
+/// whose name contains the configured unit without a whole-segment match.
+/// Replacing `cgroup_names_unit` with `contains` fails this case, whereas
+/// unrelated and exact-match cases would both still pass.
 #[test]
 fn check_cp_peer_refuses_a_unit_that_merely_contains_the_name_as_a_substring() {
     assert!(
@@ -1027,10 +948,7 @@ fn check_cp_peer_refuses_a_unit_that_merely_contains_the_name_as_a_substring() {
     );
 }
 
-/// Property: an empty configured unit refuses every peer rather than
-/// matching every cgroup line's leading empty path segment (every
-/// absolute cgroup path has one: `"/foo/bar".split('/')` yields
-/// `["", "foo", "bar"]`).
+/// An empty unit matches an absolute path's leading empty segment.
 ///
 /// Mutation: delete the `unit.is_empty()` guard from `check_cp_peer` —
 /// this test fails because the empty unit matches the leading empty
@@ -1043,18 +961,11 @@ fn check_cp_peer_refuses_an_empty_configured_unit() {
     );
 }
 
-/// Property: `run_unix` refuses a connection at accept, before reading
-/// anything it sends, when the configured peer check's cgroup reader
-/// names something other than the control plane — and it does so by
-/// actually closing the socket, not by silently ignoring what arrives.
-/// Drives the real accept path against a real `UnixListener`, so the
-/// `SO_PEERCRED` sample is a real one (this test process's own pid); the
-/// injected reader stands in for what `/proc/<pid>/cgroup` would say.
-/// Also asserts the refusal is counted: a refused connection is the
-/// louder security signal of the two `cp_link_refusals` covers (an
-/// active probe of the socket, not just one malformed message on a
-/// connection that was already let in), so it must not be the quieter
-/// one in the code.
+/// The test exercises refusal before reading on a real Unix socket with real
+/// `SO_PEERCRED`, injecting only the cgroup text. Check socket closure, absence
+/// of publication and the shared refusal count. Count refused connections too:
+/// opening the socket actively probes admission, unlike a refused message on an
+/// admitted connection.
 ///
 /// Mutation: change `check_cp_peer`'s `cgroup_names_unit(&cgroup, unit)`
 /// to always return `true` — the connection is then served, the
@@ -1081,19 +992,16 @@ async fn a_peer_whose_injected_cgroup_names_a_resident_is_refused() {
         frame: frame("should never be stored"),
     })
     .unwrap();
-    // Best-effort: the server may already have closed its end by the
-    // time this write happens, and that is exactly the property under
-    // test, not a reason to fail the write.
+    // The server may close before this write. That is the expected refusal,
+    // so a write failure is not a test failure.
     let _ = client.write_all(format!("{line}\n").as_bytes()).await;
 
     let mut buf = [0u8; 8];
     let result = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf))
         .await
         .expect("timed out waiting for the refused connection to close");
-    // The server drops the accepted stream without reading the line this
-    // test just wrote, which the kernel is free to surface as either a
-    // clean EOF or a reset — both mean the same thing here: the
-    // connection was not served.
+    // Dropping a stream with unread bytes may report EOF or reset.
+    // Both establish that the refused connection was closed.
     match result {
         Ok(0) => {}
         Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
@@ -1117,13 +1025,8 @@ async fn a_peer_whose_injected_cgroup_names_a_resident_is_refused() {
     handle.abort();
 }
 
-/// An activity map arriving here is this daemon's only news that a
-/// resident has gone. Property: ingesting one drops every device's opt-ins
-/// for residents it does not name, and leaves the ones it does alone.
-///
-/// The surviving id is the half that matters. A prune that simply cleared
-/// every set would pass an assertion about the removed one, and would
-/// silence every alert the operator asked for on every state change.
+/// Check retained as well as removed opt-ins. Clearing every set would
+/// pass a deletion-only check while disabling alerts on live residents.
 ///
 /// Mutation: make the ingest arm collect the ids from an empty vector
 /// rather than from the frame — `live` survives, and this fails.
@@ -1166,8 +1069,7 @@ async fn an_activity_map_prunes_opt_ins_for_residents_it_does_not_name() {
         "the map's own ids are what the opt-ins were pruned to"
     );
 
-    // And the map itself still reached the hub: pruning is something the
-    // ingest does as well as its job, never instead of it.
+    // Pruning must not replace normal activity-map publication.
     assert!(
         matches!(
             app.hub.lock().await.replay("control", 0, 0),
@@ -1177,11 +1079,8 @@ async fn an_activity_map_prunes_opt_ins_for_residents_it_does_not_name() {
     );
 }
 
-/// Property: `run_unix` serves a connection normally when the configured
-/// peer check's cgroup reader names the control plane — the complement
-/// of the refusal test above, so that test alone can't pass an
-/// implementation that refuses every connection regardless of what the
-/// reader says.
+/// Pair the refusal test with real-socket admission so an always-refusing
+/// implementation cannot pass.
 ///
 /// Mutation: make `check_cp_peer` always return `Err(..)` regardless of
 /// `cgroup_reader`'s answer — this test's `Deliver` never reaches the
@@ -1230,10 +1129,8 @@ async fn a_peer_whose_injected_cgroup_names_the_control_plane_is_served() {
     handle.abort();
 }
 
-// ------------------------------------------------- refusals find their asker
-
-/// A device-sent command on `control`, signed: the nonce is inside
-/// `body.payload`, the only place a signed command carries one.
+/// Place the nonce inside the signed payload, as in real signed commands.
+/// The placeholder signature is not verified by these routing tests.
 fn signed_command(kind: &str, nonce: &str) -> proto::frame::Frame {
     let mut f = frame("command");
     f.kind = kind.to_string();
@@ -1244,7 +1141,6 @@ fn signed_command(kind: &str, nonce: &str) -> proto::frame::Frame {
     f
 }
 
-/// The control plane's `request_refused` for `nonce`.
 fn refusal_of(command: &str, nonce: &str) -> proto::frame::Frame {
     let mut f = frame("refused");
     f.kind = proto::payload::REQUEST_REFUSED.to_string();
@@ -1253,11 +1149,9 @@ fn refusal_of(command: &str, nonce: &str) -> proto::frame::Frame {
     f
 }
 
-/// What one connection received: the frame's kind and nonce.
 type Received = Option<(String, String)>;
 
-/// One device holding two connections: A, the older, which sent the command,
-/// and B, the newer, which the device route names.
+/// Connection A sends the request. The newer B is the default device route.
 struct TwoConnections {
     answers: crate::answers::AnswerRoutes,
     direct: Mutex<HashMap<String, mpsc::Sender<ServerMsg>>>,
@@ -1300,7 +1194,6 @@ impl TwoConnections {
         .await;
     }
 
-    /// The kind and nonce of what A, then B, received; `None` for nothing.
     fn received(&mut self) -> (Received, Received) {
         fn read(rx: &mut mpsc::Receiver<ServerMsg>) -> Received {
             match rx.try_recv() {
@@ -1336,9 +1229,8 @@ async fn a_refusal_of_a_published_command_returns_to_its_sender(kind: &str) {
     );
 }
 
-/// A `stop`'s acknowledgement is published, so no answer route was ever
-/// recorded for it; its refusal has a route of its own, to the connection
-/// that sent it.
+/// Published acknowledgements create no direct-answer route. Refusals
+/// need their own route back to the command's sending connection.
 #[tokio::test]
 async fn a_refusal_returns_to_the_connection_that_sent_a_published_command() {
     a_refusal_of_a_published_command_returns_to_its_sender("stop").await;
@@ -1349,8 +1241,8 @@ async fn a_refusal_returns_to_the_connection_that_sent_a_published_compact() {
     a_refusal_of_a_published_command_returns_to_its_sender("compact").await;
 }
 
-/// A direct answer keeps the route it always had, and a refusal naming the
-/// same nonce does not use that route up.
+/// A refusal with the same nonce must not consume the ordinary answer
+/// route needed for the subsequent file window.
 #[tokio::test]
 async fn an_ordinary_direct_answer_keeps_its_route() {
     let mut two = TwoConnections::new();
@@ -1385,9 +1277,8 @@ async fn an_ordinary_direct_answer_keeps_its_route() {
     );
 }
 
-/// Only a `request_refused` reads the refusal routes. Any other direct frame
-/// naming a refusal route's nonce takes the device route, as it did before
-/// refusal routes existed, and leaves the route where it is.
+/// Only `request_refused` may consume a refusal route. Other kinds
+/// with that nonce retain normal device routing and leave it available.
 #[tokio::test]
 async fn a_frame_that_is_not_a_refusal_never_reads_the_refusal_routes() {
     let mut two = TwoConnections::new();
@@ -1405,8 +1296,8 @@ async fn a_frame_that_is_not_a_refusal_never_reads_the_refusal_routes() {
     assert_eq!(two.answers.refusal_routes_for_conn(CONN_A).await, 1);
 }
 
-/// A closed connection takes its refusal routes with it, and those routes are
-/// counted apart from the answer routes.
+/// Connection closure clears refusal routes separately from ordinary answer
+/// routes.
 #[tokio::test]
 async fn refusal_routes_go_with_their_connection() {
     let two = TwoConnections::new();
@@ -1422,9 +1313,9 @@ async fn refusal_routes_go_with_their_connection() {
     assert!(two.answers.take_refusal("phone", "n-stop").await.is_none());
 }
 
-/// A command that succeeds never has its refusal route taken, so each
-/// connection keeps at most `MAX_REFUSAL_ROUTES_PER_CONN`, dropping its
-/// oldest. Another connection's routes are not touched.
+/// Successful published commands leave unused refusal routes. Bound
+/// them per connection, evicting oldest entries without changing
+/// another connection's routes.
 #[tokio::test]
 async fn refusal_routes_are_bounded_per_connection() {
     let two = TwoConnections::new();

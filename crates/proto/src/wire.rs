@@ -1,28 +1,28 @@
 use crate::frame::Frame;
 use serde::{Deserialize, Serialize};
 
-/// The protocol version of a client that predates the `v` field below.
+/// The protocol version of a client that predates the `v` field of [`Hello`].
 ///
-/// A historical fact about the only schema that ever omitted the field, not an
-/// offset from the current one: it stays 1 however far `PROTO_V` travels. It is
-/// what the refusal message reports back to the operator, and a version that
-/// never existed is not a number they could act on.
+/// A fixed value for the only schema that omitted the field, not an offset
+/// from the current version: it stays 1 whatever `PROTO_V` becomes. The
+/// refusal message reports it to the operator, and a version that never
+/// existed would give the operator nothing to act on.
 fn version_before_the_field() -> u16 {
     1
 }
 
-/// The plaintext greeting, and the one place the wire's version is stated.
+/// The plaintext greeting, and the only place the wire's version is sent.
 ///
-/// The version rides here rather than on `Frame` because `Frame` cannot carry
-/// it: `Subscribe` and `RangeRequest` have no frame at all, so a client
-/// speaking a schema this server does not know would be through the boundary
-/// and asking for records before anything looked.
+/// The version is carried here rather than on `Frame` because `Frame` cannot
+/// carry it: `Subscribe` and `RangeRequest` have no frame, so a client using a
+/// schema this server does not recognise would pass the boundary and request
+/// records before any version check.
 ///
-/// `v` is defaulted, and that is what makes the mechanism work in both
-/// directions. An internally-tagged enum ignores fields it does not know, so a
-/// *new* client's greeting still parses on an *old* server; and an absent field
-/// on a new server is not a parse failure but a statement — this client
-/// predates the field, so it speaks version 1.
+/// The field `v` is defaulted, which makes the check work in both directions.
+/// An internally tagged enum ignores unknown fields, so a *new* client's
+/// greeting still parses on an *old* server. On a new server an absent field
+/// is not a parse failure: it means the client predates the field and speaks
+/// version 1.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Hello {
@@ -35,9 +35,9 @@ pub enum Hello {
         v: u16,
     },
     /// Pairing by a short code the operator reads at the terminal, rather than
-    /// by a one-time token pasted into the phone. Like `Pair` it carries only a
-    /// version in the clear: the code, the signing key and the proof of
-    /// possession ride inside message 3 as a [`PairRequestPayload`].
+    /// by a one-time token pasted into the phone. Like `Pair`, it carries only
+    /// a version in plaintext: the code, the signing key and the proof of
+    /// possession are sent inside message 3 as a [`PairRequestPayload`].
     PairRequest {
         #[serde(default = "version_before_the_field")]
         v: u16,
@@ -59,7 +59,8 @@ pub struct PairPayload {
     pub token: String,
     pub name: String,
     pub sign_pub: String,
-    /// base64 ed25519 signature over the Noise handshake hash (proof of possession)
+    /// Base64 ed25519 signature over the Noise handshake hash (proof of
+    /// possession).
     pub pop: String,
 }
 
@@ -74,7 +75,7 @@ pub struct PairRequestPayload {
     pub pop: String,
 }
 
-/// Why a `pair_request` was turned away. Closed: the phone holds a sentence
+/// Why a `pair_request` was refused. A closed set: the phone has a sentence
 /// for each word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,7 +86,7 @@ pub enum PairRefusal {
     WrongPeer,
     /// Another request is already waiting on this session.
     Busy,
-    /// This session has taken its limit of submissions.
+    /// This session has accepted its maximum number of submissions.
     Limit,
     /// The session ran out of time or was closed.
     Expired,
@@ -121,13 +122,13 @@ pub enum ClientMsg {
     Subscribe {
         channel: String,
         after_seq: u64,
-        /// How many records of history to carry, newest first; 0 means all of
-        /// them. A phone opening a session wants the end of the conversation,
-        /// not an overnight trace replayed record by record. Whatever is left
-        /// behind is reported as a gap, never silently dropped.
+        /// The number of newest history records to send, or 0 for all. A
+        /// phone opening a session needs the end of the conversation, not an
+        /// overnight trace replayed record by record. The records not sent
+        /// are reported as a gap, never dropped silently.
         ///
-        /// Defaulted, so a device that predates the field asks for everything
-        /// exactly as it did before.
+        /// Defaulted, so a device that predates the field receives the whole
+        /// history, as before.
         #[serde(default)]
         tail: u64,
     },
@@ -138,10 +139,10 @@ pub enum ClientMsg {
         channel: String,
         from_seq: u64,
         to_seq: u64,
-        /// Where in the first record to resume. A record too large for one
-        /// frame is delivered as several sharing its sequence, and a history
-        /// reply is one Noise message — so a page can legitimately stop in the
-        /// middle of a record, and the walk has to be able to say so.
+        /// The part of the first record to resume from. A record too large
+        /// for one frame is delivered as several frames sharing its sequence,
+        /// and a history reply is one Noise message, so a page can end in the
+        /// middle of a record and the next request must name the part.
         #[serde(default)]
         from_part: u32,
     },
@@ -172,27 +173,27 @@ pub enum ServerMsg {
         channel: String,
         frames: Vec<Frame>,
     },
-    /// A store-served tail for `channel` has been relayed whole: the gap
-    /// marker, if there was one, and every record have gone ahead of this.
+    /// Sent after a store-served tail for `channel` has been relayed in full:
+    /// the gap marker, if any, and every record precede this message.
     ///
-    /// Sent even when the tail carried nothing, because an empty channel's
-    /// answer otherwise reaches the phone as no message at all, and silence
-    /// cannot be told from a request that was lost. An app older than this
-    /// drops the op unread.
+    /// Sent even when the tail was empty, because otherwise an empty
+    /// channel's answer reaches the phone as no message at all, which cannot
+    /// be told apart from a lost request. An app that predates this op
+    /// ignores it.
     TailComplete {
         channel: String,
     },
     /// **Frozen. This shape may never change.**
     ///
-    /// It is the only thing a client too old to understand this server can
-    /// still read, so it is how the version refusal reaches a phone that
-    /// understands nothing else here. A shipped client drops any op it does not
-    /// know without a word, which means a new op invented for the refusal would
-    /// be invisible to exactly the client that has to see it — and the operator
-    /// would get a silently dead app instead of a sentence telling them what to
-    /// do. Add fields to it and an old client ignores them; rename it, retire
-    /// it, or make `message` anything but a string a human can read, and every
-    /// client older than the change is beyond reach forever.
+    /// It is the only message a client too old for this server can still
+    /// read, so it carries the version refusal to a phone that understands
+    /// nothing else here. A shipped client silently drops any op it does not
+    /// recognise, so a new op for the refusal would be invisible to exactly
+    /// the client that must see it, and the operator would get an unresponsive
+    /// app instead of a sentence saying what to do. An old client ignores
+    /// added fields. Renaming or removing this variant, or making `message`
+    /// anything other than human-readable text, leaves every client older than
+    /// the change unable to receive the refusal.
     Error {
         message: String,
     },

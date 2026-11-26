@@ -1,33 +1,14 @@
-/**
- * Settings: the two administrative things that used to sit between the app bar
- * and New session, on a screen of their own.
+/** Administrative settings occupy a full-width screen. Deploy-key enrolment
+ * requires two PIN fields and a character-by-character fingerprint
+ * comparison, which must remain usable while activity updates arrive.
  *
- * What was there was a twelve-character hash with no label and a button whose
- * text was sometimes an instruction ("Enrol a deploy key") and sometimes a
- * status ("Deploy key enrolled") — one control saying two different kinds of
- * thing depending on state, which is why it read as unclear what it was for.
- * Neither is something anybody acts on while looking at a list of sessions.
+ * Reuse the shell and patch slots: replacing enrolment controls loses typed
+ * text and dismisses the iOS keyboard, even when unit checks pass. Preserve
+ * the node returned by `renderDeployEnrollControl` by identity.
  *
- * **A screen and not a sheet**, for two reasons that are not aesthetic. The
- * enrolment panel has two PIN fields and a fingerprint to compare character by
- * character, and a sheet floating over a list that redraws every few seconds is
- * exactly where "a redraw destroyed what I was typing" lives. And a screen
- * gives the panel a full width instead of hanging it off the right-hand corner
- * of a masthead.
- *
- * **The enrolment control's redraw protection moves with it, and that is the
- * load-bearing part of this file.** That control is built once and patched
- * thereafter; anything that rebuilds it wholesale destroys what the operator is
- * typing, dismisses the iOS keyboard, and passes every unit test while doing
- * it. Its guardian used to be `renderModelList`'s keep-set. Here it is
- * `previous`: the shell is carried across a redraw by identity, exactly as the
- * list used to carry it, and only the slots that go stale are refreshed.
- *
- * The deploy *card* deliberately does not move here. It is the one tap in the
- * whole app that installs software as root and it does not go behind a gear;
- * the deploy *key* is a different kind of thing that happens to sit next to it.
- */
-import { dismissible, el } from './parts.js';
+ * Keep the deploy approval card on the landing. Installing software as root
+ * must remain directly visible rather than behind Settings. */
+import { backLabel, dismissible, el } from './parts.js';
 import { renderDeployEnrollControl, keyStageOf, type DeployEnrollView } from './deploy-enroll.js';
 import { slideToConfirm } from './slider.js';
 import { ringGlyph } from './gauge.js';
@@ -36,75 +17,59 @@ import { DEVICE_NAME_MAX, type DeviceRow, type HarnessLimits } from '../wire.js'
 import type { DisplayPrefs } from '../store.js';
 import type { LimitsView } from '../model/limits.js';
 
-/** Every device enrolled on this server, and what a slide is currently doing.
- *
- *  The rows are the server's own answer and are drawn as they arrived. Nothing
- *  here recomputes which one is the phone in the operator's hand, whether a
- *  row can be revoked from here, or what to type at the desk when it cannot —
- *  each of those is a statement about that server, decided from the Noise
- *  session and the registry, and this side has nothing to check them against.
- *
- *  `pending` is the device a signed revoke is outstanding for; `lastError` is
- *  the sentence the last refusal or silence left behind. */
+/** The server's device rows retain their received order. Current-device
+ * identity, revocability and desk instructions come from its Noise session
+ * and registry, not client inference. Track one pending signed revoke and the
+ * last refusal or unanswered-request sentence. */
 export interface DevicesView {
   readonly rows: readonly DeviceRow[];
   readonly pending: string | null;
   readonly lastError: string | null;
-  /** What identifies the answer `lastError` is about — the revoke's nonce —
-   *  so a line put away stays away until another revoke answers. */
+  /** Key the error by revoke nonce so dismissal lasts only for that attempt. */
   readonly lastErrorKey?: string | null;
-  /** The sentence the server's refusal of this device's last rename is drawn
-   *  as, and how many refusals there have been: a new count opens the name
-   *  field again with the sentence under it. */
+  /** A new refusal count reopens the rename field with `renameError`.
+   * Repeated renders of that count must not reopen it again. */
   readonly renameError?: string | null;
   readonly renameRefusals?: number;
 }
 
-/** This screen's own handler, optional on the footing `onOpenFiles` is: a
- *  build that has not wired it draws no revoke control at all, rather than one
- *  that is present, slidable and inert. */
+/** Omit revoke controls when `onRevoke` is absent instead of rendering
+ * sliders with no effect. */
 export interface SettingsHandlers extends Handlers {
   onRevoke?(deviceId: string): void;
-  /** Names the device in hand. Called with the trimmed name, only once it is
-   *  neither blank nor longer than `DEVICE_NAME_MAX` characters. Answers
-   *  `false` when there was no link to carry it: the field then stays open
-   *  with what was typed, and nothing claims the name changed. */
+  /** Rename the current device using a trimmed, nonblank name bounded by
+   * `DEVICE_NAME_MAX` code points. Returning `false` means no link: keep the
+   * typed name and editor open without claiming success. */
   onRenameDevice?(name: string): boolean | void;
-  /** Asks for a display preference to change. A tap only asks: the switch is
-   *  put back and drawn from `SettingsView.display` on the next render. */
+  /** Request a preference change. Restore the switch from the view until the
+   * next render supplies the stored value. */
   onSetDisplayPref?(key: keyof DisplayPrefs, on: boolean): void;
-  /** Asks both harnesses again how much of their limits is used — the
-   *  "Check again" button. */
+  /** Recheck usage for both harnesses. */
   onCheckLimits?(): void;
 }
 
-/** One harness's reading, as the server sent it. */
 export type HarnessLimitsView = HarnessLimits;
 
-/** What the Weekly limits group draws (`model/limits.ts` owns it). Absent
- *  until a check has been asked for, and the group is then hidden rather than
- *  claiming anything. */
+/** The model owns limits state. Hide the group until a check has been
+ * requested. */
 export type { LimitsView };
 
 export interface SettingsView {
-  /** How this phone draws a conversation. Kept on the phone; nothing about it
-   *  is sent to the server. */
+  /** Persist display preferences on this phone without sending them to the
+   * server. */
   readonly display: DisplayPrefs;
-  /** The finished version and build label for the bundle this phone is running.
-   *  The app formats it from the identity the executing bundle carries. */
+  /** Version and build label formatted from the executing bundle's identity. */
   readonly buildId?: string;
-  /** Where this app is talking to. Read off the page's own origin, so it cannot
-   *  disagree with where the frames are going. */
+  /** The endpoint is the page origin so it matches the frame
+   * connection. */
   readonly server: string;
   readonly deployEnroll?: DeployEnrollView;
-  /** Absent until a listing has been asked for and has arrived. Absent and
-   *  empty are deliberately different: the first has nothing to say yet, the
-   *  second would be claiming no phone is enrolled — which is never true of a
-   *  server a phone is reading this screen on. */
+  /** Absent until a requested listing arrives. Do not treat absence as an
+   * empty list: that would claim no device is enrolled even while this phone
+   * is connected. */
   readonly devices?: DevicesView;
-  /** The Weekly limits group. */
   readonly limits?: LimitsView;
-  /** The clock "Checked 3 min ago" is measured against. Defaults to now. */
+  /** Reference clock for relative check age. Defaults to the current time. */
   readonly now?: number;
 }
 
@@ -124,7 +89,7 @@ const DISPLAY_SWITCHES: readonly { key: keyof DisplayPrefs; label: string; help:
     help: 'Turning gears above the message box while the model thinks.' },
 ];
 
-/** One switch with its "?". Built once; the caller patches it. */
+/** Build once and patch to retain switch and expanded-help state. */
 function buildSwitchRow(spec: { key: keyof DisplayPrefs; label: string; help: string }): HTMLElement {
   const row = el('div', { className: 'setting-switch' });
   row.setAttribute('data-setting-row', spec.key);
@@ -166,7 +131,7 @@ function kv(key: string, value: string, mono = false): HTMLElement {
   const k = el('div', {}, key);
   k.style.cssText = 'flex:none;width:66px;font-size:13px;color:var(--muted);';
   const v = el('div', {}, value);
-  // A long value wraps rather than running off the side of the phone.
+  // Allow long values to wrap within the phone width.
   v.style.cssText = `flex:1;min-width:0;font-size:14.5px;overflow-wrap:anywhere;${
     mono ? 'font-family:var(--mono);font-size:13px;' : ''}`;
   row.append(k, v);
@@ -178,10 +143,9 @@ const MONTHS_LONG = [
   'July', 'August', 'September', 'October', 'November', 'December',
 ] as const;
 
-/** The quieter second line: when the device was enrolled, and its
- *  fingerprint. The date is the UTC calendar day, so two phones looking at one
- *  server read the same words, and spelled by hand rather than through `Intl`
- *  for the same reason. */
+/** The enrolment line uses the UTC calendar date and fixed month names so
+ * devices display the same enrolment date and wording without
+ * locale-dependent `Intl` output. */
 export function enrolledLine(row: Pick<DeviceRow, 'enrolled_at' | 'fingerprint'>): string {
   const d = new Date(row.enrolled_at);
   const when = Number.isNaN(d.getTime()) ? 'Enrolled'
@@ -189,10 +153,9 @@ export function enrolledLine(row: Pick<DeviceRow, 'enrolled_at' | 'fingerprint'>
   return `${when} · ${row.fingerprint}`;
 }
 
-/** When another device last opened a connection, against this phone's own
- *  calendar: "today" and "yesterday" are days on the clock in the operator's
- *  hand. Zero is a record older than the field, which is said as unknown
- *  rather than as a date in 1970. */
+/** The connection time uses the phone's local calendar for today and yesterday.
+ * Treat zero as an older record with unknown connection time rather than a
+ * date in 1970. */
 export function lastConnected(lastSeenAt: number, now: number): string {
   if (!(lastSeenAt > 0)) return 'Last connection unknown';
   const seen = new Date(lastSeenAt);
@@ -204,27 +167,23 @@ export function lastConnected(lastSeenAt: number, now: number): string {
   return `Last connected ${seen.getDate()} ${MONTHS_LONG[seen.getMonth()]}`;
 }
 
-/** Why a name cannot be sent, or `null` when it can. Characters are counted
- *  as the server counts them, by code point. */
+/** Rename validation counts Unicode code points as the server does, rather
+ * than UTF-16 units. */
 export function renameProblem(trimmed: string): string | null {
   if (trimmed === '') return 'Enter a name.';
   if ([...trimmed].length > DEVICE_NAME_MAX) return 'Use at most 32 characters.';
   return null;
 }
 
-/** What a row carries under its lines. Held as a word so a redraw can tell
- *  "the same thing as last time" from "this row has changed what it is", and
- *  rebuild only in the second case: rebuilding a slider is taking it out from
- *  under a finger that may be halfway along it, and rebuilding the rename
- *  field is taking away what is being typed. */
+/** Rebuild only when the required controls change. Replacing an unchanged
+ * slider interrupts a drag, and replacing a rename field loses typed text. */
 function tailKind(row: DeviceRow): 'this-one' | 'revoke' | 'none' {
   if (row.this_one) return 'this-one';
   return row.revocable ? 'revoke' : 'none';
 }
 
-/** One device's row. Built once per device and patched thereafter — the rule
- *  this whole screen is built on, and the reason the slider and the rename
- *  field survive the redraw every activity map triggers. */
+/** Build each device row once and patch it across activity updates so its
+ * slider gesture and rename text are preserved. */
 function buildDeviceRow(row: DeviceRow, h: SettingsHandlers): HTMLElement {
   const node = el('div', { className: 'devrow' });
   node.setAttribute('data-device', row.device_id);
@@ -236,8 +195,8 @@ function buildDeviceRow(row: DeviceRow, h: SettingsHandlers): HTMLElement {
   last.style.cssText = 'font-size:12px;color:var(--muted);';
   const enrolled = el('div', { className: 'enrolled' });
   enrolled.setAttribute('data-enrolled', '');
-  // The fingerprint is read character by character, so the line may wrap
-  // rather than elide.
+  // Wrap the fingerprint instead of truncating characters needed for
+  // comparison.
   enrolled.style.cssText = 'font-size:12px;color:var(--muted);overflow-wrap:anywhere;';
   const tail = el('div', {});
   tail.setAttribute('data-device-tail', '');
@@ -247,9 +206,8 @@ function buildDeviceRow(row: DeviceRow, h: SettingsHandlers): HTMLElement {
   return node;
 }
 
-/** The device in hand: "This device", Rename, and the name field Rename
- *  opens. Rename is drawn as the landing's Edit button is, by the operator's
- *  ruling, and reads Cancel while the field is open. */
+/** Rename reuses the landing's Edit styling. The same button becomes
+ * Cancel while the editor is open. */
 function buildRename(row: DeviceRow, h: SettingsHandlers): HTMLElement {
   const wrap = el('div', { className: 'rename' });
   wrap.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
@@ -266,9 +224,8 @@ function buildRename(row: DeviceRow, h: SettingsHandlers): HTMLElement {
 
   const editor = el('div', { className: 'rename-editor' });
   editor.setAttribute('data-rename-editor', '');
-  // Laid out by `.rename-editor` in app.css, never inline: an inline
-  // `display` outranks `[hidden]`, and the field then sat open under every
-  // device-in-hand row before Rename was tapped.
+  // Keep layout in `.rename-editor` in `app.css`: inline `display` overrides
+  // `[hidden]` and would expose the editor before Rename is tapped.
   editor.hidden = true;
   const field = el('div', { className: 'field' });
   const input = el('input') as HTMLInputElement;
@@ -303,7 +260,8 @@ function buildRename(row: DeviceRow, h: SettingsHandlers): HTMLElement {
   };
   toggle.addEventListener('click', () => {
     if (editor.hidden) {
-      // Starts from the name as the server last listed it.
+      // Use the latest listed name, which can change after this listener is
+      // built.
       input.value = (wrap.closest('[data-device]')?.querySelector('.name')?.textContent) ?? row.name;
       open(true);
     } else {
@@ -315,24 +273,19 @@ function buildRename(row: DeviceRow, h: SettingsHandlers): HTMLElement {
     const name = input.value.trim();
     const why = renameProblem(name);
     if (why !== null) { say(why); return; }
-    // Nothing sent, nothing claimed: the field stays open with the typed
-    // name, so Save works once the link is back.
+    // Without a link, preserve the name for retry when Save can send it.
     if (h.onRenameDevice?.(name) === false) return;
     open(false);
   });
   return wrap;
 }
 
-/** Puts what a row carries into its tail.
+/** Device controls never offer self-revocation, which would remove this
+ * device's access. Only the current device gets Rename. The server derives
+ * its identity from the session, not the command frame.
  *
- *  **The phone in the operator's hand gets no slider at all**: absent, not
- *  disabled, since sliding it would take this device's own access away. It
- *  gets Rename instead, and it is the only row that does: the server names
- *  the device from the session, never from the frame.
- *
- *  A row the server will not revoke from here draws nothing, by the
- *  operator's ruling: every device paired from now on has a tunnel address,
- *  so the desk note the server still sends is not drawn. */
+ * Show no controls or desk note for non-revocable rows. Newly paired devices
+ * receive tunnel addresses, so omit that legacy instruction. */
 function fillTail(tail: HTMLElement, row: DeviceRow, h: SettingsHandlers): void {
   tail.setAttribute('data-tail-kind', tailKind(row));
   switch (tailKind(row)) {
@@ -343,10 +296,9 @@ function fillTail(tail: HTMLElement, row: DeviceRow, h: SettingsHandlers): void 
       tail.replaceChildren();
       return;
     default: {
-      // Slid rather than tapped, and in the halt tone, for the reason Stop is:
-      // it ends another device's access mid-use and cannot be taken back from
-      // here. A build with no `onRevoke` wired draws no slider rather than one
-      // that does nothing.
+      // Require a slide in the halt tone because revocation ends access
+      // during use and cannot be reversed here. Omit the slider if no
+      // handler is supplied.
       if (!h.onRevoke) { tail.replaceChildren(); return; }
       const revoke = h.onRevoke;
       const slider = slideToConfirm({
@@ -360,20 +312,18 @@ function fillTail(tail: HTMLElement, row: DeviceRow, h: SettingsHandlers): void 
   }
 }
 
-/** Pushes a listing's facts onto a row, whether it was just built or is being
- *  carried forward. */
 function applyDeviceRow(
   node: HTMLElement, row: DeviceRow, v: DevicesView, now: number, h: SettingsHandlers,
 ): void {
   (node.querySelector('.name') as HTMLElement).textContent = row.name;
-  // The device in hand says so in its tail instead.
+  // The current device is labelled in its action area instead.
   const last = node.querySelector('[data-last-connected]') as HTMLElement;
   last.hidden = row.this_one;
   last.textContent = row.this_one ? '' : lastConnected(row.last_seen_at, now);
   (node.querySelector('[data-enrolled]') as HTMLElement).textContent = enrolledLine(row);
   const tail = node.querySelector('[data-device-tail]') as HTMLElement;
-  // Rebuilt only when the row has changed what it *is* — a record that has
-  // just acquired a tunnel address, say.
+  // Rebuild only when controls change, such as after a tunnel address makes
+  // a row revocable.
   if (tail.getAttribute('data-tail-kind') !== tailKind(row)) fillTail(tail, row, h);
 
   if (row.this_one) applyRenameRefusal(tail, v);
@@ -382,18 +332,16 @@ function applyDeviceRow(
   node.setAttribute('data-revoking', String(waiting));
   const slider = tail.querySelector('[data-revoke]') as HTMLElement | null;
   if (slider) {
-    // `disabled` does not exist on the element a slide is built from, so
-    // unavailability is carried on the attribute the slider itself reads at
-    // both the gesture and the keyboard, and on the class that makes it look
-    // unavailable.
+    // The slider is not a native button. Publish availability on
+    // `aria-disabled`, which both gesture and keyboard paths read, and on
+    // its visual disabled class.
     slider.setAttribute('aria-disabled', String(waiting));
     slider.classList.toggle('is-disabled', waiting);
   }
 }
 
-/** A refusal the server sent for this device's rename opens the field again
- *  with its sentence, once per refusal: a redraw with the same count changes
- *  nothing, so a field the operator has since closed stays closed. */
+/** Reopen once per new rename refusal, preserving a later deliberate close
+ * across renders of the same refusal. Do not reopen on the initial snapshot. */
 function applyRenameRefusal(tail: HTMLElement, v: DevicesView): void {
   const count = String(v.renameRefusals ?? 0);
   if (tail.getAttribute('data-rename-refusals') === count) return;
@@ -411,12 +359,8 @@ function applyRenameRefusal(tail: HTMLElement, v: DevicesView): void {
   problem.textContent = v.renameError;
 }
 
-/** Reconciles the listing into the slot, by device id.
- *
- *  Rows are created, patched and removed; the slot itself is never replaced.
- *  A row that has left the listing is the one node removal this screen makes,
- *  and it is of a row rather than of the slot — which is what keeps every
- *  other row, and any gesture in flight on one, exactly where it was. */
+/** Reconcile by device id without replacing the slot or unrelated rows.
+ * Retaining row nodes preserves active gestures and field state. */
 function applyDevices(slot: HTMLElement, v: DevicesView, now: number, h: SettingsHandlers): void {
   const existing = new Map<string, HTMLElement>();
   for (const child of Array.from(slot.children)) {
@@ -428,16 +372,14 @@ function applyDevices(slot: HTMLElement, v: DevicesView, now: number, h: Setting
     wanted.add(row.device_id);
     const node = existing.get(row.device_id) ?? buildDeviceRow(row, h);
     applyDeviceRow(node, row, v, now, h);
-    // Moved only when it is not already where it belongs: re-appending a node
-    // that is in the right place still detaches it, and every engine blurs a
-    // focused descendant the instant its node leaves the document.
+    // Move only out-of-order nodes. Detaching and reinserting even the same
+    // node blurs a focused descendant in the checked engines.
     if (slot.children[i] !== node) slot.insertBefore(node, slot.children[i] ?? null);
   });
   for (const [id, node] of existing) if (!wanted.has(id)) node.remove();
 }
 
-/** The two harnesses, in the order their rows are drawn. `key` is the wire's
- *  word for each, and the row's `data-limit`. */
+/** Each wire harness key is the row's `data-limit` value. */
 const LIMIT_ROWS: readonly { key: 'claude-code' | 'codex'; name: string; pick: 'claude' | 'codex' }[] = [
   { key: 'claude-code', name: 'Claude Code', pick: 'claude' },
   { key: 'codex', name: 'Codex', pick: 'codex' },
@@ -446,19 +388,17 @@ const LIMIT_ROWS: readonly { key: 'claude-code' | 'codex'; name: string; pick: '
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 
-/** "Wed 21 Oct, 18:59", in the phone's own zone.
- *
- *  Spelled out by hand rather than through `Intl`: the words are the design's
- *  and must be the same on every phone, while a locale's short month or its
- *  clock can differ between two engines reading the same instant. */
+/** The reset time uses the phone's local timezone but fixed day/month names
+ * and clock format.
+ * `Intl` output varies by locale and engine. */
 function resetsAt(ms: number): string {
   const d = new Date(ms);
   const two = (n: number) => String(n).padStart(2, '0');
   return `Resets ${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}, ${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 
-/** "just now" / "3 min ago" / "2 h ago". A stamp from the server's clock that
- *  reads as later than the phone's is "just now", not a negative interval. */
+/** Clamp future server timestamps to "just now" to avoid negative ages when
+ * the server clock is ahead of the phone. */
 function checkedAgo(at: number, now: number): string {
   const ms = now - at;
   if (ms < 60_000) return 'just now';
@@ -466,19 +406,14 @@ function checkedAgo(at: number, now: number): string {
   return `${Math.floor(ms / 3_600_000)} h ago`;
 }
 
-/** One harness's row: the ring, the name, and the lines under it. Built once
- *  and patched by `applyLimitRow`.
- *
- *  **Its height is reserved for an answer** (`.limit-row`'s `min-height`, the
- *  name and two lines). The group is drawn the moment Settings opens and the
- *  answer lands a second or so later; a row that grew then would move the
- *  deploy-key panel below it down the screen under a finger reaching for it,
- *  or under a PIN being typed into it — the rule this screen is built on. */
+/** Reserve answer height through `.limit-row`'s `min-height` (name and two
+ * lines). Limits arrive after Settings opens. Growing the row on arrival
+ * would move the deploy-key panel during a tap or PIN entry. */
 function buildLimitRow(spec: { key: string; name: string }): HTMLElement {
   const row = el('div', { className: 'limit-row' });
   row.setAttribute('data-limit', spec.key);
-  // The ring is a picture of a number, labelled with what it is a number of;
-  // it is not a control, so it is not a button.
+  // The ring displays a number with an accessible label. It is not an
+  // action.
   const ring = el('span', { className: 'limit-ring' });
   ring.setAttribute('role', 'img');
   row.appendChild(ring);
@@ -494,7 +429,6 @@ function buildLimitRow(spec: { key: string; name: string }): HTMLElement {
   return row;
 }
 
-/** Writes `text` into a line and shows it, or hides it when there is none. */
 function setLine(line: HTMLElement, text: string | null): void {
   line.hidden = text === null;
   if ((line.textContent ?? '') !== (text ?? '')) line.textContent = text ?? '';
@@ -504,8 +438,8 @@ function applyLimitRow(row: HTMLElement, name: string, h: HarnessLimitsView | nu
   const pct = h?.weekly?.pct;
   const ring = row.querySelector('.limit-ring') as HTMLElement;
   const word = pct === undefined ? 'none' : String(pct);
-  // Only the glyph is replaced, and only when its number changes; the row and
-  // its lines are the same nodes for the life of the screen.
+  // Replace only a changed glyph, retaining the row and line nodes
+  // throughout the screen's lifetime.
   if (ring.getAttribute('data-limit-pct') !== word || !ring.firstChild) {
     ring.setAttribute('data-limit-pct', word);
     ring.replaceChildren(ringGlyph(pct));
@@ -517,19 +451,20 @@ function applyLimitRow(row: HTMLElement, name: string, h: HarnessLimitsView | nu
     h?.weekly ? resetsAt(h.weekly.resets_at_ms) : null);
   setLine(row.querySelector('[data-limit-five-hour]') as HTMLElement,
     h?.five_hour ? `5-hour window: ${h.five_hour.pct}%` : null);
-  // The server's own sentence, drawn as it came: it says what went wrong in
-  // words this side could not improve on without guessing.
+  // Display the server's failure sentence verbatim rather than inferring a
+  // different cause on this client.
   setLine(row.querySelector('[data-limit-error]') as HTMLElement, h?.error ?? null);
 }
 
-/** Builds the screen's static shell — everything `applySettings` will patch,
- *  and the enrolment control, exactly once. */
+/** Build enrolment and all persistent slots once for `applySettings` to
+ * patch. */
 function buildShell(h: SettingsHandlers): HTMLElement {
   const shell = el('div', { className: 'settings-screen' });
   shell.setAttribute('data-settings', '');
 
   const top = el('div', { className: 'session-top' });
-  const back = el('button', { className: 'back-btn' }, '‹ Workspaces');
+  const back = el('button', { className: 'back-btn' });
+  back.replaceChildren(backLabel('Workspaces'));
   back.setAttribute('data-settings-back', '');
   back.addEventListener('click', () => h.onCloseSettings?.());
   top.appendChild(back);
@@ -542,20 +477,18 @@ function buildShell(h: SettingsHandlers): HTMLElement {
   for (const spec of DISPLAY_SWITCHES) conversation.appendChild(buildSwitchRow(spec));
   shell.appendChild(conversation);
 
-  // Directly under Conversation, as the operator saw it in the design.
   const limits = group('Weekly limits');
   limits.hidden = true;
   for (const spec of LIMIT_ROWS) limits.appendChild(buildLimitRow(spec));
-  // The server's refusal of a check, in the sentence the landing uses for it.
+  // Use the same limits-refusal sentence as the landing.
   const refused = el('div', { className: 'setting-sub limits-refused' });
   refused.setAttribute('data-limits-refused', '');
   refused.hidden = true;
   limits.appendChild(refused);
-  // How old the numbers are and the way to ask again, one 44px button: the
-  // operator chose a "Check again" button over pull-down to refresh. Silence
-  // is said on the same line, grey rather than red — nothing failed that the
-  // operator did, and asking again is the whole remedy — so it adds no line
-  // above the deploy-key panel (see `buildLimitRow`'s reserved height).
+  // Use a 44px Check again button instead of pull-to-refresh. Put the age
+  // and unanswered status on this same line, with unanswered status in grey:
+  // retry is the available action, and an extra row would move the
+  // deploy-key panel despite the answer height reserved by `buildLimitRow`.
   const check = el('button', { className: 'limits-check' }) as HTMLButtonElement;
   check.setAttribute('type', 'button');
   check.setAttribute('data-limits-check', '');
@@ -568,9 +501,8 @@ function buildShell(h: SettingsHandlers): HTMLElement {
   shell.appendChild(app);
 
   const key = group('Deploy key');
-  // The status, said as a sentence — separately from the control that acts on
-  // it. One control carrying both jobs is what made the old button read as a
-  // label and behave as a button.
+  // Separate key status from the enrolment action so an actionable button
+  // cannot be mistaken for a status label.
   const status = el('div', {});
   status.setAttribute('data-deploy-key-status', '');
   status.style.cssText = 'font-size:15px;margin-bottom:6px;';
@@ -584,22 +516,17 @@ function buildShell(h: SettingsHandlers): HTMLElement {
   key.appendChild(slot);
   shell.appendChild(key);
 
-  // Last on the screen, and the position is not arbitrary. The listing arrives
-  // asynchronously — a frame or two after the screen opens, and again after
-  // every revoke — so a group above the enrolment panel would move that panel
-  // down the screen while the operator is typing a PIN into it. Growing
-  // downwards from the bottom moves nothing that is being used.
+  // Put the asynchronous device listing below enrolment. Its first response
+  // and refreshes after revocation can grow the group, which must not move a
+  // PIN field while the operator is typing.
   const devices = group('Devices');
   devices.setAttribute('data-settings-devices', '');
   const devHelp = el('div', {}, 'Devices paired with this server.');
   devHelp.style.cssText = 'font-size:13px;color:var(--muted);line-height:1.45;margin-bottom:10px;';
   devices.appendChild(devHelp);
-  // What the last revoke came back as, when it was not "it worked". Its own
-  // line above the rows rather than inside one: a refusal can name a device
-  // whose row the same answer has already taken off the screen.
-  //
-  // A slot rather than the line itself: the × removes the line it is on, and
-  // the slot has to stay for the next answer to land in.
+  // Keep revoke errors outside device rows because a response can remove the
+  // relevant row. Retain a separate slot after dismissal removes the error
+  // line so the next outcome has somewhere to render.
   const devErr = el('div', {});
   devErr.setAttribute('data-devices-error-slot', '');
   devices.appendChild(devErr);
@@ -615,9 +542,8 @@ function buildShell(h: SettingsHandlers): HTMLElement {
   return shell;
 }
 
-/** The Weekly limits group, patched in place. While a check is in flight both
- *  rings are dashed and empty — never the last numbers, which would read as
- *  the answer to the check just asked for. */
+/** A new check clears both rings. Old numbers would look like the
+ * answer to the new request. */
 function applyLimits(shell: HTMLElement, v: SettingsView): void {
   const group = shell.querySelector('[data-settings-group="weekly-limits"]') as HTMLElement;
   const lv = v.limits;
@@ -640,22 +566,18 @@ function applyLimits(shell: HTMLElement, v: SettingsView): void {
         ? [['limits-again', 'Check again']]
         : [['limits-when', 'No answer came back.'], ['', ' '], ['limits-again', 'Check again']];
   if (check.textContent !== parts.map(([, t]) => t).join('')) {
-    // One line inside the button, not loose pieces: the button is a flex box
-    // (so its text centres in the 44px), and a flex box drops the spaces
-    // around a bare " · " between two items.
+    // Wrap the text in one span: separate flex items would discard spaces
+    // around the bare separator while centring the 44px button's contents.
     const line = el('span', {});
     line.append(...parts.map(([cls, t]) => (cls ? el('span', { className: cls }, t) : document.createTextNode(t))));
     check.replaceChildren(line);
   }
 }
 
-/** Pushes the per-render facts onto whatever the shell built. The only thing a
- *  reused render touches. */
 function applySettings(shell: HTMLElement, v: SettingsView, h: SettingsHandlers): void {
-  // The switches are written from the view on every render and re-pointed by
-  // assignment: a native checkbox moves the moment it is tapped, so a tap only
-  // asks and the box goes back until the app redraws with the stored answer.
-  // The rows are never rebuilt, so an open "?" stays open.
+  // Restore switches from the view and replace their handlers each render. A
+  // checkbox toggles immediately, so reset it until the app supplies the
+  // stored answer. Retain rows so expanded help remains open.
   for (const spec of DISPLAY_SWITCHES) {
     const input = shell.querySelector(`[data-display-pref="${spec.key}"]`) as HTMLInputElement;
     const held = v.display[spec.key];
@@ -670,8 +592,8 @@ function applySettings(shell: HTMLElement, v: SettingsView, h: SettingsHandlers)
   applyLimits(shell, v);
 
   const app = shell.querySelector('[data-settings-app]') as HTMLElement;
-  // Rebuilt: nothing in this group is a control and nothing in it can be in the
-  // middle of being typed into.
+  // This informational group has no editable controls whose state or focus
+  // needs preservation.
   const head = app.firstElementChild!;
   app.replaceChildren(head);
   if (v.buildId !== undefined && v.buildId !== '') {
@@ -686,9 +608,9 @@ function applySettings(shell: HTMLElement, v: SettingsView, h: SettingsHandlers)
   app.appendChild(why);
 
   const status = shell.querySelector('[data-deploy-key-status]') as HTMLElement;
-  // K8 only once the key is set up (after Done), K7's line only with no key,
-  // and nothing at all while a stored key is part way, at the fingerprint
-  // step (K4) or not yet on the server (K5): neither sentence is true there.
+  // Show setup status only for `set` or `none`. During `unsent` and
+  // `unconfirmed`, neither the no-key nor completed-setup sentence is
+  // accurate.
   const stage = v.deployEnroll === undefined ? 'none' : keyStageOf(v.deployEnroll);
   const has = stage === 'set';
   status.hidden = stage === 'unsent' || stage === 'unconfirmed';
@@ -699,12 +621,10 @@ function applySettings(shell: HTMLElement, v: SettingsView, h: SettingsHandlers)
   const slot = shell.querySelector('[data-deploy-enroll-slot]') as HTMLElement;
   if (v.deployEnroll) {
     const existing = slot.querySelector('[data-deploy-enroll]') as HTMLElement | null;
-    // Read off `renderDeployEnrollControl`'s own answer, by identity, rather
-    // than assumed from `existing` being non-null. A second, independently
-    // computed "did this reuse" can diverge from what that function actually
-    // did, and the failure is silent: a stale node stays in the DOM, still
-    // passing a value or focus assertion for the wrong reason, while the fresh
-    // one it should have replaced is built and discarded unattached.
+    // Trust the returned node's identity to determine reuse. Inferring reuse
+    // from a non-null previous node can retain stale DOM while discarding a
+    // newly built replacement, falsely passing focus and value checks on the
+    // old node.
     const node = renderDeployEnrollControl(h, v.deployEnroll, existing);
     if (node !== existing) {
       if (existing) existing.replaceWith(node);
@@ -714,8 +634,8 @@ function applySettings(shell: HTMLElement, v: SettingsView, h: SettingsHandlers)
 
   const devErr = shell.querySelector('[data-devices-error-slot]') as HTMLElement;
   const lastError = v.devices?.lastError ?? null;
-  // Kept while it is the same answer: a live region rebuilt is a live region
-  // re-announced, and this runs on every activity map.
+  // Retain the same error node so activity updates do not re-announce its
+  // live region.
   const errKey = lastError === null ? null : `revoke:${v.devices?.lastErrorKey ?? lastError}`;
   if (errKey === null) {
     devErr.replaceChildren();
@@ -723,7 +643,8 @@ function applySettings(shell: HTMLElement, v: SettingsView, h: SettingsHandlers)
   } else if (devErr.getAttribute('data-error-key') !== errKey) {
     devErr.replaceChildren();
     devErr.setAttribute('data-error-key', errKey);
-    // Red, so it carries the ×. A flex row so the × sits at the line's end.
+    // Provide dismissal for the red error, with the control at the flex
+    // row's end.
     const line = el('div', {});
     line.setAttribute('data-devices-error', '');
     line.setAttribute('role', 'status');
@@ -734,32 +655,22 @@ function applySettings(shell: HTMLElement, v: SettingsView, h: SettingsHandlers)
     if (dismissible(line, errKey)) devErr.appendChild(line);
   }
   const devEmpty = shell.querySelector('[data-devices-empty]') as HTMLElement;
-  // Absent and empty say different things and are drawn differently: a listing
-  // that has not arrived is waiting, and one that arrived with nothing in it is
-  // a server with no phones enrolled — which the phone reading this cannot be
-  // on, so it is only ever the first.
+  // Keep the waiting placeholder until device rows arrive. A connected
+  // enrolled phone should not receive an empty device listing.
   devEmpty.hidden = (v.devices?.rows.length ?? 0) > 0;
   if (v.devices) applyDevices(shell.querySelector('[data-devices-slot]') as HTMLElement, v.devices, v.now ?? Date.now(), h);
 }
 
-/**
- * Draws the settings screen into `root`.
- *
- * `root.replaceChildren()` is never called on a shell that is being carried
- * forward. Every engine checked — jsdom included — blurs a focused descendant
- * the instant its node leaves the document, even for one synchronous instant,
- * even when the very next line puts the identical node straight back. The
- * enrolment panel's PIN fields are exactly that kind of descendant, and this
- * screen is re-rendered on every activity map that changes, which with one
- * resident working is every few seconds.
- */
+/** Do not call `root.replaceChildren()` on a reused shell. Every checked
+ * engine, including jsdom, blurs a focused descendant even if the identical
+ * node is immediately reattached. Activity updates arrive while PIN fields
+ * are in use, so preserve their attachment throughout the refresh. */
 export function renderSettings(root: HTMLElement, v: SettingsView, h: SettingsHandlers): void {
   let shell = root.querySelector('[data-settings]') as HTMLElement | null;
   if (!shell) {
     shell = buildShell(h);
     root.replaceChildren(shell);
   } else {
-    // Carried forward: remove only what is not it.
     for (const child of Array.from(root.children)) {
       if (child !== shell) child.remove();
     }

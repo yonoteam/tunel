@@ -1,10 +1,5 @@
-/**
- * The wire half of a model switch: what goes out, what correlates, and what a
- * silence becomes.
- *
- * The paired-connection harness is `helpers/conn-fixture.ts`, shared with
- * `conn.test.ts` and the other request-family suites; this suite runs it with
- * the 64-record cache it always used.
+/** Verify model-switch signing, reply correlation and unanswered outcomes with the
+ * paired fixture in `helpers/conn-fixture.ts`.
  */
 import { test, expect, vi, describe } from 'vitest';
 import { parseActivity, parseHarnessModelAck, parserFor } from '../src/frame-body.js';
@@ -30,13 +25,11 @@ describe('asking for a different model', () => {
     const body = decoded.frame.body as { payload: string; sig: string };
     expect(body.sig).toBeTruthy();
     const payload = JSON.parse(body.payload) as Record<string, string>;
-    // The action lives *inside* the signature, so a payload signed for one
-    // command cannot be re-kinded into another on the way.
+    // Sign the action word so a payload cannot be reused as a different command.
     expect(payload.action).toBe('set_harness_model');
     expect(payload.model_id).toBe('m1');
-    // The harness's own word, carried exactly as it was offered: one harness
-    // takes aliases and reports full ids, so anything mapped between the two
-    // here would be a guess sitting inside a signature.
+    // Send the offered harness model unchanged. Harness aliases and reported full ids
+    // can differ, so translating between them here would sign an inferred selection.
     expect(payload.harness_model).toBe('sonnet');
     expect(payload.nonce).toBeTruthy();
     conn.dispose();
@@ -61,8 +54,8 @@ describe('asking for a different model', () => {
   });
 
   test('the server’s own sentence survives the ack', () => {
-    // The two refusals are different facts, and only the server knows which
-    // one this is — so it writes the sentence and this side carries it.
+    // The server distinguishes refusal causes and composes their explanation. Preserve
+    // that detail verbatim.
     const { conn, events, feed, serverSession } = pairedConn({ cacheSize: 64 });
     const detail = 'This session has not said which models it offers. Sessions started before the '
       + 'last update never will — stop and start it to change the model.';
@@ -84,9 +77,9 @@ describe('asking for a different model', () => {
   });
 
   test('the phone’s own deadline outlasts the server’s, so one tap gives one outcome', () => {
-    // The server waits three minutes and then *sweeps*, so its `unanswered` can
-    // arrive up to a reconcile interval later still. A shorter deadline here
-    // would fire first and the operator would be shown two outcomes for one tap.
+    // The server reports unanswered switches after its three-minute deadline and a
+    // later reconciliation sweep. A shorter phone deadline could display two outcomes
+    // for one request.
     vi.useFakeTimers();
     const { conn, events } = pairedConn({ cacheSize: 64 });
     const nonce = conn.sendSetHarnessModel('m1', 'sonnet');
@@ -114,16 +107,16 @@ describe('reading what the server said', () => {
     expect(full.ok && full.value.models[0]).toMatchObject({
       harness_model: 'claude-opus-5', harness_models: ['opus', 'sonnet'],
     });
-    // Not reported is a different fact from any value — it is what a shim older
-    // than these fields looks like — so it must not be defaulted into one.
+    // Absent model fields represent an older shim that did not report them. Do not
+    // replace absence with a fabricated model or list.
     const bare = parseActivity({ models: [bareRow] });
     expect(bare.ok && 'harness_model' in bare.value.models[0]!).toBe(false);
     expect(bare.ok && 'harness_models' in bare.value.models[0]!).toBe(false);
   });
 
   test('a list that is not a list of strings is refused rather than passed through', () => {
-    // Every entry becomes a button that signs a switch, so a number in there
-    // would be drawn as a model the operator could pick.
+    // Each offered model becomes a button that signs a switch. Reject non-string
+    // entries before they can become selectable models.
     expect(parseActivity({ models: [{ ...bareRow, harness_models: [1, 2] }] }).ok).toBe(false);
     expect(parseActivity({ models: [{ ...bareRow, harness_models: 'opus' }] }).ok).toBe(false);
     expect(parseActivity({ models: [{ ...bareRow, harness_model: 7 }] }).ok).toBe(false);

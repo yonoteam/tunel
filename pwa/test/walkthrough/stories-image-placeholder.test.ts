@@ -1,13 +1,9 @@
 // @vitest-environment jsdom
 //
-// An image a session reads shows as one line, in the session's own
-// conversation and in a sub-agent's. A real control plane, a real tunnel, a
-// real resident shim, and the fake harness emitting an image Read in the
-// shapes Claude Code was measured writing (14 November 2026):
-// the resident's own line carries the image twice, a sub-agent's once.
-//
-// Its own file rather than more of `stories-spawned.test.ts`, because vitest
-// runs files in parallel.
+// Check image placeholders in owner and child conversations through real
+// daemons and shim. The fake emits image Read shapes measured from Claude
+// Code on 14 November 2026: the owner record includes image bytes twice,
+// the child once. Keep this file separate for vitest concurrency.
 import { test, expect } from 'vitest';
 import { binariesBuilt } from './server.js';
 import { story } from './story.js';
@@ -18,7 +14,7 @@ const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
 
 const PLACEHOLDER = 'Image (png, 1 KB) not shown.';
-/** The opening bytes of the PNG's base64, which no screen or frame may hold. */
+/** Exclude this PNG base64 prefix from both screen and transported trace. */
 const PNG_BASE64 = 'iVBORw0KGgo';
 
 runIf('an image read shows as one line, in a session and in its sub-agent', async () => {

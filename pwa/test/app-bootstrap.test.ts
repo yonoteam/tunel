@@ -1,8 +1,6 @@
 // @vitest-environment jsdom
-//
-// Direct `run()` tests import app.ts, which starts its real bootstrap as a
-// module side effect. That bootstrap must be observable so a test can let the
-// IndexedDB read finish before jsdom tears its globals down.
+// Importing `app.ts` starts bootstrap as a module side effect. Tests must await its
+// IndexedDB read before jsdom tears down its globals.
 import { afterEach, expect, test, vi } from 'vitest';
 
 const control = vi.hoisted(() => {
@@ -37,10 +35,10 @@ afterEach(() => { vi.unstubAllGlobals(); });
 
 test('initial startup stays awaitable until the paired-state read renders pairing', async () => {
   document.body.innerHTML = '<div id="app"></div>';
-  // The pairing screen asks for the server key at once. Nothing answers here,
-  // so the screen stays as first drawn.
+  // Leave the server-key fetch unanswered so pairing stays in its initial state.
   vi.stubGlobal('fetch', () => new Promise(() => {}));
-  // Opened from the Home Screen, where the code screen runs (a tab draws P0).
+  // The code screen requires Home Screen mode. A browser tab displays the installation
+  // screen.
   Object.defineProperty(navigator, 'standalone', { value: true, configurable: true });
   const { initialStartup } = await import('../src/app.js');
 

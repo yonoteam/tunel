@@ -13,15 +13,11 @@ import { PREVIEW_MAX_BYTES } from '../../src/views/reader-limits.js';
 import { nextRefill } from '../../src/views/reader-span.js';
 import type { NavigationState } from '../../src/model/types.js';
 
-// This is the seam a lossy shim lived on undetected: app.ts's own listing
-// handler used to turn a real `sessions` count into `entry.occupied ? 1 : 0`
-// and always report `modified: 0`, and nothing here would have failed. These
-// tests exercise the extracted function directly, so a shim like that once
-// again fails a plain assertion instead of only showing up as a dead "in
-// use" indicator on a real phone.
+// Converting a listing to an occupied boolean loses session counts, and
+// defaulting `modified` to zero loses timestamps. Test the extracted
+// projection directly so those changes fail assertions before they disable
+// the phone's in-use indicator.
 
-// A browser opened with nothing established yet — the state `listing` sees
-// on the very first reply to a request `openBrowser` just sent.
 const opened = openBrowser(initialNavigation).state;
 
 test('entries pass through with their real sessions count and mtime, not a synthesized occupied flag', () => {
@@ -69,11 +65,9 @@ test('a refused listing carries the error the server gave, rather than losing it
 });
 
 test('a refused listing keeps the trail it already had, rather than snapping to the path that was refused', () => {
-  // A refusal frame never carries `root` — the server never resolved a
-  // directory to describe one from — and it names what was asked for, not
-  // where the browse actually is. Replacing state wholesale with that would
-  // move the screen to a path that does not exist and forget the root it
-  // needs to draw a trail through at all.
+  // A refused listing names the requested path and lacks a resolved root.
+  // Replacing the current listing with it would navigate to a nonexistent
+  // path and discard the root needed for breadcrumbs.
   const prev = {
     path: '/home/op/a/b', parent: '/home/op/a', root: '/home/op',
     entries: [{ name: 'b', sessions: 0, modified: 0 }],
@@ -111,7 +105,6 @@ test('path and parent pass through unchanged', () => {
   expect(view?.parent).toBe('/a');
 });
 
-// The tests above ported from `pwa/test/listing-view.test.ts` end here.
 
 test('opening a session leaves the browser and asks for the stream from its beginning', () => {
   const browsing = openBrowser(initialNavigation).state;
@@ -249,10 +242,8 @@ test('closing the browser clears it and asks for nothing', () => {
   expect(r.effects).toEqual([]);
 });
 
-// The guard that stops a listing which arrives after the user has already
-// closed the browser from reopening it — pinned directly, rather than only
-// through the walkthrough, because a plain state transition is where this
-// belongs.
+// A late listing must not reopen a browser the operator already closed.
+// Check the state transition directly as well as through the walkthrough.
 test('a listing that arrives after the browser is closed does not reopen it', () => {
   const e: ListingEvent = { kind: 'listing', path: '/a', parent: null, entries: [] };
   const r = listing(initialNavigation, e);
@@ -284,7 +275,7 @@ test('a launch notice lands on the browse screen without discarding the listing'
 test('a launch notice for a browser that is already closed lands nowhere', () => {
   const r = browseNotice(initialNavigation, 'starting…');
   expect(r.state.browsing).toBeNull();
-  // Hands the same state back, so a caller can tell nothing changed.
+  // Preserve identity so callers can detect no change without deep comparison.
   expect(r.state).toBe(initialNavigation);
 });
 
@@ -304,11 +295,7 @@ test('a transition does not mutate its argument', () => {
   expect(before.browsing).toEqual({ path: '', parent: null, entries: [] });
 });
 
-/* ---------------------------------------------------------------------------
- * The file explorer, inside one conversation.
- * ------------------------------------------------------------------------- */
 
-/** The explorer, opened at the session root and answered with one folder. */
 function standing(): NavigationState {
   const opened = openFiles({ ...initialNavigation, openModel: 'm1' }, 'm1', '').state;
   return fileListing(opened, {
@@ -359,14 +346,12 @@ test('a_refused_path_link_lands_on_the_nearest_existing_folder', () => {
 });
 
 test('opening the explorer asks for the path it was given, and says it is waiting', () => {
-  // The path is the caller's, because where the operator was last is in the
-  // store and the model may not reach it. What this pins is that the value is
-  // carried through rather than replaced by a root of its own choosing.
+  // The caller supplies the stored explorer location because this model
+  // cannot read storage. Do not replace that path with the session root.
   const t = openFiles({ ...initialNavigation, openModel: 'm1' }, 'm1', 'src/daemon');
   expect(t.state.files).toEqual({ modelId: 'm1', path: 'src/daemon', entries: [], loading: true });
   expect(t.effects).toEqual([{ kind: 'send-read', modelId: 'm1', path: 'src/daemon' }]);
-  // The conversation stays open underneath: closing the explorer is a return,
-  // not a navigation, and the trace has to still be there when it happens.
+  // Keep the underlying conversation and trace for return from the explorer.
   expect(t.state.openModel).toBe('m1');
 });
 
@@ -377,9 +362,8 @@ test('a session with nowhere remembered opens at its own root', () => {
 });
 
 test('a typed path is one ask with no offset — nothing here probes and nothing retries', () => {
-  // The failing shape is two effects, or one carrying an offset: either makes
-  // the app decide what the path names, which is a decision about somebody
-  // else's filesystem that only the control plane can take.
+  // Probing or adding an offset would guess whether this path is a file.
+  // Only the control plane can determine its type from the filesystem.
   const t = openPath(standing(), 'm1', 'src/read.rs');
   expect(t.effects).toEqual([{ kind: 'send-read', modelId: 'm1', path: 'src/read.rs' }]);
   expect(Object.keys(t.effects[0]!)).not.toContain('offset');
@@ -403,9 +387,8 @@ test('a listing replaces the folder on screen and writes down where that is', ()
     entries: [{ name: 'read.rs', kind: 'file', size: 9, modified: 3 }],
     truncated: 2, error: undefined, loading: false,
   });
-  // On the answer, never on the tap: a path that was refused is not a place
-  // the operator was, and reopening onto one would greet them with the same
-  // refusal and no way back.
+  // Save location only after success. Saving on tap could reopen a refused
+  // path repeatedly with no navigable location underneath.
   expect(s.effects).toEqual([{ kind: 'save-explorer-location', modelId: 'm1', path: 'src' }]);
 });
 
@@ -418,7 +401,7 @@ test('a refused listing keeps the folder that was on screen and says why', () =>
   expect(s.state.files?.entries).toHaveLength(2);
   expect(s.state.files?.error).toBe('that path is outside this session');
   expect(s.state.files?.loading).toBe(false);
-  // Nothing is written down for somewhere the explorer never got to.
+  // A refused path is not a successful explorer location to persist.
   expect(s.effects).toEqual([]);
 });
 
@@ -427,23 +410,22 @@ test('a window turns the screen into the reader without losing the folder under 
     kind: 'file-window', modelId: 'm1', path: 'notes.md',
     total: 400, offset: 0, length: 120, text: 'hello', first_line: 1,
   });
-  // The whole span, and nothing invented: one window where one window came
-  // back, both edges still open, and the wire's own `first_line` carried
-  // through on the window it describes rather than hoisted onto the file.
+  // Preserve `first_line` on its window, not on the whole file. One window
+  // does not establish either end of this larger file.
   expect(s.state.files?.file).toEqual({
     modelId: 'm1', path: 'notes.md', total: 400,
     windows: [{ offset: 0, length: 120, text: 'hello', first_line: 1 }],
     prefix: [], deadTop: false, deadBottom: false,
     refused: undefined, loading: false,
   });
-  // Kept, so coming back out of the file does not re-fetch the folder.
+  // Retain folder entries to return without re-fetching them.
   expect(s.state.files?.entries).toHaveLength(2);
   expect(s.effects).toEqual([{ kind: 'save-explorer-location', modelId: 'm1', path: 'notes.md' }]);
 });
 
 test('a file the server would not read still opens the reader, and is not written down', () => {
-  // `not_text` is a fact about the file the operator tapped and the reader is
-  // the screen that says it. What would be wrong is reopening onto it later.
+  // Show `not_text` on the reader for the selected file, but do not persist
+  // a location that would reopen to a refusal.
   const s = fileWindow(standing(), {
     kind: 'file-window', modelId: 'm1', path: 'icon.png',
     total: 24576, offset: 0, length: 0, text: '', refused: 'not_text',
@@ -453,9 +435,8 @@ test('a file the server would not read still opens the reader, and is not writte
 });
 
 test('another window of the open file keeps the span on screen while it is asked for', () => {
-  // The rail must not jump to the top of a file it is halfway down, and the
-  // reader keeps showing what it has: so the *file* is marked loading and the
-  // span itself is left standing.
+  // Preserve the loaded span while requesting another window, or the rail
+  // would jump to the top and the displayed text would disappear.
   const open = fileWindow(standing(), {
     kind: 'file-window', modelId: 'm1', path: 'big.log',
     total: 8192, offset: 0, length: 1024, text: 'page 0',
@@ -463,9 +444,8 @@ test('another window of the open file keeps the span on screen while it is asked
   const scrubbing = readFile(open, 'm1', 'big.log', 4096).state;
   expect(scrubbing.files?.file?.windows).toEqual([{ offset: 0, length: 1024, text: 'page 0' }]);
   expect(scrubbing.files?.file?.loading).toBe(true);
-  // The listing is not what waits: it is behind the reader with nothing in
-  // flight for it, and a `loading` here would put a "Loading…" line under a
-  // file the operator is reading.
+  // This request belongs to the reader. Marking the listing as loading
+  // would display Loading beneath text already available to read.
   expect(scrubbing.files?.loading).toBe(false);
 });
 
@@ -517,8 +497,7 @@ test('an answer this build cannot read is a different sentence from one that nev
 test('an answer for a session the explorer is not on is dropped, state and all', () => {
   const here = standing();
   const other = fileListing(here, { kind: 'file-listing', modelId: 'm2', path: 'src', entries: [] });
-  // By reference, so the shell can tell nothing changed without a deep
-  // comparison — the same contract `listing` holds to.
+  // Preserve identity so the shell can skip deep comparison, as for `listing`.
   expect(other.state).toBe(here);
   expect(other.effects).toEqual([]);
   const closed = closeFiles(here).state;
@@ -534,7 +513,7 @@ test('closing the explorer drops the directory and leaves the conversation open'
 });
 
 test('leaving the session takes the explorer with it', () => {
-  // Otherwise a session opened next would show the last one's files over it.
+  // Clearing explorer state prevents another session showing these files.
   expect(back(standing()).state.files).toBeNull();
   expect(openSession(standing(), 'm2').state.files).toBeNull();
   expect(openBrowser(standing()).state.files).toBeNull();
@@ -549,20 +528,13 @@ test('every ask clears the refusal the last one earned', () => {
   expect(readFile(refused, 'm1', 'notes.md', 0).state.files?.error).toBeUndefined();
 });
 
-/* ---------------------------------------------------------------------------
- * The reader holds a span of the file, not one window.
- * ------------------------------------------------------------------------- */
 
-/** The explorer with a read of `path` in flight and nothing yet on screen —
- *  what `fileWindow` sees when the first answer to a tap arrives. */
 function openedOn(modelId: string, path: string): NavigationState {
   const opened = openFiles({ ...initialNavigation, openModel: modelId }, modelId, '').state;
   return readFile(opened, modelId, path, 0).state;
 }
 
-/** One `file_window` answer. `total` is large enough that no window in these
- *  tests reaches the end of the file, so nothing here passes or fails on a
- *  file that happens to have run out. */
+/** The helper sets `total` beyond every test window so EOF cannot affect admission. */
 const windowEvent = (
   over: Partial<FileWindowEvent> & { offset: number },
 ): FileWindowEvent => ({
@@ -570,7 +542,6 @@ const windowEvent = (
   total: 1_000_000, length: 0, text: '', ...over,
 });
 
-/** A reader holding one window that ends at `hi`. */
 const spanEndingAt = (hi: number): NavigationState =>
   fileWindow(openedOn('m1', 'a.md'), windowEvent({ offset: 0, length: hi, text: 'one' })).state;
 
@@ -592,20 +563,18 @@ test('records a refusal against the edge that was asked for', () => {
   expect(s.files!.file!.deadBottom).toBe(true);
 });
 
-// The defect this closes: an edge refusal used to record only that the edge
-// was dead, dropping the server's own word for why — which is what the
-// reader needs in order to say anything about it at all.
+// Keep the server's refusal reason as well as the dead-edge flag so the
+// reader can explain why loading stopped.
 test('carries the refused word for the edge it killed, rather than dropping it', () => {
   const s = fileWindow(spanEndingAt(9000), windowEvent({ offset: 9000, refused: 'not_text' })).state;
   expect(s.files!.file!.refusedBottom).toBe('not_text');
   expect(s.files!.file!.refusedTop).toBeUndefined();
-  // The text already held stays exactly where it was — a refusal at the edge
-  // of a span must not throw the span away.
+  // An edge refusal must not discard the span already displayed.
   expect(s.files!.file!.windows.map((w) => w.offset)).toEqual([0]);
 });
 
-// Without this the answer to a jump does not abut the span, `admit` discards
-// it, and dragging the rail moves nothing.
+// A jump answer does not abut the existing span. Clear that span or `admit`
+// rejects the answer and dragging the rail changes no displayed text.
 test('empties the span when the rail jumps, so the answer has somewhere to land', () => {
   let s = fileWindow(openedOn('m1', 'big.js'), windowEvent({ offset: 0, length: 9000, text: 'top' })).state;
   s = readJump(s, { modelId: 'm1', path: 'big.js', offset: 300000 }).state;
@@ -614,11 +583,8 @@ test('empties the span when the rail jumps, so the answer has somewhere to land'
   expect(s.files!.file!.windows.map((x) => x.offset)).toEqual([300000]);
 });
 
-/* ---------------------------------------------------------------------------
- * Coming to rest: the only thing that takes text away.
- * ------------------------------------------------------------------------- */
+// Evict rendered text only when `readerIdle` reports scrolling has stopped.
 
-/** A reader holding `count` windows of 9 000 bytes, joined end to end. */
 function spanOf(count: number): NavigationState {
   let s = openedOn('m1', 'a.md');
   for (let i = 0; i < count; i += 1) {
@@ -630,9 +596,8 @@ function spanOf(count: number): NavigationState {
 const heightsFor = (s: NavigationState, px: number) =>
   s.files!.file!.windows.map((w) => ({ offset: w.offset, height: px }));
 
-// The two halves of eviction, and the second is the one that matters on a
-// phone: text goes, and the room it took stays. A window that lost its place as
-// well as its words would move the rest of the file under a resting thumb.
+// Eviction must preserve the measured space as well as remove text, or the
+// rest of the file would shift beneath the operator's resting finger.
 test('coming to rest drops the far end of the span and leaves the room it held', () => {
   const held = spanOf(34);
   const s = readerIdle(held, {
@@ -641,16 +606,14 @@ test('coming to rest drops the far end of the span and leaves the room it held',
 
   const windows = s.files!.file!.windows;
   expect(windows).toHaveLength(34);
-  // Kept near the bottom, so the two furthest from it are the two at the top.
   expect(windows.filter((w) => w.text === undefined).map((w) => w.offset)).toEqual([0, 9_000]);
   expect(windows[0]!.height).toBe(400);
   expect(windows[0]!.length).toBe(9_000);
 });
 
-// The measurement is a fact only a laid-out screen has, and it arrives with the
-// ask rather than being written onto the span by the view — every field of a
-// window is readonly for that reason. A spacer left without one holds no room
-// at all, which is the defect eviction exists to avoid.
+// Only a laid-out screen can measure window height. Pass measurements with
+// the idle event instead of mutating readonly windows from the view. Without
+// measured height, a spacer cannot preserve the removed text's space.
 test('a window nobody measured is not given a height that was guessed', () => {
   const held = spanOf(34);
   const s = readerIdle(held, {
@@ -660,42 +623,33 @@ test('a window nobody measured is not given a height that was guessed', () => {
   expect(s.files!.file!.windows[0]!.height).toBeUndefined();
 });
 
-// A refusal answering a *refill* names an offset **inside** the span, not one
-// beyond an edge: the reader asked for a spacer's text back. Recorded against
-// an edge — which is what an offset below `spanHi` used to mean here — the hole
-// it actually refused is never marked, `nextRefill` hands the same offset back
-// on every gesture that passes it, and the loader re-asks a window the server
-// has already said it will not serve. The edge, meanwhile, is killed for a
-// request nobody made against it.
+// A refill requests text for a spacer inside the span. Mark that spacer
+// refused, not an edge, or `nextRefill` will keep requesting the same refused
+// window on every pass. Marking the top edge dead would also prevent upward
+// loading even though the server did not refuse that edge.
 test('a refusal answering a refill marks the hole it refused, not an edge', () => {
   const held = spanOf(34);
   const evicted = readerIdle(held, {
     modelId: 'm1', path: 'a.md', keepNear: 'bottom', heights: heightsFor(held, 400),
   }).state;
-  // The precondition the defect needs: a spacer on screen, and the loader
-  // asking for it.
+  // Establish a visible spacer requiring refill before applying its refusal.
   expect(nextRefill(evicted.files!.file!, [0])).toBe(0);
 
   const s = fileWindow(evicted, windowEvent({ offset: 0, refused: 'not_text' })).state;
   expect(nextRefill(s.files!.file!, [0])).toBeNull();
-  // Neither edge was what the server turned down, so neither is blamed for it:
-  // a span whose top was killed by a mid-span refusal can never load upward
-  // again.
+  // A refusal inside the span must not disable loading at either edge.
   expect(s.files!.file!.deadTop).toBe(false);
   expect(s.files!.file!.deadBottom).toBe(false);
-  // The spacer keeps its place and the room it held; only its text is still
-  // missing, and now permanently.
+  // Keep the refused spacer's offset and measured height to preserve layout.
   expect(s.files!.file!.windows).toHaveLength(34);
   expect(s.files!.file!.windows[0]!.offset).toBe(0);
   expect(s.files!.file!.windows[0]!.height).toBe(400);
-  // And the screen still shows the text it was showing: a refusal with a span
-  // held is not the reader's refusal screen.
+  // A refill refusal must preserve readable text instead of showing the
+  // whole-file refusal view.
   expect(s.files!.file!.refused).toBeUndefined();
 });
 
-// A reader under the cap reports its stillness like any other, and nothing
-// should come of it — handed back by reference, so the app can tell that the
-// screen does not need drawing again.
+// Preserve state identity under the cap so the shell can skip a redraw.
 test('a span under the cap comes back unchanged, by reference', () => {
   const held = spanOf(3);
   const t = readerIdle(held, {
@@ -704,8 +658,8 @@ test('a span under the cap comes back unchanged, by reference', () => {
   expect(t.state).toBe(held);
 });
 
-// The timer was armed on a screen the operator may already have left. Nothing
-// about a file that is no longer open is this transition's to act on.
+// An idle timer can fire after navigation. Ignore its former file and
+// session rather than evicting text in the newly opened reader.
 test('stillness reported for a file the explorer has left changes nothing', () => {
   const held = spanOf(34);
   expect(readerIdle(held, {
@@ -716,31 +670,25 @@ test('stillness reported for a file the explorer has left changes nothing', () =
   }).state).toBe(held);
 });
 
-/* ---------------------------------------------------------------------------
- * The preview: one file shown as the document it is, over the explorer.
- * ------------------------------------------------------------------------- */
 
 test('opening a preview asks for one, and says it is waiting rather than showing nothing', () => {
   const t = openPreview(standing(), 'm1', 'paper.pdf', 58 * 1024);
   expect(t.state.preview)
     .toEqual({ modelId: 'm1', path: 'paper.pdf', total: 58 * 1024 });
   expect(t.effects).toEqual([{ kind: 'send-preview', modelId: 'm1', path: 'paper.pdf' }]);
-  // The listing stays underneath: back out of a preview is a return to the
-  // folder, and re-fetching it would be a round trip for something already
-  // held.
+  // Keep the folder listing to return from preview without another round trip.
   expect(t.state.files?.entries).toHaveLength(2);
 });
 
-// The device knows the size — it tapped a row that carried one — and the
-// server's answer to a file over its ceiling is silence, because there is no
-// refusal shape on this wire. Asking anyway spends a round trip to reach a
-// ten-second timeout whose sentence cannot name the size.
+// The tapped row includes size. Reject oversized files locally because the
+// server has no preview-specific refusal frame: requesting anyway would
+// wait for a ten-second timeout that cannot explain the size limit.
 test('a file over the preview ceiling is refused here rather than asked for', () => {
   const t = openPreview(standing(), 'm1', 'huge.pdf', PREVIEW_MAX_BYTES + 1);
   expect(t.effects).toEqual([]);
   expect(t.state.preview?.refused).toBe('too_large');
   expect(t.state.preview?.total).toBe(PREVIEW_MAX_BYTES + 1);
-  // The ceiling is the server's, to the byte: a file exactly at it is served.
+  // Match the server's inclusive byte limit.
   expect(openPreview(standing(), 'm1', 'big.pdf', PREVIEW_MAX_BYTES).effects)
     .toEqual([{ kind: 'send-preview', modelId: 'm1', path: 'big.pdf' }]);
 });
@@ -752,23 +700,19 @@ test('the answer says where the document is and what it turned out to be', () =>
   });
   expect(t.state.preview?.token).toBe('abc');
   expect(t.state.preview?.kind).toBe('pdf');
-  // The path and the size are this end's, from the row that was tapped: the
-  // answer carries neither.
+  // Preview answers omit path and size. Preserve both from the tapped row.
   expect(t.state.preview?.path).toBe('paper.pdf');
   expect(t.state.preview?.total).toBe(58 * 1024);
   expect(t.effects).toEqual([]);
 });
 
-// A refusal outlives nothing and asks nothing: a file refused on its size was
-// never sent for, and the state carries no way to ask again.
 test('a file refused on its size sends nothing', () => {
   const refused = openPreview(standing(), 'm1', 'huge.pdf', PREVIEW_MAX_BYTES + 1);
   expect(refused.effects).toEqual([]);
   expect(refused.state.preview?.refused).toBe('too_large');
 });
 
-// An answer after the deadline spoke is still an answer: the document
-// replaces the sentence.
+// A late preview answer replaces the unanswered status with the document.
 test('an answer that arrives after the deadline clears it', () => {
   const asked = openPreview(standing(), 'm1', 'paper.pdf', 58 * 1024).state;
   const late = previewUnanswered(asked, { kind: 'preview-unanswered', modelId: 'm1', path: 'paper.pdf' }).state;
@@ -777,8 +721,8 @@ test('an answer that arrives after the deadline clears it', () => {
   expect(t.state.preview?.token).toBe('t2');
 });
 
-// The whole of what four separate server-side failures produce. A screen that
-// never grows an arm for it is a screen that waits forever.
+// Server preview failures produce an unanswered event. Without applying it,
+// the preview screen would remain pending indefinitely.
 test('a preview nobody answered is said out loud rather than left waiting', () => {
   const asked = openPreview(standing(), 'm1', 'paper.pdf', 58 * 1024).state;
   const t = previewUnanswered(asked, { kind: 'preview-unanswered', modelId: 'm1', path: 'paper.pdf' });
@@ -794,7 +738,6 @@ test('an answer for a session the operator is no longer previewing is dropped', 
   expect(other.state).toBe(asked);
   expect(previewUnanswered(asked, { kind: 'preview-unanswered', modelId: 'm2', path: 'paper.pdf' }).state)
     .toBe(asked);
-  // And one that arrives after the screen was closed cannot reopen it.
   const closed = closePreview(asked).state;
   expect(previewReady(closed, {
     kind: 'preview-ready', modelId: 'm1', token: 'abc', previewKind: 'pdf',
@@ -809,9 +752,8 @@ test('closing a preview returns to the folder it was opened from', () => {
   expect(closed.openModel).toBe('m1');
 });
 
-// Every way out of the explorer takes the preview with it. A preview left
-// standing is a screen drawn over whatever the operator went to next — the
-// session list, another conversation, the folder picker.
+// Clear preview on every exit so it cannot overlay the session list,
+// another conversation or the folder picker after navigation.
 test('leaving takes the preview with it, whichever way out is taken', () => {
   const asked = openPreview(standing(), 'm1', 'paper.pdf', 58 * 1024).state;
   expect(closeFiles(asked).state.preview).toBeNull();

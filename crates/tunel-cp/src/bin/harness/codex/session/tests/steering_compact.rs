@@ -1,12 +1,12 @@
-//! steering, attribution, and compact
+//! Steering, turn ownership, and compaction.
 
 use super::*;
 
 #[test]
 fn the_operators_words_are_never_steered_into_a_compaction() {
-    // `steer_or_start` sends text into whatever `active_turn` holds, and a
-    // compaction sets it. Injecting a sentence into a summarization is
-    // behaviour nobody has measured and nobody wants.
+    // The method `steer_or_start` steers text into the turn in `active_turn`, and a
+    // compaction sets that field. Steering operator text into a
+    // summarization has never been measured and is not wanted.
     let s = test_session_with_active_turn("turn-1", TurnOwner::Compaction);
     s.steer_or_start("hello").expect("delivered");
     let sent = s.last_request();
@@ -19,13 +19,13 @@ fn the_operators_words_are_never_steered_into_a_compaction() {
 
 #[test]
 fn an_operator_turn_starting_during_a_compaction_is_not_stolen_by_it() {
-    // `turn/started` alone cannot tell the two kinds of turn apart — see
-    // the doc comment on `Inner::active_turn` — so guessing "the next
-    // turn to start is the one I asked for" would race an operator's own
-    // turn arriving between the `compact` request and the compaction's
-    // own `turn/started`. The correct behaviour is to default to
-    // `Operator` regardless of a compaction being outstanding, and to
-    // correct only once that specific turn's own item confirms it.
+    // A `turn/started` notification does not say which kind of turn it
+    // starts (see the doc comment on `Inner::active_turn`). Guessing "the next
+    // turn to start is the one I asked for" would misattribute an operator
+    // turn that starts between the `compact` request and the compaction's
+    // `turn/started`. The owner is therefore `Operator` even while a
+    // compaction is outstanding, and changes to `Compaction` only when that
+    // turn's own `contextCompaction` item arrives.
     let s = test_session_after_compact_requested();
     s.on_notification(
         "turn/started",
@@ -52,17 +52,16 @@ fn a_compaction_turn_is_recognized_once_its_own_item_arrives() {
 
 #[test]
 fn a_compaction_turn_is_not_reported_as_a_completed_turn() {
-    // `TurnCompleted` becomes `last_seen_turn_id`, the bound a pick-up
-    // will not re-import past. Whether a compaction turn appears in
-    // *resumed* history is unmeasured; not reporting it is the side of
-    // that unknown this contract prefers — a pick-up shows a visible
-    // duplicate rather than silently dropping a whole conversation.
+    // The message `TurnCompleted` sets `last_seen_turn_id`, the turn a pick-up does not
+    // re-import past. Whether a compaction turn appears in resumed history
+    // has not been measured. Not reporting it means a wrong guess shows a
+    // duplicate after a pick-up, where reporting it could make a pick-up
+    // skip a whole conversation.
     //
-    // The emit reads the notification's own turn id, not `active_turn` —
-    // fixing only the ownership comparison would leave this arm reporting
-    // a confirmed compaction anyway, which is why this test exists and
-    // must be mutated to prove it: guard the `compacting` lookup away and
-    // watch this fail.
+    // The `turn/completed` arm reads the notification's own turn id, not
+    // `active_turn`, so correcting only the ownership comparison would
+    // still report a confirmed compaction. Removing the `compacting` lookup
+    // makes this test fail.
     let s = test_session_after_compact_requested();
     s.on_notification(
         "turn/started",
@@ -93,7 +92,8 @@ fn a_compaction_turn_is_not_reported_as_a_completed_turn() {
 
 #[test]
 fn an_operator_turn_is_still_reported_as_a_completed_turn() {
-    // The narrowing above must not swallow the ordinary case.
+    // Excluding compaction turns must not suppress an operator turn's
+    // `TurnCompleted`.
     let s = test_session_with_active_turn("turn-1", TurnOwner::Operator);
     s.on_notification(
         "turn/completed",
@@ -159,10 +159,10 @@ fn a_compact_with_no_thread_yet_is_answered_immediately() {
 
 #[test]
 fn a_refused_compact_request_is_answered_rather_than_left_hanging() {
-    // A refusal of `thread/compact/start` itself, not a failure inside the
-    // turn it would have caused — there is no such turn. Without this the
-    // nonce would sit unanswered until the phone's own deadline, which
-    // reads as a dead resident rather than a plain refusal.
+    // This is an error reply to `thread/compact/start` itself, so no
+    // compaction turn exists to report a failure. Without an outcome here the
+    // nonce stays unanswered until the phone's deadline, which the phone
+    // shows as an unresponsive resident rather than a refusal.
     let s = a_session_with_no_running_turn("t-1");
     assert!(s.compact("nonce-1").is_none());
     s.on_reply_error(-32600, "no such thread");
@@ -247,8 +247,8 @@ fn a_compaction_error_in_the_0_163_shape_reports_its_nested_message() {
 
 #[test]
 fn a_compaction_error_the_harness_will_retry_is_not_the_outcome() {
-    // The harness is going to try again, so the compaction has not failed:
-    // the request stays outstanding and the turn's own end answers it.
+    // With `willRetry` true the compaction has not failed. The request
+    // stays outstanding until the turn's `turn/completed` answers it.
     let s = a_compaction_in_flight();
     s.on_notification("error", compaction_error_0_163(true));
     let sent = s.drain_messages();
@@ -277,8 +277,8 @@ fn a_compaction_error_the_harness_will_retry_is_not_the_outcome() {
 
 #[test]
 fn a_compaction_turn_that_ends_failed_or_interrupted_after_a_retry_is_a_failure() {
-    // Retries ran out: the turn itself ends unsuccessfully, and its own
-    // error is the detail.
+    // After the retries are exhausted the turn ends unsuccessfully, and the
+    // outcome's detail is the turn's own error message.
     for status in ["failed", "interrupted"] {
         let s = a_compaction_in_flight();
         s.on_notification("error", compaction_error_0_163(true));

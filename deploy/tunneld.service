@@ -1,27 +1,20 @@
-# systemd unit template for tunneld.
+# The installer renders this template, copies it to
+# `/etc/systemd/system/tunneld.service`, and enables it outside DRY_RUN.
+# The PREFIX placeholder has two leading and trailing underscores. Do not
+# repeat the wrapped placeholder in explanatory text: sed substitutes every
+# occurrence, including comments.
 #
-# `install.sh` renders this into the prefix directory as `tunneld.service`
-# (substituting the PREFIX placeholder, written below in its wrapped form as
-# two leading/trailing underscores around PREFIX) and, outside DRY_RUN,
-# copies it to /etc/systemd/system/tunneld.service and runs
-# `systemctl enable --now`.
-#
-# NOTE: because substitution is a blind sed pass, this comment spells the
-# placeholder's name without its underscore wrapper — writing the wrapped
-# form here would itself get substituted away.
-#
-# Requires a `tunneld` system user/group (create with
-# `useradd --system --no-create-home --shell /usr/sbin/nologin tunneld`)
-# that owns the prefix directory (or at least its writable state: keys.json,
-# registry.json, cp.sock).
+# Create the tunneld system user/group with
+# `useradd --system --no-create-home --shell /usr/sbin/nologin tunneld`.
+# It must own the writable state directory containing keys.json,
+# registry.json and cp.sock. The rest of the prefix remains root-owned.
 
-# tunneld binds 10.7.0.1, an address that exists only while wg0 is up, so the
-# unit must start after wg-quick@wg0 and track it: BindsTo stops tunneld
-# whenever the tunnel unit goes inactive (it could not keep its bind anyway);
-# PartOf propagates a restart of wg-quick@wg0 to tunneld, so the daemon comes
-# back with the interface instead of staying down until someone runs
-# `systemctl start tunneld` or the host reboots. A bare stop of wg-quick@wg0
-# followed later by a separate start does not restart tunneld either way.
+# The configured WireGuard address (default 10.7.0.1) exists only while wg0
+# is up. Start after wg-quick@wg0 and stop with it through BindsTo. PartOf
+# propagates an interface-unit restart so tunneld rebinds when wg0 returns.
+# A separate stop followed by a start of wg-quick@wg0 does not restart
+# tunneld. Without PartOf, restarting wg-quick@wg0 stops tunneld through
+# BindsTo and leaves it stopped until an explicit start or host reboot.
 [Unit]
 Description=tunel thin-tunnel daemon
 After=network-online.target wg-quick@wg0.service
@@ -37,23 +30,18 @@ ExecStart=/usr/local/bin/tunneld run --config __PREFIX__/tunneld.toml
 Restart=on-failure
 RestartSec=2
 
-# Nothing this daemon writes is meant for another account to read: keys.json
-# and registry.json are as sensitive as private keys, and registry.json in
-# particular holds every enrolled device record, every push subscription and
-# every unexpired enrollment token — a token read out of it can be redeemed to
-# enroll a device with full watch and stop rights. Both files set 0600
-# explicitly when written; this umask is the floor under everything else, so a
-# file created anywhere else in the daemon (a spool, a future cache) cannot
-# land world-readable by default. The one file that must be group-reachable is
-# the control-plane socket, and that mode is set after bind, not by the umask.
+# Keep files private by default. The registry contains device records, push
+# subscriptions and unexpired tokens that can enrol devices with watch/stop
+# rights. The daemon explicitly writes keys.json and registry.json at 0600.
+# This umask protects other files, such as spools or caches, from being
+# world-readable. Sockets requiring group access have their modes set after
+# bind rather than through the umask.
 UMask=0077
 
-# Hardening. tunneld only needs to READ its config/TLS/CA/wg material (root-
-# owned, non-writable by this user) and READ-WRITE only its state directory —
-# no network capabilities beyond normal socket binds. Narrowing ReadWritePaths
-# to __PREFIX__/state (rather than all of __PREFIX__) matches the filesystem
-# ownership set by install.sh and keeps the daemon from rewriting root-executed
-# helpers even if the file-permission bits were ever loosened.
+# The daemon reads config and TLS/CA/WireGuard material and writes only its
+# state directory. Ordinary socket binds need no network capabilities.
+# Limit ReadWritePaths to state/ so the daemon cannot rewrite root-executed
+# helpers elsewhere in the prefix even if file modes are loosened.
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

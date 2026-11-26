@@ -1,5 +1,6 @@
-//! Shared daemon fixture for main_cli, runtime_directory, and stage_script;
-//! each target declares only the helper files it uses.
+//! Daemon fixture shared by the `main_cli`, `runtime_directory` and
+//! `stage_script` test targets. Each target declares only the helper files it
+//! uses.
 
 use proto::testing::{wait_past, PROCESS_START};
 use std::path::{Path, PathBuf};
@@ -9,8 +10,8 @@ pub(crate) fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tunel-updated"))
 }
 
-/// Kills the daemon child process on drop, so a failing assertion never
-/// leaks a real background process past this test.
+/// Kills the daemon child process on drop, so a failing assertion does not
+/// leave a background process running after the test.
 pub(crate) struct Daemon {
     pub(crate) child: Child,
 }
@@ -22,8 +23,7 @@ impl Drop for Daemon {
     }
 }
 
-/// Waits for every one of `paths` to be bound, failing at once if the
-/// daemon exits first.
+/// Fails at once if the daemon exits before every socket in `paths` exists.
 pub(crate) fn wait_for_sockets(daemon: &mut Daemon, paths: &[&Path]) {
     wait_past(
         PROCESS_START,

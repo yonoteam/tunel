@@ -26,8 +26,7 @@ fn setup(dir: &std::path::Path, tunnel_socket: std::path::PathBuf) -> CpConfig {
         heartbeat_ms: 10_000,
         browse_root: None,
         preview_socket: None,
-        // The shipped ceilings. A test that means to drive one names it for
-        // itself; nothing here is about what a resident may take.
+        // Use standard ceilings. These tests do not exercise resource limits.
         memory_max: "8G".into(),
         tasks_max: 4096,
         cpu_weight: 50,
@@ -35,11 +34,8 @@ fn setup(dir: &std::path::Path, tunnel_socket: std::path::PathBuf) -> CpConfig {
     }
 }
 
-/// Launches through `ChildLauncher` like every other test in this file, but
-/// also records the `resume` field of the last `LaunchSpec` it was handed.
-/// The launcher is the thing an interrupt's relaunch actually asks, so a test
-/// that wants to see what it asked for reads it back here instead of `Cp`
-/// exposing that intent itself.
+/// The launcher records resume requests at the launcher boundary while
+/// delegating real process creation and termination to `ChildLauncher`.
 #[derive(Default)]
 struct RecordingLauncher {
     inner: ChildLauncher,
@@ -62,9 +58,8 @@ impl ResidentLauncher for RecordingLauncher {
     }
 }
 
-/// Launches nothing and accepts whoever connects, so a test can drive the
-/// adapter socket by hand. `stop` reports `NotFound`, which is a confirmed
-/// kill: nothing was ever started, so nothing is alive.
+/// Permit manually driven shim sockets without launching processes.
+/// The `NotFound` stop result confirms absence, not that a kill occurred.
 struct NoLaunch;
 
 impl ResidentLauncher for NoLaunch {
@@ -142,8 +137,8 @@ fn one_shot_open_does_not_acquire_daemon_retirement_stores() {
 
     let dir = tempfile::tempdir().unwrap();
     let cfg = tunel_cp::testing::CpBuilder::new(dir.path()).config();
-    // Holding every store used by retirement turns an accidental one-shot
-    // open into observable contention rather than merely checking file names.
+    // Hold retirement stores so an accidental one-shot acquisition causes
+    // observable contention rather than only a filename change.
     let _retirements = tunel_cp::retirement::RetirementStore::open(&cfg.store_dir).unwrap();
     let _native = tunel_cp::native::NativeStore::open(&cfg.store_dir).unwrap();
     let _journal = tunel_cp::message_journal::MessageJournal::open(&cfg.store_dir).unwrap();
@@ -173,7 +168,6 @@ fn one_shot_open_does_not_acquire_daemon_retirement_stores() {
     tunel_cp::testing::shutdown(&cp);
 }
 
-/// A shim connection bound to `model_id`, driven by hand.
 fn shim_connection(socket: &std::path::Path, model_id: &str) -> std::os::unix::net::UnixStream {
     let sock = std::os::unix::net::UnixStream::connect(socket).unwrap();
     sock.set_read_timeout(Some(WAIT)).unwrap();
@@ -188,11 +182,11 @@ fn shim_connection(socket: &std::path::Path, model_id: &str) -> std::os::unix::n
     sock
 }
 
-/// Returns once a message sent to `model_id` lands on this connection, which
-/// is how a test can tell the daemon has finished binding it.
+/// Wait for message delivery to establish that the daemon bound this
+/// connection to the resident.
 fn receives_a_message(cp: &Cp, sock: &std::os::unix::net::UnixStream, model_id: &str) {
-    // A send is written before it returns, so a message bound for this
-    // connection is already readable; one that is not went to another.
+    // A successful send completes its write before returning. Reading this
+    // connection then distinguishes it from another connection to the resident.
     let mut reader = BufReader::new(sock.try_clone().unwrap());
     sock.set_nonblocking(true).unwrap();
     wait("the connection to become the resident's", || {
@@ -209,16 +203,10 @@ fn receives_a_message(cp: &Cp, sock: &std::os::unix::net::UnixStream, model_id: 
     sock.set_nonblocking(false).unwrap();
 }
 
-/// The stop the operator actually types when the phone is out of reach, and
-/// the only one that runs in a process of its own.
-///
-/// A `tunel-cp stop` in a second terminal shares nothing with the daemon but
-/// the registry file — no mutex spans two processes, and the daemon's table of
-/// live shim connections is not something the CLI can reach into. So the rule
-/// that a connection older than the record's current state cannot promote it
-/// has to be readable from that file alone, which is what this drives: the
-/// stop is written by another process, and the daemon's own reader is what
-/// must decline to undo it.
+/// A one-shot CLI stop cannot access the daemon's in-memory shim table
+/// or mutexes. Persist the state stamp in the shared registry so the daemon
+/// can reject promotion by a connection registered before the stop. Exercise
+/// that check with a real second process and the daemon's existing connection.
 #[test]
 fn a_stop_from_another_process_is_not_undone_by_the_daemons_own_connection() {
     let dir = tempfile::tempdir().unwrap();
@@ -252,7 +240,7 @@ fn a_stop_from_another_process_is_not_undone_by_the_daemons_own_connection() {
         Ok((cp.registry_state(&id) == Some(ResidentState::Running)).then_some(()))
     });
 
-    // The same paths, read by the real binary in a process of its own.
+    // Use the daemon's paths in the separate CLI process.
     let cfg_path = dir.path().join("cp.toml");
     std::fs::write(
         &cfg_path,
@@ -287,8 +275,8 @@ fn a_stop_from_another_process_is_not_undone_by_the_daemons_own_connection() {
          so nothing below is about a stop at all"
     );
 
-    // What the killed process had already buffered, arriving on a connection
-    // the stopping process could not see and could not close.
+    // The test sends buffered output on a daemon connection that the CLI
+    // cannot close.
     writeln!(
         w,
         "{}",
@@ -296,8 +284,8 @@ fn a_stop_from_another_process_is_not_undone_by_the_daemons_own_connection() {
     )
     .unwrap();
     w.flush().unwrap();
-    // Nothing observable follows a line the daemon declines, so the claim is
-    // that nothing changed across an interval.
+    // A rejected line emits no signal. The test checks that state remains
+    // unchanged while the daemon has time to read and reject the line.
     window(Duration::from_millis(300), "the line is read and declined");
     assert_eq!(
         cp.registry_state(&id),
@@ -325,7 +313,6 @@ fn stop_leaves_the_resident_down_and_acks_honestly() {
     assert_eq!(cp.stop_resident(&id, StopMode::Stop).unwrap(), "stopped");
     assert_eq!(cp.registry_state(&id).unwrap(), ResidentState::Stopped);
 
-    // A second stop is reported as not-found, never as success.
     assert_eq!(cp.stop_resident(&id, StopMode::Stop).unwrap(), "not-found");
 }
 
@@ -348,16 +335,13 @@ fn interrupt_stops_the_process_and_brings_the_session_back() {
         cp.stop_resident(&id, StopMode::Interrupt).unwrap(),
         "interrupted"
     );
-    // Interrupt relaunches, so the resident is not left down.
     assert_ne!(cp.registry_state(&id).unwrap(), ResidentState::Stopped);
     assert_eq!(
         *launcher.last_resume.lock().expect("last_resume"),
         Some("sess-9".to_string())
     );
-    // Evidence that something is actually running again, not just that the
-    // record says so: a stop finds a live process to kill. It answers
-    // `not-found` when there is nothing there, so an interrupt that acked
-    // `interrupted` and brought nothing back fails here.
+    // A real second stop distinguishes a relaunched process from a record
+    // that merely claims one exists. An absent process would return `not-found`.
     assert_eq!(
         cp.stop_resident(&id, StopMode::Stop).unwrap(),
         "stopped",
@@ -365,9 +349,8 @@ fn interrupt_stops_the_process_and_brings_the_session_back() {
     );
 }
 
-/// A session that was never reported cannot be resumed. Relaunching anyway
-/// would start a fresh, contextless session nobody asked for and call it the
-/// interrupted one; the honest answer is that the resident was stopped.
+/// Without a reported session id, relaunch would create an unrequested
+/// conversation. Report `stopped` rather than `interrupted`.
 #[test]
 fn interrupt_without_a_session_id_stops_and_does_not_start_anything() {
     let dir = tempfile::tempdir().unwrap();
@@ -380,7 +363,7 @@ fn interrupt_without_a_session_id_stops_and_does_not_start_anything() {
     std::fs::create_dir_all(&proj).unwrap();
     let mandate = proj.join("mandate.md");
     std::fs::write(&mandate, "x").unwrap();
-    // No `set_session`: the harness has not reported an init record.
+    // Do not seed a session id: the fixture has reported no init record.
     let id = cp.start_resident(&proj, &mandate, Some("x")).unwrap();
 
     assert_eq!(
@@ -389,7 +372,7 @@ fn interrupt_without_a_session_id_stops_and_does_not_start_anything() {
     );
     assert_eq!(cp.registry_state(&id).unwrap(), ResidentState::Stopped);
     assert_eq!(*launcher.last_resume.lock().expect("last_resume"), None);
-    // Nothing was launched: a stop finds no process at all.
+    // A second stop detects an unintended launch even if the record looks stopped.
     assert_eq!(
         cp.stop_resident(&id, StopMode::Stop).unwrap(),
         "not-found",
@@ -397,11 +380,9 @@ fn interrupt_without_a_session_id_stops_and_does_not_start_anything() {
     );
 }
 
-/// The whole point of the frame path: a stop that arrives from the tunnel
-/// reaches the launcher, and the ack the phone reads reports what actually
-/// happened. The mode is taken from the signed payload, so an outer field —
-/// the part of the body no signature covers — cannot turn a stop into the
-/// weaker action on the way through.
+/// The stop mode comes from the signed payload. An unsigned outer `mode` must
+/// not weaken Stop into Interrupt. The test verifies the resulting launcher
+/// action through the acknowledgement.
 #[test]
 fn a_stop_frame_from_the_tunnel_stops_the_resident_and_acks_the_signed_mode() {
     let dir = tempfile::tempdir().unwrap();
@@ -421,14 +402,12 @@ fn a_stop_frame_from_the_tunnel_stops_the_resident_and_acks_the_signed_mode() {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
 
-    // The envelope `tunneld` verified, with an unsigned `mode` bolted onto the
-    // outside of it.
+    // Add an unsigned `mode` outside the verified payload.
     let mut body = signed_body(
         &Keys::generate(),
         &serde_json::json!({
             "action": "stop", "model_id": id, "nonce": "n-1",
-            // Stamped as the app stamps every command it signs; unstamped, it
-            // would be refused as stale before the mode was ever read.
+            // A missing timestamp would produce `stale` before mode validation.
             "issued_at": now_ms(),
         }),
     );
@@ -476,8 +455,7 @@ fn a_stop_frame_from_the_tunnel_stops_the_resident_and_acks_the_signed_mode() {
     panic!("no stop_ack reached the tunnel");
 }
 
-/// The frame's `kind` is outside the signature, so a payload signed for some
-/// other action must not become a kill by arriving under it.
+/// The frame kind is unsigned. Require the signed action to authorize Stop.
 #[test]
 fn a_signed_payload_for_another_action_does_not_stop_anything() {
     let dir = tempfile::tempdir().unwrap();
@@ -498,8 +476,8 @@ fn a_signed_payload_for_another_action_does_not_stop_anything() {
     let mut writer = stream;
     let keys = Keys::generate();
 
-    // A properly signed payload for a different action, resubmitted under the
-    // `stop` kind, followed by a real stop for the same model.
+    // Follow the cross-action frame with an authorized stop to verify the
+    // first frame left the process alive.
     for payload in [
         serde_json::json!({
             "action": "approval_response", "model_id": id, "nonce": "n-1",
@@ -547,32 +525,29 @@ fn a_signed_payload_for_another_action_does_not_stop_anything() {
             "a payload for another action was acted on"
         );
         assert_eq!(body["nonce"], "n-2");
-        // Still there to be killed, so the first frame killed nothing.
+        // A `stopped` result proves the cross-action request did not kill it first.
         assert_eq!(body["result"], "stopped");
         return;
     }
     panic!("no stop_ack reached the tunnel");
 }
 
-/// A launcher whose stop takes long enough for a second stop to overlap it,
-/// so the ordering the gate imposes is observable. Everything else is the
-/// real `ChildLauncher`: the resident is genuinely launched and genuinely
-/// killed.
+/// Delay Stop so overlap is observable, while using `ChildLauncher` for
+/// actual process creation and termination.
 #[derive(Default)]
 struct SlowStopLauncher {
     inner: ChildLauncher,
     concurrent: Arc<std::sync::atomic::AtomicUsize>,
     overlapped: Arc<std::sync::atomic::AtomicBool>,
-    /// The one unit whose first stop is held — saying so on entry — until
-    /// released, while every other unit's stop is immediate. `None` means
-    /// every unit's stop drags instead.
+    /// The unit whose first stop the launcher holds, signalling entry before
+    /// release. With `None`, the launcher delays every unit's stop instead.
     held: Mutex<Option<(String, Option<Gate>)>>,
 }
 
 type Gate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 impl SlowStopLauncher {
-    /// Returns the entry signal and the release; dropping the release opens it.
+    /// Dropping the release sender also unblocks the held stop.
     fn hold(&self, unit: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -628,11 +603,9 @@ fn start_in(cp: &Cp, root: &std::path::Path, name: &str) -> String {
 
 #[test]
 fn two_stops_of_one_model_do_not_overlap() {
-    // A stop reads the record, kills, and writes the result. Two of them
-    // interleaving can settle on the wrong one — an interrupt's relaunch only
-    // promotes a record it still finds `Starting`, so a stop writing
-    // `Stopped` in between leaves a running resident recorded as down. A
-    // double-tap on the phone is enough to reach it.
+    // Serialize one resident's read, kill and result write. Otherwise a
+    // concurrent stop could write `Stopped` between an interrupt's relaunch and
+    // promotion, leaving a live resident recorded down after a double tap.
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("cp.sock");
     let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
@@ -655,8 +628,7 @@ fn two_stops_of_one_model_do_not_overlap() {
         !overlapped.load(std::sync::atomic::Ordering::SeqCst),
         "two stops of one model ran at the same time"
     );
-    // Whichever ran first confirmed the kill; the other found nothing left.
-    // Neither is allowed to be a claim that was never confirmed.
+    // Require one confirmed kill and one confirmed absence, regardless of order.
     let mut acks = [first, second];
     acks.sort_unstable();
     assert_eq!(
@@ -669,9 +641,8 @@ fn two_stops_of_one_model_do_not_overlap() {
 
 #[test]
 fn a_wedged_models_stop_does_not_hold_up_another_models() {
-    // The gate is per model precisely so that one resident sitting at its
-    // stop deadline cannot make the phone's stop button dead for every other
-    // model.
+    // The control plane uses per-resident gates so a stop at its deadline
+    // cannot block other residents' kill switches.
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("cp.sock");
     let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
@@ -689,8 +660,8 @@ fn a_wedged_models_stop_does_not_hold_up_another_models() {
         .recv_timeout(WAIT)
         .expect("the slow stop never reached the launcher");
 
-    // The slow stop stays inside the launcher until released, so another
-    // model's stop finishing at all is the proof it did not wait.
+    // Keep the first stop blocked until the other finishes, proving the
+    // other resident did not wait for its gate.
     let (done_tx, done) = std::sync::mpsc::channel();
     let quick = std::thread::spawn(move || {
         let _ = done_tx.send(cp.stop_resident(&other, StopMode::Stop).unwrap());
@@ -705,7 +676,6 @@ fn a_wedged_models_stop_does_not_hold_up_another_models() {
     );
 }
 
-/// Builds a signed stop frame for `id` carrying `nonce`.
 fn stop_frame(id: &str, nonce: &str) -> TunToCp {
     let body = signed_body(
         &Keys::generate(),
@@ -731,14 +701,9 @@ fn stop_frame(id: &str, nonce: &str) -> TunToCp {
     }
 }
 
-/// The inbound worker slots are shared across every model, and a stop that is
-/// waiting on its model's gate holds its slot the whole time it waits. Enough
-/// repeats on one unresponsive model therefore take every slot, and the next
-/// stop — for a completely different model — is refused for want of one.
-///
-/// That is the kill switch going down for every other resident because one is
-/// wedged and someone pressed the button a few times. Repeats of a stop that
-/// is already running now wait on its outcome instead of queueing behind it.
+/// Repeated stops must join the existing outcome without taking worker
+/// slots. If each queued behind the same resident gate while occupying a
+/// slot, one wedged resident could exhaust the pool and block every other Stop.
 #[test]
 fn repeat_stops_on_one_model_do_not_take_the_kill_switch_from_the_others() {
     let dir = tempfile::tempdir().unwrap();
@@ -749,7 +714,7 @@ fn repeat_stops_on_one_model_do_not_take_the_kill_switch_from_the_others() {
 
     let wedged = start_in(&cp, dir.path(), "wedged");
     let other = start_in(&cp, dir.path(), "other");
-    // Held for the rest of the test: the release opens when it is dropped.
+    // Keep Stop blocked until this release sender drops at test exit.
     let (_entered, _release) = launcher.hold(&unit_for(&wedged));
 
     tunel_cp::testing::use_healthy_disk(&cp);
@@ -758,14 +723,13 @@ fn repeat_stops_on_one_model_do_not_take_the_kill_switch_from_the_others() {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
 
-    // Comfortably more repeats than there are slots, so the old behaviour
-    // cannot get through by luck.
+    // Exceed the worker capacity so allocating one slot per repeated stop
+    // would exhaust the pool.
     let repeats = tunel_cp::daemon::MAX_INBOUND_WORKERS + 8;
     for i in 0..repeats {
         let msg = stop_frame(&wedged, &format!("w-{i}"));
         writeln!(writer, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
     }
-    // The one that matters: a different model entirely.
     let msg = stop_frame(&other, "other-1");
     writeln!(writer, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
     writer.flush().unwrap();
@@ -795,26 +759,18 @@ fn repeat_stops_on_one_model_do_not_take_the_kill_switch_from_the_others() {
     panic!("the other model's stop was never acked at all");
 }
 
-/// A launcher double whose `stop` answers with a fixed outcome, and which
-/// records what the registry held when each of its two verbs was called.
-///
-/// `stop_delay` is what makes the recording mean anything. The kill path's
-/// writes are all `now_ms()`, so without a gap the declaration's stamp and any
-/// write made after the kill are indistinguishable. A stop that visibly takes
-/// time puts the declaration measurably in the past, and `state_since` read at
-/// the relaunch then says whether anything was written over it in between —
-/// which no assertion after the call can establish, because by then the
-/// relaunch's own write has closed the window either way.
+/// The launcher records the registry state at relaunch and the stop-return
+/// timestamp. A nonzero `stop_delay` separates millisecond stamps so the test
+/// can detect a write between restart declaration and relaunch. Checking only
+/// after the call would miss that interval because relaunch could overwrite it
+/// again.
 struct StopsWith {
     outcome: StopOutcome,
     stop_delay: Duration,
     registry_path: PathBuf,
-    /// What the launcher says about the unit afterwards. Fixed per instance,
-    /// because a relaunch that reconciliation reaches mid-flight is answered on
-    /// this and nothing else, and the three readings cost different things.
+    /// Fix liveness per case to test reconciliation during relaunch.
     liveness: Liveness,
-    /// The record as it stood when the relaunch was asked for, and the clock
-    /// reading at the moment `stop` handed its outcome back.
+    /// Capture the state and generation stamp at launcher entry.
     at_launch: Mutex<Option<(ResidentState, u64)>>,
     stop_returned_at: Mutex<Option<u64>>,
     launch_calls: AtomicUsize,
@@ -852,8 +808,8 @@ fn harness_with_stop(
     outcome: StopOutcome,
     stop_delay: Duration,
 ) -> (tunel_cp::testing::TestCp, Arc<StopsWith>) {
-    // Nothing real was launched, so by default nothing can be read back about
-    // it; the tests that turn on a definite reading name one.
+    // Default to unknown liveness because the double starts no process.
+    // Tests requiring confirmed presence or absence supply that answer.
     harness_with(
         outcome,
         stop_delay,
@@ -861,13 +817,9 @@ fn harness_with_stop(
     )
 }
 
-/// Built through `CpBuilder::open`, with `StopsWith` handed back separately:
-/// `Cp` holds its launcher behind `Arc<dyn ResidentLauncher>`, so a test that
-/// wants to ask the double anything has to keep its own handle on the
-/// concrete type. `StopsWith` needs the registry path at construction, and
-/// `CpBuilder::new_temp_with`'s closure is the only place that path is known
-/// before the launcher has to exist — so the `Arc<StopsWith>` built inside it
-/// is captured out through `launcher_slot` rather than recovered from `Cp`.
+/// The helper keeps a concrete launcher handle because `Cp` stores a trait
+/// object. It constructs the launcher inside the builder closure, where the
+/// registry path is available, and returns the handle through `launcher_slot`.
 fn harness_with(
     outcome: StopOutcome,
     stop_delay: Duration,
@@ -898,10 +850,8 @@ fn harness_with(
     (cp, launcher)
 }
 
-/// Inserts a record directly, bypassing `start_resident`: these tests are
-/// about what the kill path does with a record already on disk, not about how
-/// one gets there. `session_id` is a parameter because an interrupt and a
-/// handoff both turn on whether there is a session to bring back.
+/// Bypass launch to isolate the kill path for existing records. Parameterize
+/// the session id because interrupt and handoff need it to resume the conversation.
 fn register(
     cp: &tunel_cp::testing::TestCp,
     model_id: &str,
@@ -942,9 +892,9 @@ fn register(
         .unwrap();
 }
 
-/// A handed-off record is a session the phone can still stop, and a confirmed
-/// kill settles it where both pick up and remove are open. Without this there
-/// is no exit from the state at all.
+/// A confirmed Stop changes `HandedOff` to `Stopped`, retaining pick-up
+/// and removal as available actions. Without this transition there is no exit
+/// from `HandedOff` at all.
 #[test]
 fn stopping_a_handed_off_record_settles_it_stopped() {
     let (cp, _launcher) = harness_with_stop_outcome(StopOutcome::Stopped);
@@ -965,9 +915,8 @@ fn stopping_a_handed_off_record_settles_it_stopped() {
     );
 }
 
-/// A handoff whose kill was not confirmed must not leave the record claiming a
-/// handover that never happened — the operator would be shown a session to
-/// pick up in a terminal while the resident was still writing to it.
+/// Restore the prior state after an unconfirmed handoff kill. Advertising
+/// a completed handoff could invite a terminal writer while the resident lives.
 #[test]
 fn a_handoff_whose_kill_was_not_confirmed_puts_the_record_back() {
     let (cp, _launcher) = harness_with_stop_outcome(StopOutcome::Failed("no".into()));
@@ -1055,21 +1004,12 @@ fn hard_stop_still_stops_reconfiguring() {
     );
 }
 
-/// An interrupt writes its record once — the restart it declares before the
-/// kill — and writes nothing at all between confirming that kill and bringing
-/// the session back.
-///
-/// The omission is the point. `Stopped` is the state that authorizes an
-/// irreversible `forget`; a phone-driven forget runs in the daemon process
-/// while an interrupt runs in a one-shot CLI, and the model's stop gate does
-/// not span the two. Anything settling the record down in between is therefore
-/// a window in which the trace of a session that is coming straight back can
-/// be deleted for good.
-///
-/// Established from the generation stamp rather than from the state, because
-/// the state at the relaunch reads `starting` either way: the relaunch's own
-/// write would put it back. A stop that visibly takes time is what separates
-/// the declaration's stamp from anything written after the kill.
+/// The control plane stamps the restart before killing and never writes
+/// `Stopped` before relaunch. That state authorizes irreversible forget, which
+/// a separate CLI/daemon process cannot serialize using the local gate alone.
+/// The test inspects the stamp at launcher entry: state alone would be
+/// `Starting` even if an intervening stop write occurred. The test delays the
+/// kill to distinguish the original declaration stamp from any later write.
 #[test]
 fn an_interrupt_never_records_the_session_down_on_its_way_back() {
     let (cp, launcher) = harness_with_stop(StopOutcome::Stopped, Duration::from_millis(200));
@@ -1111,26 +1051,15 @@ fn an_interrupt_never_records_the_session_down_on_its_way_back() {
     );
 }
 
-/// The declaration restarts the clock even when the machine writes no state —
-/// the case with no coverage in either direction, and the one where it matters
-/// most.
-///
-/// An interrupt of a record that is already `starting` declares a restart the
-/// machine has nothing to do with, and the relaunch's own event is a no-op for
-/// the same reason. So without a deliberate stamp the record goes through its
-/// kill and into its relaunch carrying whenever its state was last written —
-/// which for a resident that had been sitting there is already past every
-/// deadline. Reconciliation then answers a resident that is mid-launch on the
-/// launcher alone.
-///
-/// Driven over both readings that cost something, because they cost different
-/// things and only one of them is the real risk. A unit reported gone — which
-/// is exactly what a unit between its kill and its relaunch looks like — writes
-/// `stopped`, and that is the state authorizing an irreversible `forget` asked
-/// for from the phone, in the daemon process, which this model's gate does not
-/// reach from the one-shot CLI running the interrupt. One that cannot be read
-/// writes `unreachable`: a row the phone refuses to pick up, but one whose
-/// trace survives.
+/// The control plane refreshes the restart stamp even when `RestartDeclared`
+/// and `Launched` leave an already `Starting` record unchanged. Otherwise
+/// reconciliation could treat the replacement as overdue before it connects.
+/// The test covers both `Gone`, which would write `Stopped` and permit
+/// irreversible forget, and `Unknown`, which would write `Unreachable` and
+/// block pick-up. The CLI's local gate alone cannot serialize a separate
+/// daemon's operation.
+/// A unit reported `Gone` is exactly what a unit between its kill and its
+/// relaunch looks like.
 #[test]
 fn an_interrupt_that_moves_no_state_still_gives_its_relaunch_time_to_connect() {
     for (liveness, without_the_stamp) in [
@@ -1141,16 +1070,15 @@ fn an_interrupt_that_moves_no_state_still_gives_its_relaunch_time_to_connect() {
         ),
     ] {
         let (cp, _launcher) = harness_with(StopOutcome::Stopped, Duration::ZERO, liveness);
-        // Already `starting`, so both the declaration and the relaunch are
-        // no-ops for the machine.
+        // Both restart events leave this existing `Starting` state unchanged.
         register(
             &cp,
             "proj-aaaa",
             ResidentState::Starting,
             Some("sess-quiet-relaunch"),
         );
-        // And sitting there long enough that reconciliation would examine it,
-        // the way a resident waiting on its user genuinely looks.
+        // Make the existing stamp old enough to trigger reconciliation if
+        // restart fails to refresh it.
         age_state(&cp, "proj-aaaa");
 
         assert_eq!(
@@ -1172,10 +1100,8 @@ fn an_interrupt_that_moves_no_state_still_gives_its_relaunch_time_to_connect() {
     }
 }
 
-/// Pushes a record's state stamp back past the startup deadline, which is what
-/// reconciliation ages by. Dated rather than zeroed: an unset `state_since` is
-/// how a registry written before that field existed is recognised, and every
-/// load would then re-derive the stamp.
+/// Age past the startup deadline using a nonzero stamp. Zero denotes a
+/// legacy missing `state_since`, which reload would derive again.
 fn age_state(cp: &tunel_cp::testing::TestCp, model_id: &str) {
     let long_ago = now_ms() - 120_000;
     let mut registry = Registry::load_or_create(&cp.cfg.registry_path).unwrap();
@@ -1183,31 +1109,15 @@ fn age_state(cp: &tunel_cp::testing::TestCp, model_id: &str) {
     registry.touch_trace(model_id, long_ago).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// The strict parse of a signed command, and the record a refusal leaves.
-//
-// A signed command is read from the bytes the signature covers and from
-// nothing else. What used to happen instead is the defect these tests
-// describe: a payload missing its target was completed from the frame's own
-// unsigned `model_id`, so a signature over "stop something" authorised a kill
-// of whatever the envelope happened to name; and a payload missing anything
-// else was completed with an empty string or a false flag and carried out
-// anyway.
-//
-// Both processes parse. `tunneld` refuses at the trust boundary, and the
-// control plane parses again, because the loopback link between them carries
-// no authentication of its own and neither may be the only enforcer. These
-// tests drive the control plane's half directly — what it does with a frame
-// that reaches it is the only question a second enforcer answers.
-//
-// All five signed commands are read in one file (`daemon/commands.rs`), so the
-// tests for all five are here rather than split by command name.
-// ---------------------------------------------------------------------------
+// Parse only the signed payload. Filling missing targets from unsigned
+// envelope fields could authorize a kill of a resident the signer never named.
+// Defaulting other missing fields could also execute a different command.
+// Both daemons parse because the local link does not authenticate commands.
+// These tests exercise the control-plane parser in `daemon/commands.rs`.
 
-/// A launcher that carries nothing out and remembers what it was asked to do,
-/// so a refused command can be measured by what the machine did and not only by
-/// what it said. Reports every unit gone, so nothing here is undone by a
-/// reconciliation pass deciding a record's resident is still alive.
+/// The launcher records calls to prove refused commands have no process
+/// effects, not merely a refusal response. It reports gone so reconciliation
+/// cannot restore a live state during the assertions.
 #[derive(Default)]
 struct AsksRecorded {
     stopped: Mutex<Vec<String>>,
@@ -1234,16 +1144,14 @@ impl ResidentLauncher for AsksRecorded {
     }
 }
 
-/// A bound control plane with a collector on its link — the pair a refusal
-/// needs. The record is written by the daemon (`CpBuilder::bind`, never
-/// `open`), and read back off the link it was published on rather than out of
-/// the outbox it was queued in.
+/// The fixture uses a bound daemon because one-shot control planes do not
+/// append refusal marks. Tests read the published record through the link
+/// collector rather than inspecting a queued outbox entry.
 struct Strict {
     cp: Arc<Cp>,
     link: tunel_cp::testing::CollectedLink,
     launcher: Arc<AsksRecorded>,
     registry_path: PathBuf,
-    /// The browsable root, so a launch has a real directory to name.
     root: PathBuf,
     _dir: tempfile::TempDir,
 }
@@ -1271,8 +1179,7 @@ fn strict() -> Strict {
 }
 
 impl Strict {
-    /// Files a running record directly: these tests are about what a command
-    /// does when it arrives, not about how a resident comes to be registered.
+    /// Insert directly to isolate command dispatch from resident launch.
     fn running(&self, model_id: &str) {
         let mut registry = Registry::load_or_create(&self.registry_path).unwrap();
         registry
@@ -1308,11 +1215,8 @@ impl Strict {
             .unwrap();
     }
 
-    /// Hands the control plane one frame off the link and waits for whatever
-    /// it spawned to finish. The wait is what makes a refusal distinguishable
-    /// from a command that simply has not run yet: without it an assertion
-    /// that nothing happened passes while the worker is still on its way to
-    /// the registry.
+    /// Wait for inbound workers so assertions of no effects cannot pass
+    /// merely because a command has not executed yet.
     fn arrives(&self, kind: &str, outer_model_id: Option<&str>, payload: &str) {
         tunel_cp::testing::deliver(&self.cp, inbound(kind, outer_model_id, payload)).unwrap();
         assert!(
@@ -1321,8 +1225,6 @@ impl Strict {
         );
     }
 
-    /// The single refusal this frame left, or a failure naming what did reach
-    /// the trace instead.
     fn one_refusal(&self) -> serde_json::Value {
         let records = self.link.records("refused");
         assert_eq!(
@@ -1335,17 +1237,11 @@ impl Strict {
     }
 }
 
-/// The envelope `tunneld` verified, carrying `payload` as the exact bytes a
-/// signature covered.
-///
-/// Written from text rather than built from a `serde_json::Value`, because
-/// some of what belongs here is a shape a `Value` would quietly normalise
-/// away — a field written twice, or a payload that is not an object at all.
-///
-/// No signature is reproduced, and the control plane never looks for one: it
-/// is handed this envelope over an unauthenticated loopback link, which is
-/// precisely why it must read the payload for itself rather than trust that
-/// something upstream did.
+/// The helper keeps payloads as text to preserve duplicate fields and
+/// non-object JSON that constructing a `Value` could normalize. The boundary
+/// verifies signatures, so this fixture supplies none. The control plane must
+/// still parse the payload on the local link rather than rely on upstream
+/// validation.
 fn envelope(payload: &str) -> serde_json::Value {
     serde_json::json!({ "payload": payload, "sig": "" })
 }
@@ -1369,10 +1265,8 @@ fn inbound(kind: &str, outer_model_id: Option<&str>, payload: &str) -> TunToCp {
     }
 }
 
-/// The defect itself. A stop whose signed payload omits its target used to be
-/// completed from the frame's unsigned outer field, so a signature that named
-/// no resident killed whichever one the envelope did — and the envelope is the
-/// part of the frame nobody signed.
+/// A missing signed target must not be filled from the unsigned envelope,
+/// which could select a resident the signer never authorized stopping.
 #[test]
 fn a_stop_whose_signature_names_no_target_kills_nothing_and_leaves_a_record() {
     let s = strict();
@@ -1398,19 +1292,16 @@ fn a_stop_whose_signature_names_no_target_kills_nothing_and_leaves_a_record() {
     assert_eq!(refusal["because"].as_str(), Some("missing_field"));
 }
 
-/// The other half of the same property: the target inside the signature is the
-/// one that dies, and a different session named on the outside of it is not
-/// touched. Deleting the fallback must not leave the outer field winning
-/// anywhere.
+/// The signed target takes precedence even when the unsigned envelope names
+/// another resident.
 #[test]
 fn a_stop_is_carried_out_against_the_target_inside_the_signature() {
     let s = strict();
     s.running("proj-aaaa");
     s.running("proj-bbbb");
 
-    // Stamped, because this is the one case here that is carried out rather
-    // than refused: a payload saying nothing about when it was signed is
-    // refused as stale before its target is ever read.
+    // Include a fresh timestamp so the accepted request reaches target
+    // selection instead of being refused as `stale`.
     s.arrives(
         "stop",
         Some("proj-aaaa"),
@@ -1443,10 +1334,9 @@ fn a_stop_is_carried_out_against_the_target_inside_the_signature() {
     );
 }
 
-/// A field the signer wrote and this server does not know changes the meaning
-/// of what was signed: the operator authorised one thing and the server would
-/// do another. A signed payload is closed, and the closure has to be reached
-/// from here and not only from the type's own tests.
+/// Ignoring an unknown signed field could execute an operation the
+/// signer did not authorize unconditionally. Require strict parsing through
+/// the handler as well as in payload type tests.
 #[test]
 fn a_signed_stop_carrying_a_field_this_server_does_not_know_is_refused() {
     let s = strict();
@@ -1465,10 +1355,8 @@ fn a_signed_stop_carrying_a_field_this_server_does_not_know_is_refused() {
     assert_eq!(s.one_refusal()["because"].as_str(), Some("unknown_field"));
 }
 
-/// The frame's `kind` is outside the signature, so a payload signed for one
-/// action must not become another by arriving under it. That check already
-/// stood; what is new is that the refusal is now an account the operator can
-/// read rather than a line in a server log.
+/// An unsigned frame kind cannot replace the signed action. Preserve
+/// the refusal in the operator's trace as well as rejecting execution.
 #[test]
 fn a_payload_signed_for_another_action_is_refused_with_a_record() {
     let s = strict();
@@ -1497,9 +1385,8 @@ fn a_payload_signed_for_another_action_is_refused_with_a_record() {
     assert_eq!(refusal["because"].as_str(), Some("unknown_action"));
 }
 
-/// An approval carries authority a resident does not otherwise have, and its
-/// target decides which resident receives it. Absent from the signature, it
-/// used to be taken from the frame.
+/// The signed target selects which resident receives approval authority.
+/// An unsigned outer target must not supply it when absent.
 #[test]
 fn an_approval_response_whose_signature_names_no_target_answers_nothing() {
     let s = strict();
@@ -1521,10 +1408,8 @@ fn an_approval_response_whose_signature_names_no_target_answers_nothing() {
     assert_eq!(refusal["because"].as_str(), Some("missing_field"));
 }
 
-/// `resume` and `forget` never had the outer fallback, and are the wrong
-/// precedent for what an absent target does: they defaulted it to an empty
-/// string and ran. The command then reports on a session nobody named, which
-/// reads to the operator as an answer about the one they were looking at.
+/// Refuse missing signed targets rather than defaulting to an empty id.
+/// An acknowledgement about that id could be mistaken for the session on screen.
 #[test]
 fn a_forget_whose_signature_names_no_target_is_refused_rather_than_defaulted() {
     let s = strict();
@@ -1575,10 +1460,8 @@ fn a_resume_whose_signature_names_no_target_is_refused_rather_than_defaulted() {
     assert_eq!(refusal["because"].as_str(), Some("missing_field"));
 }
 
-/// A flag whose type this server cannot read was read as `false` and the
-/// launch went ahead — a process with write authority over a directory,
-/// started from a payload nobody signed the meaning of. The same defaulting
-/// that empties a target quietly clears a flag.
+/// Refuse a non-boolean `create` rather than treating it as false. Starting
+/// a writable process with a substituted flag would change the signed operation.
 #[test]
 fn a_launch_whose_create_flag_is_not_a_boolean_starts_nothing() {
     let s = strict();
@@ -1605,11 +1488,8 @@ fn a_launch_whose_create_flag_is_not_a_boolean_starts_nothing() {
     );
 }
 
-/// A word this server does not have for the stop mode is refused rather than
-/// rounded up to the stronger stop. Rounding up sounds safe because both modes
-/// kill the harness, and is not: a resident would die on a word nobody could
-/// read, and the client that sent it asked for something this server cannot
-/// honour.
+/// Refuse unknown stop modes. Defaulting to Stop would kill a resident
+/// for an operation the server cannot interpret or honor.
 #[test]
 fn a_stop_asking_for_a_mode_this_server_does_not_have_is_refused() {
     let s = strict();
@@ -1633,11 +1513,9 @@ fn a_stop_asking_for_a_mode_this_server_does_not_have_is_refused() {
     assert_eq!(s.one_refusal()["because"].as_str(), Some("wrong_type"));
 }
 
-/// An action word this server does not have is recorded as exactly that, and
-/// not as a field being the wrong type — the two send whoever reads the trace
-/// to different places. The word is put to the action type itself rather than
-/// to a second list of the five kept here, which is how two lists come to
-/// disagree.
+/// Classify an unknown action as `unknown_action`, not `wrong_type`, so
+/// the trace distinguishes unsupported operations from invalid field types.
+/// Use the action type rather than a second command list.
 #[test]
 fn a_payload_naming_an_action_this_server_does_not_have_says_so() {
     let s = strict();
@@ -1653,9 +1531,8 @@ fn a_payload_naming_an_action_this_server_does_not_have_says_so() {
     assert_eq!(s.one_refusal()["because"].as_str(), Some("unknown_action"));
 }
 
-/// Bytes that are not a command at all still leave an account. Silence is what
-/// the operator got before, and a command that vanishes with nothing said about
-/// it is the state the refusal record exists to end.
+/// The daemon records malformed-command refusal so an uninterpretable signed
+/// payload does not disappear without an operator-visible explanation.
 #[test]
 fn a_signed_payload_that_is_not_a_command_is_refused_as_malformed() {
     let s = strict();
@@ -1669,12 +1546,9 @@ fn a_signed_payload_that_is_not_a_command_is_refused_as_malformed() {
     assert_eq!(refusal["because"].as_str(), Some("malformed"));
 }
 
-/// The boundary's own refusals arrive as a message rather than as a frame.
-/// `tunneld` is a system unit in another trust domain and cannot take this
-/// process's registry file lock, so it says what it refused and the control
-/// plane writes the record; the refused frame itself is neither carried nor
-/// forwarded, because the boundary whose job is stopping a malformed command
-/// does not hand it one hop deeper.
+/// The system-unit boundary cannot acquire the user control plane's
+/// registry lock. Report its refusal as `TunToCp::Refused` for local recording,
+/// without forwarding the malformed command for execution.
 #[test]
 fn a_refusal_the_boundary_performed_becomes_a_record_here() {
     let s = strict();
@@ -1695,8 +1569,8 @@ fn a_refusal_the_boundary_performed_becomes_a_record_here() {
     let refusal = s.one_refusal();
     assert_eq!(refusal["command"].as_str(), Some("notify"));
     assert_eq!(refusal["because"].as_str(), Some("wrong_type"));
-    // A mark says what happened to a session, not who did it — so the device
-    // the link message names does not travel into the record.
+    // Omit device identity from the trace mark, which describes the refused
+    // operation rather than its sender.
     assert!(
         !serde_json::to_string(&refusal).unwrap().contains("d1"),
         "the record named the device that sent the refused command: {refusal}"

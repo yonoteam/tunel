@@ -15,7 +15,6 @@ import * as traceReader from '../../src/trace.js';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
-// noop, trace(), session() copied verbatim from pwa/test/views/keyboard.test.ts:7-21
 const noop = {
   onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(),
   onExpandGap: vi.fn(), onSetNotify: vi.fn(),
@@ -29,8 +28,8 @@ function trace(seq: number, text: string): Frame {
            content_type: 'application/json', body: { text } };
 }
 
-/** The shell's path-link loop for one resident: the model records each
- *  request, and the drawn-message cache learns its answer through the effect. */
+// Model path-link requests and apply their effects to the message cache
+// as the app shell does for one resident.
 function pathLoop(modelId: string) {
   const cache = new PathMessageCache();
   let state: PathLinksState = initialPathLinks;
@@ -160,8 +159,8 @@ test('known_path_message_sequences_skip_trace_parsing_on_refresh', () => {
   } finally { parse.mockRestore(); }
 });
 
-/** One stored stage of a coordinator message, as the control plane writes it
- *  onto a participant's trace: every stage under the same `message_id`. */
+// Every stored delivery stage for a coordinator message shares its
+// `message_id` in the participant's trace.
 function coordinatorFrame(
   seq: number, messageId: string, stage: string, direction = 'coordinator-to-resident',
 ): Frame {
@@ -185,24 +184,18 @@ test('an unchanged tail is not rebuilt', () => {
   const tail = root.querySelector('.trace-tail') as HTMLElement;
   const before = Array.from(tail.children);
 
-  // Same state, rendered again: nothing the tail draws has changed.
   renderSession(root, 'm1', session({ frames: state.frames }), noop);
   const after = Array.from(tail.children);
 
   expect(after.length).toBe(before.length);
-  // Node identity, not markup equality: a rebuild producing identical markup
-  // would pass a text comparison and still be the defect being guarded.
+  // A rebuild can produce identical markup while losing node state.
+  // Check identity rather than text equality.
   after.forEach((n, i) => expect(n).toBe(before[i]));
 });
 
-// The fallback, not the live path: a *different object* carrying the sequence
-// already on screen. `TraceCache.append` returns early on a sequence it already
-// holds, so the running app cannot produce this — a frame is the same object
-// every time it is handed to the view, which is what the append below relies
-// on. This is what happens when that assumption does not hold anyway, and the
-// answer is to draw in full rather than to trust a prefix that was never
-// checked. Its old name, "a new frame does rebuild it", is now false of the
-// case a live session actually takes.
+// The cache deduplicates sequences, so normal renders retain each
+// frame object's identity. Exercise the fallback for replaced objects:
+// rebuild fully rather than assume an unchecked prefix is unchanged.
 test('frames that are not the same objects are drawn in full', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -214,16 +207,13 @@ test('frames that are not the same objects are drawn in full', () => {
   const after = Array.from(tail.children);
 
   expect(root.textContent).toContain('second');
-  // Node identity is what says this was a redraw and not an append: a length
-  // comparison cannot tell the two apart, since both end with one more row
-  // than they started with.
+  // Both append and rebuild increase row count. Only identity
+  // distinguishes whether the original rows were replaced.
   expect(after[0]).not.toBe(before[0]);
 });
 
-// The cost this whole path exists to remove. A record arriving used to destroy
-// and recreate a node per row in the conversation, so the price of one record
-// was the length of the trace — paid again on the next one. The rows already
-// on screen are a prefix of the rows now wanted, so only the suffix is new.
+// Append only new suffix rows. Rebuilding every existing row for each
+// record makes rendering cost proportional to the entire conversation.
 test('a record arriving appends its row and keeps every node above it', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -232,23 +222,19 @@ test('a record arriving appends its row and keeps every node above it', () => {
   const tail = root.querySelector('.trace-tail') as HTMLElement;
   const before = Array.from(tail.children);
 
-  // The same frame objects, one more on the end — which is what the cache
-  // hands the view when a resident speaks: it returns a fresh array of the
-  // same immutable frames.
+  // Supply a fresh array over the same immutable frames, as the cache does.
   renderSession(root, 'm1', session({ frames: [...held, trace(4, 'fourth')] }), noop);
 
   expect(tail.children.length).toBe(before.length + 1);
-  // Node identity, not markup: rows rebuilt to identical markup would pass a
-  // text comparison and would still have destroyed the reader's expanded
-  // disclosures and any tap in flight over them.
+  // Identity checks detect replacement that equal markup cannot.
+  // Replacement loses expanded disclosures and in-progress taps.
   before.forEach((n, i) => expect(tail.children[i]).toBe(n));
   expect(tail.children[before.length]!.textContent).toContain('fourth');
 });
 
-// The prefix test is on frame identity, and it has to be: the cache evicts
-// from the front once a channel is full, which moves every row while leaving
-// the count looking like a plain append. Appending onto that would show the
-// evicted record's row above records it no longer sits beside.
+// Front eviction invalidates a prefix comparison based only on count.
+// The renderer must retain frames by identity and remove evicted rows
+// to prevent stale content remaining above the new records.
 test('an eviction from the front is drawn in full, not appended to', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -257,7 +243,7 @@ test('an eviction from the front is drawn in full, not appended to', () => {
   const tail = root.querySelector('.trace-tail') as HTMLElement;
   const before = Array.from(tail.children);
 
-  // What a full ring does: the oldest goes, two newer arrive.
+  // Simulate a full ring evicting its oldest frame while two records arrive.
   renderSession(root, 'm1', session({ frames: [held[1]!, trace(3, 'third'), trace(4, 'fourth')] }), noop);
 
   expect(root.textContent).not.toContain('first');
@@ -266,11 +252,9 @@ test('an eviction from the front is drawn in full, not appended to', () => {
   expect(tail.children[0]).not.toBe(before[0]);
 });
 
-// A gap opens on the same render that delivers the frame that revealed it —
-// a reconnect finds a live record whose sequence has left a hole behind it —
-// so "the frames grew" and "the marker has to be drawn" arrive together. Both
-// have to happen, and appending only the new frame would put the record on
-// screen with nothing saying what is missing above it.
+// A reconnect can reveal a sequence gap while delivering a new frame.
+// Draw both the record and its missing-history marker. Appending the
+// record alone would conceal the gap.
 test('a gap opening under a new frame still draws its marker', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -280,18 +264,17 @@ test('a gap opening under a new frame still draws its marker', () => {
 
   renderSession(root, 'm1', session({ frames: [...held, trace(40, 'after the hole')], gap: { count: 37 } }), noop);
 
-  // The marker leads the tail, which is why a gap has to redraw rather than
-  // append: every row's position shifts by one, and the `open` rescue is
-  // keyed on the frame's own sequence for exactly that reason.
+  // The leading marker shifts row positions. Preserve disclosure state
+  // by sequence rather than positional index across the full rebuild.
   expect(tail.querySelector('.gapmark')!.getAttribute('data-missing')).toBe('37');
   expect(tail.querySelector('.gapmark button')!.textContent).toBe('Show 37 earlier');
   expect(tail.children[0]!.className).toContain('gapmark');
   expect(root.textContent).toContain('after the hole');
 });
 
-// The undelivered-message row closes the tail, below every record. A record
-// arriving has to land in front of it, or the trace reads as though the
-// resident answered a message it never received.
+// The failed-delivery row is the last row of the tail. Insert new trace
+// records above that row. A record below it would imply that the resident
+// answered a message it never received.
 test('a record appended under an undelivered message stays above it', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -304,15 +287,13 @@ test('a record appended under an undelivered message stays above it', () => {
 
   renderSession(root, 'm1', session({ frames: [...held, trace(2, 'second')], chat }), noop);
 
-  // Still last, still the same node, with the new record above it.
   expect(tail.children[tail.children.length - 1]).toBe(failureRow);
   expect(tail.children[tail.children.length - 2]!.textContent).toContain('second');
 });
 
-// A receipt that comes back late keeps the send's nonce, so the line it draws
-// is the same message's second state. Putting away "Delivery unknown." must
-// not put away the refusal that answers it. The page remembers a dismissal
-// for its lifetime, so these nonces are used by no other test.
+// Late receipts retain their send nonce. Scope dismissal by status
+// as well as nonce so hiding unknown delivery cannot hide a later refusal.
+// Use unique nonces here because dismissals last for the page lifetime.
 test('dismissing delivery unknown does not hide a later not delivered line', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -330,8 +311,8 @@ test('dismissing delivery unknown does not hide a later not delivered line', () 
   expect(row!.textContent).toContain('Not delivered — no shim');
 });
 
-// The same message, unknown and then refused with an empty reason: only the
-// state differs, and the line still has to change.
+// A refusal with an empty reason still differs from unknown delivery.
+// Include status in the comparison, not only message text and reason.
 test('a late refusal with an empty reason replaces delivery unknown', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -346,7 +327,7 @@ test('a late refusal with an empty reason replaces delivery unknown', () => {
 });
 
 const APP_CSS = readFileSync(path.join(__dirname, '../../public/app.css'), 'utf8');
-/** The declarations of the stylesheet's first rule for exactly `selector`. */
+// Read the first rule matching exactly `selector`.
 function cssRule(selector: string): string {
   const at = APP_CSS.search(new RegExp(`(^|\\n|\\})${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\{`));
   expect(at, `app.css has a rule for ${selector}`).toBeGreaterThanOrEqual(0);
@@ -354,9 +335,9 @@ function cssRule(selector: string): string {
   return APP_CSS.slice(open + 1, APP_CSS.indexOf('}', open)).replace(/\s+/g, '');
 }
 
-// The operator's choice for a send whose receipt never came: a quiet grey
-// line under the conversation. It may well have arrived, so there is no second
-// copy of the words and nothing red.
+// An absent receipt does not establish nondelivery. The operator's choice
+// for a send whose receipt never came is a quiet gray line below the
+// conversation without a duplicate message bubble or red failure styling.
 test('delivery unknown is one quiet grey line with its dismiss control', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -368,9 +349,8 @@ test('delivery unknown is one quiet grey line with its dismiss control', () => {
   expect(row.textContent).toBe('Delivery unknown: "are you there"');
   expect(tail.children[tail.children.length - 1], 'it sits under everything sent').toBe(row);
   expect(row.querySelector('.tbubble, .chat-fail'), 'no repeated bubble, no red mark').toBeNull();
-  // The words appear once, quoted in the line, never as a second bubble.
   expect(tail.textContent!.split('are you there')).toHaveLength(2);
-  // The only drawing in it is the dismiss ×; no cross in front of the words.
+  // The dismiss icon is the only icon, avoiding a leading failure cross.
   expect([...row.querySelectorAll('svg')].every((svg) => svg.closest('[data-dismiss]'))).toBe(true);
   expect(row.querySelector(':scope > [data-dismiss]')).not.toBeNull();
   const look = cssRule('.chat-unknown');
@@ -382,9 +362,8 @@ test('delivery unknown is one quiet grey line with its dismiss control', () => {
   expect(root.querySelector('[data-chat-status]')).toBeNull();
 });
 
-// The line names the send by its words, on one line: runs of whitespace are
-// one space, and a long message is cut to its first UNKNOWN_QUOTE_CHARS
-// characters and `…`.
+// Identify the send with a single-line quote: collapse whitespace and
+// truncate after `UNKNOWN_QUOTE_CHARS` characters with an ellipsis.
 test('delivery unknown quotes the words on one line, cut when long', () => {
   const line = (text: string, nonce: string): string => {
     const root = document.createElement('div');
@@ -418,9 +397,9 @@ test('a failed send keeps its red look: the dashed bubble, the cross and the rea
   expect(cssRule('.tline.is-undelivered .tbubble')).toContain('dashedvar(--halt)');
 });
 
-// A link to a child is labelled with its id until the child's name is known:
-// `native-` and 64 hex digits with no break in them. Both places that draw
-// one wear the class whose rule lets the label break anywhere.
+// Until a child name arrives, links may display a native id with
+// 64 unbroken hex digits. Both link variants need wrapping anywhere
+// to avoid overflowing the screen.
 test('a child link labelled with a long id may break anywhere', () => {
   const id = `native-${'22421f3571f1e9a6'.repeat(4)}`;
   const root = document.createElement('div');
@@ -442,14 +421,9 @@ test('a child link labelled with a long id may break anywhere', () => {
   expect(rule).not.toMatch(/min-height:(?!44px)/);
 });
 
-// ---------- what a card that can no longer be answered says ----------
-//
-// The sentence a closed card carries is chosen from a record further down the
-// same trace, so the tail is the only place it can be asserted end to end: a
-// card built with a hand-made context proves the sentence exists, and proves
-// nothing about whether the outcome ever reaches it. Every test below renders
-// a request and its resolution as two ordinary trace frames, exactly as a
-// resident emits them.
+// Render request and resolution trace frames together to check that
+// the later outcome determines the earlier card's closed sentence.
+// A row built with a supplied context cannot verify that routing.
 
 function approvalRequest(seq: number, requestId: string): Frame {
   return { v: 1, channel: 'trace/m1', seq, ts: seq, type: 'trace',
@@ -465,9 +439,8 @@ function approvalResolved(seq: number, requestId: string, outcome: string): Fram
            body: { type: 'tunel', subtype: 'approval_resolved', request_id: requestId, outcome } };
 }
 
-/** The last card drawn for a request, and what it says about why there is
- *  nothing to tap. Last rather than first because a request re-emitted after
- *  its outcome draws a second card for the same id. */
+// Use the last matching card because a request re-emitted after
+// its outcome creates another card with the same request id.
 function lastCard(root: HTMLElement, requestId: string): HTMLElement {
   const cards = root.querySelectorAll(`[data-approval="${requestId}"]`);
   return cards[cards.length - 1] as HTMLElement;
@@ -485,27 +458,25 @@ function renderResolved(outcome: string): HTMLElement {
   return root;
 }
 
-// The resident took the question back, so nobody answered anything and nobody
-// missed anything. Telling the operator it "was already answered" credits them
-// with a decision they never made and hides the fact that the question is gone.
+// Withdrawal is the resident retracting a request without an operator
+// decision. Do not describe it as answered or missed.
 test('a question the resident withdrew does not read as answered', () => {
   expect(closedSentence(renderResolved('withdrawn'), 'r1')).toBe(
     'Withdrawn before anyone answered.',
   );
 });
 
-// The other untruth: an expiry is the one outcome that is about the operator's
-// own attention, and it has to say what the model was told — away, not refused
-// — because a model that reads one for the other retries what it was told not
-// to do.
+// Expiry reports operator absence to the model, not refusal.
+// The card must explain which result the harness received because
+// treating a decline as absence can cause a retry of a refused action.
 test('a request that expired says so, and says the model was told nobody was there', () => {
   expect(closedSentence(renderResolved('expired'), 'r1')).toBe(
     'Expired — the model was told you were away.',
   );
 });
 
-// The three the operator did decide name what they actually did. "Already answered" under an Allow is the same
-// class of small lie as the two above, and costs a table row to fix.
+// Name the actual allowed, declined or answered decision rather than
+// using answered as a generic description.
 test('a decided request names the decision that was made', () => {
   expect(closedSentence(renderResolved('allowed'), 'r1'))
     .toBe('Allowed.');
@@ -515,10 +486,8 @@ test('a decided request names the decision that was made', () => {
     .toBe('Answered.');
 });
 
-// This round changes what a closed card *says*, never whether it can be
-// tapped. A withdrawn card is still a card with an outcome recorded against
-// it, and offering Allow on it would send a decision for a request the control
-// plane has already forgotten.
+// Withdrawal records an outcome and removes the request. Do not offer
+// Allow for a request the control plane no longer holds.
 test('a withdrawn card still offers nothing to tap', () => {
   const root = renderResolved('withdrawn');
   const card = lastCard(root, 'r1');
@@ -527,20 +496,17 @@ test('a withdrawn card still offers nothing to tap', () => {
   expect(card.querySelectorAll('button').length).toBe(0);
 });
 
-// The path `DrawnTail`'s comment names, and the reason the outcome is carried
-// across a splice rather than left empty: `TraceCache.append` dedups by
-// sequence, so a request re-emitted at a *new* sequence after its outcome is a
-// new frame and appends. The card that arrives is a card for a request that is
-// already settled, and it has to say so.
+// A re-emitted request at a new sequence is not deduplicated by
+// `TraceCache.append`. Carry settled outcomes across splices so
+// the newly appended card cannot reopen a resolved request.
 test('a request re-emitted after its outcome draws the outcome, not buttons', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
   const held = [approvalRequest(1, 'r1'), approvalResolved(2, 'r1', 'withdrawn')];
   renderSession(root, 'm1', session({ frames: held }), noop);
 
-  // The same frame objects with one more on the end, which is what the cache
-  // hands the view — so this goes down the splice path, where the outcome is
-  // carried rather than recomputed.
+  // Keep frame identities to exercise outcome carry across the splice
+  // path rather than recomputation during a full rebuild.
   renderSession(root, 'm1', session({ frames: [...held, approvalRequest(3, 'r1')] }), noop);
 
   const card = lastCard(root, 'r1');
@@ -549,15 +515,11 @@ test('a request re-emitted after its outcome draws the outcome, not buttons', ()
   expect(closedSentence(root, 'r1')).toBe('Withdrawn before anyone answered.');
 });
 
-// ---------- what the operator has typed, when every row is rebuilt ----------
-//
-// A question with no options is answered by typing into it, and what is typed
-// lives nowhere but that input's own `value` until Send is tapped. Pasting a
-// token takes a moment, and anything arriving in that moment that redraws
-// every row takes the token with it.
+// Unsent typed answers exist only in their input value. Pasting a token
+// takes time during which unrelated records can arrive. Preserve the value
+// when an unrelated change rebuilds the tail.
 
-/** A Codex `requestUserInput`: a question that wants words, with nothing to
- *  tap. `options: []` is what makes the card draw a field. */
+// An empty options list on `requestUserInput` requires a text answer field.
 function openQuestionRequest(seq: number, requestId: string): Frame {
   return { v: 1, channel: 'trace/m1', seq, ts: seq, type: 'trace',
            content_type: 'application/json',
@@ -573,21 +535,18 @@ function openQuestionRequest(seq: number, requestId: string): Frame {
 const answerField = (root: HTMLElement, requestId: string, qi: number): HTMLInputElement =>
   root.querySelector(`[data-approval="${requestId}"] [data-answer-text="${qi}"]`) as HTMLInputElement;
 
-/** Types the way a person does: the card listens on `input`, and setting
- *  `.value` alone fires nothing. */
+// Setting `.value` alone does not emit the card's input event.
 function typeInto(field: HTMLInputElement, text: string): void {
   field.value = text;
   field.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
-// The trigger is a **trace record**, not a heartbeat: a heartbeat does not
-// reach the view at all (`frameAffectsView`), so a test built on one would
-// pass with the rescue deleted. Not every trace record redraws either — an
-// ordinary one appends its row and leaves this card alone, which is the test
-// below — so the record used here is an outcome for a *different* request,
-// which `spliceRows` refuses by design because a resolution closes a card
-// further up the tail it never revisits. Two cards open at once and one of
-// them answered is an ordinary minute on this screen.
+// Use a resolution for another request to force a full rebuild.
+// Heartbeats are filtered by `frameAffectsView`, and ordinary records
+// append without replacing cards. The `spliceRows` path rejects
+// resolutions because they close earlier cards it does not revisit.
+// Two simultaneous cards with one answered exercise restoration
+// of the other card's typed answer.
 test('a pasted answer survives a record that draws the tail in full', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -599,27 +558,21 @@ test('a pasted answer survives a record that draws the tail in full', () => {
 
   renderSession(root, 'm1', session({ frames: [...held, approvalResolved(3, 'r-perm', 'allowed')] }), noop);
 
-  // The card really was rebuilt: a different node stands where the operator
-  // was typing. Without this the test would pass on a render that never
-  // reached the path it is about.
+  // Require a replacement input to prove the test reached restoration
+  // rather than preserving an untouched node.
   const after = answerField(root, 'r-ask', 0);
   expect(after).not.toBe(field);
   expect(after.value).toBe('sk-live-8f3c2a');
-  // And it is an answer rather than characters sitting in a box: Send is
-  // offered on it, and sends what was typed.
+  // Check Send availability and submitted content too, not only retained text.
   const send = root.querySelector('[data-approval="r-ask"] [data-answer]') as HTMLButtonElement;
   expect(send.disabled).toBe(false);
   send.click();
   expect(noop.onApproval).toHaveBeenCalledWith('m1', 'r-ask', { decision: 'answer', reply: 'sk-live-8f3c2a' });
 });
 
-// The other path, and the reason the rescue above is deliberately absent from
-// it: an ordinary record appends its row and touches nothing else, so the
-// field the operator is typing into is the *same node* afterwards and keeps
-// its own value without anything carrying it. Asserted so the rescue is known
-// to be doing its work on the path that needs it and none on the path that
-// does not — a rescue that also ran here would be reading state back off rows
-// nothing rebuilt.
+// Ordinary appends must retain the input node and its value without
+// reading back state from unchanged rows. Keep this path distinct
+// from value restoration after a full rebuild.
 test('an ordinary record arriving leaves the field being typed into untouched', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -636,8 +589,8 @@ test('an ordinary record arriving leaves the field being typed into untouched', 
   expect(field.value).toBe('sk-live-8f3c2a');
 });
 
-/** One question offering options and one wanting words — the shape that has
- *  both things a rebuild can destroy on a single card. */
+// Combine a selected option and typed answer on one card to check
+// that both are retained through rebuilding.
 function mixedQuestionRequest(seq: number, requestId: string): Frame {
   return { v: 1, channel: 'trace/m1', seq, ts: seq, type: 'trace',
            content_type: 'application/json',
@@ -653,9 +606,8 @@ function mixedQuestionRequest(seq: number, requestId: string): Frame {
                    suggestions: [] } };
 }
 
-/** Three questions, every one of them with options — the shape that has no
- *  per-question field anywhere on it, and therefore exactly one box: the
- *  card-level note at the bottom. */
+// With options on every question, this fixture has only the card-level
+// note field, without per-question text fields.
 function threeQuestionRequest(seq: number, requestId: string): Frame {
   return { v: 1, channel: 'trace/m1', seq, ts: seq, type: 'trace',
            content_type: 'application/json',
@@ -676,16 +628,10 @@ function threeQuestionRequest(seq: number, requestId: string): Frame {
 const noteField = (root: HTMLElement, requestId: string): HTMLInputElement =>
   root.querySelector(`[data-approval="${requestId}"] input[data-answer-note]`) as HTMLInputElement;
 
-// The note box is the fourth thing a rebuild destroys, and the trigger is the
-// same one the two tests above use for the same reason: a heartbeat never
-// reaches the view, and an ordinary trace record is spliced in as a new row and
-// leaves every card alone. Only a record the splice path *refuses* — an outcome
-// for a different request — redraws the cards, and two cards open at once with
-// one of them answered is an ordinary minute on this screen.
-//
-// It has to be tested here and not beside the card's own unit tests: those call
-// the view function with hand-made arguments and cannot drive a rebuild at all,
-// so a rescue tested only there passes with itself deleted.
+// A resolution for another request forces rebuilding of the note field.
+// Heartbeats never reach rendering and ordinary records only append,
+// so neither can test restoration. Card unit tests with supplied context
+// also cannot exercise this session-tail rebuild path.
 test('a note written on a multi-question card survives a record that draws the tail in full', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -698,25 +644,19 @@ test('a note written on a multi-question card survives a record that draws the t
 
   renderSession(root, 'm1', session({ frames: [...held, approvalResolved(3, 'r-perm', 'allowed')] }), noop);
 
-  // The card really was rebuilt: a different node stands where the operator was
-  // writing. Without this the test would pass on a render that never reached
-  // the path it is about.
+  // Require a replacement note input to prove restoration was exercised.
   const after = noteField(root, 'r-three');
   expect(after).not.toBe(box);
   expect(after.value).toBe('after the freeze, not before');
-  // And it is a note rather than characters sitting in a box: it leaves in its
-  // own field, beside the choice that also survived, and not inside the reply.
+  // Submit the retained note separately from the retained selected reply.
   (root.querySelector('[data-approval="r-three"] [data-answer]') as HTMLButtonElement).click();
   expect(noop.onApproval).toHaveBeenCalledWith('m1', 'r-three', {
     decision: 'answer', reply: 'Postgres', note: 'after the freeze, not before',
   });
 });
 
-// The other path, and the reason the rescue above is deliberately absent from
-// it: an ordinary record appends its row and touches nothing else, so the box
-// is the same node afterwards and keeps its own value with nothing carrying it.
-// A rescue that also ran here would be reading state back off rows nothing
-// rebuilt.
+// Ordinary appends must preserve the note node without reading state
+// back from rows that were never replaced.
 test('an ordinary record arriving leaves the note box being written in untouched', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -732,10 +672,9 @@ test('an ordinary record arriving leaves the note box being written in untouched
   expect(box.value).toBe('after the freeze');
 });
 
-// The two rescues are separate maps read back off separate attributes, so a
-// card carrying both is where they can be shown not to have displaced each
-// other. One rebuild, one card, both halves of the answer still there — and
-// the answer that leaves is the whole of what the operator gave.
+// Selections and text use separate restoration maps and attributes.
+// Exercise both on one card in one rebuild to detect either map
+// displacing the other, then submit the complete answer.
 test('a tap and typed words both survive one rebuild, on one card', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -758,23 +697,13 @@ test('a tap and typed words both survive one rebuild, on one card', () => {
   });
 });
 
-// ---------- why the tail was drawn in full ----------
-//
-// A rebuild replaces every row, and until it said why, a test that found a
-// node it expected to survive could report only that two identical-looking
-// divs are different objects. Several unrelated changes reach the same
-// rebuild, and after the fact nothing distinguished them — which cost one
-// investigation of an intermittent failure that could not be told apart from
-// two other candidates.
-//
-// Every reason is driven here through `renderSession` rather than by calling
-// the comparison directly, so each case is a change a session can actually
-// undergo and not a hand-made signature.
+// Several independent changes rebuild the tail. Record and test the
+// reason to distinguish identical-looking replacement-node failures.
+// Drive changes through `renderSession` rather than only comparing
+// hand-made signatures, so reasons correspond to reachable view changes.
 
-/** A session drawn: the root it was rendered into, and the tail node the
- *  reason is recorded on. Both, because a second render needs the root and
- *  every assertion needs the tail — and a tail that stopped being the node the
- *  root holds is itself a failure worth seeing. */
+// Keep root and tail references so later renders use the root while
+// assertions detect replacement of the tail itself.
 interface Drawn { root: HTMLElement; tail: HTMLElement }
 
 function opened(state: SessionState, h: Handlers = noop, now?: number): Drawn {
@@ -784,9 +713,8 @@ function opened(state: SessionState, h: Handlers = noop, now?: number): Drawn {
   return { root, tail: root.querySelector('.trace-tail') as HTMLElement };
 }
 
-/** The session drawn again, with only the named input moved. A second call
- *  rather than a mutation because the app hands the view a fresh state object
- *  per render, and the tail compares the two. */
+// Pass a new state object as the app does on each render instead
+// of mutating the previously compared state.
 function again(s: Drawn, state: SessionState, h: Handlers = noop, now?: number): HTMLElement {
   renderSession(s.root, 'm1', state, h, now);
   return s.tail;
@@ -794,39 +722,33 @@ function again(s: Drawn, state: SessionState, h: Handlers = noop, now?: number):
 
 const stoppedAtT0 = 1_700_000_000_000;
 
-/** One fixture per reason, keyed by the reason it has to produce. A `Record`
- *  over the union rather than a list of tests: a reason added to
- *  `TailRebuildReason` with no case here does not compile, so the closed set
- *  cannot grow a member that nothing drives and nothing checks. */
+// Use `Record<TailRebuildReason, ...>` so adding a reason without
+// a fixture fails compilation. Each reason must have a driven case.
 const REBUILD_CASES: Record<TailRebuildReason, () => HTMLElement> = {
-  // Nothing was drawn against this tail node — a session just opened, or a
-  // shell `renderSession` decided to build fresh.
+  // A new tail has no previously drawn rows to replace.
   'first-draw': () => opened(session({ frames: [trace(1, 'first')] })).tail,
-  // A session whose trace was empty when it was opened, saying its first word.
   'first-record': () => {
     const s = opened(session({ frames: [] }));
     return again(s, session({ frames: [trace(1, 'first')] }));
   },
-  // Every record gone: a forget, or a channel dropped from the cache.
   'no-records': () => {
     const s = opened(session({ frames: [trace(1, 'first')] }));
     return again(s, session({ frames: [] }));
   },
-  // The oldest record wanted is not one of the records drawn — a different
-  // object carrying the same sequence, or a trace replaced wholesale.
+  // A different object at a stored sequence invalidates retained-frame
+  // identity, as does replacing the trace entirely.
   'records-replaced': () => {
     const s = opened(session({ frames: [trace(1, 'first')] }));
     return again(s, session({ frames: [trace(1, 'first'), trace(2, 'second')] }));
   },
-  // Fewer records than are already on screen, with the oldest still among
-  // them: nothing a splice can express, since it only drops from the front.
+  // Removing trailing records cannot use the splice path, which removes
+  // only from the front.
   'records-shrank': () => {
     const held = [trace(1, 'first'), trace(2, 'second'), trace(3, 'third')];
     const s = opened(session({ frames: held }));
     return again(s, session({ frames: [held[0]!, held[1]!] }));
   },
-  // A record backfilled into the middle: the rows on screen are no longer the
-  // rows wanted, in the order they were drawn.
+  // A changed middle record invalidates the drawn order and needs rebuilding.
   'records-diverged': () => {
     const held = [trace(1, 'first'), trace(2, 'second'), trace(3, 'third')];
     const s = opened(session({ frames: held }));
@@ -834,21 +756,20 @@ const REBUILD_CASES: Record<TailRebuildReason, () => HTMLElement> = {
       frames: [held[0]!, trace(2, 'second again'), held[2]!, trace(4, 'fourth')],
     }));
   },
-  // The gap marker leads the tail, so one opening or closing moves every row.
+  // Adding or removing the leading gap marker changes every row position.
   gap: () => {
     const held = [trace(1, 'first')];
     const s = opened(session({ frames: held }));
     return again(s, session({ frames: held, gap: { count: 12 } }));
   },
-  // Read by every approval card in the tail, to decide whether it can still
-  // be answered and what to say when it cannot.
+  // Every approval card depends on the state word for whether it
+  // can accept an answer and why it cannot.
   'state-word': () => {
     const held = [trace(1, 'first')];
     const s = opened(session({ frames: held }));
     return again(s, session({ frames: held, stateWord: 'handed-off' }));
   },
-  // What the server said about a decision this device sent, which the card it
-  // belongs to draws.
+  // An acknowledgement changes the corresponding earlier approval card.
   approvals: () => {
     const held = [approvalRequest(1, 'r1')];
     const s = opened(session({ frames: held }));
@@ -857,7 +778,7 @@ const REBUILD_CASES: Record<TailRebuildReason, () => HTMLElement> = {
       approvals: new Map([['r1', { requestId: 'r1', state: 'acknowledged' as const, result: 'resolved' }]]),
     }));
   },
-  // The undelivered-message row, which closes the tail below every record.
+  // Chat failure status belongs after every trace record.
   chat: () => {
     const held = [trace(1, 'first')];
     const s = opened(session({ frames: held }));
@@ -865,18 +786,16 @@ const REBUILD_CASES: Record<TailRebuildReason, () => HTMLElement> = {
       frames: held, chat: { nonce: 'n1', text: 'never arrived', reason: 'no shim' },
     }));
   },
-  // The one row that goes stale with nothing arriving to say so: the
-  // stopped-here line is written from the render's own clock.
+  // The stopped divider's relative time changes without new trace records.
   divider: () => {
     const held = [{ ...trace(1, 'first'), ts: stoppedAtT0 }];
     const settled = (): SessionState => session({ mode: 'stopped', stateWord: 'stopped', frames: held });
     const s = opened(settled(), noop, stoppedAtT0 + 1_000);
     return again(s, settled(), noop, stoppedAtT0 + 90_000);
   },
-  // Which harness's records these rows were read with — a freshly launched
-  // session draws its first records before its activity-map row arrives.
-  // A native child's receipts are drawn only once its row says it is one;
-  // the frames arrive before the activity map and must be redrawn then.
+  // Native receipt rendering depends on child classification from the
+  // activity row. Frames can arrive before that row, so classification
+  // must trigger a redraw of the already-held receipts.
   'native-child': () => {
     const held = [{ ...trace(1, 'first'), body: {
       event_id: 'r-1', folds_fallback: false, diagnostic: null,
@@ -895,7 +814,7 @@ const REBUILD_CASES: Record<TailRebuildReason, () => HTMLElement> = {
     const s = opened(session({ frames: held }));
     return again(s, session({ frames: held, harness: 'codex' }));
   },
-  // The two Conversation switches: each changes rows already drawn.
+  // Both Conversation preferences change previously drawn rows.
   'format-messages': () => {
     const held = [trace(1, 'first')];
     const s = opened(session({ frames: held }));
@@ -906,10 +825,8 @@ const REBUILD_CASES: Record<TailRebuildReason, () => HTMLElement> = {
     const s = opened(session({ frames: held }));
     return again(s, session({ frames: held, display: { formatMessages: true, thinkingAnimation: false } }));
   },
-  // A later typed projection stage updates delivery truth without replacing
-  // the stored frame; the tail must redraw the coordinator row.
-  // A typed link to a child is named for that child, and the child's row — the
-  // source of its name — usually lands after the record that links to it.
+  // Child-link names can arrive in an activity row after the link's
+  // trace record. Refresh the label when its child's name becomes available.
   'child-names': () => {
     const delegation = {
       ...trace(1, 'delegated'),
@@ -927,6 +844,7 @@ const REBUILD_CASES: Record<TailRebuildReason, () => HTMLElement> = {
       },
     }] }));
   },
+  // Projection stages update delivery state without replacing a stored frame.
   'coordinator-projection': () => {
     const message = {
       ...trace(1, 'Review the change.'),
@@ -948,9 +866,8 @@ const REBUILD_CASES: Record<TailRebuildReason, () => HTMLElement> = {
       coordinatorOrigin: { coordinatorId: 'coordinator-1', coordinatorName: 'Ada' },
     }]]) as never }));
   },
-  // The session the rows belong to. `renderSession` builds a fresh shell for a
-  // different model, so this reaches the tail only through a direct refresh —
-  // which is what keeps it a named arm rather than a case nobody can reach.
+  // A new model normally gets a fresh shell in `renderSession`.
+  // Call `refreshTail` directly to exercise its model-id comparison.
   'model-id': () => {
     const root = document.createElement('div');
     document.body.appendChild(root);
@@ -959,22 +876,23 @@ const REBUILD_CASES: Record<TailRebuildReason, () => HTMLElement> = {
     refreshTail(root.firstElementChild as HTMLElement, 'm2', state, noop, false, Date.now());
     return root.querySelector('.trace-tail') as HTMLElement;
   },
-  // Every row's own handlers, which each row closes over as it is built.
+  // Rows capture handlers during construction, so changed handlers
+  // require rebuilding.
   handlers: () => {
     const held = [trace(1, 'first')];
     const s = opened(session({ frames: held }));
     return again(s, session({ frames: held }), { ...noop });
   },
-  // The ring evicts the first stored stage of a message whose later stage is
-  // still held: its one row moves down to where that later record sits.
+  // Evicting a message's earliest held stage moves its coalesced row
+  // to the position of its next retained stage.
   'message-row-moved': () => {
     const held = [coordinatorFrame(1, 'message-1', 'pending'), trace(2, 'between'),
       coordinatorFrame(3, 'message-1', 'transport-accepted')];
     const s = opened(session({ frames: held }));
     return again(s, session({ frames: [held[1]!, held[2]!, trace(4, 'after')] }));
   },
-  // An outcome closes a card further up a tail the splice path never
-  // revisits, so `spliceRows` refuses it having touched nothing.
+  // An approval outcome changes an earlier card. The splice path
+  // rejects it without modifying rows so a full rebuild can apply it.
   'approval-outcome': () => {
     const held = [approvalRequest(1, 'r1')];
     const s = opened(session({ frames: held }));
@@ -985,26 +903,19 @@ const REBUILD_CASES: Record<TailRebuildReason, () => HTMLElement> = {
 for (const [reason, drive] of Object.entries(REBUILD_CASES)) {
   test(`a tail drawn in full because ${reason} records that reason`, () => {
     const tail = drive();
-    // The reason lives on the tail node, which the rebuild it describes does
-    // not replace — `replaceChildren()` empties this node rather than
-    // swapping it — so it is still readable after the rows it explains are
-    // gone.
+    // Rebuilding replaces children, not the tail node that records
+    // the reason, so instrumentation remains readable after replacement.
     expect(tail.getAttribute('data-tail-rebuild')).toBe(reason);
-    // Exactly one rebuild in every case but the first draw, which is a first
-    // draw and not a rebuild: it destroyed nothing, so it counts nothing.
+    // The initial draw destroys no rows and counts as zero rebuilds.
     expect(tail.getAttribute('data-tail-rebuilds')).toBe(reason === 'first-draw' ? '0' : '1');
   });
 }
 
-// The count is what turns the reason from a claim about some earlier moment
-// into a claim about a particular window: a caller that reads it either side
-// of an event knows whether a rebuild happened in between, and therefore
-// whether the reason belongs to that event.
-//
-// It counts rebuilds and not draws, so a tail nothing has rebuilt reads zero.
-// Counting the first draw would make `1` mean either one rebuild or none, and
-// a reader either side of a window would have to know which — an ambiguity
-// that cost a detour on the one live capture this instrumentation has.
+// Compare rebuild counts before and after an event to determine
+// whether the stored reason belongs to that event. Count replacements
+// only, excluding the first draw, so zero means nothing was rebuilt
+// and the first replacement is unambiguously one.
+// Including the first draw made the count ambiguous in a live capture.
 test('a spliced record and an unchanged render leave the rebuild count alone', () => {
   const held = [trace(1, 'first')];
   const s = opened(session({ frames: held }));
@@ -1012,28 +923,25 @@ test('a spliced record and an unchanged render leave the rebuild count alone', (
   expect(tail.getAttribute('data-tail-rebuilds')).toBe('0');
   expect(tail.getAttribute('data-tail-rebuild')).toBe('first-draw');
 
-  // Nothing moved.
   again(s, session({ frames: held }));
   expect(tail.getAttribute('data-tail-rebuilds')).toBe('0');
 
-  // A record arriving, which is spliced in.
   again(s, session({ frames: [...held, trace(2, 'second')] }));
   expect(tail.getAttribute('data-tail-rebuilds')).toBe('0');
   expect(tail.getAttribute('data-tail-rebuild')).toBe('first-draw');
 
-  // And a real rebuild, which moves both.
   again(s, session({ frames: [...held, trace(2, 'second')], stateWord: 'handed-off' }));
   expect(tail.getAttribute('data-tail-rebuilds')).toBe('1');
   expect(tail.getAttribute('data-tail-rebuild')).toBe('state-word');
 
-  // And a second, so the count is a count and not a flag.
+  // Check a second rebuild so a boolean flag cannot pass as a counter.
   again(s, session({ frames: [...held, trace(2, 'second')], stateWord: 'stopped' }));
   expect(tail.getAttribute('data-tail-rebuilds')).toBe('2');
 });
 
-// The parent never draws a child's peer-turn receipt — not from its own
-// channel, where the control plane never writes one, and not from the child's
-// channel either. Only a native child's own pane draws it.
+// Only the native child's pane draws its peer-turn receipt. Parent views
+// hide it even if supplied on the parent's channel, where the control
+// plane never writes one.
 test('a peer-turn receipt draws in the native child pane and nowhere in a parent conversation', () => {
   const receipt = (channel: string): Frame => ({
     v: 1, channel, seq: 1, ts: 1, type: 'trace', content_type: 'application/json',
@@ -1064,12 +972,9 @@ test('a peer-turn receipt draws in the native child pane and nowhere in a parent
   expect(child.querySelector('.trace-tail [data-raw]'), 'not a raw diagnostic row').toBeNull();
 });
 
-// ---------- the repeated final message ----------
-//
-// Claude ends every turn with a `result` record whose text is, almost always,
-// the assistant's last message again. Drawn, the same words appear twice in a
-// row. The tail hides the `result` when it repeats the nearest assistant text
-// since the turn began; anything else about it still draws.
+// Claude results can repeat the assistant's final text. Hide a success
+// result only when it repeats the nearest assistant text since the turn
+// began. Keep different results and non-success subtypes visible.
 
 function record(seq: number, body: Record<string, unknown>): Frame {
   return { v: 1, channel: 'trace/m1', seq, ts: seq, type: 'trace', content_type: 'application/json', body };
@@ -1112,7 +1017,7 @@ test('a result arriving live after its message is hidden on the splice path too'
   const tail = root.querySelector('.trace-tail') as HTMLElement;
   const first = tail.firstElementChild;
   drawTail([...held, finished(2, 'All done.')], root);
-  // Spliced, not rebuilt: the row already on screen is the same node.
+  // Check the retained row's identity to prove this used the splice path.
   expect(tail.firstElementChild).toBe(first);
   expect(root.querySelector('[data-result]')).toBeNull();
 });
@@ -1121,16 +1026,15 @@ test('a history page that starts at the result draws it, then hides it once the 
   const root = document.createElement('div');
   const result = finished(5, 'Here is the summary.');
   drawTail([result], root);
-  // Nothing before it is held yet, so there is nothing it could be repeating.
+  // Without an earlier held message, there is no evidence of repetition.
   expect(root.querySelector('[data-result]')?.textContent).toContain('Here is the summary.');
   drawTail([typed(3, 'summarise'), said(4, 'Here is the summary.'), result], root);
   expect(root.querySelector('[data-result]')).toBeNull();
 });
 
-// The control plane stores a record for each delivery stage a coordinator
-// message reaches, all under one message id, and the conversation drew one row
-// per record: the sender read each message three times. One message is one
-// row, at its first record held, saying the latest stage.
+// Delivery stages share one coordinator message id. Coalesce them
+// into one row at its earliest held record, displaying the latest stage,
+// rather than showing the message text once per stage.
 const messageRows = (tail: HTMLElement, id: string) =>
   Array.from(tail.querySelectorAll(`[data-coordinator-message="${id}"]`));
 const deliveryLine = (row: Element | undefined) => row?.querySelector('.coordinator-delivery')?.textContent;
@@ -1146,7 +1050,8 @@ test('a full draw shows a message once, at its first record, with its latest sta
     expect(rows, direction).toHaveLength(1);
     expect(rows[0]!.getAttribute('data-coordinator-stage')).toBe('delivered');
     expect(deliveryLine(rows[0])).toBe('Delivered');
-    // At the first record's place: above the record that came between.
+    // Place the coalesced row at its first retained record, before
+    // intervening conversation content.
     const lines = Array.from(tail.querySelectorAll('[data-key]'));
     expect(lines.indexOf(rows[0]!)).toBeLessThan(lines.findIndex((n) => n.textContent?.includes('between')));
   }
@@ -1168,7 +1073,7 @@ test('a later stage arriving live adds no row and moves the label of the row on 
 
   const sent = [...held, coordinatorFrame(3, 'message-1', 'transport-accepted')];
   again(s, session({ frames: sent }));
-  // Spliced, not redrawn: every node is the one drawn first.
+  // Check every node's identity to distinguish splicing from a full redraw.
   expect(s.tail.getAttribute('data-tail-rebuilds')).toBe('0');
   expect(Array.from(s.tail.children)).toEqual(before);
   before.forEach((n, i) => expect(s.tail.children[i]).toBe(n));
@@ -1232,13 +1137,11 @@ test('a message row carries no envelope', () => {
   expect(tail.textContent).not.toContain('message_id');
 });
 
-// ---------- what the thinking switch means (drawnItems) ----------
-//
-// Operator, verbatim: "change those messages to a little animation of two
-// engines rotating in just above the text-box on the right. This does not
-// apply to the messages that say 'thinking' but that one can actually read the
-// content and see the model's thoughts, only to those that say 'unrecognised
-// message' and that actually represent the model thinking."
+// Content-free thinking signals appeared as unrecognised messages. Replace them
+// with two rotating gears just above the composer's right side, while keeping
+// readable thinking content visible as text.
+// Replace content-free thinking signals with the gears when animation
+// is enabled. Keep readable reasoning text visible in the conversation.
 
 const at = (seq: number, body: unknown, channel = 'trace/m1'): Frame =>
   ({ v: 1, channel, seq, ts: seq, type: 'trace', content_type: 'application/json', body });
@@ -1303,8 +1206,6 @@ test('drawnItems: a Codex signal with no phase is drawn raw when off, as every s
   expect(drawnItems([signal], true)).toEqual([]);
 });
 
-// ---------- Format messages is part of what the tail was drawn from ----------
-
 test('flipping only Format messages redraws every row', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -1336,10 +1237,9 @@ test('drawnItems: an imported record\'s "never answered" mark survives its last 
     .toEqual([{ kind: 'imported', item: said, unanswered: true }]);
 });
 
-// On a full cache every live record pushes the oldest one off the front, and
-// the marker's count goes up by one with it (`Conn.noteEvicted`). A rebuild
-// for that would make each record cost the whole conversation, so the marker
-// is replaced on its own and the rows are spliced as usual.
+// Front eviction increments the gap count through `Conn.noteEvicted`.
+// Patch the marker and splice rows so every new record does not
+// rebuild the whole conversation.
 test('a record sliding a full tail with the marker counting one more touches only the marker and the ends', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -1360,15 +1260,14 @@ test('a record sliding a full tail with the marker counting one more touches onl
   expect(tail.getAttribute('data-tail-rebuilds')).toBe(rebuilds);
 });
 
-// The patch runs with every live record on a busy session. A tap whose finger
-// went down on "Load 100 more" just before a swap for a new button lands on a
-// node that has left the document, and nothing happens. So the controls are
-// the same nodes, and only crossing a page builds new ones.
+// Replacing a gap button between pointerdown and click loses the
+// load request. Reuse controls while only the count changes, rebuilding
+// only when crossing the page-size boundary changes the available actions.
 test('the marker\'s controls are the same nodes when only the count moves', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
-  // The same frame objects throughout, as the cache hands them out: a fresh
-  // object for the same record reads as a record replaced.
+  // Reuse frame objects as the cache does. A replacement object for
+  // the same sequence would test record replacement instead.
   const c = trace(302, 'c');
   const held = [trace(300, 'a'), trace(301, 'b')];
   renderSession(root, 'm1', session({ frames: held, gap: { count: 299 } }), noop);
@@ -1385,7 +1284,7 @@ test('the marker\'s controls are the same nodes when only the count moves', () =
   expect(all?.textContent).toBe('Load all 300');
   expect(tail.querySelector('.gapmark')!.getAttribute('data-missing')).toBe('300');
 
-  // Below a page the same: the one control keeps its node.
+  // Keep the single below-page control's node too.
   renderSession(root, 'm1', session({ frames: [c], gap: { count: 40 } }), noop);
   const one = tail.querySelector('[data-expand-all]');
   expect(one?.textContent).toBe('Show 40 earlier');

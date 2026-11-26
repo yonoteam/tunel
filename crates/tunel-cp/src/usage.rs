@@ -18,13 +18,13 @@
 //!
 //! ## The start is always the lean one
 //!
-//! The question is asked every time Settings opens, so the harness started to
-//! answer it must be able to do nothing but answer: none of the operator's
-//! hooks and none of their MCP servers may run because a screen was opened.
-//! Both argv lists below were measured to answer under exactly these flags,
-//! with a marker hook and a marker MCP server planted in a scratch copy of
-//! each configuration proving that nothing of it ran — and that the same
-//! markers *do* run under a full start. There is no fallback to a full start.
+//! Settings asks the question each time it opens, so the harness started to
+//! answer it must run nothing else: opening a screen must not run any of the
+//! operator's hooks or MCP servers.
+//! Both argv lists below were measured to answer under exactly these flags.
+//! A marker hook and a marker MCP server planted in a scratch copy of each
+//! configuration did not run under these flags, and did run under a full
+//! start. There is no fallback to a full start.
 //!
 //! - Claude: `--setting-sources ""` loads no settings file, so no hook, plugin
 //!   or status line; `--strict-mcp-config` with no `--mcp-config` loads no MCP
@@ -38,15 +38,15 @@
 //!   features.
 //! - Each runs in a folder made for that one check inside the dedicated
 //!   `usage-probe/` parent, owner-only and empty when it starts, and removed
-//!   once its process group is gone: an empty folder has no project
-//!   configuration for either harness to find, and making it fresh means
-//!   nothing a harness leaves behind is ever in a later one's way.
+//!   once its process group is gone. An empty folder holds no project
+//!   configuration for either harness to load, and a fresh folder per check
+//!   means files left by one check never reach a later one.
 //!
 //! ## Stopping one
 //!
-//! The starting, the folder, the stopping and the one-at-a-time cache below
-//! are `harness_probe`'s, shared with the launch picker's Codex model list;
-//! what is written here is what they do for this check.
+//! Starting, the folder, stopping and the one-at-a-time cache are implemented
+//! in `harness_probe` and shared with the launch picker's Codex model list.
+//! This section states what they do for this check.
 //!
 //! Each harness runs in a process group of its own and the whole group is
 //! killed — on an answer, on a refusal, and at [`DEADLINE_MS`] — so a child it
@@ -70,21 +70,20 @@ use crate::harness_probe::{self, converse, in_fresh_folder, prepare_parent, send
 
 pub use proto::payload::{HarnessLimits, UsageLimits, Window};
 
-/// How long a reading is answered from rather than asking again.
+/// Age below which a reading is reused instead of starting the harnesses again.
 pub const CACHE_MS: i64 = 30_000;
 
 /// The environment variable a debug build reads a shorter cache lifetime
 /// from, in milliseconds. Test-only, like the other `TUNEL_TEST_*` switches:
 /// a release build never reads it, so the shipped lifetime is [`CACHE_MS`]
-/// whatever the environment says. It exists so the walkthrough can prove
-/// that "Check again" reaches the harnesses again without waiting out
-/// thirty seconds of a story.
+/// whatever the environment says. The walkthrough uses it to prove that
+/// "Check again" starts the harnesses again without waiting out [`CACHE_MS`].
 pub const TEST_ONLY_CACHE_MS_ENV: &str = "TUNEL_TEST_USAGE_CACHE_MS";
 
 /// The cache lifetime a control plane uses: [`CACHE_MS`], unless this is a
 /// debug build and `raw` (the value of [`TEST_ONLY_CACHE_MS_ENV`]) is a
-/// non-negative whole number of milliseconds. Pure, so both builds' answers
-/// are testable from either.
+/// non-negative whole number of milliseconds. The build is a parameter, so a
+/// test in either build can check both results.
 pub fn cache_ms_for(debug_build: bool, raw: Option<&str>) -> i64 {
     if !debug_build {
         return CACHE_MS;
@@ -98,14 +97,17 @@ pub fn cache_ms_for(debug_build: bool, raw: Option<&str>) -> i64 {
 ///
 /// Both answered in about a second when measured (988 ms and 1118 ms, the
 /// whole start included). Ten times that leaves room for a cold disk cache or
-/// a slow network round trip to the account service, and is still short
-/// enough that a phone waiting on it is not left wondering.
+/// a slow network round trip to the account service. The harnesses run
+/// concurrently, so a check that reaches this limit ends about [`DEADLINE_MS`]
+/// after it starts. The phone stops waiting after `usageAnswerTimeoutMs`
+/// (default 20 000 ms, in `pwa/src/conn.ts`). That the check ends inside that
+/// wait is an expectation from the two constants, not a measurement.
 pub const DEADLINE_MS: i64 = 10_000;
 
 /// The longest harness sentence carried into an error, in characters.
 const MAX_REASON_CHARS: usize = 200;
 
-/// A week and five hours, as Codex measures a window.
+/// Window lengths in minutes, as Codex reports `windowDurationMins`.
 const WEEK_MINS: u64 = 10_080;
 const FIVE_HOURS_MINS: u64 = 300;
 
@@ -142,8 +144,7 @@ pub const CODEX_USAGE_ARGV: [&str; 7] = [
     "apps",
 ];
 
-/// The one check that may be running, and the last reading (the shared
-/// machinery's, in `harness_probe`).
+/// The running check, if any, and the last reading. Defined in `harness_probe`.
 pub type Flight = harness_probe::Flight<UsageLimits>;
 
 /// Where and how the harnesses are started.
@@ -161,7 +162,8 @@ pub struct UsageProbeConfig {
     /// How long a reading is answered from: [`CACHE_MS`], or a debug build's
     /// test override (see [`cache_ms_for`]).
     pub cache_ms: i64,
-    /// Shared by every clone, so every caller sees one cache and one flight.
+    /// Shared by every clone, so all callers share one cache and one running
+    /// check.
     pub flight: Arc<Flight>,
 }
 
@@ -253,7 +255,7 @@ pub fn mcp_off_args(path: &Path, keep: Option<&str>) -> Result<Vec<String>, Stri
 ///
 /// A file that is absent names none. One that cannot be read or parsed is
 /// refused rather than read as naming none: Codex reads the same file, and a
-/// server this side failed to see is one it would start.
+/// server missing from this list is one Codex would start.
 fn configured_mcp_servers(path: &Path) -> Result<Vec<String>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -296,8 +298,8 @@ fn addressable(name: &str) -> bool {
 
 // ------------------------------------------------------------ the sentences
 
-/// Every sentence the operator can read about a harness that gave no number.
-/// Plain words, saying what happened; the phone draws them as they are.
+/// The sentences below are every error the operator can read about a harness
+/// that gave no number. The phone displays them unchanged.
 const CODEX_CONFIG_UNREADABLE: &str = "Codex wasn't checked: its config file couldn't be read.";
 const CODEX_SERVER_CANNOT_BE_TURNED_OFF: &str =
     "Codex wasn't checked: an MCP server in its config can't be turned off for the check.";
@@ -339,8 +341,8 @@ fn failed(error: String) -> HarnessLimits {
     }
 }
 
-/// A reading with its windows, saying so when the weekly one is missing.
-/// `checked_at_ms` is the caller's to stamp.
+/// A reading with its windows, carrying an error sentence when the weekly
+/// window is missing. The caller sets `checked_at_ms`.
 fn reading(name: &str, weekly: Option<Window>, five_hour: Option<Window>) -> HarnessLimits {
     HarnessLimits {
         error: weekly.is_none().then(|| no_weekly_limit(name)),
@@ -495,7 +497,6 @@ pub fn check_all(cfg: &UsageProbeConfig, now: impl Fn() -> i64 + Sync) -> UsageL
     harness_probe::once_cached(&cfg.flight, cfg.cache_ms, &now, || ask_both(cfg, &now))
 }
 
-/// A harness that gave no answer, in this check's words.
 fn unanswered(name: &str, why: ProbeFailure) -> HarnessLimits {
     failed(match why {
         ProbeFailure::NotInstalled => not_installed(name),
@@ -559,8 +560,8 @@ fn ask_claude(cfg: &UsageProbeConfig, dir: &Path, now: &impl Fn() -> i64) -> Har
     )
 }
 
-/// The `initialize` request Codex's app-server takes before anything else,
-/// as this control plane introduces itself. Request id 1.
+/// The `initialize` request Codex's app-server requires before any other,
+/// naming the client `tunel`. Request id 1.
 pub(crate) fn codex_initialize() -> Value {
     serde_json::json!({
         "id": 1,
@@ -587,8 +588,9 @@ fn ask_codex(
         now,
         &[codex_initialize()],
         |why| unanswered(CODEX, why),
-        // A line carrying `method` is the server's own request or
-        // notification, whose ids are its own: only replies are read.
+        // A line carrying `method` is a request or notification from the
+        // server, numbered independently of ours, so only replies are
+        // matched by id.
         |line, stdin| match line.get("method").map_or(line["id"].as_u64(), |_| None) {
             Some(1) if line.get("error").is_some() => Some(failed(refused(
                 CODEX,

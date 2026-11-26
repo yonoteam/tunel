@@ -1,12 +1,6 @@
-//! What the control plane will hand over as a preview, what it refuses, and
-//! who it tells about the token.
-//!
-//! Most of this file is pure functions over a root path and a device-supplied
-//! name, so every test is a directory and a call. The last section is the
-//! dispatcher's `preview` arm, which is where the capability is minted — the
-//! one part of previewing that decides who gets authority over a file, and
-//! therefore the part that has to be driven through a real frame rather than
-//! called directly.
+//! Test capability minting through the dispatcher's `preview` arm: it decides
+//! which device receives file access. File validation tests call the pure path
+//! functions directly.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -24,10 +18,9 @@ fn write(path: PathBuf, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
 }
 
-/// A file of exactly `len` bytes, made sparse: nothing here reads its contents,
-/// and thirty-two megabytes of real zeroes is a slow way to say "too large".
-/// A sparse file of `len` bytes that begins as a PDF, so that its size is the
-/// only thing about it a preview could refuse.
+/// The helper writes a sparse file to test the size limit without writing its
+/// full contents. The PDF signature prevents a kind refusal from obscuring the
+/// size result.
 fn write_of_len(path: PathBuf, len: u64) {
     let mut f = std::fs::File::create(path).unwrap();
     f.write_all(b"%PDF-1.7\n").unwrap();
@@ -42,11 +35,8 @@ fn a_pdf_is_recognised_by_its_first_bytes_not_its_name() {
     assert_eq!(ok.kind(), PreviewKind::Pdf);
 }
 
-/// A PDF is the only thing a preview serves, and the name is a claim the file
-/// makes about itself: a page a model saved as `.pdf` is refused, and so is a
-/// file with no bytes to say what it is. Asked of `verify` directly as well as
-/// through `open_preview`, because `verify` is the one place the kind is
-/// decided.
+/// Check `verify` directly as well as through `open_preview`, because `verify`
+/// decides the file kind. A `.pdf` extension cannot substitute for a signature.
 #[test]
 fn a_pdf_named_file_holding_html_is_not_previewable() {
     let d = tempdir();
@@ -56,7 +46,6 @@ fn a_pdf_named_file_holding_html_is_not_previewable() {
     );
     write(d.path().join("real.pdf"), b"%PDF-1.7\n1 0 obj");
     write(d.path().join("empty.pdf"), b"");
-    // Shorter than the signature, and a prefix of it.
     write(d.path().join("short.pdf"), b"%PD");
 
     let verify_named = |name: &str| {
@@ -89,8 +78,6 @@ fn a_pdf_named_file_holding_html_is_not_previewable() {
 fn a_file_above_the_ceiling_is_refused_with_its_own_word() {
     let d = tempdir();
     write_of_len(d.path().join("huge.pdf"), PREVIEW_MAX_BYTES + 1);
-    // `File` implements no `PartialEq`, so the `Result` cannot be compared
-    // whole; the refusal is matched instead.
     assert!(matches!(
         open_preview(d.path(), "huge.pdf"),
         Err(PreviewRefusal::TooLarge)
@@ -124,41 +111,31 @@ fn nothing_at_the_path_is_refused_as_absent() {
     ));
 }
 
-// Containment is `resolve_within`'s and nothing here re-implements it.
+// Containment uses the shared `resolve_within` interpreter.
 #[test]
 fn a_path_outside_the_root_is_refused() {
     let d = tempdir();
     assert!(open_preview(d.path(), "../../etc/passwd").is_err());
 }
 
-// `resolve_within`'s answer is a claim about the filesystem at the moment it
-// was read. The descriptor is what is served, so the descriptor is what is
-// checked — a symlink swapped in between would otherwise redirect the preview
-// to any file the operator can read.
-//
-// This one needs a seam or it is untestable: `open_preview` is atomic from the
-// caller's side, so a test cannot interpose between resolve and open. The
-// module is written in three steps — `resolve`, `open`, `verify` — and
-// `open_preview` composes them; this drives the three directly and swaps the
-// path in between. A test that cannot express the race would be written as a
-// stand-in that always passes, which is the "never failed" test this project's
-// rules forbid.
+// A symlink swap after resolution could redirect the preview to any readable
+// file. Check the opened descriptor against the root before serving it.
+// Call `resolve`, `open` and `verify` separately to insert the swap at the race
+// boundary, which callers of `open_preview` cannot interrupt.
 fn swap_for_symlink_after_resolve(
     root: &Path,
     rel: &str,
     target: PathBuf,
 ) -> Result<VerifiedPreview, PreviewRefusal> {
     let resolved = resolve(root, rel)?;
-    // The window `resolve_within`'s own doc names: the name it just agreed is
-    // inside the root now points somewhere else, and the open below follows it.
     std::fs::remove_file(&resolved).unwrap();
     std::os::unix::fs::symlink(&target, &resolved).unwrap();
     let file = open(&resolved)?;
     verify(file, root)
 }
 
-/// The same three steps with nothing swapped, so the refusal above is the swap
-/// and not the seam.
+/// Control for the swap test: the separate validation steps must accept an
+/// unchanged file.
 fn no_swap_after_resolve(root: &Path, rel: &str) -> Result<VerifiedPreview, PreviewRefusal> {
     let resolved = resolve(root, rel)?;
     let file = open(&resolved)?;
@@ -172,9 +149,8 @@ fn the_file_that_was_opened_is_the_file_that_was_resolved() {
     write(outside.path().join("secret"), b"%PDF-1.7");
     write(d.path().join("ok.pdf"), b"%PDF-1.7");
     let swapped = swap_for_symlink_after_resolve(d.path(), "ok.pdf", outside.path().join("secret"));
-    // The variant, not merely `is_err()`: `TooLarge` and `NotAFile` are also
-    // errors, and either would let a re-check that had stopped working look
-    // like one that still refused.
+    // Require `NotFound`: `TooLarge` or `NotAFile` would also satisfy `is_err()`
+    // without proving the descriptor containment check ran.
     assert!(
         matches!(swapped, Err(PreviewRefusal::NotFound)),
         "an opened descriptor must be re-checked against the root"
@@ -199,17 +175,14 @@ fn a_symlink_to_a_file_inside_the_root_is_previewable() {
     assert_eq!(ok.kind(), PreviewKind::Pdf);
 }
 
-/// The word the kind is spelled with on the wire, which is the one both the
-/// receiving daemon and the phone accept — a handler that spelled it `PDF`
-/// would have every preview refused downstream.
+/// Both the receiving daemon and the phone require lowercase `pdf`.
 #[test]
 fn a_kind_is_spelled_the_way_the_wire_spells_it() {
     assert_eq!(PreviewKind::Pdf.as_str(), "pdf");
     assert_eq!(PreviewKind::Pdf.as_str(), proto::payload::PREVIEW_KIND_PDF);
 }
 
-/// The length is a bound on the read, not a label on it: what a route is handed
-/// stops at the ceiling whether or not the route remembers to stop.
+/// The reader must enforce the verified length even if the route adds no bound.
 #[test]
 fn what_is_handed_over_reads_no_further_than_the_length_verified() {
     use std::io::Read;
@@ -218,8 +191,7 @@ fn what_is_handed_over_reads_no_further_than_the_length_verified() {
     let ok = open_preview(d.path(), "doc.pdf").expect("openable");
     let len = ok.len();
     let mut reader = ok.into_reader();
-    // The file grows after it was verified — a resident writing to its own
-    // working directory is the ordinary case, not an attack.
+    // A resident may append to its file after preview verification.
     let mut grown = std::fs::OpenOptions::new()
         .append(true)
         .open(d.path().join("doc.pdf"))
@@ -229,8 +201,6 @@ fn what_is_handed_over_reads_no_further_than_the_length_verified() {
     reader.read_to_end(&mut out).unwrap();
     assert_eq!(out.len() as u64, len);
 }
-
-// ----------------------------------------------- the mint, through a frame
 
 mod minting {
     use std::path::Path;
@@ -243,22 +213,17 @@ mod minting {
     use tunel_cp::testing::{CpBuilder, TestCp};
     use tunneld::preview::{Clock, TokenStore};
 
-    /// The device whose session asks. Named, because the assertion that
-    /// matters here is that the answer went to *this* device.
     const ASKED: &str = "phone-a";
 
-    /// The device a malicious body names instead. It must reach nothing.
+    /// An untrusted body names this recipient instead of the requesting device.
     const NAMED: &str = "phone-b";
 
     const DOCUMENT: &[u8] = b"%PDF-1.7 a document a resident wrote";
 
-    /// A running handoff listener, and the store it fills.
-    ///
-    /// The real one from `tunneld`, not a stand-in: the token this test
-    /// asserts about is only worth anything if the descriptor it names
-    /// actually arrived, and a stand-in listener that accepted the connection
-    /// and dropped the ancillary data would let every assertion here pass with
-    /// the file never delivered.
+    /// The fixture uses `tunneld`'s listener so redemption proves the
+    /// descriptor arrived. A stand-in could accept the connection and discard
+    /// its ancillary data, allowing mint assertions to pass without delivering
+    /// the file.
     struct Tunnel {
         store: TokenStore,
         _runtime: tokio::runtime::Runtime,
@@ -280,11 +245,8 @@ mod minting {
         }
     }
 
-    /// A session on disk whose working directory holds one previewable file.
-    ///
-    /// Inserted straight into the registry: these tests are about what a
-    /// preview does with a session that already exists, not about how one gets
-    /// there.
+    /// Insert directly into the registry to test previewing independently of
+    /// resident launch.
     fn session_with_a_document(cp: &TestCp, model_id: &str) {
         let dir = cp.dir.path().join("work");
         std::fs::create_dir_all(&dir).unwrap();
@@ -323,14 +285,8 @@ mod minting {
             .unwrap();
     }
 
-    /// A signed `preview` frame, with `device_id` bolted onto the envelope
-    /// where no signature covers it — the shape a device would use if naming
-    /// its own recipient were possible.
-    /// A nonce of its own for each frame this helper builds.
-    ///
-    /// A signed command is single-use per device, so two mints asked for under
-    /// one nonce are one mint and a replay of it — which is the behaviour, and
-    /// would make "two mints do not produce the same token" a test of nothing.
+    /// Distinct nonces prevent replay rejection from invalidating the test
+    /// that two mint requests produce different tokens.
     fn a_fresh_nonce() -> String {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         format!(
@@ -339,6 +295,8 @@ mod minting {
         )
     }
 
+    // Add an unsigned `device_id` to test that a body cannot select the
+    // recipient of a preview capability.
     fn preview_frame(model_id: &str, path: &str) -> Frame {
         let mut body = signed_body(
             &Keys::generate(),
@@ -347,8 +305,7 @@ mod minting {
                 "model_id": model_id,
                 "path": path,
                 "nonce": a_fresh_nonce(),
-                // Stamped as the app stamps every command it signs: an
-                // unstamped one is refused as stale and mints nothing.
+                // A missing timestamp would produce `stale` before minting.
                 "issued_at": proto::frame::now_ms(),
             }),
         );
@@ -368,8 +325,8 @@ mod minting {
         }
     }
 
-    /// `preview_frame` as an app that predates the PDF-only preview signs it:
-    /// with `scripts` inside the signed bytes.
+    /// Older apps include `scripts` in the signed payload, so accepting that
+    /// field remains necessary for compatibility.
     fn scripted_preview_frame(model_id: &str, path: &str) -> Frame {
         let mut body = signed_body(
             &Keys::generate(),
@@ -401,7 +358,6 @@ mod minting {
         );
     }
 
-    /// Every mint the daemon announced, in order.
     fn mints(cp: &TestCp) -> Vec<(String, String, String)> {
         cp.sent()
             .into_iter()
@@ -417,17 +373,14 @@ mod minting {
             .collect()
     }
 
-    /// A page mints nothing, whatever it is named and whatever was signed
-    /// beside it, and a PDF mints as a PDF whether or not an older app's
-    /// `scripts` flag rode in the signature.
+    /// The compatibility field `scripts` must neither enable HTML previews nor
+    /// prevent PDF previews.
     #[test]
     fn a_page_mints_nothing_and_an_older_apps_scripts_flag_changes_nothing() {
         let cp = CpBuilder::new_temp_with(with_a_preview_socket);
         cp.collect_link();
         let _tunnel = Tunnel::listening_on(&cp.cfg.preview_socket.clone().unwrap());
         session_with_a_document(&cp, "m1");
-        // The same directory `session_with_a_document` writes `doc.pdf` into —
-        // it is the record's own `dir`.
         let work = cp.dir.path().join("work");
         let page = b"<!doctype html><p>a resident wrote this</p>";
         std::fs::write(work.join("page.html"), page).unwrap();
@@ -445,14 +398,9 @@ mod minting {
         assert_eq!(kinds, ["pdf", "pdf"], "the link carried {:?}", cp.sent());
     }
 
-    /// `Direct`'s rule, the same one `notify`'s whole unsigned exemption rests
-    /// on: a device that could name the recipient could choose who receives a
-    /// capability. Here it is at its sharpest — the answer is not a copy of a
-    /// file but a **key** to one, redeemable on a plain GET by whoever holds
-    /// it.
-    ///
-    /// The frame carries `device_id: "phone-b"` in its body, outside the
-    /// signature, and the mint goes to the session that asked regardless.
+    /// Route capabilities by the authenticated session, as `Direct` and
+    /// unsigned `notify` require. Anyone with the token can redeem it by GET,
+    /// so the unsigned body field `device_id` must not choose its recipient.
     #[test]
     fn a_mint_is_answered_to_the_session_that_asked_and_not_to_a_named_device() {
         let cp = CpBuilder::new_temp_with(with_a_preview_socket);
@@ -471,9 +419,8 @@ mod minting {
         );
         assert_eq!(kind, "pdf");
 
-        // The token is worth what it claims: the descriptor it redeems is the
-        // file that was asked about.
-        // The handoff crosses a socket on another thread.
+        // Descriptor handoff runs on another thread, so wait for redemption
+        // before checking that the token serves the requested file.
         let held = proto::testing::wait("a descriptor under the announced token", || {
             Ok(tunnel.store.redeem(&token))
         });
@@ -482,8 +429,8 @@ mod minting {
         assert_eq!(got, DOCUMENT);
     }
 
-    /// The token is 32 bytes of OS randomness, hex — and two mints do not
-    /// repeat. A capability is guessable exactly as far as this is not.
+    /// Check token width and distinctness. Unpredictability also depends on
+    /// the mint using OS randomness, which these assertions do not measure.
     #[test]
     fn a_token_is_thirty_two_random_bytes_and_never_the_same_twice() {
         let cp = CpBuilder::new_temp_with(with_a_preview_socket);
@@ -503,9 +450,8 @@ mod minting {
         assert_ne!(tokens[0], tokens[1], "two mints produced one token");
     }
 
-    /// A file that will not be previewed mints nothing. A token announced for
-    /// a descriptor that was never handed over is a URL that answers with
-    /// nothing and cannot say why.
+    /// The daemon announces no token when no descriptor can be handed over: its
+    /// URL would fail without explaining the preview refusal.
     #[test]
     fn a_file_that_cannot_be_previewed_mints_no_token() {
         let cp = CpBuilder::new_temp_with(with_a_preview_socket);
@@ -518,9 +464,8 @@ mod minting {
         assert!(mints(&cp).is_empty(), "the link carried {:?}", cp.sent());
     }
 
-    /// A signed payload for another action does not mint a preview. The
-    /// frame's kind is outside the signature, so this is the envelope claiming
-    /// something the operator did not authorise.
+    /// The frame kind is unsigned, so minting must require the signed action
+    /// to authorize a preview.
     #[test]
     fn a_payload_signed_for_another_action_mints_nothing() {
         let cp = CpBuilder::new_temp_with(with_a_preview_socket);
@@ -544,7 +489,6 @@ mod minting {
         assert!(mints(&cp).is_empty(), "the link carried {:?}", cp.sent());
     }
 
-    /// The nonce signed inside a frame `preview_frame` built.
     fn signed_nonce(frame: &Frame) -> String {
         let payload = frame.body.as_ref().unwrap()["payload"].as_str().unwrap();
         serde_json::from_str::<serde_json::Value>(payload).unwrap()["nonce"]
@@ -553,7 +497,6 @@ mod minting {
             .to_string()
     }
 
-    /// Every `request_refused` the link carried, as `(device, command, nonce)`.
     fn refusals(cp: &TestCp) -> Vec<(String, String, String)> {
         use proto::payload::ServerPayload as _;
         cp.sent()
@@ -571,9 +514,8 @@ mod minting {
             .collect()
     }
 
-    /// A preview the server cannot start, because every worker is taken, is
-    /// answered at once to the device that asked, by its nonce, rather than
-    /// left for the phone's deadline to speak.
+    /// Worker exhaustion must produce a nonce-correlated refusal immediately,
+    /// so the requesting device need not wait for its deadline.
     #[test]
     fn a_preview_with_no_worker_free_is_refused_to_its_device() {
         let cp = CpBuilder::new_temp_with(with_a_preview_socket);
@@ -600,8 +542,8 @@ mod minting {
         drop(held);
     }
 
-    /// A server with no handoff socket previews nothing, and says so to the
-    /// device that asked instead of leaving it waiting.
+    /// An absent handoff socket must produce a refusal to the requesting
+    /// device so it can end the pending preview.
     #[test]
     fn a_preview_on_a_server_with_no_handoff_socket_is_refused_to_its_device() {
         let cp = CpBuilder::new_temp_with(|b| b.preview_socket(None));
@@ -621,10 +563,8 @@ mod minting {
         assert!(mints(&cp).is_empty());
     }
 
-    /// The handoff socket, inside the control plane's own temporary
-    /// directory — which is where every other socket a test binds lives, so
-    /// two tests running at once do not collide and nothing survives the
-    /// directory being removed.
+    /// The helper places sockets in each test's temporary directory to avoid
+    /// collisions between tests and include sockets in directory cleanup.
     fn with_a_preview_socket(b: CpBuilder) -> CpBuilder {
         let sock = b.config().store_dir.with_file_name("preview.sock");
         b.preview_socket(Some(sock))

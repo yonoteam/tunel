@@ -1,8 +1,8 @@
-// Hand-written Noise (XX + IK) initiator on vendored @noble primitives.
-// Suite: Noise_{XX,IK}_25519_ChaChaPoly_BLAKE2s (Noise spec rev 34).
-// Hand-written because no browser Noise library was interoperable with the
-// daemon's suite; every step is therefore pinned by the tests beside it, and
-// by an integration test that completes a real handshake against tunneld.
+// Implement Noise XX and IK initiators over vendored @noble primitives.
+// Use Noise_{XX,IK}_25519_ChaChaPoly_BLAKE2s from specification revision 34.
+// The local implementation addresses browser-library incompatibility with
+// the daemon's suite. Tests check individual steps and complete a handshake
+// against a real tunneld.
 import { blake2s } from '@vendor/@noble/hashes/blake2.js';
 import { hmac } from '@vendor/@noble/hashes/hmac.js';
 import { chacha20poly1305 } from '@vendor/@noble/ciphers/chacha.js';
@@ -21,7 +21,7 @@ const hash = (data: Uint8Array): Uint8Array => blake2s(data);
 const hmacB = (key: Uint8Array, msg: Uint8Array): Uint8Array => hmac(blake2s, key, msg);
 const dh = (priv: Uint8Array, pub: Uint8Array): Uint8Array => x25519.getSharedSecret(priv, pub);
 
-// 12-byte nonce: 4 zero bytes || 8-byte little-endian counter n.
+// Noise requires four zero bytes followed by the 64-bit little-endian counter.
 function nonceBytes(n: number): Uint8Array {
   const nb = new Uint8Array(12);
   new DataView(nb.buffer).setBigUint64(4, BigInt(n), true);

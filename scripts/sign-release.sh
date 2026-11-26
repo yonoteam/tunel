@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Sign completed release checksums and verify with the supplied public key.
 # Usage: scripts/sign-release.sh OUTDIR SECRET_KEY_FILE PUBLIC_KEY_FILE
 set -euo pipefail
 

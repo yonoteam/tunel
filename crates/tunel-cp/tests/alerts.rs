@@ -49,7 +49,7 @@ fn a_resident_finishing_on_its_own_notifies_the_phone() {
             break;
         }
         if let Ok(CpToTun::Notify { kind, model_id, .. }) = serde_json::from_str::<CpToTun>(&line) {
-            assert_eq!(kind, "resident_exited");
+            assert_eq!(kind.as_wire(), "resident_exited");
             assert_eq!(
                 model_id.as_deref(),
                 Some(id.as_str()),
@@ -114,17 +114,17 @@ fn a_trace_that_cannot_be_stored_stops_the_resident_and_alerts() {
 }
 
 /// The sibling case for `record_marker`: the alert still fires (the store is
-/// still shared, unwritable state), but the resident is left alone. Pins
-/// `record_marker`'s whole reason for existing directly, without going
-/// anywhere near shim timing — the failure is injected straight into the
-/// write, the same way the escalating case above does.
+/// still shared, unwritable state), but the resident is left alone. This checks
+/// the behaviour that separates `record_marker` from `record_trace` without
+/// depending on shim timing: the failure is injected directly into the write,
+/// as in the escalating case above.
 #[test]
 fn a_marker_that_cannot_be_stored_alerts_but_does_not_stop_the_resident() {
     let dir = tempfile::tempdir().unwrap();
     // `a_live_resident`, not the lighter `start_one` pattern the escalating
     // test above uses: it waits for the resident's own report that it is
-    // `Running`, which is what makes "the state is unchanged" below an
-    // assertion about something real rather than a state nothing ever left.
+    // `Running`, so "the state is unchanged" below checks a state the
+    // resident actually reached.
     let live = a_live_resident(dir.path());
     let (cp, id) = (&live.cp, live.id.clone());
     // The channel already exists (the resident's own init message created
@@ -158,10 +158,10 @@ fn a_marker_that_cannot_be_stored_alerts_but_does_not_stop_the_resident() {
         err.is_err(),
         "an unstorable marker must not be reported as stored"
     );
-    // The one property that actually distinguishes `record_marker` from
-    // `record_trace`: still `Running`, not demoted to `Stopped` — a marker
-    // about a resident is not the resident's own words, and losing it is not
-    // grounds to end whatever is still working.
+    // The property that distinguishes `record_marker` from `record_trace`:
+    // still `Running`, not demoted to `Stopped`. A marker about a resident is
+    // not the harness's own output, and failing to store it is no reason to
+    // kill a working resident.
     assert_eq!(
         cp.registry_state(&id).unwrap(),
         ResidentState::Running,
@@ -187,25 +187,25 @@ fn a_marker_that_cannot_be_stored_alerts_but_does_not_stop_the_resident() {
 /// The resident is killed however the test ends, including on a panic.
 /// `cargo test` reads the test binary's output to EOF and a resident that
 /// inherited it holds it open, so one left behind by a failing assertion does
-/// not fail the run — it hangs it, which is a far worse way to find out.
+/// not fail the run but hangs it.
 struct LiveResident {
     cp: Arc<Cp>,
     /// A second control plane over the same registry, adapter socket and
     /// store, built the way the CLI builds one — `Cp::open`, which claims no
     /// singleton and never serves the adapter socket.
     ///
-    /// This is not decoration. `handoff` and `stop --interrupt` are reachable
-    /// from the CLI and nowhere else, and the CLI is a *different process*
-    /// from the daemon whose shim thread watches the resident die. The two
-    /// share no memory: the per-model stop gate is a mutex in one address
-    /// space, so it cannot order them, and everything they agree on they agree
-    /// on through the registry file. A test that drives both from one `Cp` is
+    /// `handoff` and `stop --interrupt` are reachable from the CLI and nowhere
+    /// else, and the CLI is a *different process* from the daemon whose shim
+    /// thread watches the resident die. The two share no memory: the
+    /// per-model stop gate is a mutex in one address space, so it cannot order
+    /// them, and everything they agree on they agree on through the registry
+    /// file. A test that drives both from one `Cp` is
     /// testing an arrangement that does not ship, and would pass while the
     /// deployed one announced a handoff as the session ending.
     ///
     /// The launcher is the one thing deliberately shared, because in
-    /// production it is: both processes drive the same systemd, which really
-    /// does see one set of units.
+    /// production it is: both processes drive the same systemd, which has one
+    /// set of units.
     cli: Arc<Cp>,
     id: String,
     link: tunel_cp::testing::CollectedLink,
@@ -320,19 +320,17 @@ impl ResidentLauncher for SlowConfirmLauncher {
     }
 }
 
-/// The property this round exists to protect, pinned rather than asserted in
-/// prose: the trace says a session was handed over only once the handoff is
-/// actually confirmed — `HandedOff`, not merely the in-flight `HandingOff` the
-/// kill leaves behind until its confirming write lands.
+/// The trace says a session was handed over only once the handoff is
+/// confirmed: `HandedOff`, not the in-flight `HandingOff` the kill leaves
+/// behind until its confirming write lands.
 ///
-/// Nothing here waits for a state to appear any more. The mark is *recorded by
-/// the transition*, so while `SlowConfirmLauncher` is still sleeping there is
-/// no obligation on the record at all and a drain — the daemon's whole pass,
-/// driven here instead of waited out — has nothing to write. Once the CLI
-/// process's own `KillConfirmed` lands, the obligation is on disk and the same
-/// pass writes exactly one marker. A mutation that marked at declaration
-/// instead of at confirmation fails the first half; one that marked twice
-/// fails the second.
+/// The mark is *recorded by the transition*, so while `SlowConfirmLauncher` is
+/// still sleeping the record holds no pending mark and a drain (the daemon's
+/// whole pass, driven here instead of waited for) has nothing to write. Once
+/// the CLI process's own `KillConfirmed` lands, the pending mark is on disk and
+/// the same pass writes exactly one marker. A mutation that marked at
+/// declaration instead of at confirmation fails the first half, and one that
+/// marked twice fails the second.
 #[test]
 fn a_handoff_is_marked_on_its_confirmation_and_not_on_its_declaration() {
     let dir = tempfile::tempdir().unwrap();
@@ -364,7 +362,7 @@ fn a_handoff_is_marked_on_its_confirmation_and_not_on_its_declaration() {
 
     // Still within the artificial delay: the CLI process's own confirming
     // write has not landed, so the registry can only read `HandingOff` and
-    // owes nothing. A whole drain pass must still write nothing.
+    // holds no pending mark. A whole drain pass must still write nothing.
     window(delay / 3, "inside the confirmation's delay");
     assert_eq!(
         cp.registry_state(&id),
@@ -378,8 +376,8 @@ fn a_handoff_is_marked_on_its_confirmation_and_not_on_its_declaration() {
         "the trace said a session had been handed over while the handover was only declared"
     );
 
-    // Past the delay: the CLI's own write has landed, so the obligation is on
-    // disk and the daemon's pass discharges it.
+    // Past the delay: the CLI's own write has landed, so the pending mark is
+    // on disk and the daemon's pass writes it.
     let line = handed_off.join().unwrap().unwrap();
     assert!(
         line.contains("claude --resume sess-slow-confirm"),
@@ -400,13 +398,12 @@ fn a_handoff_is_marked_on_its_confirmation_and_not_on_its_declaration() {
 ///
 /// `SlowConfirmLauncher` widens the window between the kill closing the
 /// connection and that write landing, and a second thread runs the whole pass
-/// throughout it — repeatedly, rather than once, because a single call timed by
-/// luck would prove nothing. A pass that lands just before the obligation
-/// appears and one that lands just after are the two halves of the question,
-/// and only hammering asks both.
+/// in a loop throughout it, because a single call landing at a lucky moment
+/// would prove nothing. Passes must land both just before and just after the
+/// pending mark appears, and only repeated passes cover both.
 ///
-/// What orders *concurrent* drains is the per-model gate, which this cannot
-/// pin: one hammering thread never overlaps itself. See
+/// What orders *concurrent* drains is the per-model gate, which this test
+/// cannot check: one looping thread never overlaps itself. See
 /// `concurrent_drains_for_one_model_write_each_mark_once` below, which does.
 #[test]
 fn however_many_passes_run_over_a_handoff_it_is_marked_once() {
@@ -428,10 +425,9 @@ fn however_many_passes_run_over_a_handoff_it_is_marked_once() {
         move || cli.handoff(&id)
     });
 
-    // Races the daemon's own drains for the whole span the kill is confirmed
-    // over, not just the instant the obligation appears -- a pass that lands
-    // just before it and one that lands just after are the two halves of the
-    // actual race, and only hammering catches both.
+    // Runs drains against the daemon's own for the whole span over which the
+    // kill is confirmed, not only the instant the pending mark appears, so
+    // passes land both just before and just after it.
     let stop_racing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let racer = std::thread::spawn({
         let cp = cp.clone();
@@ -465,12 +461,11 @@ fn however_many_passes_run_over_a_handoff_it_is_marked_once() {
 /// so calling it on a resident that is already `Stopped` — the operator
 /// running `tunel-cp handoff` twice, or on a session that had already ended
 /// on its own — finds no unit to kill (`ChildLauncher::stop` answers
-/// `NotFound`) and leaves the record exactly where it was. Nothing here is
-/// new; what would be new, and wrong, is the trace claiming a handover: with
-/// no live connection to close, "held by a terminal from here on" would be
-/// permanently true of a session that was simply stopped. Nothing is written
-/// because nothing moved — `HandoffDeclared` and `KillConfirmed` are both
-/// `Stay` from `Stopped`, and a transition that stays owes the trace nothing.
+/// `NotFound`) and leaves the record unchanged. The trace must not claim a
+/// handover: with no live connection to close, it would then say that a
+/// session that was simply stopped is held by a terminal. Nothing is written
+/// because the state does not change: `HandoffDeclared` and `KillConfirmed`
+/// are both `Stay` from `Stopped`, and a transition that stays records no mark.
 #[test]
 fn handing_off_an_already_stopped_resident_marks_no_handover_that_never_happened() {
     let dir = tempfile::tempdir().unwrap();
@@ -523,18 +518,17 @@ fn exit_alerts(link: &tunel_cp::testing::CollectedLink) -> Vec<(String, Option<S
 
 #[test]
 fn a_resident_stopped_from_the_phone_notifies_the_devices_that_asked() {
-    // The defect this exists for, end to end through the real stop: the kill
-    // is a SIGKILL to everything in the unit, so the resident never gets to
-    // report an exit — and `resident_exited` was published from the report
-    // alone. A device that belled the session was told nothing at all when it
-    // was stopped, which is the one moment it most wanted to hear about.
+    // End to end through the real stop: the kill is a SIGKILL to everything
+    // in the unit, so the resident never reports an exit. A `resident_exited`
+    // published only from that report would tell a device that subscribed to
+    // this session's alerts nothing when the session was stopped.
     let dir = tempfile::tempdir().unwrap();
     let live = a_live_resident(dir.path());
     let (cp, id) = (&live.cp, live.id.clone());
 
     assert_eq!(cp.stop_resident(&id, StopMode::Stop).unwrap(), "stopped");
 
-    // Then the pass, so a second push owed by either drain is queued too.
+    // Then the pass, so a second push from either drain, if any, is queued too.
     wait("the exit push", || {
         Ok((!exit_alerts(&live.link).is_empty()).then_some(()))
     });
@@ -568,8 +562,8 @@ fn a_resident_that_reports_its_own_exit_is_announced_once() {
     let _residents = Residents::new(launcher.clone(), builder.config().registry_path);
     let cp = builder.bind();
     // The collector accumulates everything ever sent rather than snapshotting
-    // a queue that empties once drained, so — unlike the outbox this replaced
-    // — reading it here cannot under-count by racing its own consumption.
+    // a queue that empties once drained, so reading it here cannot under-count
+    // by racing the queue's consumer.
     let link = tunel_cp::testing::collect(cp.clone(), listener);
     let runner = cp.clone();
     std::thread::spawn(move || {
@@ -582,9 +576,9 @@ fn a_resident_that_reports_its_own_exit_is_announced_once() {
     wait_past(PROCESS_START, "the fixture to finish and report it", || {
         Ok((cp.registry_state(&id) == Some(ResidentState::Stopped)).then_some(()))
     });
-    // The push rides the `exited` mark, written by the drain that follows;
-    // then time for the close that follows the exit to be handled too —
-    // a close that, handled correctly, signals nothing.
+    // The push is sent with the `exited` mark, written by the drain that
+    // follows. The window then gives the close after the exit time to be
+    // handled. Handled correctly, that close sends nothing.
     wait("the exit push", || {
         Ok((!exit_alerts(&link).is_empty()).then_some(()))
     });
@@ -667,12 +661,11 @@ fn a_handed_off_session_is_not_announced_as_ended() {
 /// for both. `live.cli` is the second, `Cp::open`-built control plane
 /// `a_live_resident` sets up for exactly this reason (see its own doc
 /// comment): a test that drove both halves from one `Cp` would pass while the
-/// deployed shape dropped the second marker on a colliding sequence, which
-/// is what actually shipped in this round's first draft — a 90-second
-/// walkthrough story missed it because it only ever read the trace back after
-/// closing and reopening the session, never while watching it live, and a
-/// unit test that used one `Cp` for both halves never gave the two
-/// independent per-process sequence caches a chance to disagree.
+/// deployed shape dropped the second marker on a colliding sequence. A
+/// walkthrough story that read the trace back only after closing and reopening
+/// the session, never while watching it live, missed that collision. So did a
+/// unit test that used one `Cp` for both halves, because the two per-process
+/// sequence caches never had a chance to disagree.
 ///
 /// `live.link` is what makes this a test of *live delivery* rather than of
 /// what eventually lands on disk: it is fed only by frames the daemon
@@ -692,8 +685,8 @@ fn a_handoff_and_its_pick_up_mark_the_trace_live_with_no_sequence_collision() {
     // The handover's own mark. The CLI process recorded it under the registry
     // lock and exited; the daemon's pass — driven here rather than waited out,
     // since it runs every `RECONCILE_INTERVAL` in production — is what writes
-    // it. Whether the daemon's own connection-close drain got there first is
-    // not this test's business: either way there must be exactly one.
+    // it. Whether the daemon's own connection-close drain wrote it first does
+    // not matter here: either way there must be exactly one.
     tunel_cp::testing::drain_marks_once(cp);
     assert_eq!(
         live.link.records("handed_off").len(),
@@ -716,7 +709,7 @@ fn a_handoff_and_its_pick_up_mark_the_trace_live_with_no_sequence_collision() {
         || Ok((cp.registry_state(&id) == Some(ResidentState::Running)).then_some(())),
     );
 
-    // No pass driven for this one. The obligation was on disk before the
+    // No pass driven for this one. The pending mark was on disk before the
     // relaunched harness existed, so the daemon's own drain on that harness's
     // first message is what has to write it — which is the live path, and the
     // only reason a phone sees a pick-up without waiting for a sweep.
@@ -724,7 +717,7 @@ fn a_handoff_and_its_pick_up_mark_the_trace_live_with_no_sequence_collision() {
         Ok((live.link.records("picked_up").len() == 1).then_some(()))
     });
 
-    // The property finding 1 measured broken: two processes, each opening
+    // The sequence collision this test exists for: two processes, each opening
     // its own `TraceStore` over the same directory, must never both compute
     // the same "next" sequence for this channel. Read the same way a reader
     // downstream of the store would — `TraceStore::range`, not a raw file
@@ -746,9 +739,9 @@ fn a_handoff_and_its_pick_up_mark_the_trace_live_with_no_sequence_collision() {
 /// stopped and resumed was never held by a terminal, and the trace has to say
 /// so — `stopped` and `resumed`, not `handed_off` and `picked_up`. The two
 /// pairs are told apart by the from-state of the transition that ordered the
-/// relaunch, which is the whole reason the mark is owed by `Launched` and not
-/// by the harness speaking: by then the from-state is gone and the two look
-/// identical.
+/// relaunch. That is why the `Launched` transition records the mark, rather
+/// than the harness's first message: by then the from-state is gone and the
+/// two pairs look identical.
 #[test]
 fn resuming_a_plain_stop_through_the_cli_marks_a_resume_and_not_a_pick_up() {
     let dir = tempfile::tempdir().unwrap();
@@ -854,15 +847,14 @@ impl ResidentLauncher for UnconfirmedStopLauncher {
         Ok(StopOutcome::Failed("unconfirmed".into()))
     }
 
-    /// Only the stop is a stand-in; the resident really was launched as a
-    /// child, so the identity of a connection is the inner launcher's to
-    /// answer.
+    /// Only `stop` is replaced. The resident was launched as a real child, so
+    /// the inner launcher verifies a connection's identity.
     fn verify_peer(&self, model_id: &str, peer: Peer) -> anyhow::Result<()> {
         self.inner.verify_peer(model_id, peer)
     }
 
-    /// Likewise: the resident is a real child, so whether it is still there is
-    /// the inner launcher's to answer.
+    /// The resident is a real child, so the inner launcher reports whether it
+    /// is still there.
     fn liveness(&self, unit: &str) -> Liveness {
         self.inner.liveness(unit)
     }
@@ -919,9 +911,9 @@ fn a_trace_that_cannot_be_stored_does_not_claim_an_unconfirmed_stop() {
 // -- The drain ------------------------------------------------------------
 
 /// Confirms every kill it is asked for and reads every unit as gone, without
-/// launching anything. For the drain tests below, which are about what a
-/// transition owes the trace and want the ordinary confirmed-stop path rather
-/// than `ChildLauncher`'s `NotFound` answer for a unit that never existed.
+/// launching anything. For the drain tests below, which test the marks a
+/// transition records for the trace and need the ordinary confirmed-stop path
+/// rather than `ChildLauncher`'s `NotFound` answer for a unit that never existed.
 #[derive(Default)]
 struct ConfirmingLauncher;
 
@@ -941,13 +933,13 @@ impl ResidentLauncher for ConfirmingLauncher {
 }
 
 /// A stop asked for from the phone is decided in the daemon, so its mark is
-/// owed *here* and must be written now — not up to a reconciliation interval
-/// later, on the screen the operator is watching while they stop the session.
+/// recorded *in this process* and must be written now, not up to a
+/// reconciliation interval later, while the operator watches the session stop.
 ///
 /// No resident and no shim connection, deliberately. A live resident's
 /// connection closing is a second daemon-side event that also drains, and this
 /// test is about the stop path's own drain: with nothing else able to write,
-/// the marker on the link can only have come from the kick after
+/// the marker on the link can only have come from the drain that runs after
 /// `stop_resident` releases the model's gate. Nothing drives a reconciliation
 /// pass, and no loop is running to do it.
 #[test]
@@ -985,10 +977,9 @@ fn a_stop_from_the_phone_marks_the_trace_without_waiting_for_a_pass() {
 /// from an inert test into the writer it is spawned to be.
 const CHILD_REGISTRY: &str = "TUNEL_TEST_DRAIN_REGISTRY";
 
-/// The design's best property, driven literally: the process that ordered the
-/// transition is **dead** before anything writes the trace, and the mark still
-/// reaches the phone — carrying the time the boundary actually happened, not
-/// the time somebody got round to writing it.
+/// The process that ordered the transition has **exited** before anything
+/// writes the trace, and the mark still reaches the phone, carrying the time
+/// of the transition, not the time the mark was written.
 ///
 /// This is what a `tunel-cp handoff` at a keyboard does when no daemon is
 /// running, and what any daemon restart with marks outstanding does. The child
@@ -998,9 +989,9 @@ const CHILD_REGISTRY: &str = "TUNEL_TEST_DRAIN_REGISTRY";
 /// the suite passes straight through it.
 ///
 /// The daemon is then started the way production starts it —
-/// `spawn_daemon_loops`, the same call `Cp::run` makes — so what discharges the
-/// obligation is the reconciliation loop's own immediate first pass, not a
-/// method this test reached for.
+/// `spawn_daemon_loops`, the same call `Cp::run` makes, so the pending mark is
+/// written by the reconciliation loop's own immediate first pass, not by a
+/// method this test calls.
 #[test]
 fn a_mark_owed_by_a_process_that_has_gone_is_written_when_the_daemon_starts() {
     let dir = tempfile::tempdir().unwrap();
@@ -1030,18 +1021,18 @@ fn a_mark_owed_by_a_process_that_has_gone_is_written_when_the_daemon_starts() {
 
     // A gap the drain's own clock cannot be mistaken for. Well inside
     // reconciliation's settle window, so this record is not a sweep candidate
-    // and the pass has nothing to say about it beyond what it owes.
+    // and the pass does nothing with it beyond writing its pending mark.
     window(std::time::Duration::from_millis(400), "the clock moves on");
 
     let cp = builder.bind();
     let link = tunel_cp::testing::collect(cp.clone(), listener);
     tunel_cp::testing::spawn_daemon_loops(&cp);
 
-    // The drain writes the mark and strikes it off in two registry
-    // transactions, publishing in between, so the mark reaching the link is
-    // not yet the obligation leaving the record. Both halves are the property,
-    // and the wait is on both: reading the registry the moment the link shows
-    // the mark races the strike-off on the drain's own thread.
+    // The drain writes the mark and removes it from `marks_owed` in two
+    // registry transactions, publishing in between, so the mark reaching the
+    // link does not yet mean it has left the record. The wait covers both:
+    // reading the registry the moment the link shows the mark races the
+    // removal on the drain's own thread.
     wait(
         "the starting daemon to write the mark a dead process owed, and strike it off \
          so the next pass does not write it again",
@@ -1091,17 +1082,17 @@ fn child_confirms_a_handoff_then_dies() {
     );
 }
 
-/// The trade this design takes deliberately: a mark is written to the trace
-/// **before** it is struck off the record, in two separate registry
+/// A deliberate trade-off: a mark is written to the trace **before** it is
+/// removed from the record's `marks_owed`, in two separate registry
 /// transactions, because a store append and an outbox publish must not run
-/// inside one. If the strike-off never lands, the next drain writes the mark
-/// again — a duplicated true note about a session, which is the failure this
-/// prefers to a lost one.
+/// inside one. If the removal never lands, the next drain writes the mark
+/// again. A duplicated but true note about a session is preferred to a lost
+/// one.
 ///
-/// The strike-off is made to fail the way a crash between the two would leave
-/// things: the registry's own directory is made unwritable, so the save that
-/// removes the obligation cannot replace the file, while the trace store — a
-/// different directory — takes the marker perfectly well.
+/// The removal is made to fail as a crash between the two would: the
+/// registry's own directory is made unwritable, so the save that removes the
+/// pending mark cannot replace the file, while the trace store, in a different
+/// directory, accepts the marker.
 #[test]
 fn a_mark_written_and_not_struck_off_is_written_again_rather_than_lost() {
     let dir = tempfile::tempdir().unwrap();
@@ -1175,20 +1166,19 @@ fn a_mark_written_and_not_struck_off_is_written_again_rather_than_lost() {
 /// `Registry` handle, while the drain is mid-write. A version that cleared the
 /// queue passes every other test in this file and loses this record.
 ///
-/// The interleaving is not assumed and is not raced for, either. The drain is
-/// held open at its first mark by `on_mark_written` and released once the append
-/// has landed, so the overlap is a fact of the test rather than something it
-/// hopes for. It used to watch the trace until the drain had written *something*
-/// and append then, which under load could observe the first write only after
-/// the last had gone in — nothing interleaved, and a failure on the vacuity
-/// guard rather than on the behaviour.
+/// The interleaving is neither assumed nor raced for. `on_mark_written` holds
+/// the drain at its first mark and releases it once the append has landed, so
+/// the overlap is guaranteed. Watching the trace until the drain had written
+/// *something* and appending then is not enough: under load it can observe the
+/// first write only after the last has gone in, so nothing interleaves and the
+/// test fails on the vacuity guard rather than on the behaviour.
 ///
 /// Read back from the store rather than the link: the point is what was
 /// recorded, and a burst this size can outrun the outbox's cap.
 ///
 /// Its own model id, not this file's usual `proj-aaaa`: the hook is one per
-/// process and this binary's tests run as threads, so an id another test drains
-/// would stop a drain that never asked to be stopped.
+/// process and this binary's tests run as threads, so with an id another test
+/// drains, the hook would pause that test's drain.
 #[test]
 fn a_mark_recorded_while_a_drain_runs_survives_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -1204,7 +1194,7 @@ fn a_mark_recorded_while_a_drain_runs_survives_it() {
     );
 
     // A long queue, so the drain's write loop is wide enough to land inside
-    // deliberately rather than by luck. Each round trip owes two marks: a
+    // deliberately rather than by luck. Each round trip records two marks: a
     // relaunch of a stopped session, and the confirmed kill that stops it
     // again.
     let rounds = 30;
@@ -1272,7 +1262,7 @@ fn a_mark_recorded_while_a_drain_runs_survives_it() {
         .recv_timeout(WAIT)
         .expect("the drain never wrote a first mark to interleave with");
     // The append a one-shot CLI would make: its own registry handle, its own
-    // read-modify-write, knowing nothing about the drain in flight.
+    // read-modify-write, with no coordination with the running drain.
     let appended = {
         let mut registry =
             tunel_cp::registry::Registry::load_or_create(&cfg.registry_path).unwrap();
@@ -1328,11 +1318,11 @@ fn a_mark_recorded_while_a_drain_runs_survives_it() {
 /// CLI left behind is visible to all of them at once. The per-model gate is
 /// what has to make this pass: without it two threads read the same queue and
 /// both write it, because `outbox.publish` serializes sequence *assignment* and
-/// performs no dedup of what gets a sequence, and the transaction that strikes
-/// an obligation off necessarily happens after the write rather than inside it.
+/// performs no dedup of what gets a sequence, and the transaction that removes
+/// a pending mark necessarily happens after the write rather than inside it.
 ///
-/// A long queue, so the window each drain spends between reading and striking
-/// off is wide enough that an unguarded second thread lands in it every time
+/// A long queue, so the window each drain spends between reading and removing
+/// is wide enough that an unguarded second thread lands in it every time
 /// rather than once in a while. Read back from the store rather than the link,
 /// because what is under test is what was recorded and a burst this size can
 /// outrun the outbox's cap.
@@ -1387,14 +1377,14 @@ fn concurrent_drains_for_one_model_write_each_mark_once() {
     );
 }
 
-/// A mark the store refuses stays owed, because it is struck off only after it
-/// is written and never before.
+/// A mark the store refuses stays pending, because it is removed from
+/// `marks_owed` only after it is written and never before.
 ///
-/// This is the other half of the trade `a_mark_written_and_not_struck_off_is_
+/// This is the other half of the trade-off `a_mark_written_and_not_struck_off_is_
 /// written_again_rather_than_lost` states: the order is write-then-remove, so
-/// the failure this design can produce is a duplicate and never a loss. Strike
-/// off first and this record is gone from the account with nothing anywhere
-/// having said what happened to the session.
+/// the failure this design can produce is a duplicate and never a loss.
+/// Removing first would lose the mark, and nothing would record what happened
+/// to the session.
 #[test]
 fn a_mark_the_store_refuses_stays_owed() {
     let dir = tempfile::tempdir().unwrap();
@@ -1472,8 +1462,8 @@ fn keys(body: &serde_json::Value) -> Vec<String> {
 /// The heartbeat is the whole of the phone's evidence that the kill switch is
 /// still there: the app raises "the kill switch may be down" from the *absence*
 /// of one and from nothing else, and a heartbeat its reader cannot parse is
-/// indistinguishable from a heartbeat that never came. Nothing goes red; the
-/// warning simply stops being available at the moment it is wanted.
+/// indistinguishable from a heartbeat that never came. No error is shown, and
+/// the warning is unavailable at the moment it is needed.
 ///
 /// So the shape is pinned whole — the one millisecond stamp the reader was
 /// written against, and no second field for it to have to decide about.
@@ -1515,7 +1505,7 @@ fn the_heartbeat_the_kill_switch_alarm_watches_is_one_millisecond_stamp() {
 
 /// The activity map is the screen the operator reads to decide whether a stop
 /// worked, and every word on it is a wire word the app matches on directly.
-/// `handed-off` is the one that bites: the lifecycle states are kebab-case on
+/// `handed-off` is the error-prone one: the lifecycle states are kebab-case on
 /// the wire while the `tunel` record subtypes beside them are snake_case, and a
 /// row whose state the app does not recognise is a session it cannot offer the
 /// right action for.
@@ -1686,8 +1676,8 @@ fn a_harness_reporting_its_own_exit_puts_that_code_on_the_wire() {
         .unwrap_or_else(|err| panic!("the exit did not read back as its own type: {err}"));
     assert_eq!(exit.code, Some(42));
     // The harness saying it ended is the end confirmed, so it is pushed — once.
-    // The per-model drain enters the stop gate even after its debt is cleared,
-    // waiting for the adapter's drain to enqueue the push before it returns.
+    // The per-model drain enters the stop gate even when no mark is pending,
+    // so it waits for the adapter's drain to enqueue the push before it returns.
     tunel_cp::testing::drain_marks_for(&live.cp, &live.id);
     assert_eq!(
         live.link.notifications(),

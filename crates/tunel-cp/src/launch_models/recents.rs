@@ -1,14 +1,16 @@
 //! The models each harness row was last used with, newest first.
 //!
-//! Recorded on a successful launch and an accepted in-session switch, and
-//! shared by every device, because the record is the computer's. Kept in one
-//! small file in the control plane's store directory.
+//! A model is recorded on a successful launch and on an in-session switch the
+//! harness accepted. The lists belong to the server, not to a device, so every
+//! device reads the same lists. They are kept in one small file in the control
+//! plane's store directory.
 //!
-//! Two locks, on purpose. `state` guards the in-memory lists and is held only
-//! to change or copy them; `write` serialises the file writes, each of which
-//! ends in a `sync_all`. A reader takes `state` alone, so answering a list
-//! never waits on a disk. A writer takes `write` first and copies the lists
-//! under it, so two records cannot land on disk in the wrong order.
+//! There are two locks on purpose. `state` guards the in-memory lists and is
+//! held only to change or copy them. `write` serialises the file writes, each
+//! of which ends in a `sync_all`. A reader takes `state` alone, so answering a
+//! list never waits on a disk write. A writer takes `write` first and copies
+//! the lists while holding it, so two records reach the disk in the order they
+//! were made.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,13 +20,13 @@ use serde::{Deserialize, Serialize};
 
 use super::LaunchRow;
 
-/// How many models a row remembers.
+/// The maximum number of models kept for one row.
 pub const RECENT_LIMIT: usize = 5;
 
-/// The file in the store directory.
+/// The file name, inside the store directory.
 pub const RECENTS_FILE: &str = "launch-recents.json";
 
-/// The file's format version. A file naming any other reads as empty.
+/// The file's format version. A file with any other version reads as empty.
 const VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
@@ -43,9 +45,9 @@ pub struct RecentModels {
 }
 
 impl RecentModels {
-    /// The lists in `store_dir`'s file. A file that is absent reads as empty;
-    /// one that cannot be read or parsed, or names another version, reads as
-    /// empty too, is logged, and is replaced by the next record.
+    /// Loads the lists from the file in `store_dir`. An absent file reads as
+    /// empty. A file that cannot be read or parsed, or has another version,
+    /// also reads as empty, is logged, and is replaced by the next record.
     pub fn open(store_dir: &Path) -> Self {
         let path = store_dir.join(RECENTS_FILE);
         let rows = match std::fs::read_to_string(&path) {

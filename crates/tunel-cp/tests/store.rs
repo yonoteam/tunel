@@ -17,8 +17,8 @@ fn frame(channel: &str, text: &str) -> Frame {
     }
 }
 
-/// Like `frame`, for tests that only care that something landed on a channel
-/// and not what it said.
+/// The helper creates timestamp-distinct records where tests need channel
+/// presence without a particular body.
 fn trace_frame(channel: &str, ts: u64) -> Frame {
     Frame {
         v: PROTO_V,
@@ -69,7 +69,7 @@ fn history_survives_reopening_the_store() {
         store.append(frame("trace/m1", "before")).unwrap();
     }
     let store = TraceStore::open(dir.path(), u64::MAX).unwrap();
-    // Sequence continues rather than restarting, or the phone's scrollback breaks.
+    // Preserve sequence continuity across reopen so scrollback cursors stay valid.
     assert_eq!(store.append(frame("trace/m1", "after")).unwrap().seq, 2);
     let got = store.range("trace/m1", 1, 3).unwrap();
     assert_eq!(got.len(), 2);
@@ -89,7 +89,7 @@ fn a_channel_name_with_a_slash_cannot_escape_the_store_directory() {
 fn channel_names_that_collide_under_the_old_flattener_stay_separate() {
     let dir = tempfile::tempdir().unwrap();
     let store = TraceStore::open(dir.path(), u64::MAX).unwrap();
-    // Under the old flattener both of these mapped to `trace_m1.jsonl`.
+    // Replacing slashes with underscores would map both names to one file.
     store.append(frame("trace/m1", "a")).unwrap();
     store.append(frame("trace_m1", "b")).unwrap();
     store.append(frame("trace/m1", "a2")).unwrap();
@@ -113,9 +113,8 @@ fn a_torn_trailing_line_does_not_swallow_the_next_frame() {
     let dir = tempfile::tempdir().unwrap();
     let store = TraceStore::open(dir.path(), u64::MAX).unwrap();
 
-    // Simulate a write interrupted mid-line (e.g. the resident being
-    // SIGKILLed): a partial JSON fragment with no trailing newline, written
-    // directly rather than through the store.
+    // Seed a partial JSON line directly to model an interrupted store write
+    // without its trailing newline.
     let path = dir.path().join("trace_m1.jsonl");
     std::fs::write(&path, b"{\"partial\":").unwrap();
 
@@ -138,17 +137,14 @@ fn the_store_directory_is_private_to_the_control_plane() {
     assert_eq!(mode, 0o700, "residents must not be able to read the traces");
 }
 
-/// A trace record can be any size the harness makes it, and a reply is capped
-/// by frame *count* alone until this. The link to the phone refuses a message
-/// over 64KiB and the session fails on one, taking the WebSocket down — so a
-/// few hundred real records were enough to turn "expand the gap" into "the app
-/// disconnects", every time, which meant a gap could never be expanded at all.
+/// Frame count alone cannot bound a history response because record sizes
+/// vary. Exceeding the phone link's message limit disconnects the session
+/// and prevents the requested gap from loading.
 #[test]
 fn a_history_page_stays_under_the_byte_budget_and_the_pages_cover_the_range() {
     let dir = tempfile::tempdir().unwrap();
     let store = TraceStore::open(dir.path(), u64::MAX).unwrap();
-    // Each frame is ~1KiB of body, so a byte budget of 8KiB is several frames
-    // and the whole range is several pages.
+    // Choose a budget that fits several records but requires several pages.
     let big = "x".repeat(1024);
     for _ in 0..40 {
         store.append(frame("trace/m1", &big)).unwrap();
@@ -177,25 +173,17 @@ fn a_history_page_stays_under_the_byte_budget_and_the_pages_cover_the_range() {
     }
 
     assert!(pages > 1, "the range fit in one page, so nothing was paged");
-    // No gaps and no duplicates: the walk is what the phone's scrollback is
-    // rebuilt from, and either one would show as missing or repeated output.
+    // Missing or repeated sequences would corrupt the app's reconstructed
+    // scrollback, so require complete coverage exactly once.
     assert_eq!(seen, (1..=40).collect::<Vec<u64>>());
 }
 
-/// A record larger than `MAX_DELIVER_BYTES` cannot be sent whole and cannot
-/// be skipped silently: skipping it leaves a hole the phone would read as a
-/// lost frame. It now travels in pieces that stay at its own sequence — the
-/// marker is reserved for a record past `MAX_CHUNKED_BYTES` — and a caller
-/// resumes inside it with `from_part` rather than losing what it has not yet
-/// fetched.
-///
-/// The page budget here (`4096`) is deliberately far smaller than a single
-/// piece: a page's own byte budget and the per-piece split ceiling are
-/// different quantities, and a piece must not shrink to fit whatever budget
-/// happens to be asked for. If it did, this same record would cut at a
-/// different offset depending on how large a page the caller requested —
-/// disagreeing with the live path, which always cuts to `MAX_DELIVER_BYTES`
-/// regardless of who is asking or how.
+/// Split records above `MAX_DELIVER_BYTES` at a shared sequence, reserving
+/// the oversize marker for `MAX_CHUNKED_BYTES`. Resume pagination within a
+/// record using `from_part` so no unfetched pieces are skipped.
+/// Keep the page budget far below a piece's size: the split ceiling must be
+/// independent of requested page size so history and live delivery use the
+/// same piece boundaries.
 #[test]
 fn a_record_too_large_for_one_page_is_split_and_the_walk_resumes_inside_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -267,7 +255,6 @@ fn a_record_too_large_for_one_page_is_split_and_the_walk_resumes_inside_it() {
         "the pieces rejoin to exactly what was appended"
     );
 
-    // And the walk reaches the record after it once every piece is accounted for.
     let small = collected
         .iter()
         .find(|f| f.seq == 2)
@@ -275,31 +262,24 @@ fn a_record_too_large_for_one_page_is_split_and_the_walk_resumes_inside_it() {
     assert_eq!(small.body.as_ref().unwrap()["text"], "small");
 }
 
-/// `from_part` names a resume point inside the record at `from_seq`. If that
-/// record is absent from disk — a gap between what was written and what a
-/// caller asks for, or an unsigned `range_request` naming a `from_part` that
-/// never matched anything real — the record that actually leads the range is
-/// a different one, and none of its pieces have been sent yet. Applying the
-/// stale skip anyway silently drops that record's leading pieces with no gap
-/// ever announced to the phone.
+/// The store applies `from_part` only to the record at `from_seq`. If that
+/// sequence is absent, skipping pieces of the next record would lose text
+/// without creating a detectable sequence gap.
 #[test]
 fn from_part_is_not_applied_to_a_record_other_than_from_seq() {
     let dir = tempfile::tempdir().unwrap();
     let store = TraceStore::open(dir.path(), u64::MAX).unwrap();
 
-    // Write directly to the channel file, bypassing `append`'s sequencing,
-    // so the record on disk sits at seq 5 while nothing at all was ever
-    // written at seq 1 — the gap `from_seq` can land in.
+    // Bypass append sequencing to leave the requested sequence absent
+    // while retaining a later split record on disk.
     let big = "x".repeat(MAX_DELIVER_BYTES + 20_000);
     let mut f = frame("trace/m1", &big);
     f.seq = 5;
     let path = store.channel_path("trace/m1");
     std::fs::write(&path, format!("{}\n", serde_json::to_string(&f).unwrap())).unwrap();
 
-    // from_part=2 would be a legitimate resume point for a split record at
-    // from_seq=1 — but no such record exists. It must not be applied to
-    // seq 5's own pieces just because seq 5 is what the range happens to
-    // find first.
+    // The requested part belongs to absent sequence 1, so sequence 5
+    // must start with its own part zero.
     let page = store.range_page("trace/m1", 1, 100, 2, 512, 4096).unwrap();
 
     assert_eq!(page[0].seq, 5);
@@ -321,7 +301,6 @@ fn removing_a_channel_deletes_its_file_and_is_idempotent() {
 
     store.remove_channel("trace/m1").unwrap();
     assert!(!path.exists());
-    // Already gone is the outcome asked for, not a failure.
     store.remove_channel("trace/m1").unwrap();
 }
 
@@ -344,9 +323,8 @@ fn seq_bounds_reports_nothing_for_a_channel_that_has_never_been_written() {
     let store = TraceStore::open(dir.path(), u64::MAX).unwrap();
     store.append(frame("trace/m1", "a")).unwrap();
 
-    // A channel with no file at all, and one whose file exists but holds
-    // nothing parseable, are both "the store has none of this" — not seq 0,
-    // which is a real sequence a caller would then ask for.
+    // Return `None` for absent or wholly unparseable channels. Returning
+    // sequence zero would imply a stored range the caller could request.
     assert_eq!(store.seq_bounds("trace/never").unwrap(), None);
     std::fs::write(store.channel_path("trace/torn"), b"{\"partial\":").unwrap();
     assert_eq!(store.seq_bounds("trace/torn").unwrap(), None);
@@ -361,10 +339,8 @@ fn seq_bounds_reports_the_first_and_last_sequence_on_disk() {
     }
     assert_eq!(store.seq_bounds("trace/m1").unwrap(), Some((1, 5)));
 
-    // A channel whose lowest sequence is not 1: written directly so the
-    // sequencing in `append` cannot supply the answer. A store that reported
-    // a constant 1 as the low bound would name records that do not exist,
-    // and the phone would ask for a span that can never be filled.
+    // Seed a non-one floor directly to catch a constant lower bound.
+    // Otherwise the phone could request missing records that can never load.
     let path = store.channel_path("trace/m2");
     let mut text = String::new();
     for seq in 7..=9u64 {
@@ -400,8 +376,7 @@ fn a_tail_page_carries_the_newest_records_oldest_first() {
         vec![8, 9, 10]
     );
 
-    // `after_seq` is an exclusive floor: a caller that already holds through
-    // seq 9 must not be handed seq 9 again.
+    // An exclusive `after_seq` prevents redelivery of the last held record.
     let got = store.tail_page("trace/m1", 9, 3, 512, 1 << 20).unwrap();
     assert_eq!(got.iter().map(|f| f.seq).collect::<Vec<_>>(), vec![10]);
 }
@@ -419,18 +394,15 @@ fn a_tail_larger_than_the_channel_returns_everything() {
         got.iter().map(|f| f.seq).collect::<Vec<_>>(),
         vec![1, 2, 3, 4]
     );
-    // And a channel with nothing in it answers with nothing rather than failing.
     assert!(store
         .tail_page("trace/never", 0, 100, 512, 1 << 20)
         .unwrap()
         .is_empty());
 }
 
-/// A tail counts *records*, and a record over the frame ceiling reaches the
-/// phone as several frames sharing its sequence. Counting frames instead would
-/// cut the boundary record in half: the phone would receive pieces that can
-/// never be rejoined and would render the largest thing a resident did as a
-/// blank.
+/// Tail limits count records rather than frames. A split record shares
+/// one sequence across frames, and cutting its pieces at the tail boundary
+/// would prevent reassembly and leave its output blank.
 #[test]
 fn a_tail_never_splits_a_record() {
     let dir = tempfile::tempdir().unwrap();
@@ -439,7 +411,6 @@ fn a_tail_never_splits_a_record() {
     store.append(frame("trace/m1", "before")).unwrap();
     store.append(frame("trace/m1", &big)).unwrap();
 
-    // A tail of one lands exactly on the record that travels in pieces.
     let got = store.tail_page("trace/m1", 0, 1, 512, 1 << 20).unwrap();
     assert!(
         got.iter().all(|f| f.seq == 2),
@@ -467,8 +438,7 @@ fn a_tail_never_splits_a_record() {
         "the pieces rejoin to exactly what was appended"
     );
 
-    // The same holds when the boundary record is followed by more: a tail of
-    // two is seq 1 whole plus every piece of seq 2.
+    // Also include the preceding whole record while retaining every split piece.
     let got = store.tail_page("trace/m1", 0, 2, 512, 1 << 20).unwrap();
     assert_eq!(got[0].seq, 1);
     assert_eq!(got[0].body.as_ref().unwrap()["text"], "before");
@@ -476,10 +446,8 @@ fn a_tail_never_splits_a_record() {
     assert_eq!(pieces.len(), n as usize);
 }
 
-/// Like `frame`, but with a caller-chosen body: `split_record`'s tests need
-/// bodies whose serialized size is deliberately larger than one frame, which
-/// `frame`'s fixed `{"text": ...}` shape around a plain string does not by
-/// itself make convenient to construct in bulk.
+/// The helper allows arbitrary JSON bodies for bulk split cases, beyond the
+/// fixed text wrapper used by the other helper.
 fn split_test_frame(body: serde_json::Value) -> Frame {
     Frame {
         v: PROTO_V,
@@ -531,9 +499,8 @@ fn a_split_record_rejoins_to_exactly_what_it_was() {
 
 #[test]
 fn a_split_never_cuts_a_character_in_half() {
-    // A body of multi-byte characters, split small enough that a naive byte
-    // slice would land inside one. Each piece must be valid text on its own,
-    // or the phone cannot parse what it assembles.
+    // Use multibyte text to detect byte splits inside a UTF-8 character.
+    // Each chunk must remain valid text for reassembly by the app.
     let f = split_test_frame(serde_json::json!({"text": "é".repeat(20_000)}));
     let pieces = split_record(&f, 4 * 1024);
     for p in &pieces {
@@ -553,27 +520,23 @@ fn appending_past_the_cap_evicts_from_the_front_to_half_and_keeps_sequence_conti
             .unwrap();
     }
 
-    // Eviction runs on its own thread, a moment after the append that queued
-    // it; `close` finishes every queued job and joins.
+    // Eviction runs on another thread. Close drains queued jobs and joins it.
     store.close();
     let bytes = store.disk_bytes("trace/x");
     assert!(
         bytes <= 10_000,
         "the channel did not come down to its cap: {bytes}"
     );
-    // Half, not the line itself: evicting to the cap would mean every append
-    // past it rewrites the whole file. What is left has to look like a channel
-    // with room to grow, not like one scraped empty.
+    // Evict toward half the cap to leave append capacity. Evicting only
+    // to the cap would rewrite the file again after almost every append.
     assert!(bytes >= 4_000, "evicted far below half: {bytes}");
 
     let (lo, hi) = store.seq_bounds("trace/x").unwrap().unwrap();
     assert_eq!(hi, 400, "the newest record is not the one that was written");
     assert!(lo > 1, "nothing was evicted");
 
-    // The sequence is the phone's only handle on where it is in a
-    // conversation. Records leaving the front of the file must not renumber
-    // what comes after them, or every gap marker the phone holds names a span
-    // that no longer means what it did.
+    // Preserve sequences when discarding old records so the app's existing
+    // gap cursors continue to identify the same conversation positions.
     let next = store.append(frame("trace/x", "after")).unwrap();
     assert_eq!(next.seq, 401, "eviction must not disturb the sequence");
     assert_eq!(
@@ -593,11 +556,8 @@ fn the_control_channel_is_capped_too() {
             .unwrap();
     }
 
-    // Activity maps, cards and listings all land here. Capping only
-    // `trace/<model_id>` would leave one unbounded file behind a bounded one,
-    // which is the same defect with a different filename.
-    // Eviction runs on its own thread, a moment after the append that queued
-    // it; `close` finishes every queued job and joins.
+    // Cap `control` too because activity maps, cards and listings could
+    // otherwise grow without bound. Close waits for the eviction worker.
     store.close();
     assert!(
         store.disk_bytes("control") <= 10_000,
@@ -619,11 +579,9 @@ fn eviction_never_drops_the_record_just_written() {
         .append(frame("control", &format!("{bulk}-second")))
         .unwrap();
 
-    // Two records of nine kilobytes each, a cap of ten and a floor of five:
-    // the arithmetic says drop both. A store that silently discards the record
-    // it was just handed is worse than one briefly over its ceiling, and the
-    // next append brings it down anyway — so the newest is kept whatever the
-    // arithmetic says.
+    // Neither record fits below the half-cap floor. Preserve the newest
+    // instead of emptying the channel, even if that leaves it above the floor.
+    // A later append can evict it once it is no longer newest.
     store.close();
     let held = store.range("control", 0, u64::MAX).unwrap();
     assert_eq!(
@@ -641,13 +599,9 @@ fn eviction_never_drops_the_record_just_written() {
     );
 }
 
-/// Writes a channel file directly, without a store, so a test can start from a
-/// channel that is already over a ceiling nothing has ever applied to it —
-/// which is what lowering `trace_cap_bytes` and restarting leaves behind.
-///
-/// The size is the fixture's own and fixed: what is under test is a ceiling,
-/// so a fixture that grew until something stopped it would be measuring the
-/// feature with itself.
+/// Seed directly to model a channel already over a newly lowered cap.
+/// Bound fixture size independently of eviction so a broken cap cannot
+/// cause unbounded writes.
 fn seed_channel(dir: &std::path::Path, file: &str, bytes: u64) -> std::path::PathBuf {
     use std::io::Write as _;
     std::fs::create_dir_all(dir).unwrap();
@@ -670,14 +624,9 @@ fn size_of(path: &std::path::Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-/// Lowering the cap and reopening is the case this serves: without a prune, a
-/// channel only ever comes down when it is next appended to, and for a
-/// resident that has been stopped that is never.
-///
-/// Asserted after `close` rather than by polling, which is what makes this two
-/// tests in one: the eviction runs on its own thread, so a file at its floor
-/// the instant `close` returns is also proof that `close` waited for the queue
-/// rather than merely asking it to stop.
+/// Explicit pruning must reclaim inactive channels after a cap reduction.
+/// Assert after close to verify it waits for the queued eviction as well
+/// as verifying pruning itself.
 #[test]
 fn a_channel_already_over_the_cap_is_pruned_when_the_daemon_asks() {
     let dir = tempfile::tempdir().unwrap();
@@ -701,7 +650,6 @@ fn a_channel_already_over_the_cap_is_pruned_when_the_daemon_asks() {
     );
     assert!(after > 0, "the channel was emptied rather than evicted");
 
-    // Nothing was written, so what survives is the newest of what was there.
     let held = store.range("control", 0, u64::MAX).unwrap();
     let (_, hi) = store.seq_bounds("control").unwrap().unwrap();
     assert_eq!(
@@ -711,11 +659,9 @@ fn a_channel_already_over_the_cap_is_pruned_when_the_daemon_asks() {
     );
 }
 
-/// The eviction thread rewrites whatever file it is handed, so what it is
-/// handed has to be a channel. `file_for` percent-encodes a channel name and
-/// nothing decodes it, so the prune finds its work by listing the directory —
-/// where the nonce log, a launcher's prompt file and a half-written temporary
-/// all live too.
+/// Channel names are percent-encoded by `file_for`, with no decoder, so
+/// pruning filters a directory listing for filenames the encoder could produce.
+/// Nonce logs and incomplete rename files must never reach the eviction worker.
 #[test]
 fn a_prune_leaves_files_that_are_not_channels_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -732,9 +678,8 @@ fn a_prune_leaves_files_that_are_not_channels_alone() {
     assert_eq!(size_of(&tmp), 40_000, "a temporary file was rewritten");
 }
 
-/// An uncapped store has no eviction thread at all, so there is nothing to
-/// queue to and nothing to wait for. Both calls have to be answers rather than
-/// panics: `Cp::new` makes them whatever the config says.
+/// An uncapped store has no eviction worker. Prune and close must remain
+/// safe because daemon startup and shutdown call them for every cap setting.
 #[test]
 fn pruning_and_closing_an_uncapped_store_are_both_no_ops() {
     let dir = tempfile::tempdir().unwrap();
@@ -746,15 +691,13 @@ fn pruning_and_closing_an_uncapped_store_are_both_no_ops() {
     assert_eq!(size_of(&path), before);
 }
 
-/// Nothing drops the store at shutdown — every daemon thread holds an `Arc`
-/// clone of the control plane — so `close` runs while other threads may still
-/// be appending, and it may be reached more than once.
+/// Other threads retain `Arc<Cp>` at shutdown, so explicit close must
+/// tolerate concurrent appends and repeated calls.
 #[test]
 fn a_second_close_is_a_no_op_and_appending_after_one_still_records() {
     let dir = tempfile::tempdir().unwrap();
-    // A cap one record cannot fit under, so the first append queues an
-    // eviction and the close below has something to drain — and the second
-    // append is a send to a thread that has already returned.
+    // Use a cap below one record so close drains an eviction. The second
+    // append then exercises a store whose eviction worker has exited.
     let store = TraceStore::open(dir.path(), 100).unwrap();
     store.append(frame("control", "before")).unwrap();
     store.close();
@@ -769,14 +712,10 @@ fn a_second_close_is_a_no_op_and_appending_after_one_still_records() {
     );
 }
 
-/// What one history page costs on a channel of a given size — the measurement
-/// the shipped cap was chosen from, kept so the choice can be re-made on
-/// another machine rather than argued about.
-///
-/// A measurement, not a check: it asserts nothing, it writes up to 256 MiB,
-/// and it is `#[ignore]`d so no gate ever runs it. Run it deliberately, and
-/// run it under a ceiling of its own — a fixture that consumes a resource
-/// bounds itself rather than trusting the thing it is measuring:
+/// The benchmark measures whole-channel history cost to support choosing a
+/// trace cap on another machine. This ignored benchmark asserts nothing and
+/// writes up to 256 MiB. Run it deliberately with an independent address-space
+/// bound:
 ///
 /// ```text
 /// cargo test -p tunel-cp --test store --no-run
@@ -785,16 +724,11 @@ fn a_second_close_is_a_no_op_and_appending_after_one_still_records() {
 ///       range_page_cost_by_channel_size )
 /// ```
 ///
-/// `ulimit -v` is applied by the kernel whatever the process then does, so a
-/// read that needs more than four gigabytes fails the test instead of taking
-/// the machine's login slice down with it.
-///
-/// What it measures and why that is the cost that matters: `range` reads a
-/// channel's **whole file** and parses every line of it, and `range_page`,
-/// `tail_page` and `seq_bounds` are each a filter over one `range`. So a phone
-/// asking for one page of a hundred records pays for the whole channel, and
-/// `seq_bounds` — which every tail reply calls — is literally
-/// `range(channel, 0, u64::MAX)`.
+/// The kernel enforces the four-gigabyte address-space bound even if the
+/// reader allocates too much, protecting the machine's login slice.
+/// History cost includes the entire file: `range` reads and parses it, and
+/// `range_page`, `tail_page` and `seq_bounds` filter that result. Each tail
+/// reply also calls `seq_bounds`, which reads `range(channel, 0, u64::MAX)`.
 #[test]
 #[ignore = "a measurement, not a check: writes up to 256 MiB and takes minutes"]
 fn range_page_cost_by_channel_size() {
@@ -806,10 +740,9 @@ fn range_page_cost_by_channel_size() {
         let channel = "trace/bench";
         let path = store.channel_path(channel);
 
-        // Streamed one record at a time. Building the file as a `String` and
-        // writing it once would make the fixture itself the largest thing on
-        // the machine, which is the mistake this project has already paid a
-        // machine-wide outage for.
+        // Stream records to avoid a whole-channel `String` alongside the reader's
+        // allocation. A resource fixture without its own allocation bound has
+        // caused a machine-wide outage.
         let target = mib * 1024 * 1024;
         let body = "y".repeat(480);
         let mut records = 0u64;
@@ -844,9 +777,8 @@ fn range_page_cost_by_channel_size() {
             page.len(),
         );
 
-        // The file goes before the next size is built. Two of these at once is
-        // hundreds of megabytes of scratch for no reason, and the point of
-        // measuring three sizes is three separate measurements.
+        // Release each file before seeding the next size to avoid holding
+        // multiple large fixtures during separate measurements.
         drop(store);
         dir.close().unwrap();
     }

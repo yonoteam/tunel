@@ -19,58 +19,37 @@ import { FOUND_TRANSCRIPT_REFUSALS } from '../src/model/types.js';
 import { LAUNCH_REFUSAL_SENTENCE } from '../src/model/launch-outcome.js';
 import { KNOWN_INDEPENDENT_STATES, KNOWN_NATIVE_STATES, isKnownLifecycleWord } from '../src/model/lifecycle-facts.js';
 
-/**
- * The TypeScript half of the conformance gate.
+/** Rust generates protocol vectors under `crates/proto/tests/vectors/` and
+ * tests its own verdicts. This suite runs the app validators against each
+ * declared `ts` verdict. The format contract is
+ * `crates/proto/tests/vectors/README.md`:
  *
- * Rust is the source of truth for this protocol and generates the vectors
- * under `crates/proto/tests/vectors/`; a Rust test measures its own side of
- * every case against its own parsers. Nothing there can measure this side.
- * Each `ts` verdict in a checked-in file is a *claim about this language* —
- * and a claim nobody runs is prose, which is what the vectors exist to
- * replace. This suite runs the app's real validators over those files and
- * fails on any disagreement.
+ * 1. Fail if a suite declares this side but a shape has no validator.
+ * 2. Skip suites that do not declare this side.
+ * 3. Reject unknown formats before inspecting their contents.
+ * 4. Pass text subjects verbatim.
  *
- * The format is documented once, in `crates/proto/tests/vectors/README.md`,
- * and that document is the contract. The four rules it puts on a reader are
- * the four things this file does:
+ * Deliberate parser differences must remain measurable. For example, the app
+ * accepts any heartbeat because arrival establishes kill-switch reachability.
+ * The connection uses arrival to clear the "kill switch may be down" warning
+ * and restart its deadline, independently of body validity. The validator
+ * must not classify a reachable kill switch as lost because of body fields.
+ * Rust still requires `Heartbeat.t` so malformed writers fail validation.
+ * Require each declared asymmetry to occur and each observed disagreement
+ * to have a declaration, preventing stale or unexplained exceptions.
  *
- *   1. fail on a shape it has no validator for, in a suite that declares this
- *      side — that is how a new type in Rust becomes visible here rather than
- *      quietly unmeasured;
- *   2. skip a suite that does not declare this side, since there is nothing to
- *      say about it;
- *   3. fail on a `format` it does not know, so a reader breaks loudly rather
- *      than misreading;
- *   4. feed a `text` subject verbatim.
- *
- * **The sides are allowed to disagree, and flattening that would be the
- * defect.** `parseHeartbeat` cannot fail, deliberately: what proves the kill
- * switch is still there is that the beat arrived, not what it said, so a
- * reader that refused one would take the "kill switch may be down" warning
- * down with it and nothing on screen would go red. `Heartbeat.t` is required
- * in Rust all the same, because a writer that omits it is broken. Every such
- * disagreement is declared in the suite's `asymmetries`, and this file
- * *measures* each declaration rather than trusting it — a declared asymmetry
- * no case exhibits is a stale entry, and an undeclared one turns the parity
- * check red.
- *
- * This measures agreement. It adds no enforcement: `frame-body.ts` is not the
- * security boundary — `tunneld/src/session.rs` is — and nothing here changes
- * what the app does with a frame.
- */
+ * This measures agreement, not authority enforcement. The security boundary
+ * is `crates/tunneld/src/session.rs`, not the app's `frame-body.ts` validators. */
 
-/** The one format this reader knows. Bumped in the generator when a reader
- *  would have to change; a file carrying anything else is refused rather than
- *  guessed at. */
+/** Change the generator format when readers must change. Reject other
+ *  versions rather than interpret them using this contract. */
 const FORMAT = 'tunel-vectors/1';
 
-/** The side this reader speaks for. A suite that does not list it is skipped. */
+/** The TypeScript verdict side. The reader skips suites that do not declare it. */
 const SIDE = 'ts';
 
-/** The vectors live in the Rust tree because Rust writes them; this reader
- *  globs one `.json` level under each generator's directory and never
- *  hardcodes the file list, so a directory a second generator adds is picked
- *  up rather than ignored. */
+/** Rust owns generated vectors. Discover one JSON level per generator
+ *  directory so new generators require no separate reader file list. */
 const ROOT = fileURLToPath(new URL('../../crates/proto/tests/vectors/', import.meta.url));
 
 it('finished_generation_matches_the_shared_vector', () => {
@@ -90,9 +69,8 @@ type Outcome = 'accept' | 'reject';
 
 interface Verdict {
   outcome: Outcome;
-  /** The refusing side's own closed vocabulary. This side has no such
-   *  vocabulary — its parsers return a sentence — so it is read past, exactly
-   *  as the format says a reader without the concept should. */
+  /** TypeScript parsers return sentences rather than a closed fault vocabulary.
+   *  Ignore this field as the format permits for sides without that concept. */
   fault?: string;
 }
 
@@ -114,9 +92,8 @@ interface Case {
 
 interface Asymmetry {
   shape: string;
-  /** Where the disagreement is, in one of three forms: a JSON pointer into the
-   *  shape, a pointer ending in `/*` for that pointer and everything below it,
-   *  or `*` for the whole shape. See `pathCovers`. */
+  /** The path matches an exact JSON pointer, descendants under a pointer ending `/*`,
+   *  or the entire shape with `*`. See `pathCovers`. */
   path: string;
   rejected_by: string[];
   accepted_by: string[];
@@ -138,16 +115,13 @@ interface Suite {
 }
 
 interface Found {
-  /** `<generator dir>/<file>`, which is how a failure names the file. */
+  /** The filename used in failure reports: `<generator dir>/<file>`. */
   file: string;
   suite: Suite;
 }
 
-/** Every suite on disk, found by walking the directories rather than by
- *  consulting a list. There is no index and deliberately so: a generator in
- *  another crate adds a directory and touches nothing that already exists, and
- *  a reader that held its own list would go on passing while the new one sat
- *  unread. */
+/** Discover suites without an index so a new generator directory cannot
+ *  remain untested while all listed suites pass. */
 function discover(): Found[] {
   const found: Found[] = [];
   for (const dir of readdirSync(ROOT, { withFileTypes: true })) {
@@ -162,17 +136,14 @@ function discover(): Found[] {
 }
 
 const all = discover();
-/** Rule 3 before rule 2: a file whose format this reader does not know is not
- *  inspected for a side, because deciding it has nothing to say about us would
- *  be a reading of exactly the bytes we cannot read. */
+/** Check format before filtering sides: interpreting sides in an unknown
+ *  format could incorrectly skip a suite this reader cannot parse. */
 const legible = all.filter((f) => f.suite.format === FORMAT);
 const mine = legible.filter((f) => f.suite.sides.includes(SIDE));
 
-/** The kinds `frame-body.ts` claims a validator for, transcribed from its own
- *  `PARSERS` table. Held equal to the set the vectors exercise, in both
- *  directions: a kind the protocol gains is unmeasured here until somebody
- *  adds it, and a validator that loses its vectors stops being checked. Either
- *  way the answer is a red gate rather than a quiet hole. */
+/** Transcribe the `PARSERS` vocabulary independently. Require vectors for
+ *  every validator and a validator for every vector kind so omissions on
+ *  either side fail coverage. */
 const VALIDATED_KINDS = [
   'app_ready',
   'app_refused',
@@ -189,6 +160,7 @@ const VALIDATED_KINDS = [
   'device_list',
   'file_listing',
   'file_window',
+  'file_write',
   'finished_children_answer',
   'forget_ack',
   'forget_many_ack',
@@ -213,50 +185,30 @@ const VALIDATED_KINDS = [
   'usage_limits',
 ];
 
-/** The trace body vocabulary, which is the largest surface here and the one no
- *  frame kind identifies.
+/** Trace body shapes share the `trace` frame kind and differ by internal
+ *  `type`/`subtype`, so frame-kind dispatch cannot distinguish them. Register
+ *  shape readers that call the real app dispatch instead of duplicating its
+ *  validation.
  *
- *  Every one of these rides a `trace` frame and is told apart by `type` and
- *  `subtype` *inside* the body, so `kinds` is empty on all of them and the
- *  route above cannot reach them — which is how the biggest hand-mirrored
- *  surface in the system came to be checked by nobody.
- *
- *  **What "reject" means here is different, and the difference is deliberate.**
- *  `toTraceItems` cannot fail: an unrecognised record falls to a `raw` line,
- *  visible and complete, and that is the design rather than its fallback — a
- *  later harness may invent a shape and the operator must still be able to read
- *  what it said. So a refusal on this side is not an exception, it is *the app
- *  declining to draw the record as the shape it claims*, and that is what these
- *  readers measure: the real dispatch in `trace.ts`, reached the way the app
- *  reaches it, asked which row it produced.
- *
- *  Nothing here re-implements a check. A reader that parsed the body itself
- *  would be a third hand-written mirror of the protocol, which is what these
- *  vectors exist to delete. */
+ *  For these shapes, rejection means the app renders raw data rather than
+ *  the claimed typed item. The record remains visible: `toTraceItems` must
+ *  not discard an unknown record from a newer harness. */
 type ShapeReader = (body: unknown) => Parsed<unknown>;
 
-/** The raw line, at either depth it can appear: an imported record wraps the
- *  ordinary item its words turned into, so an imported record the app could not
- *  read is an `imported` holding a `raw` — which reads as accepted to anything
- *  that only looks at the outermost kind. */
+/** Imported items can wrap a raw item. Checking only the outer kind would
+ *  misclassify that fallback as successful typed parsing. */
 const fellToRaw = (item: TraceItem): boolean =>
   item.kind === 'raw' || (item.kind === 'imported' && item.item.kind === 'raw');
 
-/** A shape read by asking the app what row the record drew.
- *
- *  `place` is for a shape that is not a whole record: a card is a member of an
- *  approval request and is validated where it rides, so it is measured there
- *  rather than by exporting the card validator and calling it somewhere no
- *  record ever goes. */
+/** Place nested shapes in their real record envelopes. For example, validate
+ *  cards inside approval requests instead of exporting and testing a card
+ *  validator outside its production call path. */
 function readsAs(kind: TraceItem['kind'], place: (body: unknown) => unknown = (b) => b): ShapeReader {
   return (body) => {
     const items = toTraceItems(place(body));
-    // Neither verdict, and the reason this throws rather than returning one: a
-    // record that drew *nothing* refuses and falls to the raw line
-    // indistinguishably as far as an outcome word goes, and they are opposite
-    // outcomes on a screen. The raw arm exists so that a record this build
-    // cannot place is still readable; a record that vanishes from a view whose
-    // whole job is to be complete is the failure it was built against.
+    // No rows is a visibility failure, not ordinary rejection to raw data.
+    // Throw so an unknown record silently disappearing cannot count as a
+    // successful rejection verdict.
     if (items.length === 0) {
       throw new Error(
         `a record of shape \`${kind}\` drew no row at all: ${JSON.stringify(body)}. An ` +
@@ -270,11 +222,9 @@ function readsAs(kind: TraceItem['kind'], place: (body: unknown) => unknown = (b
   };
 }
 
-/** Everything an approval request carries except the card, so that the card is
- *  the only thing a case varies. Held to the shape `request_record`
- *  (`crates/tunel-cp/src/daemon/approvals.rs`) writes: if this drifts from it
- *  every case in the card suite refuses at once, exemplars included, which is a
- *  loud failure rather than a quiet one. */
+/** Vary only the card within the envelope written by `request_record` in
+ *  `daemon/approvals.rs`. An incorrect fixed envelope would make even valid
+ *  card exemplars fail, exposing the fixture mismatch. */
 const REQUEST_AROUND_A_CARD = {
   type: 'tunel',
   subtype: 'approval_request',
@@ -284,32 +234,18 @@ const REQUEST_AROUND_A_CARD = {
   suggestions: [],
 };
 
-/** `proto::update::DEPLOY_INNER_ACTION` — mirrored here rather than imported,
- *  because the whole point of `deployInnerString` below is that it is built
- *  *independently* on each side of the link; see `crates/proto/src/
- *  update.rs`'s doc comment on `deploy_inner_string` for why the two sides
- *  cannot share code and must instead be held to the same bytes by this
- *  suite. */
+/** Mirror `proto::update::DEPLOY_INNER_ACTION` independently so vectors can
+ *  detect different signature bytes on the two sides. */
 const DEPLOY_INNER_ACTION = 'tunel.deploy.inner/1';
 
-/** This app's own reconstruction of `proto::update::deploy_inner_string`'s
- *  canonical bytes — added later: before this, `deploy_inner.
- *  json` declared only the `rust` side, so nothing ever measured what a
- *  phone would actually have to build to sign a deploy approval.
+/** Independently reconstruct `proto::update::deploy_inner_string` for this
+ *  conformance test. Object insertion order gives alphabetical string keys
+ *  (`action`, `bundle_sha256`, `request_id`, `serial`), matching the Rust
+ *  `serde_json::Map` backed by `BTreeMap` in this workspace. Different field
+ *  order would produce a signature the updater cannot verify.
  *
- *  `JSON.stringify` on a plain object literal preserves insertion order for
- *  string keys, so the field order written here -- `action, bundle_sha256,
- *  request_id, serial` -- is exactly the order `deploy_inner_string`'s own
- *  doc comment requires: alphabetical, because that is what `serde_json::
- *  Map` (a `BTreeMap` in this workspace) emits on the Rust side. A phone
- *  that assembled this object in a different field order would sign bytes
- *  that function never produces, and the updater's independent
- *  reconstruction would never match them.
- *
- *  This is a conformance-measurement reimplementation only. Product code
- *  that actually signs a deploy approval belongs to whichever task builds
- *  the phone's deploy-signing flow, and should reuse or replace this rather
- *  than duplicate it a third time. */
+ *  Product signing uses `deployInnerString` in `deploy-identity.ts`. This
+ *  helper is only the vector reader's reconstruction. */
 function deployInnerString(requestId: string, bundleSha256: string, serial: number): string {
   return JSON.stringify({
     action: DEPLOY_INNER_ACTION,
@@ -319,16 +255,9 @@ function deployInnerString(requestId: string, bundleSha256: string, serial: numb
   });
 }
 
-/** Reads `deploy_inner`'s `text` subject: parses it as JSON, reconstructs the
- *  canonical bytes from its own embedded `(action, bundle_sha256, request_id,
- *  serial)`, and requires the reconstruction to equal the input *exactly* --
- *  the same measurement `crates/proto/tests/update_vectors.rs`'s own
- *  `deploy_inner_reconstructs` makes on the Rust side, so both languages are
- *  held to "is this really what `deployInnerString` produces", not merely
- *  "does this look like the right shape". The comparison is against `text`
- *  verbatim, never against a value parsed and re-emitted -- a signature
- *  covers bytes, not a value a reader may re-serialize differently, the same
- *  reasoning `artefact()` above states for every `text`-subject suite. */
+/** Reconstruct canonical bytes from the text's embedded values and compare
+ *  to the original string, as `deploy_inner_reconstructs` does in Rust. A
+ *  parsed-and-reserialized value cannot establish signature-byte equality. */
 const deployInnerReader: ShapeReader = (body) => {
   if (typeof body !== 'string') {
     return { ok: false, reason: 'deploy_inner input was not text' };
@@ -352,9 +281,8 @@ const deployInnerReader: ShapeReader = (body) => {
   ) {
     return { ok: false, reason: 'deploy_inner input is missing or mistypes a required field' };
   }
-  // deploy_inner.json declares unknown_fields: "rejected" -- a field neither
-  // side's construction emits is not part of what gets signed, the same
-  // reasoning the outer signed actions are held to.
+  // The suite rejects unknown fields because neither signed-byte builder
+  // emits them. They cannot be ignored when verifying reconstruction.
   if (Object.keys(obj).length !== 4) {
     return { ok: false, reason: 'deploy_inner input carries a field outside the signed four' };
   }
@@ -371,14 +299,10 @@ const deployInnerReader: ShapeReader = (body) => {
   return { ok: true, value: obj };
 };
 
-/** Reads `root_inner`'s `text` subject through the app's own product
- *  builder, `rootInnerString` (`deploy-identity.ts`): the bytes the phone
- *  signs must be exactly these, so the measure is "does the product function,
- *  handed this text's own four values, write this text back", the same claim
- *  `root_inner_reconstructs` makes on the Rust side. The `awkward_characters`
- *  case is what holds `JSON.stringify` to `serde_json` on quotes,
- *  backslashes, controls, bidi and zero-width characters and an empty
- *  element. */
+/** Compare text verbatim to the product `rootInnerString` builder using
+ *  its embedded values, matching Rust's `root_inner_reconstructs`. The
+ *  `awkward_characters` cases check JSON.stringify/serde_json agreement for
+ *  quotes, backslashes, controls, bidi, zero-width and empty arguments. */
 const rootInnerReader: ShapeReader = (body) => {
   if (typeof body !== 'string') return { ok: false, reason: 'root_inner input was not text' };
   let value: unknown;
@@ -420,23 +344,17 @@ const SHAPE_READERS: Record<string, ShapeReader> = {
   root_inner: rootInnerReader,
 };
 
-/** Own-property only, the same rule `trace.ts` applies to every word off the
- *  wire: a suite declaring a shape called `toString` must find no reader, not a
- *  function off the prototype chain. */
+/** A shape named `toString` must have no reader, rather than select an
+ *  inherited function. Match the own-property rule used for wire vocabulary. */
 function readerFor(shape: string): ShapeReader | undefined {
   return Object.prototype.hasOwnProperty.call(SHAPE_READERS, shape)
     ? SHAPE_READERS[shape]
     : undefined;
 }
 
-/** The validator this app reads a shape with: through the frame kinds the suite
- *  says carry it — the app's own kind table, not a second one written here that
- *  could drift from it — or, for a shape no frame kind identifies, through the
- *  registered trace reader above.
- *
- *  Throws rather than skipping. A shape with no validator is the signal the
- *  format exists to send, and swallowing it would make the whole set silently
- *  incomplete. */
+/** Resolve real app validators from the suite's frame kinds, or a registered
+ *  reader for shapes without distinct frame kinds. Missing validators must
+ *  throw: skipping would conceal incomplete conformance coverage. */
 function validatorFor(suite: Suite, shape: string): (body: unknown) => Parsed<unknown> {
   const kinds = suite.shapes[shape]?.kinds ?? [];
   const registered = readerFor(shape);
@@ -474,9 +392,8 @@ function validatorFor(suite: Suite, shape: string): (body: unknown) => Parsed<un
   return first;
 }
 
-/** What a parser is handed. `json` — the value, which a reader may
- *  re-serialize. `text` — the string, verbatim: a signature covers bytes, and
- *  a key written twice survives in bytes and not in a value. */
+/** Pass JSON subjects as values and text subjects as original strings.
+ *  Signatures cover bytes. Parsing can discard duplicate keys. */
 function artefact(suite: Suite, c: Case): unknown {
   if (suite.subject === 'json') {
     if (!('json' in c.input)) throw new Error(`${c.id}: a json suite with no json input`);
@@ -493,51 +410,32 @@ function measure(suite: Suite, c: Case): Outcome {
   return validatorFor(suite, c.shape)(artefact(suite, c)).ok ? 'accept' : 'reject';
 }
 
-/** The path a case sits at, in the vocabulary the asymmetry table uses: a
- *  mutation's pointer, or `*` for an exemplar and for a fault about no field. */
+/** The helper returns a mutation's pointer, or `*` for exemplars and faults without a field. */
 function pathOf(c: Case): string {
   return c.mutation?.path ?? '*';
 }
 
-/** Whether a declaration's path covers a case's.
- *
- *  Three forms, and the generator writes the same three: `*` is the whole
- *  shape, a pointer ending in `/*` is that pointer and everything *below* it,
- *  and anything else is one exact pointer.
- *
- *  The prefix form exists because the derivation mints a case per member of
- *  every array — a device listing carrying three rows of seven fields derives
- *  dozens of paths that all argue the same thing — and a table with a line per
- *  path is a table nobody reads and nobody notices a gap in. It is strictly
- *  below the pointer it names: `/devices/*` reaches `/devices/0` and
- *  `/devices/0/name`, and leaves `/devices` itself outside, which matters
- *  because a body with no devices array is refused by both sides and a
- *  declaration claiming otherwise would excuse a divergence that does not
- *  happen. A pointer token cannot contain an unescaped `/` — the generator
- *  writes `~1` for one — so a path ending in `/*` is never a member literally
- *  called `*`. */
+/** The helper matches `*` for a whole shape, an exact pointer, or descendants under a
+ *  pointer ending `/*`. A descendant prefix avoids repeating an asymmetry
+ *  per field in every generated array element. It must retain the slash:
+ *  `/devices/*` covers `/devices/0` and `/devices/0/name`, not `/devices`.
+ *  Both the Rust and TypeScript validators reject a body with no `devices`
+ *  array. Allowing `/devices` to match would extend the member-only parsing
+ *  exception to whole-array validation. JSON pointer tokens escape `/` as
+ *  `~1`, so terminal `/*` is unambiguous as descendant syntax. */
 function pathCovers(declared: string, path: string): boolean {
   if (declared === '*') return true;
   if (declared.endsWith('/*')) {
-    // `slice(0, -1)` keeps the trailing slash, which is what makes this
-    // strictly below the pointer rather than including it.
+    // Retain the slash so the parent pointer itself is excluded.
     const below = declared.slice(0, -1);
     return path.startsWith(below);
   }
   return declared === path;
 }
 
-/** Whether a case is an instance of a declared asymmetry — the shape, the path,
- *  **and the direction**.
- *
- *  The direction is what makes `*` usable. `*` means the whole shape, so an
- *  entry carrying it matches every case of that shape; without the direction it
- *  would also excuse a disagreement running the other way, and a shape whose
- *  vocabulary genuinely diverges in one direction — a numeric subtype this app
- *  refuses and Rust reads — would have taken the check for every other
- *  divergence down with it. A `*` entry now blankets its shape only in the
- *  direction it argues for, which is why one is written only where the argument
- *  really is about the whole shape rather than about a field. */
+/** The helper matches shape, path and disagreement direction. A whole-shape `*` without
+ *  direction would also excuse reversed disagreements, such as TypeScript
+ *  accepting a shape Rust rejects when only the reverse was declared. */
 function exhibits(a: Asymmetry, c: Case): boolean {
   return (
     c.shape === a.shape &&
@@ -549,9 +447,8 @@ function exhibits(a: Asymmetry, c: Case): boolean {
 
 describe('conformance vectors', () => {
   it('finds checked-in suites, and at least one that declares this side', () => {
-    // Without this the whole file is vacuous in the one way that would not
-    // show: a glob that matches nothing, or a rename that drops `ts` from
-    // every suite, leaves every loop below empty and every assertion true.
+    // Require suites and TypeScript coverage so empty discovery or removing
+    // every `ts` declaration cannot make all subsequent loops pass vacuously.
     expect(all.length, `no vector suites under ${ROOT}`).toBeGreaterThan(0);
     expect(
       mine.length,
@@ -585,10 +482,8 @@ describe('conformance vectors', () => {
   });
 
   it('exercises every trace body it registers a reader for, and registers none it cannot reach', () => {
-    // The other half of rule 1. Rule 1 fails on a shape Rust adds and this file
-    // cannot read; this fails on a reader here that no suite exercises — a
-    // registration left behind by a renamed shape goes on looking like coverage
-    // while measuring nothing at all.
+    // A reader left registered after a shape rename can appear covered while
+    // no suite exercises it. Require coverage in this direction as well.
     const exercised = new Set<string>();
     for (const { suite } of mine) {
       for (const shape of Object.keys(suite.shapes)) {
@@ -604,18 +499,14 @@ describe('conformance vectors', () => {
   });
 
   it('knows every word the exemplars are minted under', () => {
-    // The vocabulary check, said in the vocabulary itself rather than through
-    // an outcome. The parity check below already goes red on a word this build
-    // cannot place — an unknown one falls to the raw line and refuses — but it
-    // reports a body, and this reports the word, which is the thing somebody
-    // has to add. `RECORD_TYPES` and `TUNEL_SUBTYPES` are derived from
-    // `trace.ts`'s own dispatch tables, so this cannot be satisfied by a list
-    // kept in step by hand.
+    // Report missing words directly, in addition to parser-verdict failures.
+    // Dispatch-derived `RECORD_TYPES` and `TUNEL_SUBTYPES` cannot pass from a
+    // separate manual list that repeats the same omission.
     const unknown: string[] = [];
     let walked = 0;
     for (const { file, suite } of mine) {
-      // Exemplars only: a mutant is bytes nothing writes, and half of them
-      // exist precisely to carry a word from the wrong namespace.
+      // Mutations deliberately introduce wrong-namespace words. Check emitted
+      // vocabulary only through unmutated exemplars.
       for (const c of suite.cases.filter((x) => !x.mutation)) {
         const body = c.input.json;
         if (body === null || typeof body !== 'object') continue;
@@ -637,19 +528,13 @@ describe('conformance vectors', () => {
   });
 
   it('knows every refusal word the exemplars are minted under, and mints every word it knows', () => {
-    // The two closed sets in `crates/proto/src/link.rs`, and the reason this
-    // is separate from the check above: a refusal's words are neither a
-    // record type nor a subtype, so nothing in that walk reaches them — and
-    // the `refused` frame body carries no `type` at all, so it is skipped
-    // there outright. Four tables read these words on this side and every one
-    // of them falls back rather than refuses, which is right in front of the
-    // operator and useless as a gate: a word missing from one costs the
-    // sentence and turns nothing red.
+    // Refusal command/reason vocabularies from `crates/proto/src/link.rs` are
+    // neither record types nor subtypes. Refused frames also lack `type`, so
+    // the record-vocabulary test misses them. Four app tables read these words.
+    // Display fallbacks conceal missing sentences unless checked explicitly.
     //
-    // Both directions. A word the vectors carry and this build has no
-    // sentence for is a server ahead of the app; a word in a table that no
-    // exemplar carries is a table ahead of the protocol, and each is drift
-    // somebody has to fix.
+    // Compare both directions: every emitted word needs a sentence, and every
+    // table entry needs an exemplar so app and protocol additions cannot diverge.
     const unknown: string[] = [];
     const minted = { command: new Set<string>(), because: new Set<string>() };
     const tables = {
@@ -657,9 +542,8 @@ describe('conformance vectors', () => {
       because: { published: REFUSAL_REASONS as readonly string[], sentence: refusalReason },
     };
     for (const { file, suite } of mine) {
-      // Exemplars only, for the reason the walk above gives: half the mutants
-      // exist to carry a word from the wrong namespace, and `empty` mints one
-      // that is deliberately no word at all.
+      // Mutations can contain wrong-namespace or empty words. Check only emitted
+      // exemplar vocabulary.
       for (const c of suite.cases.filter((x) => !x.mutation)) {
         const body = c.input.json;
         if (body === null || typeof body !== 'object') continue;
@@ -689,12 +573,9 @@ describe('conformance vectors', () => {
   });
 
   it('has a sentence for every word a found transcript is refused with, and no sentence no exemplar mints', () => {
-    // The found conversation screen draws a refusal from `FOUND_REFUSAL`, and a
-    // word missing there would be a blank line where the reason should be.
-    // Both directions, as for the refusal words above: a word the vectors
-    // carry and the table lacks is a server ahead of the app, and a sentence
-    // no exemplar mints is a table ahead of the protocol. Measured: the set of
-    // `refused` words on `found_transcript` exemplars against the table's keys.
+    // Missing `FOUND_REFUSAL` entries would leave a blank reason on the found
+    // screen. Require equality between exemplar refusal words and table keys to
+    // catch additions or removals on either side.
     const minted = new Set<string>();
     const unknown: string[] = [];
     for (const { file, suite } of mine) {
@@ -719,9 +600,8 @@ describe('conformance vectors', () => {
   });
 
   it('has a sentence for every word an app is refused with except the one never drawn, and no sentence no exemplar mints', () => {
-    // `app_refused` exemplars mint one `reason` per `AppRefusal` word. The app
-    // screen draws a refusal from `APP_REFUSAL_SENTENCE`; `superseded` has none
-    // because the phone has already moved on to a newer open.
+    // App refusals need display sentences except `superseded`: that result
+    // belongs to an open request already replaced by a newer one.
     const minted = new Set<string>();
     const unknown: string[] = [];
     for (const { file, suite } of mine) {
@@ -749,10 +629,9 @@ describe('conformance vectors', () => {
   });
 
   it('has a sentence for every closed word a launch is refused with, and no sentence no exemplar mints', () => {
-    // `launch_ack` exemplars named `refused_<word>` mint one `reason` per
-    // `LaunchRefusal` word (`crates/proto/src/payload.rs`). Every other
-    // refusal reason on a launch is a sentence the server wrote, so only these
-    // are walked. Both directions, as for the refusal words above.
+    // Only `refused_<word>` launch exemplars use the closed `LaunchRefusal`
+    // vocabulary (`crates/proto/src/payload.rs`). Other launch refusal reasons
+    // are server-written sentences. Compare closed words in both directions.
     const minted = new Set<string>();
     const unknown: string[] = [];
     for (const { file, suite } of mine) {
@@ -779,10 +658,9 @@ describe('conformance vectors', () => {
   });
 
   it('skips a suite that does not declare this side, rather than asserting a vacuous pass', () => {
-    // The envelope and the signed actions are Rust-only: this app casts frames
-    // it reads and is the *writer* of a signed payload, not a reader of one.
-    // Asserting a side that can only ever accept proves nothing, and this
-    // codebase has paid for tests like that.
+    // Envelope and signed-action suites declare only Rust. The app casts
+    // envelopes and writes signed payloads. Pretending it validates them would
+    // produce accept-only tests that establish no parser behaviour.
     for (const { file, suite } of legible) {
       if (suite.sides.includes(SIDE)) continue;
       expect(
@@ -841,8 +719,8 @@ for (const { file, suite } of mine) {
 
     if (suite.suite === 'proto.server-payload') {
       it('reads a found row as found, with no task label', () => {
-        // A found row is told apart by `origin` alone; `native_task_label`
-        // admits only `[a-z0-9_-]` and so cannot carry the row's label.
+        // Found identity comes from `origin`. Its display label cannot use
+        // `native_task_label`, which permits only `[a-z0-9_-]`.
         const activity = suite.cases.find((c) => c.id === 'activity.found');
         expect(activity, 'server-payload vectors include a found row').toBeDefined();
         const parsed = parseActivity(activity!.input.json);
@@ -858,8 +736,7 @@ for (const { file, suite } of mine) {
     }
 
     it('has a validator for every shape it declares', () => {
-      // Rule 1, and the reason the gate is worth having: a shape Rust adds is
-      // a failure here until this app has a reader for it.
+      // Adding a Rust shape must fail until the app registers its validator.
       const shapes = Object.keys(suite.shapes).sort();
       expect(shapes.length, `${file} declares no shapes`).toBeGreaterThan(0);
       for (const shape of shapes) expect(() => validatorFor(suite, shape)).not.toThrow();
@@ -891,8 +768,8 @@ for (const { file, suite } of mine) {
       }
       expect(disagreements).toEqual([]);
       expect(measured, `${file} measured nothing`).toBe(suite.cases.length);
-      // A validator stuck on one answer agrees with every case of one kind and
-      // would look like a pass if the suite only ever asked for that kind.
+      // Require both outcomes so an always-accept or always-reject validator
+      // cannot pass against cases exercising only its constant answer.
       expect([...outcomes].sort(), `${file} never exercises both outcomes`).toEqual([
         'accept',
         'reject',
@@ -900,10 +777,8 @@ for (const { file, suite } of mine) {
     });
 
     it('exhibits every asymmetry it declares, measured rather than believed', () => {
-      // Both directions, not only the one this side accepts. An entry saying
-      // this app *refuses* what the other side reads is exactly as much of a
-      // claim about this language, and a stale one of those would sit in the
-      // file excusing a divergence that no longer happens.
+      // Check asymmetries in either direction. A stale declaration could excuse
+      // a disagreement that the validators no longer exhibit.
       for (const a of suite.asymmetries) {
         const ours = a.accepted_by.includes(SIDE)
           ? 'accept'
@@ -924,10 +799,8 @@ for (const { file, suite } of mine) {
           ).toBe(ours);
         }
       }
-      // Every disagreement is declared. The parity check above already fails
-      // on a validator that drifts, but this is what keeps the *reasons* in
-      // the file honest: an undeclared divergence has nobody's argument
-      // attached to it.
+      // Require reasons for all declared cross-language differences, in addition
+      // to measuring each side's verdict against its current validator.
       const undeclared = suite.cases
         .filter((c) => {
           const ours = c.verdict[SIDE]?.outcome;

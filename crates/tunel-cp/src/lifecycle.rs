@@ -1,11 +1,11 @@
-//! The resident lifecycle: which states a session can be in, what moves it
-//! between them, and what each state permits.
+//! The resident lifecycle: the states a session can be in, the events that move
+//! it between them, and the actions each state permits.
 //!
-//! Pure by construction — no registry, no locks, no launcher. A caller reports
-//! what it observed and this says what that means. That separation is what
-//! keeps a refusal from being expressed as call ordering: `verdict` may ask for
-//! evidence, but it can never stand in for evidence, so a handler cannot return
-//! before making the check it was told to make.
+//! The module is pure: it uses no registry, no locks and no launcher. A caller
+//! passes an event it observed, and the functions return what the event means.
+//! A refusal is therefore a returned value, not an ordering of calls: `verdict`
+//! can require a liveness check but never substitutes for one, so a handler
+//! cannot return before making the check the verdict asked for.
 
 use crate::launcher::Liveness;
 use serde::{Deserialize, Serialize};
@@ -13,25 +13,26 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ResidentState {
-    /// A launch is in flight and the harness has not spoken.
+    /// A launch is in flight and the harness has sent no message yet.
     Starting,
-    /// The harness has spoken.
+    /// The harness has sent a message.
     Running,
-    /// A handoff's kill is in flight and unconfirmed. Separate from
-    /// `HandedOff` because only a completed handoff hands the transcript to a
-    /// terminal; an abandoned one hands it to nobody and must settle down.
+    /// A handoff's kill is in flight and unconfirmed. It is separate from
+    /// `HandedOff` because only a completed handoff passes the transcript to a
+    /// terminal. An abandoned handoff passes it to nobody, and the record must
+    /// leave this state on a later event.
     HandingOff,
-    /// A handoff completed. A terminal may hold the transcript, which only a
-    /// measured check of the session can establish — the state itself refuses
-    /// nothing.
+    /// A handoff completed. A terminal may hold the transcript. Only a check
+    /// for a process using the session can establish that, so the state itself
+    /// refuses nothing.
     HandedOff,
-    /// Positively confirmed down.
+    /// The launcher positively confirmed the unit down.
     Stopped,
-    /// A grant reconfiguration is in progress. Generic lifecycle evidence
-    /// cannot settle either the old or replacement generation.
+    /// A grant reconfiguration is in progress. Generic lifecycle events cannot
+    /// settle either the old generation or the replacement.
     Reconfiguring,
-    /// The shim is gone and the launcher will not confirm the unit dead.
-    /// Distinct from `Stopped` because `Stopped` authorizes resume and
+    /// The shim is gone and the launcher does not confirm the unit dead. It is
+    /// distinct from `Stopped` because `Stopped` authorizes resume and
     /// irreversible removal, and neither is safe while a harness may still be
     /// writing to the transcript.
     Unreachable,
@@ -47,8 +48,8 @@ impl ResidentState {
         Self::Reconfiguring,
         Self::Unreachable,
     ];
-    /// The string the phone displays. Kept as its own method so the wire value
-    /// cannot drift with an internal rename.
+    /// The wire word the phone displays. It is written out here so an internal
+    /// rename of a variant cannot change it.
     pub fn as_wire(&self) -> &'static str {
         match self {
             ResidentState::Starting => "starting",
@@ -62,59 +63,59 @@ impl ResidentState {
     }
 }
 
-/// Something observed or done. Never a target state: a caller says what
-/// happened and this module decides what it means, so no call site can write a
-/// state the machine forbids.
+/// Something a caller observed or did. It is never a target state: the caller
+/// reports the event and [`next`] returns the transition, so no call site can
+/// write a state the table forbids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     DiskEmergency,
     DiskEmergencyStopConfirmed,
     /// A launch was issued for this record.
     Launched,
-    /// Any message from the harness that is not the shim's own `Hello`.
+    /// Any message from the harness other than the shim's own `Hello`.
     HarnessSpoke,
-    /// A handoff wrote its intent before its kill.
+    /// A handoff wrote its intent to the registry before its kill.
     HandoffDeclared,
-    /// An interrupt wrote its relaunch intent before its kill.
+    /// An interrupt wrote its relaunch intent to the registry before its kill.
     RestartDeclared,
     /// The launcher positively reported the unit gone after a kill.
     KillConfirmed,
-    /// A kill the launcher could not confirm.
+    /// The launcher could not confirm a kill.
     KillFailed,
     /// The harness reported its own clean exit.
     ///
-    /// First-hand and probe-free: the caller read a message the harness sent,
-    /// not the launcher. That is what distinguishes it from `ShimLost`, which
-    /// carries what a probe could establish, and from `KillConfirmed`, which
-    /// follows a kill somebody ordered.
+    /// The caller read a message the harness sent and ran no launcher probe.
+    /// That distinguishes it from `ShimLost`, which carries a probe's result,
+    /// and from `KillConfirmed`, which follows an ordered kill.
     HarnessExited,
     /// A connection claimed a model the control plane could not verify, and
-    /// the caller has already established the record's unit is positively
-    /// gone. No liveness rides the event because the caller may only raise it
-    /// having made that check.
+    /// the caller has already confirmed the record's unit gone. The event
+    /// carries no liveness because the caller may raise it only after that
+    /// check.
     ConnectionRefused,
-    /// A shim connection ended, carrying what the launcher could then
-    /// establish about the unit.
+    /// A shim connection ended. The liveness is the launcher's probe result
+    /// taken after the close.
     ShimLost {
         liveness: Liveness,
     },
-    /// A record sat in `Starting` past the startup deadline.
+    /// A record stayed in `Starting` past the startup deadline.
     StartupDeadlinePassed {
         liveness: Liveness,
     },
-    /// A reconciliation pass observed the unit. The caller must have
-    /// established that no shim is connected before raising this: a connected
-    /// shim is stronger evidence and belongs as `HarnessSpoke`.
+    /// A reconciliation pass probed the unit. The caller must have confirmed
+    /// that no shim is connected before raising this: a message on a
+    /// connected shim is stronger evidence and is raised as `HarnessSpoke`.
     Swept {
         liveness: Liveness,
     },
-    /// The machine stopped this resident at one of its ceilings.
+    /// The unit was stopped at one of its resource ceilings.
     ///
-    /// Raised only for a unit the caller has already established is gone, and
-    /// only on the manager's own verdict about it — so it is a narrower claim
-    /// than `Swept { Gone }`, made in the same breath and standing in for it.
+    /// Raised only for a unit the caller has already confirmed gone, and only
+    /// when the service manager's journal reports the ceiling kill. It is a
+    /// narrower claim than `Swept { Gone }` about the same probe, and the
+    /// caller raises it instead of `Swept { Gone }`.
     KilledAtLimit,
-    /// A signed/otherwise-authorized write-grant operation was durably
+    /// A signed or otherwise authorized write-grant operation was durably
     /// recorded against this running owner.
     ReconfigurationDeclared,
     /// The durable grant store accepted registration evidence for either the
@@ -125,36 +126,36 @@ pub enum Event {
     ReconfigurationGone,
 }
 
-/// What an event means for a record. `Stay` is not an error — most events are
-/// simply irrelevant to most states, and saying so explicitly is what makes the
-/// table total.
+/// What an event means for a record. A `Stay` is not an error: most events
+/// do not apply to most states, and returning `Stay` for them keeps the table
+/// total.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     To(ResidentState, Option<&'static str>),
-    /// The record is already in the right state, but nobody ever said why it
-    /// got there, and this event knows.
+    /// The record is already in the destination state but has no reason, and
+    /// this event supplies one.
     ///
-    /// It writes the reason and nothing else — no state, no fresh
-    /// `state_since`, no mark. Each of those absences is load-bearing.
-    /// `state_since` is the generation check every probe outside the registry
-    /// lock compares against, so moving it would invalidate readings taken
-    /// about a record that did not change; and the mark is what puts a line in
-    /// the conversation, so emitting one would announce a second ending for a
-    /// resident that ended once.
+    /// It writes the reason and nothing else: no state, no new `state_since`,
+    /// no mark. Each omission is required. The `state_since` field is the
+    /// generation check every probe outside the registry lock compares against, so moving
+    /// it would invalidate readings taken about a record that did not change.
+    /// A mark appends a line to the conversation, so queuing one would record
+    /// a second ending for a resident that ended once.
     ///
-    /// Distinct from `To(same_state, Some(reason))` for exactly those reasons:
-    /// the two look equivalent and are not.
+    /// For those two reasons it is not equivalent to
+    /// `To(same_state, Some(reason))`, although the two look equivalent.
     Explain(&'static str),
     Stay,
 }
 
-/// The explanations that ride the activity map beside a state the user did not
-/// choose. Held here rather than at the call sites so one state cannot be
-/// captioned two different ways depending on which sweep reached it first.
+/// The reasons shown on the activity map beside a state the operator did not
+/// choose. They are defined here rather than at the call sites, so one state
+/// cannot get two captions depending on which sweep moved it.
 ///
-/// Each is a caption under a resident's name, so it says what happened in a
-/// few words and leaves out how the machine found out. The ones that leave a
-/// process possibly alive say so, because that is what the operator acts on.
+/// Each is a caption under a resident's name: it says what happened in a few
+/// words and not how the control plane detected it. A caption for a state in
+/// which the process may still be alive says so, because that decides the
+/// operator's next action.
 const REASON_KILL_FAILED: &str = "Handoff failed — may still be running";
 const REASON_UNREACHABLE: &str = "Lost contact — may still be running";
 const REASON_NEVER_ARRIVED: &str = "Never started";
@@ -162,59 +163,56 @@ const REASON_NEVER_ARRIVED_UNKNOWN: &str = "Never started";
 const REASON_SWEPT_GONE: &str = "Ended unexpectedly";
 const REASON_SWEPT_ALIVE: &str = "Still running";
 const REASON_HANDOFF_ABANDONED: &str = "Handoff unconfirmed — stopped";
-/// What the operator is told about a resident the machine stopped.
+/// The reason shown for a resident stopped at its memory ceiling.
 ///
-/// Short, and in the machine's voice rather than the resident's, because it is
-/// a fact about the unit and not about the work: the model did not stop, it was
-/// stopped. It cannot come from the resident at all — the shim is *inside* the
-/// ceiling and is killed with the rest of the unit — so the control plane
-/// writes it, and this is the whole of what the operator gets.
+/// It describes the unit, not the work: the model did not stop on its own, the
+/// unit was stopped. The resident cannot report it, because the shim runs
+/// inside the same cgroup and is killed with the rest of the unit. The control
+/// plane writes it, and it is the only account the operator receives.
 const REASON_MEMORY_LIMIT: &str = "stopped at a memory limit";
 pub const REASON_DISK_EMERGENCY: &str =
     "Tunel stopped this resident because a writable filesystem reached its emergency reserve.";
-/// The only account the operator gets of a connection that was turned away:
-/// the resident ended before it was known which model it was, so nothing it
-/// sent was believed.
+/// The only account the operator receives of a refused connection: the unit
+/// ended before the control plane verified which model the connection belonged
+/// to, so none of its messages were accepted.
 const REASON_CONNECTION_REFUSED: &str = "Ended before it could be verified";
 
-/// The transition table. Total over state and event.
+/// The transition table, total over state and event.
 ///
-/// Every inner match is exhaustive over `ResidentState` with no wildcard arm:
-/// a state this table has not considered is a compile error here, not a
-/// silent `Stay`. A wildcard would let a new state fall through `KillConfirmed`
-/// to `Stopped` or through `HarnessSpoke` to `Running` without anyone having
-/// decided that was correct.
+/// Every inner match is exhaustive over `ResidentState` with no wildcard arm,
+/// so a new state is a compile error here rather than a silent `Stay`. A
+/// wildcard would let a new state reach `Stopped` through `KillConfirmed` or
+/// `Running` through `HarnessSpoke` without an explicit decision.
 pub fn next(from: ResidentState, ev: &Event) -> Step {
     use Event as E;
     use ResidentState as S;
     match ev {
-        // A harness message is positive liveness, and outranks every recorded
-        // reason a record might have for claiming otherwise — with one
-        // exception, and the exception is about what a `Stay` can cost.
+        // A harness message proves the process is alive and overrides any
+        // recorded reason for another state, with one exception.
         //
-        // `HandingOff` is a kill somebody declared and has not heard back
-        // from, so a harness speaking inside that window is the process the
-        // kill is aimed at. Holding cannot strand the record: every exit from
-        // `HandingOff` carries its own evidence — `KillConfirmed`,
-        // `KillFailed`, or a sweep that reads the unit. Promoting instead
-        // loses the `handed-off` word the operator was told, and the session
-        // ends up recorded as stopped when it was handed to a terminal.
+        // The state `HandingOff` is a declared kill not yet confirmed, so a
+        // message in that window comes from the process the kill targets. Staying cannot
+        // leave the record stuck, because every exit from `HandingOff` has its
+        // own event: `KillConfirmed`, `KillFailed`, or a sweep that probes the
+        // unit. Moving to `Running` instead would drop the `handed-off` word
+        // the operator was shown, and the session would end up recorded as
+        // stopped when it was handed to a terminal.
         //
-        // The other down states keep their promotion, and that is not
-        // symmetry: `ConnectionRefused` reaches `Stopped` with no kill at all,
-        // raised when the peer of a perfectly healthy shim could not be read,
-        // and the shim's 250 ms reconnect is the only thing that rescues such
-        // a record. A `Stay` there would freeze a live resident as `stopped`,
-        // which authorizes an irreversible `forget`. What stops a *dead*
-        // process's buffered message from undoing a stop is not this table —
-        // the table cannot see which connection a message arrived on — but the
-        // registration-time rule in `Cp::promote_if_fresh`.
+        // The other down states move to `Running`, for a different reason:
+        // `ConnectionRefused` reaches `Stopped` with no kill at all, raised
+        // when the peer of a healthy shim could not be read, and the shim's
+        // reconnect (every `RECONNECT_INTERVAL` in `tunel-resident`) is the
+        // only way back for such a record. A `Stay` there would hold a live
+        // resident at `stopped`, which authorizes an irreversible `forget`.
+        // This table does not receive the connection a message arrived on, so
+        // it cannot stop a dead process's buffered message from undoing a
+        // stop. The registration-time rule in `Cp::promote_if_fresh` does.
         E::HarnessSpoke => match from {
             S::Running | S::HandingOff | S::Reconfiguring => Step::Stay,
             S::Starting | S::HandedOff | S::Stopped | S::Unreachable => Step::To(S::Running, None),
         },
-        // Only issued for a record `verdict` permitted, so the down states are
-        // the only ones that can legitimately receive it.
+        // Raised only for a record `verdict` permitted, so only the down states
+        // can legitimately receive it.
         E::Launched => match from {
             S::HandedOff | S::Stopped => Step::To(S::Starting, None),
             S::Starting | S::Running | S::HandingOff | S::Unreachable | S::Reconfiguring => {
@@ -252,9 +250,9 @@ pub fn next(from: ResidentState, ev: &Event) -> Step {
             | S::Unreachable
             | S::Reconfiguring => Step::To(S::Stopped, Some(REASON_DISK_EMERGENCY)),
         },
-        // A kill that was not confirmed cannot justify a down state. Only a
-        // declared handoff has a state to undo; every other caller left the
-        // record alone before the kill and has nothing to put back.
+        // An unconfirmed kill cannot justify a down state. Only a declared
+        // handoff has a state to undo. Every other caller left the record
+        // unchanged before the kill and has nothing to restore.
         E::KillFailed => match from {
             S::HandingOff => Step::To(S::Running, Some(REASON_KILL_FAILED)),
             S::Starting
@@ -264,30 +262,30 @@ pub fn next(from: ResidentState, ev: &Event) -> Step {
             | S::Unreachable
             | S::Reconfiguring => Step::Stay,
         },
-        // A harness's own report of a clean exit is first-hand evidence of
-        // death, and needs no launcher probe to be believed.
+        // The harness's own report of a clean exit is direct evidence that it
+        // ended, and needs no launcher probe.
         //
-        // The three live-state `Stay`s are guards, not omissions. A `Starting`
-        // record may be a replacement whose predecessor is the one exiting, so
-        // an exit there would write off the launch that replaced it. The two
-        // handoff states record a transfer somebody asked for, whose kill is
-        // precisely what makes the harness exit; reading that as the session
-        // ending would replace `handed-off` — the only thing that explains on
-        // the activity map why the session is down — with `stopped`.
+        // The three `Stay`s on live states are deliberate. A `Starting` record
+        // may be a replacement whose predecessor is the one exiting, so moving
+        // it would mark the replacement launch stopped. The two handoff states
+        // record a requested transfer whose kill is what makes the harness
+        // exit. Treating that exit as the session ending would replace
+        // `handed-off`, the only word on the activity map that says why the
+        // session is down, with `stopped`.
         //
-        // `Stopped` stays put so an exit is accounted for once. The record is
-        // already where the exit would put it, and restamping it would restart
-        // the window reconciliation measures and re-announce an end the
-        // operator has already been told about.
+        // A `Stopped` record stays so an exit is recorded once. The record is already in
+        // the destination state. A new `state_since` would reset the age that
+        // reconciliation measures from it, and a second mark would record an
+        // ending the trace already holds.
         E::HarnessExited => match from {
             S::Running | S::Unreachable => Step::To(S::Stopped, None),
             S::Starting | S::HandingOff | S::HandedOff | S::Stopped | S::Reconfiguring => {
                 Step::Stay
             }
         },
-        // Only a launch still in flight can be ended by a connection nothing
-        // could verify: any other state was reached by evidence about the
-        // resident itself, which an unverifiable claim must not overwrite.
+        // Only a launch still in flight can be ended by an unverified
+        // connection. Every other state was reached by evidence about the
+        // resident itself, which an unverified claim must not overwrite.
         E::ConnectionRefused => match from {
             S::Starting => Step::To(S::Stopped, Some(REASON_CONNECTION_REFUSED)),
             S::Running
@@ -298,10 +296,10 @@ pub fn next(from: ResidentState, ev: &Event) -> Step {
             | S::Reconfiguring => Step::Stay,
         },
         // A `Starting` record may be a replacement launch whose predecessor's
-        // connection is closing, and the middle of a handoff is where a shim is
-        // *expected* to end; both settle on evidence elsewhere. A unit that is
-        // demonstrably alive with its shim gone may still reconnect, and is not
-        // a resident whose death is unproven.
+        // connection is closing, and a shim is expected to end during a
+        // handoff. Both settle on other events. A unit probed alive with its
+        // shim gone may still reconnect, so it stays `Running` rather than
+        // moving to `Unreachable`.
         E::ShimLost { liveness } => match from {
             S::Running => match liveness {
                 Liveness::Gone => Step::To(S::Stopped, None),
@@ -321,7 +319,8 @@ pub fn next(from: ResidentState, ev: &Event) -> Step {
                 Liveness::Unknown(_) => {
                     Step::To(S::Unreachable, Some(REASON_NEVER_ARRIVED_UNKNOWN))
                 }
-                // Alive and silent is not death, and the sweep keeps watching.
+                // A live unit that has sent nothing is not dead. Later sweeps
+                // probe it again.
                 Liveness::Alive => Step::Stay,
             },
             S::Running
@@ -331,26 +330,21 @@ pub fn next(from: ResidentState, ev: &Event) -> Step {
             | S::Unreachable
             | S::Reconfiguring => Step::Stay,
         },
-        // `Unknown` never moves a record: a transient probe failure must not
-        // flap one into `Unreachable`, which `ShimLost` reaches with real
-        // evidence instead.
-        // A ceiling kill is a death with a cause attached, so it says more
-        // than `Swept { Gone }` would about the same unit — but only about the
-        // states where the resident was still supposed to be running.
-        // `HandingOff` and `HandedOff` are a session a terminal is taking
-        // over, and are not a session the machine ended.
+        // A ceiling kill is an ending with a known cause, so it says more than
+        // `Swept { Gone }` about the same unit, but only for states in which
+        // the resident was expected to be running. The two handoff states are
+        // a session a terminal is taking over, not one the ceiling ended.
         //
-        // `Stopped` is already where the kill would put it, so it moves no
-        // state — but it is reached with no reason at all by the ordinary
-        // path, and that is the case this arm exists for. A ceiling kill
-        // empties the cgroup the shim is inside, so the connection closes and
-        // `ShimLost { Gone }` writes `Stopped` with no explanation, in the
-        // same instant, long before any sweep can ask the manager what
-        // happened. Answering `Stay` there left the operator's row saying a
-        // session stopped and nothing more — measured on 7 September 2026,
-        // when a resident was killed at its wall and the row was silent about
-        // it. `Explain` writes the sentence onto the record it was owed
-        // without re-announcing the ending.
+        // From `Stopped` the arm moves no state, since it is the destination.
+        // The ordinary path reaches `Stopped` with no reason, and this arm
+        // exists for that case. A ceiling kill empties the cgroup the shim
+        // runs in, so the connection closes and `ShimLost { Gone }` writes
+        // `Stopped` with no reason at once, long before any sweep can ask the
+        // service manager what happened. Answering `Stay` there left the
+        // operator's row reading only that the session stopped: observed on
+        // 7 September 2026, when a resident was killed at its memory ceiling
+        // and the row gave no reason. The `Explain` step writes the reason onto
+        // the record without queuing a second ending.
         E::KilledAtLimit => match from {
             S::Starting | S::Running | S::Unreachable => {
                 Step::To(S::Stopped, Some(REASON_MEMORY_LIMIT))
@@ -384,6 +378,9 @@ pub fn next(from: ResidentState, ev: &Event) -> Step {
         },
         E::Swept { liveness } => match from {
             S::Reconfiguring => Step::Stay,
+            // A probe result of `Unknown` never moves a record: a transient probe failure must
+            // not move one back and forth into `Unreachable`, which
+            // `ShimLost` reaches on a probe made when the connection closed.
             S::Starting | S::Running => match liveness {
                 Liveness::Gone => Step::To(S::Stopped, Some(REASON_SWEPT_GONE)),
                 Liveness::Alive | Liveness::Unknown(_) => Step::Stay,
@@ -407,30 +404,30 @@ pub fn next(from: ResidentState, ev: &Event) -> Step {
     }
 }
 
-/// What something that happened to a session owes the trace: the `subtype` of
-/// the control-plane record that will say it happened.
+/// The `subtype` of the control-plane trace record that reports an event in a
+/// session's life. The registry queues one per event until the daemon appends
+/// the record to the trace.
 ///
-/// Seven of these are what a *transition* owes, and [`mark`] below is the total
-/// table deciding which. The eighth, `Refused`, is not a transition and `mark`
-/// never returns it: a command turned away at the wire moves no state, and the
-/// process that refused it raises the obligation directly. It shares this enum
-/// and the queue this enum rides because it shares everything else — recorded
-/// under the registry file lock by whichever process refused, paid into the
-/// trace by the daemon alone, and read by the phone as one more rule across the
-/// conversation. A second queue beside this one would let the account of a
-/// session come out of order with itself.
+/// Seven variants are queued by a *transition*, and [`mark`] is the total table
+/// that selects them. The eighth, `Refused`, is not a transition and `mark`
+/// never returns it: a command refused at the wire changes no state, and the
+/// process that refused it queues the mark directly. It shares this enum and
+/// its queue because everything else is shared: whichever process refused
+/// queues it under the registry file lock, only the daemon appends it to the
+/// trace, and the phone draws it as one more rule across the conversation. A
+/// second queue would let a session's records reach the trace out of order.
 ///
-/// **snake_case, and not the state vocabulary.** `ResidentState::as_wire`
-/// produces kebab-case words for the activity map; these are subtypes of the
-/// trace's `{"type":"tunel","subtype":…}` record kind, whose namespace is
-/// snake_case and already holds `handed_off`, `picked_up`, `approval_request`
-/// and `approval_resolved`. Two vocabularies on one wire, and confusing them
-/// puts a word in a stored trace that no reader is looking for.
+/// **The words are snake_case, not the state vocabulary.**
+/// The method `ResidentState::as_wire` produces kebab-case words for the activity map.
+/// These are subtypes of the trace's `{"type":"tunel","subtype":…}` record
+/// kind, whose namespace is snake_case and already holds `handed_off`,
+/// `picked_up`, `approval_request` and `approval_resolved`. Writing a word from
+/// the wrong vocabulary stores a subtype that no reader matches.
 ///
-/// `HandedOff` and `PickedUp` are the two that already exist, reused rather
-/// than respelled. A second spelling of one concept would sit in stored traces
-/// forever, and every future renderer — and every agent reading a trace as an
-/// account — would have to know both.
+/// The variants `HandedOff` and `PickedUp` reuse the two subtypes that
+/// already existed. A
+/// second spelling of one concept would stay in stored traces permanently, and
+/// every renderer and every agent reading a trace would have to accept both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MarkKind {
@@ -438,30 +435,29 @@ pub enum MarkKind {
     PickedUp,
     /// A relaunch was ordered for a session that was down.
     Resumed,
-    /// A relaunch of a running session was ordered, so it was interrupted.
+    /// A relaunch of a running session was ordered, which interrupts it.
     Interrupted,
     /// A handoff's kill was confirmed: a terminal may now hold the transcript.
     HandedOff,
-    /// The resident was positively confirmed down.
+    /// The launcher positively confirmed the unit down.
     Stopped,
     /// The harness reported its own clean exit.
     Exited,
-    /// The shim is gone and the launcher would not confirm the unit dead.
+    /// The shim is gone and the launcher did not confirm the unit dead.
     Unreachable,
-    /// A command aimed at this session was refused at the wire and never acted
-    /// on.
+    /// A command aimed at this session was refused at the wire and not
+    /// executed.
     ///
-    /// Both words are closed sets minted by `proto::link`, and that is the
-    /// whole of what the record may say. A parser's own error message names the
-    /// offending field, which on an unknown field is the sender's bytes
-    /// verbatim; a refusal that carried one would put text a malformed frame
-    /// chose into a durable trace the operator reads.
+    /// Both fields are closed sets defined by `proto::link`, and they are all
+    /// the record may contain. A parser's error message names the offending
+    /// field, and for an unknown field that name is the sender's bytes
+    /// verbatim. Storing such a message would put text chosen by a malformed
+    /// frame into a durable trace the operator reads.
     ///
-    /// It carries no sentence. The words a person is shown are the phone's,
-    /// drawn from these two, for the same reason the lifecycle marks' labels
-    /// are: a table on the client fails to compile when a subtype arrives with
-    /// nothing saying how to read it, where server prose would simply be
-    /// rendered as it stood.
+    /// It carries no sentence. The phone composes the text a person reads from
+    /// these two words, as it does for the lifecycle marks' labels: the
+    /// client's table fails to compile when a subtype has no entry, whereas
+    /// server prose would be rendered unchecked.
     Refused {
         command: proto::link::RefusedCommand,
         because: proto::link::RefusalReason,
@@ -469,21 +465,20 @@ pub enum MarkKind {
 }
 
 impl MarkKind {
-    /// The subtype the record carries. Its own method for the reason
-    /// [`ResidentState::as_wire`] is: these words go into a durable trace and
-    /// are read back months later, so they must not drift with a rename here.
+    /// The subtype the record carries. It is a method for the same reason as
+    /// [`ResidentState::as_wire`]: the words are stored in a durable trace and
+    /// read back months later, so a variant rename must not change them.
     ///
-    /// Delegated to [`MarkDetail`] rather than matched here a second time. The
-    /// word and the fields that ride with it are one decision — `refused` is
-    /// the only subtype that carries anything — and two matches over the same
-    /// eight variants is how a subtype comes to be spelled one way in the
-    /// registry and another on the wire.
+    /// It delegates to [`MarkDetail`] rather than matching a second time. The
+    /// word and the fields sent with it are one decision (`refused` is the only
+    /// subtype with fields), and a second match over the same eight variants
+    /// could spell a subtype one way in the registry and another on the wire.
     pub fn as_subtype(&self) -> &'static str {
         self.detail().as_subtype()
     }
 
-    /// What this mark puts on the wire, with the two words a refusal carries
-    /// attached to the one subtype that may carry them.
+    /// The wire form of this mark. Only `Refused` carries the refusal's two
+    /// words.
     pub fn detail(&self) -> MarkDetail {
         match *self {
             MarkKind::PickedUp => MarkDetail::PickedUp,
@@ -498,37 +493,35 @@ impl MarkKind {
     }
 }
 
-/// The record kind the control plane's own trace records carry, as a type
-/// rather than a literal.
+/// The record kind of the control plane's own trace records.
 ///
-/// One word, and it is a type because it is the field a reader dispatches on:
-/// a `tunel`-authored record rides the same `trace` frame as everything the
-/// harness produced, and `body.type == "tunel"` is the whole of what tells
-/// them apart. The same namespace carries the approval card's subtypes; this
-/// declares the word, not the set of subtypes in it.
+/// It is a type rather than a literal because readers dispatch on it: a record
+/// written by the control plane travels in the same `trace` frame as the
+/// harness's records, and `body.type == "tunel"` is the only field that tells
+/// them apart. The approval card's subtypes use the same namespace. This type
+/// declares the word, not the set of subtypes under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordKind {
     Tunel,
 }
 
-/// The subtype vocabulary as it reaches a phone, with what each subtype is
-/// allowed to carry.
+/// The subtype vocabulary as sent to a phone, with the fields each subtype may
+/// carry.
 ///
-/// Separate from [`MarkKind`] because the two are not the same statement.
-/// `MarkKind` is what the **registry file** holds while an obligation waits to
-/// be paid, and serde spells its `Refused` variant `{"refused":{…}}` —
-/// externally tagged, because that file is a Rust structure both processes
-/// read back. This is what the **trace** holds: `subtype` beside `type`, flat,
-/// read by a client that matches on a word. Writing one type for both would
-/// force one of those two shapes onto the other, and the registry's shape is
-/// not a shape the phone has ever seen.
+/// It is separate from [`MarkKind`] because the two serialize differently.
+/// The type `MarkKind` is what the **registry file** holds while a mark is
+/// queued, and
+/// serde writes its `Refused` variant as `{"refused":{…}}`, externally tagged,
+/// because both processes read that file back as a Rust structure. This type
+/// is what the **trace** holds: a flat `subtype` beside `type`, read by a
+/// client that matches on the word. One type for both would force one shape
+/// onto the other, and the phone has never received the registry's shape.
 ///
-/// Internally tagged on `subtype`, so `command` and `because` are expressible
-/// on `refused` and **nowhere else**. That is the property worth the enum: the
-/// two words are a closed set minted by `proto::link`, and a lifecycle mark
-/// that could carry them would be a record claiming a command was refused when
-/// none was.
+/// It is internally tagged on `subtype`, so `command` and `because` can appear
+/// on `refused` and **nowhere else**. The two words are closed sets defined by
+/// `proto::link`, and a lifecycle mark able to carry them could claim a
+/// command was refused when none was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub enum MarkDetail {
@@ -546,14 +539,14 @@ pub enum MarkDetail {
 }
 
 impl MarkDetail {
-    /// Every subtype word a mark can put in a trace, in one list something can
-    /// walk rather than keep in step by hand.
+    /// Every subtype word a mark can write to a trace, as a list a test can
+    /// iterate.
     ///
-    /// The phone mirrors these words in its own table, and until this round the
-    /// only statement that the two agreed was a prose comment on each side. A
-    /// ninth variant cannot be added without [`MarkDetail::as_subtype`] below
-    /// failing to compile, which is what keeps this list from being the only
-    /// thing anyone remembers to update.
+    /// The phone mirrors these words in its own table, and this list lets a
+    /// test compare the two instead of relying on a prose comment on each
+    /// side. A ninth variant makes [`MarkDetail::as_subtype`] fail to compile
+    /// until it has a word, so the variant cannot be added without visiting
+    /// that match.
     pub const SUBTYPES: [&'static str; 8] = [
         "picked_up",
         "resumed",
@@ -565,9 +558,9 @@ impl MarkDetail {
         "refused",
     ];
 
-    /// The word itself. Exhaustive with no catch-all arm, for the same reason
-    /// [`next`] is: a subtype nobody decided a spelling for is a compile error
-    /// here, not a variant name leaking onto the wire through a derive.
+    /// Exhaustive with no catch-all arm, for the same reason as [`next`]: a
+    /// subtype without a chosen spelling is a compile error here, rather than
+    /// a variant name reaching the wire through a derive.
     pub fn as_subtype(&self) -> &'static str {
         match self {
             MarkDetail::PickedUp => "picked_up",
@@ -582,27 +575,26 @@ impl MarkDetail {
     }
 }
 
-/// The trace record one owed mark becomes.
+/// The trace record body appended for one queued mark.
 ///
-/// This is the whole of the control plane's lifecycle vocabulary as a phone
-/// receives it, written once. Every field is here because a site builds it
-/// today, and the type serializes to exactly those bytes — including which
-/// keys are left out — so porting a construction site onto it cannot rewrite
-/// the protocol.
+/// It is the control plane's entire lifecycle vocabulary as a phone receives
+/// it, defined once. Each field exists because a construction site writes it,
+/// and the type serializes to exactly those bytes, including which keys are
+/// omitted, so moving a construction site onto it cannot change the protocol.
 ///
-/// Two fields are worth reading twice:
+/// Two fields need care:
 ///
-/// - **`state_since` is when the thing recorded happened**, not when the
-///   record was written. A drain stamps the frame's own `ts` at drain time, so
-///   a marker paid a minute — or a daemon restart — after the transition would
-///   otherwise say the wrong `when` even though the obligation knew the right
-///   one. It is not `last_trace_ts`, which is when the resident last spoke and
-///   which a working resident refreshes forever.
-/// - **`reason` is a sentence this server wrote**, shown to a person as it
-///   stands, and it rides only the marks whose subtype does not say why on its
-///   own. A refusal never carries one: its account is the two machine words in
-///   [`MarkDetail::Refused`], and the sentence a person reads for it is
-///   composed on the phone.
+/// - **`state_since` is the time of the recorded event**, not the time the
+///   record was written. The drain stamps the frame's own `ts` at drain time,
+///   so a mark appended a minute, or a daemon restart, after the transition
+///   would otherwise carry the wrong time although the queued mark held the
+///   right one. It is not `last_trace_ts`, the time the resident last sent a
+///   message, which a working resident keeps updating.
+/// - **`reason` is a sentence this server wrote**, shown to a person
+///   unchanged, and only on marks whose subtype does not state the cause. A
+///   refusal never carries one: its content is the two machine words in
+///   [`MarkDetail::Refused`], and the phone composes the sentence a person
+///   reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkerBody {
     #[serde(rename = "type")]
@@ -615,8 +607,7 @@ pub struct MarkerBody {
 }
 
 impl MarkerBody {
-    /// The record an obligation owes, from the three things an obligation
-    /// holds.
+    /// Builds the record body from the three fields a queued mark holds.
     pub fn of(mark: MarkKind, state_since: u64, reason: Option<String>) -> MarkerBody {
         MarkerBody {
             record: RecordKind::Tunel,
@@ -626,17 +617,17 @@ impl MarkerBody {
         }
     }
 
-    /// The body bytes to put in a frame. Infallible in practice — every field
-    /// is plain JSON data — and one place saying so rather than an `expect` at
-    /// each construction site.
+    /// The body to put in a frame. Serialization cannot fail because every
+    /// field is plain JSON data, and this one `expect` replaces one at each
+    /// construction site.
     pub fn to_body(&self) -> serde_json::Value {
         serde_json::to_value(self).expect("a marker body is plain JSON data")
     }
 }
 
-/// A mark, with the account that rides it where the subtype alone does not say
-/// why. Only one cell of the table below carries one: a refused connection is
-/// the single case where the operator has no other source for what happened.
+/// A mark, with a reason where the subtype alone does not state the cause.
+/// Only one cell of [`mark`] sets a reason: a refused connection is the only
+/// case in which the operator has no other source for what happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mark {
     pub kind: MarkKind,
@@ -656,61 +647,60 @@ impl Mark {
     }
 }
 
-/// What a transition owes the trace. Total over the whole triple, and
-/// **exhaustive with no catch-all arm**, so a seventh state or a new event
-/// cannot be added without this failing to compile. A wildcard here would let
-/// a new transition slip in silently owing nothing, which is a hole in an
-/// account rather than a missing feature.
+/// The mark a transition queues for the trace, if any. Total over the whole
+/// triple and **exhaustive with no catch-all arm**, so a new state or event
+/// cannot be added without this failing to compile. A wildcard would let a new
+/// transition queue no mark without anyone deciding so, leaving a gap in the
+/// session's trace.
 ///
-/// Read against `next`, not instead of it: this is only ever consulted for a
-/// transition `next` already decided, so `to` is what `next` returned. Where
-/// the destination is what distinguishes the mark — a lost shim confirmed gone
-/// against one that could not be read — this matches on `to` rather than
-/// re-reading the liveness, so the two functions cannot come to disagree about
-/// what a `Liveness` means. Where the *origin* is what distinguishes it — a
-/// relaunch of a handed-off session against a stopped one — it matches on
-/// `from`, because by the destination they are identical.
+/// It is consulted only for a transition [`next`] already decided, so `to` is
+/// what `next` returned. Where the destination distinguishes the mark (a lost
+/// shim confirmed gone against one whose probe failed), it matches on `to`
+/// rather than on the liveness again, so the two functions cannot disagree
+/// about what a `Liveness` means. Where the origin distinguishes it (a
+/// relaunch of a handed-off session against a stopped one), it matches on
+/// `from`, because the destination is the same.
 ///
-/// Four things the table decides that are not obvious:
+/// Four decisions in the table that are not obvious:
 ///
-/// - **`HarnessSpoke` never owes a mark.** `Launched` owns the pick-up and
+/// - **`HarnessSpoke` never queues a mark.** `Launched` queues the pick-up and
 ///   resume marks because it is the only transition that can tell a pick-up
-///   from a fresh launch's first words: by the time the harness speaks the
-///   from-state is gone, and `(Starting, HarnessSpoke, Running)` looks the same
-///   either way.
-/// - **`Swept { Alive }` never owes a mark.** It corrects this control plane's
-///   own bookkeeping; nothing happened to the session for a reader to be told
-///   about.
-/// - **`HandoffDeclared` owes nothing**, because the mark rides `KillConfirmed`.
-///   Marking at declaration would need a retraction on `KillFailed`, and a
-///   trace has no retractions. A handoff whose CLI dies after its kill is swept
-///   instead, and ends as `Swept { Gone }`'s `stopped` — a later sentence, still
-///   true, in order.
-/// - **`interrupted` survives a failed interrupt.** `KillFailed` from `Starting`
-///   is a `Stay`, so the mark stands even though the interrupt did not complete.
-///   These marks say what was *ordered*, not what was witnessed, exactly as
-///   `Launched`'s two do.
+///   from a fresh launch: by the time the harness sends a message the origin
+///   state is gone, and `(Starting, HarnessSpoke, Running)` is the same in both
+///   cases.
+/// - **`Swept { Alive }` never queues a mark.** It corrects the control
+///   plane's own record, and nothing happened to the session.
+/// - **`HandoffDeclared` queues nothing**, because the mark is queued on
+///   `KillConfirmed`. Marking at declaration would need a retraction on
+///   `KillFailed`, and a trace has no retractions. A handoff whose CLI dies
+///   after its kill is resolved by a sweep instead, and ends with
+///   `Swept { Gone }`'s `stopped`, a later record that is still true and in
+///   order.
+/// - **`interrupted` stays after a failed interrupt.** `KillFailed` from
+///   `Starting` is a `Stay`, so the mark remains although the interrupt did
+///   not complete. These marks record what was *ordered*, not what was
+///   observed, as `Launched`'s two do.
 ///
-/// One case is knowingly left open. `(Stopped, Swept { Alive }, Running)` and
-/// `(Stopped, HarnessSpoke, Running)` can follow a `stopped` mark already in the
-/// trace, leaving an account that shows speech after a confirmed death with
-/// nothing correcting it. Writing no retraction is the decision for now; anyone
-/// widening this table should see the case rather than rediscover it.
+/// One case is deliberately left open. `(Stopped, Swept { Alive }, Running)`
+/// and `(Stopped, HarnessSpoke, Running)` can follow a `stopped` mark already
+/// in the trace, so the trace shows messages after a confirmed stop with no
+/// record correcting it. No retraction is written. This is stated here so a
+/// change to the table takes the case into account.
 ///
-/// The `HarnessSpoke` half of that is now narrow rather than open. It stays in
-/// the table because `ConnectionRefused` reaches `Stopped` with no kill at all,
-/// so a live shim's reconnect has to be able to lift the record back; what it
-/// must not lift is a message a *dead* process had already buffered. The table
-/// cannot tell those apart — it never sees which connection a message arrived
-/// on — so the distinction is drawn in `Cp::promote_if_fresh`, which compares
-/// the connection's registration time against the record's `state_since`
-/// inside the registry transaction. What reaches this arm from `Stopped` is
-/// therefore a connection that registered after the stop was written.
+/// The `HarnessSpoke` case is narrow. The transition stays in the table
+/// because `ConnectionRefused` reaches `Stopped` with no kill at all, so a
+/// live shim's reconnect must be able to move the record back to `Running`.
+/// A message a dead process had already buffered must not. The table does not
+/// receive the connection a message arrived on, so `Cp::promote_if_fresh`
+/// makes that distinction: inside the registry transaction it compares the
+/// connection's registration time against the record's `state_since`. A
+/// message reaching this arm from `Stopped` therefore comes from a connection
+/// registered after the stop was written.
 ///
-/// It never answers `MarkKind::Refused`. A refused command moves no state and
-/// raises no event, so there is no cell here for it to sit in; the process that
-/// refused records that obligation itself. Adding an arm that returns one would
-/// mean a transition had started standing for a refusal.
+/// It never returns `MarkKind::Refused`. A refused command changes no state
+/// and raises no event, so the table has no cell for it, and the refusing
+/// process queues that mark itself. An arm returning one would make a
+/// transition stand for a refusal.
 pub fn mark(from: ResidentState, ev: &Event, to: ResidentState) -> Option<Mark> {
     use Event as E;
     use ResidentState as S;
@@ -746,9 +736,9 @@ pub fn mark(from: ResidentState, ev: &Event, to: ResidentState) -> Option<Mark> 
             | S::Unreachable
             | S::Reconfiguring => None,
         },
-        // The only mark carrying a reason. The refusal's account exists nowhere
-        // else: no state word says why a launch that never connected was
-        // disbelieved rather than merely lost.
+        // The only mark carrying a reason. No other record explains it: no
+        // state word says that a launch was stopped because its connection
+        // could not be verified, rather than lost.
         E::ConnectionRefused => match to {
             S::Stopped => Mark::because(MarkKind::Stopped, REASON_CONNECTION_REFUSED),
             S::Starting
@@ -768,9 +758,9 @@ pub fn mark(from: ResidentState, ev: &Event, to: ResidentState) -> Option<Mark> 
             S::Unreachable => Mark::of(MarkKind::Unreachable),
             S::Starting | S::Running | S::HandingOff | S::HandedOff | S::Reconfiguring => None,
         },
-        // `Swept { Gone }` is the one sweep that records something about the
-        // session; `Alive` and `Unknown` move a record for this control plane's
-        // own sake and owe nothing.
+        // A sweep result of `Gone` is the only one that reports something
+        // about the session. The results `Alive` and `Unknown` correct the control plane's
+        // own record and queue nothing.
         E::Swept { .. } => match to {
             S::Stopped => Mark::of(MarkKind::Stopped),
             S::Starting
@@ -780,12 +770,12 @@ pub fn mark(from: ResidentState, ev: &Event, to: ResidentState) -> Option<Mark> 
             | S::Unreachable
             | S::Reconfiguring => None,
         },
-        // The same `stopped` record every other confirmed death owes, and it
-        // is written by the control plane because the shim cannot: the shim is
-        // inside the cgroup that was killed. It carries no reason of its own
-        // because `next` already wrote one onto the record, and the queue
-        // takes that where a mark names none — so the trace and the activity
-        // map say the same sentence rather than two.
+        // The same `stopped` mark as every other confirmed stop. The control
+        // plane writes it because the shim cannot: the shim is inside the
+        // killed cgroup. The mark has no reason of its own because `next`
+        // already wrote one onto the record, and the queue uses the record's
+        // reason when a mark has none, so the trace and the activity map show
+        // the same sentence.
         E::KilledAtLimit => match to {
             S::Stopped => Mark::of(MarkKind::Stopped),
             S::Starting
@@ -797,8 +787,8 @@ pub fn mark(from: ResidentState, ev: &Event, to: ResidentState) -> Option<Mark> 
         },
         E::ReconfigurationDeclared | E::ReconfigurationRegistered => None,
         // The grant store positively established that no generation of the
-        // reconfigured resident remains running: a confirmed death, owed the
-        // same `stopped` record as every other.
+        // reconfigured resident remains running. That is a confirmed stop and
+        // queues the same `stopped` mark as every other.
         E::ReconfigurationGone => match to {
             S::Stopped => Mark::of(MarkKind::Stopped),
             S::Starting
@@ -811,7 +801,6 @@ pub fn mark(from: ResidentState, ev: &Event, to: ResidentState) -> Option<Mark> 
     }
 }
 
-/// What a device is asking for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     PickUp,
@@ -819,16 +808,16 @@ pub enum Action {
     Stop,
 }
 
-/// What the durable state permits. `NeedsFreeSession` is the load-bearing
-/// variant: durable state decides whether the caller must look for a live
-/// harness, and never decides the answer by itself. A handler cannot return
-/// before the check, because the check is what it was handed.
+/// What the durable state permits. With `NeedsFreeSession` the durable state
+/// decides only that the caller must check for a live harness process using
+/// the session, never the answer itself. A handler cannot return before the
+/// check, because the check is the value it received.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Allowed,
     NeedsFreeSession,
-    /// The word the phone is answered with. One per state: no word here stands
-    /// for two states, so a refusal can never contradict the label beside it.
+    /// The word sent to the phone. Each word names exactly one state, so a
+    /// refusal cannot contradict the state label beside it.
     Refused(&'static str),
 }
 
@@ -836,8 +825,8 @@ pub fn verdict(state: ResidentState, act: Action) -> Verdict {
     use Action as A;
     use ResidentState as S;
     match (act, state) {
-        // Idempotent against the launcher, so a stale tap on a row that has
-        // since stopped produces a kill that finds nothing, not a refusal.
+        // A stop is idempotent in the launcher, so a stale tap on a row that
+        // has since stopped produces a kill that finds nothing, not a refusal.
         (A::Stop, _) => Verdict::Allowed,
 
         (A::PickUp, S::Starting) => Verdict::Refused("starting"),
@@ -852,8 +841,9 @@ pub fn verdict(state: ResidentState, act: Action) -> Verdict {
         (A::Remove, S::HandingOff) => Verdict::Refused("handing-off"),
         (A::Remove, S::Unreachable) => Verdict::Refused("unreachable"),
         (A::Remove, S::Reconfiguring) => Verdict::Refused("reconfiguring"),
-        // Removal is irreversible, and an operator can open `claude --resume`
-        // on a stopped session's transcript without the control plane knowing.
+        // Removal is irreversible, and an operator can run `claude --resume`
+        // on a stopped session's transcript without the control plane being
+        // told.
         (A::Remove, S::HandedOff | S::Stopped) => Verdict::NeedsFreeSession,
     }
 }

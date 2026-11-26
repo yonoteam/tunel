@@ -25,8 +25,8 @@ export function projectSession(input: SessionProjectionInput): SessionState {
     ? rows.find((m) => m.id === modelId) ?? state.finished.gone.get(modelId) : undefined;
   const isNative = row?.execution_kind === 'native';
   const nativePolicy = isNative && row ? nativeControls(row, descendants(rows, modelId).length > 0) : undefined;
-  // A displayed native owner must independently corroborate both owner ids;
-  // ancestry alone is not authority.
+  // Corroborate both native owner ids against an independent owner row.
+  // Ancestry alone grants no authority.
   const ownerId = isNative ? row.execution_owner_id : undefined;
   const ownerRow = ownerId === undefined ? undefined : rows.find((candidate) => candidate.id === ownerId);
   const trustedOwner = ownerId !== undefined && row?.authority_owner_id === ownerId

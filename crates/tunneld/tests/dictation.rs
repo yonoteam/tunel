@@ -438,7 +438,8 @@ fn a_full_dedicated_relay_queue_remains_full_when_the_real_control_handler_acks_
     let store = DictationIngressStore::default();
     let _relay = store.test_relay();
     let token = begin(&store, "a", "r");
-    // Start occupies one slot; these packets occupy every remaining slot.
+    // The `Start` packet occupies one slot. Fill every remaining slot before checking Stop
+    // isolation.
     for seq in 0..DICTATION_RELAY_CAPACITY - 1 {
         assert_eq!(
             store.append(&token, seq as u32, vec![1, 2]),

@@ -24,8 +24,8 @@ test('the_answer_is_intercepted_before_replay_and_gap_handling', () => {
   const results = [{ path: 'dir/README' }, null];
   serverSend(feed, serverSession, { op: 'frame', frame: answer({ nonce: 'n1', results }) });
   expect(events).toContainEqual({ kind: 'resolve-paths', modelId: 'a', nonce: 'n1', answer: { nonce: 'n1', results } });
-  // High sequence and multipart shapes must not get as far as gap/rejoin
-  // either, even when no matching request remains or the body is malformed.
+  // Intercept even high-sequence, multipart or invalid answers before replay and gap
+  // handling, including after the request has retired.
   const before = events.length;
   serverSend(feed, serverSession, { op: 'frame', frame: answer({ nonce: 'retired', busy: true }, 500) });
   serverSend(feed, serverSession, { op: 'frame', frame: { ...answer({}, 700), part: 0, parts: 2 } });
@@ -34,7 +34,8 @@ test('the_answer_is_intercepted_before_replay_and_gap_handling', () => {
   expect(cache.lastSeq('control')).toBe(5);
   expect(events.filter((e) => e.kind === 'gap')).toEqual(gaps);
   expect(events.some((e) => e.kind === 'frame' && e.frame.type === 'resolve_paths_answer')).toBe(false);
-  // It is a control answer, never an interception of a same-named trace.
+  // Intercept only control answers. A trace record with the same type must remain a
+  // trace record.
   serverSend(feed, serverSession, { op: 'frame', frame: { ...answer({}), channel: 'trace/a', seq: 1 } });
   expect(cache.frames('trace/a')).toHaveLength(1);
   conn.dispose();

@@ -48,8 +48,8 @@ async function putDurably(value: unknown, key: string): Promise<void> {
     const request = tx.objectStore(STORE).put(value, key);
     const writeError = () => request.error ?? tx.error ?? new Error('IndexedDB write transaction failed');
     tx.oncomplete = () => resolve();
-    // A request error bubbles through the transaction before the default
-    // abort action has populated tx.error, so retain the request itself.
+    // Request errors propagate before the default abort action sets
+    // `tx.error`, so retain the request error as well.
     tx.onerror = () => reject(writeError());
     tx.onabort = () => reject(writeError());
   });
@@ -68,22 +68,17 @@ export async function loadPairedState(): Promise<PairedState | null> {
   });
 }
 
-// Where the file explorer was last open, per session, so that the folder icon
-// in a conversation returns to the directory or file the operator left rather
-// than to the session root. It lives beside the pairing record in IndexedDB
-// rather than in a module variable because the app is force-closed during a
-// deploy, which is exactly when the location is wanted next.
-//
-// A path and nothing else. A cached listing or file body would be a stale
-// picture of someone's filesystem; only the server knows what is there now.
+// Persist each session's explorer path so reopening returns to the last
+// directory or file, including after a deploy force-closes the app. Store
+// paths only: cached listings and file contents could misrepresent the
+// current filesystem, which must be read from the server.
 const EXPLORER_KEY = 'explorer';
 
-/** Session id -> the path the explorer was last showing for it. */
+/** Map session ids to their last explorer paths. */
 export type ExplorerLocations = Record<string, string>;
 
-/** Anything that is not a string path is dropped rather than trusted: this
- *  record outlives the build that wrote it, and a non-string here would be
- *  handed straight to a browse request. */
+/** Validate persisted records across builds so non-string values cannot
+ * reach browse requests. */
 function readLocations(raw: unknown): ExplorerLocations {
   if (typeof raw !== 'object' || raw === null) return {};
   const out: ExplorerLocations = {};
@@ -93,10 +88,9 @@ function readLocations(raw: unknown): ExplorerLocations {
   return out;
 }
 
-/** Read-modify-write inside one transaction. Two writes racing across
- *  separate transactions would let the later read a map the earlier had
- *  already superseded, and the loser's location would vanish. Returning
- *  `null` from `edit` means nothing changed and skips the write. */
+/** The function keeps read-modify-write in one transaction. Separate read and write
+ * transactions allow concurrent edits to overwrite each other's locations.
+ * Returning `null` from `edit` skips an unchanged write. */
 function editLocations(edit: (m: ExplorerLocations) => ExplorerLocations | null): Promise<void> {
   return openDb().then((db) => new Promise<void>((resolve, reject) => {
     const tx = db.transaction(STORE, 'readwrite');
@@ -121,8 +115,8 @@ export async function loadExplorerLocations(): Promise<ExplorerLocations> {
   });
 }
 
-/** Null for a session that has never had one, so a caller that cannot tell
- *  falls back to the session root rather than to some other session's path. */
+/** Fall back to the session root when no location is stored, never to
+ * another session's path. */
 export async function loadExplorerLocation(modelId: string): Promise<string | null> {
   return (await loadExplorerLocations())[modelId] ?? null;
 }
@@ -131,9 +125,7 @@ export async function saveExplorerLocation(modelId: string, path: string): Promi
   await editLocations((m) => ({ ...m, [modelId]: path }));
 }
 
-/** Called when a session is forgotten. The location is the only thing left
- *  naming it here, and a removal that leaves it behind is a removal that did
- *  not finish. */
+/** Remove the persisted explorer reference when its session is forgotten. */
 export async function forgetExplorerLocation(modelId: string): Promise<void> {
   await editLocations((m) => {
     if (!(modelId in m)) return null;
@@ -142,36 +134,24 @@ export async function forgetExplorerLocation(modelId: string): Promise<void> {
   });
 }
 
-// The deploy-approval key, wrapped under the operator's PIN
-// (pwa/src/deploy-identity.ts). Beside `pairing` and `explorer` under the
-// same `keys` object store rather than a store of its own — a new persisted
-// value here is a new string key, never a schema version bump (no
-// `onupgradeneeded` change), because store.ts and identity.ts each open this
-// same database with their own copy of `openDb()` and a version bump would
-// need changing both or they fight over `VersionError`.
-//
-// Only ever the *wrapped* form. The unwrapped private key is never written
-// to IndexedDB under any key, here or elsewhere — it exists in memory only
-// for as long as a caller holds the `Uint8Array` `unwrapDeployKey` returned.
+// Store the PIN-wrapped deploy key (`deploy-identity.ts`) under a new key in
+// the existing `keys` store. Adding a store would require a schema version
+// change in both `store.ts` and `identity.ts`, whose separate `openDb`
+// implementations would otherwise conflict with `VersionError`.
+// Never persist the unwrapped private key. It exists only in memory while
+// callers retain the `Uint8Array` returned by `unwrapDeployKey`.
 const DEPLOY_KEY = 'deploy';
 
-/** Bounds on a stored Argon2 profile, applied before any of it ever reaches
- *  `argon2idAsync`. A wrapped blob is untrusted, on-disk data read *before*
- *  any PIN is checked, and an unbounded cost parameter there is not merely a
- *  slow derivation: a planted `m` of 1 GiB measured at 28.8 seconds and 1.18
- *  GB of resident memory before returning, several-GiB `m` and a maxed-out
- *  `dkLen` did not finish in 90 seconds, and a maxed-out `t` never returned
- *  at all and starved this app's own event loop for the ten minutes it was
- *  left running. On a phone the first of those is already a frozen or
- *  killed tab. Every realistic re-tune of `DEPLOY_ARGON2_OPTS`
- *  (`deploy-identity.ts`) stays well inside this range; the range is
- *  refused rather than clamped, since a caller cannot use only part of an
- *  attempted derivation and clamping would silently accept a value nobody
- *  meant. `t` and `m`'s bounds have several times the headroom
- *  `DEPLOY_ARGON2_OPTS` currently needs, `p` is bounded even though this
- *  constant does not use parallelism, and `dkLen` is required to be exactly
- *  32 because `wrapDeployKey` seals a 32-byte ed25519 private key and any
- *  other length could not have come from this module's own `wrapDeployKey`. */
+/** The validator bounds untrusted stored Argon2 costs before `argon2idAsync` or PIN checking.
+ * A planted 1 GiB `m` measured 28.8 seconds and 1.18 GB resident memory.
+ * Several-GiB `m` and maximum `dkLen` did not finish in 90 seconds. Maximum
+ * `t` did not return during ten minutes and starved the app's event loop.
+ * Such costs risk freezing or killing a phone tab.
+ * Reject out-of-range profiles instead of clamping: a partial or altered
+ * derivation cannot unwrap the key. The `t` and `m` bounds allow several
+ * times the costs in `DEPLOY_ARGON2_OPTS`. Bound `p` even though that profile
+ * uses no parallelism. Require `dkLen` 32 because `wrapDeployKey` seals a
+ * 32-byte ed25519 private key. */
 function boundedArgon2(a: Record<string, unknown>): ArgonOpts | null {
   const { t, m, p, dkLen } = a;
   if (typeof t !== 'number' || !Number.isInteger(t) || t < 1 || t > 10) return null;
@@ -181,17 +161,10 @@ function boundedArgon2(a: Record<string, unknown>): ArgonOpts | null {
   return { t, m, p, dkLen };
 }
 
-/** Anything that is not a well-formed, in-bounds `WrappedKey` is read back
- *  as absent, the same posture `readLocations` takes above: this record
- *  outlives the build that wrote it, and a malformed or out-of-range value
- *  here must never be handed to `unwrapDeployKey` as if it were real
- *  ciphertext. Reconstructs `argon2` from exactly the four fields
- *  `boundedArgon2` validated — a `version`, or any other field
- *  `DEPLOY_ARGON2_OPTS` might grow later, is silently dropped here rather
- *  than carried through. That is fine for any re-tune within today's four
- *  fields; a future field that itself needs to survive a read would need
- *  this function extended to know about it, the same way `dkLen` would have
- *  needed adding here the day `wrapDeployKey` started setting it. */
+/** The reader treats malformed or out-of-bounds persisted keys as absent before calling
+ * `unwrapDeployKey`. Reconstruct `argon2` from exactly the four validated
+ * fields. Extra fields such as `version` are dropped, so any future profile
+ * field that must persist requires extending this reader explicitly. */
 function readWrappedKey(raw: unknown): WrappedKey | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const r = raw as Record<string, unknown>;
@@ -200,10 +173,9 @@ function readWrappedKey(raw: unknown): WrappedKey | null {
   const argon2 = boundedArgon2(r.argon2 as Record<string, unknown>);
   if (!argon2) return null;
   const key: WrappedKey = { salt: r.salt, nonce: r.nonce, ciphertext: r.ciphertext, argon2 };
-  // A key stored by an older build carries none of these and is returned as
-  // it was, unmigrated. A public key that is not 64 hex characters is not one
-  // `deploy_enroll` could have carried, so it is dropped with the marks that
-  // describe it, and the key reads as an older build's.
+  // Older keys have no public key or enrolment marks and need no migration.
+  // Reject invalid public-key metadata and its marks together: `deploy_enroll`
+  // could not have carried that public key. Retain the wrapped key itself.
   if (typeof r.public_hex === 'string' && /^[0-9a-f]{64}$/.test(r.public_hex)) {
     key.public_hex = r.public_hex;
     key.sent = r.sent === true;
@@ -216,13 +188,9 @@ export async function saveDeployKey(wrapped: WrappedKey): Promise<void> {
   await putDurably(wrapped, DEPLOY_KEY);
 }
 
-/** Records what has become of the stored key: the server has echoed it
- *  (`sent`), or the operator has finished at the computer (`done`).
- *
- *  Read and written in one transaction, and only when the stored key is still
- *  the one named by `publicHex`: a mark that arrives after another key has
- *  replaced it describes a key that is gone, and must not be written onto the
- *  new one. Answers whether the mark was written. */
+/** The function marks the stored key as echoed by the server (`sent`) or confirmed at the
+ * desk (`done`). Match `publicHex` and write within one transaction so a late
+ * update cannot mark a replacement key. Return whether the update was written. */
 export async function markDeployKey(
   publicHex: string, marks: { sent?: boolean; done?: boolean },
 ): Promise<boolean> {
@@ -244,9 +212,8 @@ export async function markDeployKey(
   });
 }
 
-/** Removes the stored key, only while it is still the one named by
- *  `publicHex`, in one transaction for the same reason `markDeployKey` reads
- *  and writes in one. Answers whether it was removed. */
+/** The function matches and deletes within one transaction so a concurrent key replacement
+ * cannot be removed. Return whether the matching key was removed. */
 export async function forgetDeployKey(publicHex: string): Promise<boolean> {
   const db = await openDb();
   return new Promise<boolean>((resolve, reject) => {
@@ -275,10 +242,8 @@ export async function loadDeployKey(): Promise<WrappedKey | null> {
   });
 }
 
-// How a conversation is drawn on this phone. Kept here, beside the pairing
-// record, because it is a choice about this screen and nothing the server
-// needs to know; a new value is a new string key under the same `keys` store,
-// never a schema bump (see DEPLOY_KEY above).
+// Display preferences belong to this device, not the server. Add a key in
+// the existing store without a schema bump, as for `DEPLOY_KEY`.
 const DISPLAY_KEY = 'display-prefs';
 
 export interface DisplayPrefs {
@@ -288,9 +253,8 @@ export interface DisplayPrefs {
 
 export const DEFAULT_DISPLAY_PREFS: DisplayPrefs = { formatMessages: true, thinkingAnimation: true };
 
-/** Per field: a record written by another build, or damaged, gives each field
- *  it does not hold as a boolean its default rather than discarding the one
- *  it does hold. */
+/** Default invalid fields independently so an older or damaged record
+ * retains its valid boolean preferences. */
 function readDisplayPrefs(raw: unknown): DisplayPrefs {
   const r = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
   return {

@@ -1,19 +1,20 @@
 //! The contract between the control plane and a harness shim.
 //!
-//! Launch (implied by the shim starting), trace, approval and input. Approval
-//! is two messages inbound rather than one: a harness may take a request back
-//! before anybody answers it, and a request nobody withdrew and nobody
-//! answered is a card left on a phone asking about work that is already over.
-//! There is deliberately no stop verb: stopping is
-//! systemd acting on the unit's cgroup, entirely outside this contract,
-//! which is why a buggy or hostile adapter cannot weaken it.
+//! It covers launch (implied by the shim starting), trace, approval and input.
+//! Approval is two inbound messages rather than one, because a harness may
+//! withdraw a request before anybody answers it. Without the withdrawal, the
+//! phone would keep a card about work that has already ended. There is
+//! deliberately no stop verb: systemd stops the unit's cgroup outside this
+//! contract, so a faulty or hostile adapter cannot weaken a stop.
 
 use crate::spawn::SpawnResult;
 use serde::{Deserialize, Serialize};
 
-/// Disk receipts are bounded by filesystem, rather than lifetime message count.
-/// The instance distinguishes control-plane restarts; episode/attempt order is
-/// monotonic within that instance. This correlation is not a coordinator id.
+/// The correlation id of a disk-warning notice sent to a resident. The shim
+/// keeps one receipt per filesystem rather than one per message, so the
+/// receipts are bounded by the number of filesystems. `instance`
+/// distinguishes control-plane restarts, and `episode` and `attempt` increase
+/// monotonically within one instance. It is not a coordinator exchange id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskNoticeId {
     pub instance: u64,
@@ -57,9 +58,9 @@ impl DiskNoticeId {
     }
 }
 
-/// A deliberately closed request vocabulary exposed to a resident MCP client.
-/// Resident identity is bound by the authenticated adapter connection, never
-/// supplied inside this request.
+/// The closed set of requests a resident's MCP client may send. The resident's
+/// identity comes from the authenticated adapter connection and is never read
+/// from the request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum McpRequest {
@@ -125,8 +126,8 @@ pub enum McpResponse {
     },
 }
 
-/// Deliberately narrow coordinator directory view. Paths and identity internals
-/// stay on the control plane; `workspace_label` is a display label only.
+/// A resident as listed to another resident. Paths and identity internals stay
+/// on the control plane, and `workspace_label` is a display label only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResidentSummary {
@@ -154,23 +155,22 @@ pub fn valid_request_access_reason(reason: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ShimToCp {
-    /// The shim announcing itself on a connection it has just opened.
+    /// The first message a shim sends on a connection it has just opened.
     ///
-    /// It carries no news about the harness, and deliberately so: a connection
-    /// is bound to a model by its first message, and a resident between turns
-    /// has no record to send. Without this, a shim that reconnected after the
-    /// control plane restarted would stay unregistered — and the messages the
-    /// user sent it would go nowhere — until its harness happened to speak
-    /// again. It is not evidence that anything is running: see `serve_shim`,
-    /// which does not promote a resident on it.
+    /// It carries no harness state. A connection is bound to a model by its
+    /// first message, and a resident between turns has no record to send.
+    /// Without `Hello`, a shim that reconnected after the control plane
+    /// restarted would stay unregistered, and messages sent to it would be
+    /// dropped until its harness produced output. It does not show that
+    /// anything is running: `serve_shim` does not promote a resident on it.
     Hello {
         model_id: String,
     },
     SessionStarted {
         model_id: String,
         session_id: String,
-        /// Repeated on the harness-resolved session event so the registration
-        /// is bound to this launch's actual policy and sandbox.
+        /// Repeated on the session event the harness resolved, so the
+        /// registration is bound to this launch's actual policy and sandbox.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         authority_generation: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,103 +182,102 @@ pub enum ShimToCp {
         model_id: String,
         record: serde_json::Value,
     },
-    /// A native event remains authenticated as the independent owner. The
-    /// envelope's session and opaque child identity are checked by the daemon
-    /// before the ordinary parent-message path can promote or mutate state.
+    /// An event of a native child, authenticated as its owning resident's
+    /// connection. The daemon checks the envelope's session and opaque child
+    /// identity before the ordinary parent-message path can promote or change
+    /// state.
     NativeEvent {
         model_id: String,
         envelope: crate::native::NativeEventEnvelope,
     },
-    /// The harness is asking a human something and is blocked until it hears
-    /// back. Diverted from the trace rather than forwarded as one: the control
-    /// plane writes the trace record for it, so it appears once.
+    /// The harness asks the operator something and blocks until it receives a
+    /// decision. It is sent instead of a trace record, and the control plane
+    /// writes the trace record for it, so the request appears once.
     ApprovalRequested {
         model_id: String,
         request: Box<crate::approval::ApprovalRequest>,
     },
-    /// The harness has abandoned a request that was put to the operator: a
-    /// turn ended, was interrupted, or the server cleared it. Without this the
-    /// card stays on the phone until the fifteen-minute expiry, and an answer
-    /// to it goes to a request that no longer exists.
+    /// A pending approval request ends when its turn ends, is interrupted, or the server
+    /// clears it. This message withdraws the card from the phone. Without it the card
+    /// remains until `APPROVAL_EXPIRY`, and an answer targets a request that no longer
+    /// exists.
     ApprovalWithdrawn {
         model_id: String,
         request_id: String,
     },
-    /// One item from a period a keyboard held, carried exactly as the harness
-    /// gave it back.
+    /// One item from a period of work done at the keyboard, outside the
+    /// tunnel (a held period), forwarded exactly as the harness returned it.
     ///
-    /// A harness whose history is only available through its own protocol can
-    /// be read by the shim and by nothing else: the control plane does not
-    /// speak it, and the shim is the only process that ever holds a connection.
-    /// So the period arrives over this contract rather than being read from a
-    /// file the way a transcript on disk is.
+    /// A harness whose history is available only through its own protocol can
+    /// be read only by the shim: the control plane does not speak that
+    /// protocol, and the shim is the only process that holds a connection to
+    /// the harness. So the period arrives over this contract rather than being
+    /// read from a transcript file on disk.
     ///
-    /// The shim forwards and the control plane decides. Nothing here says the
-    /// item is new — de-duplication is against a cursor that lives in the
-    /// registry, which is the control plane's, and a shim has no durable state
-    /// to be sure with: it is restarted by every deploy. It deliberately does
-    /// not mint an imported record either; "this tunnel did not witness it" is
-    /// one field written in one place, and a shim that wrote it could claim it
-    /// for something the tunnel did witness.
+    /// The shim forwards and the control plane decides. The message does not
+    /// claim the item is new. De-duplication uses a cursor in the registry,
+    /// which the control plane owns, and a shim has no durable state because
+    /// every deploy restarts it. The shim also does not create the imported
+    /// record. The "not witnessed by this tunnel" field is written in one
+    /// place, and a shim that wrote it could apply it to a record the tunnel
+    /// did witness.
     ///
-    /// `turn_id` is what the item belongs to and `at` is that turn's own time
-    /// in ms since the epoch: items inside a resumed turn carry no time of
-    /// their own, so every item of one turn shares it.
+    /// `turn_id` is the turn the item belongs to, and `at` is that turn's time
+    /// in ms since the epoch. Items inside a resumed turn carry no time of
+    /// their own, so every item of one turn has the same `at`.
     Held {
         model_id: String,
         turn_id: String,
         item: serde_json::Value,
         at: u64,
     },
-    /// The held period is complete: every item that was going to arrive has.
+    /// The held period is complete: every `Held` item has been sent.
     ///
-    /// Not tidiness. An import computes over the *whole* period before it
-    /// publishes anything — where the tail begins, and the time to stamp the
-    /// boundary with, which is the *first* item's. Fed one item at a time the
-    /// control plane could know neither, and would have to either publish each
-    /// as it came, which is a flood behind no boundary, or buffer until
-    /// something else told it to stop. This is that something else.
+    /// An import computes over the *whole* period before it publishes
+    /// anything: where the tail begins, and the boundary's timestamp, which is
+    /// the *first* item's time. Given one item at a time, the control plane
+    /// could compute neither. It would have to publish each item as it arrived,
+    /// with no boundary before them, or buffer with no signal to stop. This
+    /// message is that signal.
     ///
-    /// It is also what releases the pick-up mark: the mark would otherwise be
-    /// written when the shim first speaks, filing the keyboard's words after
-    /// the record announcing they were over.
+    /// It also releases the pick-up mark. Otherwise the mark would be written
+    /// at the shim's first message, placing the keyboard period's records after
+    /// the record that says the period ended.
     HeldDone {
         model_id: String,
     },
-    /// A turn the tunnel watched from beginning to end.
+    /// A turn the tunnel relayed from beginning to end.
     ///
-    /// The first pick-up of a session needs a bound, or it carries across the
-    /// whole conversation the tunnel already delivered live. A turn id is the
-    /// one identity that survives the live/resumed boundary — the same user
-    /// message is a fresh id in the live stream and a positional one in
-    /// resumed history — so it is the only thing the two sides can be compared
-    /// by. Hence a verb of its own: the shim knows when a turn ended, and
-    /// nothing else does.
+    /// The first pick-up of a session needs a bound, or it imports the whole
+    /// conversation the tunnel already delivered live. A turn id is the only
+    /// identity that is the same in the live stream and in resumed history (a
+    /// user message has a fresh id live and a positional id on resume), so it
+    /// is the only key the two can be compared by. The message is separate
+    /// because only the shim observes when a turn ends.
     ///
-    /// Recording it is not the same as witnessing all of it. A stop kills the
-    /// shim, so a turn that ended in that instant is never reported and is
-    /// imported again on pick-up. That is a visible duplicate, which this
-    /// contract prefers to a silent loss.
+    /// Not every relayed turn is recorded. A stop kills the shim, so a turn
+    /// that ended at that instant is never reported and is imported again on
+    /// pick-up. The contract accepts that visible duplicate rather than a
+    /// silent loss.
     TurnCompleted {
         model_id: String,
         turn_id: String,
     },
-    /// How full the harness's context is, as the shim last learned it.
+    /// How full the harness's context is, as the shim last read it.
     ///
-    /// Two harnesses answer this in opposite directions and this one verb
-    /// carries both: one pushes a notification, the other has to be asked with
-    /// a control request on its own stdin. The difference lives entirely inside
-    /// the two harness modules; nothing above this line knows which happened.
+    /// Codex pushes a notification, and Claude must be asked with a control
+    /// request on its stdin. This one message carries both, and the difference
+    /// stays inside the two harness modules.
     ///
     /// `window` and `pct` are optional together. A harness can report what it
-    /// has used without saying how large its window is, and there is then no
-    /// percentage to compute. Sending nothing at all in that case would be
-    /// simpler and wrong: the control plane could not tell it from a resident
-    /// that never reported, and the two are explained to the operator with
-    /// different sentences.
+    /// has used without reporting its window size, and then there is no
+    /// percentage to compute. Sending nothing in that case would be wrong: the
+    /// control plane could not tell it from a resident that never reported,
+    /// and the phone explains the two cases with different sentences.
     ///
-    /// `threshold_pct` is `None` where the harness does not report where it
-    /// compacts itself, so the screen omits that line rather than guessing.
+    /// `threshold_pct` is `None` when the harness does not report the level at
+    /// which it compacts itself, so the screen omits that line rather than
+    /// guessing.
     ContextUsage {
         model_id: String,
         used: u64,
@@ -286,17 +285,16 @@ pub enum ShimToCp {
         pct: Option<u16>,
         threshold_pct: Option<u16>,
     },
-    /// What became of a compact the control plane asked for.
+    /// The result of a compact the control plane requested.
     ///
-    /// `busy` is separate from `ok` because a refusal for want of a free turn
-    /// is not a failure: nothing was attempted, and asking again in a moment
-    /// works. Collapsing the two makes the phone say the wrong sentence about a
-    /// session that is merely working.
+    /// `busy` is separate from `ok` because a refusal while a turn is running
+    /// is not a failure: nothing was attempted, and asking again shortly
+    /// works. Merging the two would make the phone report a failure for a
+    /// session that is only busy.
     ///
-    /// The nonce is quoted back from [`CpToShim::Compact`]. It is the control
-    /// plane's own, not a harness's — unlike an approval, where the harness
-    /// mints the id — because a compaction has no request identity in either
-    /// harness's protocol.
+    /// The nonce is copied from [`CpToShim::Compact`]. The control plane
+    /// creates it, unlike an approval id, which the harness creates, because a
+    /// compaction has no request identity in either harness's protocol.
     CompactOutcome {
         model_id: String,
         nonce: String,
@@ -304,40 +302,39 @@ pub enum ShimToCp {
         busy: bool,
         detail: Option<String>,
     },
-    /// Which model the harness is running, and which it offers.
+    /// The model the harness is running, and the models it offers.
     ///
-    /// Two facts in one message because they are learned together and neither
-    /// is useful alone: a picker cannot draw a row per model from a value that
-    /// carries only the current one, and a current model with no list is a name
-    /// with nothing to change it to. One message is also one slot on the other
-    /// side, so a resident's state never publishes half-updated.
+    /// Both values are in one message because they are read together and
+    /// neither is useful alone: a picker needs the list to draw a row per
+    /// model, and a current model with no list offers no alternative. One
+    /// message also fills one slot on the control plane, so a resident's state
+    /// is never published half-updated.
     ///
-    /// **`model_id` is the resident; `harness_model` is the AI model it is
-    /// running.** Both words mean "model" and they mean different things; the
-    /// two namespaces have been reversed in this codebase before.
+    /// **`model_id` is the resident. `harness_model` is the AI model it is
+    /// running.** Both names contain "model" and they mean different things.
+    /// Code in this repository has confused the two before.
     ///
-    /// `harness_model` is `None` where the harness has not said. That is a
-    /// different fact from any name, and it is reported rather than withheld:
-    /// the list is still worth having, and the screen explains an unknown
-    /// current model in its own sentence.
+    /// `harness_model` is `None` when the harness has not named its model. That
+    /// is reported rather than withheld, because the list is still useful and
+    /// the screen explains an unknown current model in its own sentence.
     ///
-    /// The strings are the harness's own vocabulary, unmapped. One harness is
-    /// switched by alias and reports a full id, so the two do not compare equal
-    /// and nothing here pretends they do.
+    /// The strings are the harness's own names, unmapped. Claude is switched
+    /// by alias and reports a full id, so the two never compare equal, and no
+    /// code here compares them.
     HarnessModelState {
         model_id: String,
         harness_model: Option<String>,
         available: Vec<String>,
     },
-    /// What became of a model switch the control plane asked for.
+    /// The result of a model switch the control plane requested.
     ///
-    /// Mirrors [`ShimToCp::CompactOutcome`] field for field, including `busy`
-    /// separate from `ok` for the reason that message already documents: a
-    /// refusal for want of a free turn is not a failure, nothing was attempted,
-    /// and asking again in a moment works.
+    /// It has the same fields as [`ShimToCp::CompactOutcome`], with `busy`
+    /// separate from `ok` for the same reason: a refusal while a turn is
+    /// running is not a failure, nothing was attempted, and asking again
+    /// shortly works.
     ///
-    /// The nonce is quoted back from [`CpToShim::SetHarnessModel`]. It is the
-    /// control plane's own, like a compact's and unlike an approval's, because
+    /// The nonce is copied from [`CpToShim::SetHarnessModel`]. The control
+    /// plane creates it, as for a compact and unlike an approval, because
     /// neither harness gives a model switch a request identity.
     HarnessModelOutcome {
         model_id: String,
@@ -361,8 +358,8 @@ pub enum ShimToCp {
         request_id: String,
         outcome: ResidentMessageOutcome,
     },
-    /// The resident shim accepted a terminal spawn notice through its harness
-    /// sink. Operation identity makes a repeated notice idempotent there.
+    /// The shim delivered a final spawn notice to its harness. The operation id
+    /// makes a repeated notice idempotent in the shim.
     SpawnOutcomeAck {
         model_id: String,
         operation_id: String,
@@ -377,8 +374,8 @@ pub enum ShimToCp {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResidentMessageOutcome {
     HarnessAccepted,
-    /// The shim wrote the message to a harness that never confirms it read
-    /// one. Not a claim that the model saw it.
+    /// The shim wrote the message to a harness that never confirms reading
+    /// one. It does not mean the model read it.
     Delivered,
     Refused {
         detail: String,
@@ -386,9 +383,8 @@ pub enum ResidentMessageOutcome {
 }
 
 impl ShimToCp {
-    /// Every message names its model, which is what lets a connection be
-    /// bound to one identity on its first message of any kind rather than
-    /// only on `SessionStarted`.
+    /// Every message names its model, so a connection is bound to one identity
+    /// on its first message of any kind rather than only on `SessionStarted`.
     pub fn model_id(&self) -> &str {
         match self {
             ShimToCp::Hello { model_id }
@@ -419,51 +415,49 @@ pub enum CpToShim {
     UserMessage {
         text: String,
     },
-    /// A command addressed to one native conversation but carried by its
-    /// authenticated execution owner's shim. The complete key and generation
-    /// make the destination explicit; this is not a generic parent input.
+    /// A command addressed to one native child conversation, sent through the
+    /// shim of the resident that owns it. The full key and generation name the
+    /// destination, so the shim never treats it as input to the parent.
     NativeCommand {
         target_model_id: String,
         key: crate::native::NativeKey,
         generation: u64,
         command: NativeCommand,
     },
-    /// The operator's answer. `input` is the request's own input handed back,
-    /// so the shim needs no memory of what it forwarded.
+    /// The operator's decision. `input` is the request's own input, returned so
+    /// the shim does not need to store what it forwarded.
     ApprovalDecided {
         request_id: String,
         decision: crate::approval::Decision,
         input: serde_json::Value,
     },
-    /// Summarise the conversation and carry on from the summary.
+    /// Summarise the conversation and continue from the summary.
     ///
-    /// How is the shim's business — the two harnesses do it by completely
-    /// different means — and so is whether it can happen at all right now. The
-    /// shim is the only process that knows whether a turn is running: the
-    /// registry records when a turn *ended* and nothing anywhere records that
-    /// one began, so `busy` can only be answered from here.
+    /// The shim decides how, since the two harnesses compact by different
+    /// means, and whether a compact is possible now. Only the shim tracks
+    /// whether a turn is running: the registry records when a turn *ended* and
+    /// nothing records that one began, so only the shim can answer `busy`.
     ///
-    /// Answered with [`ShimToCp::CompactOutcome`] quoting this nonce. Always
-    /// answered: an instruction nobody answers becomes a silence the operator
-    /// is told to interpret as a dead shim.
+    /// Always answered with [`ShimToCp::CompactOutcome`] carrying this nonce.
+    /// An unanswered instruction would be reported to the operator as a shim
+    /// that is not responding.
     Compact {
         nonce: String,
     },
     /// Run this model from now on.
     ///
-    /// `harness_model` is in the harness's own vocabulary, exactly as the shim
-    /// reported it on [`ShimToCp::HarnessModelState`]: the control plane
-    /// refuses anything that was not on that list, so nothing here has to be
-    /// mapped and nothing may be.
+    /// `harness_model` is the harness's own name, exactly as the shim reported
+    /// it in [`ShimToCp::HarnessModelState`]. The control plane refuses any
+    /// name not on that list, so the name is never mapped.
     ///
-    /// How a switch happens, and whether it can happen at all right now, is the
-    /// shim's business — one harness writes a line to the same stdin a turn is
-    /// using, the other carries the model as a parameter of a request it has
-    /// not made yet, and only the shim knows whether a turn is running.
+    /// The shim decides how to switch and whether a switch is possible now.
+    /// Claude receives a line on the stdin a turn is using, Codex carries the
+    /// model as a parameter of its next request, and only the shim tracks
+    /// whether a turn is running.
     ///
-    /// Answered with [`ShimToCp::HarnessModelOutcome`] quoting this nonce.
-    /// Always answered: an instruction nobody answers becomes a silence the
-    /// operator has to be told to interpret.
+    /// Always answered with [`ShimToCp::HarnessModelOutcome`] carrying this
+    /// nonce. An unanswered instruction would leave the operator with no
+    /// result to read.
     SetHarnessModel {
         harness_model: String,
         nonce: String,
@@ -472,21 +466,24 @@ pub enum CpToShim {
         request_id: String,
         response: McpResponse,
     },
-    /// Durable terminal result of an independent launch requested by this
-    /// resident. The shim renders the typed result through its existing safe
-    /// harness input path; it is separate from the phone trace marker.
+    /// The persisted final result of an independent launch this resident
+    /// requested. The shim writes the typed result to the harness through its
+    /// ordinary input path. It is separate from the trace record the phone
+    /// shows.
     SpawnOutcomeNotice {
         operation_id: String,
         result: SpawnResult,
     },
-    /// Durable terminal write-grant result, dispatched only after a known
-    /// owner session registration and acknowledged by the shim sink.
+    /// The persisted final result of a write grant. It is sent only after the
+    /// owning session has registered, and the shim acknowledges it with
+    /// [`ShimToCp::GrantOutcomeAck`].
     GrantOutcomeNotice {
         operation_id: String,
         resolution: crate::grant::GrantResolution,
     },
-    /// Neutral daemon notices also use this existing safe harness input path.
-    /// Their `disk-warning:` correlation ids do not name coordinator exchanges.
+    /// A message from another resident, or a daemon notice such as a disk
+    /// warning, written to the harness through the ordinary input path. A
+    /// `disk-warning:` correlation id names no coordinator exchange.
     ResidentMessage {
         message_id: String,
         request_id: String,
@@ -494,8 +491,9 @@ pub enum CpToShim {
     },
 }
 
-/// Harness-neutral native command vocabulary. Harness-specific support stays
-/// disabled until separately measured; adapters must answer unsupported.
+/// Commands for a native child, independent of the harness. Each harness's
+/// support stays disabled until it has been measured, and until then an
+/// adapter must answer that the command is unsupported.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NativeCommand {
@@ -509,15 +507,15 @@ pub enum NativeCommand {
     Compact {
         nonce: String,
     },
-    /// Ask one measured native task to stop cooperatively. This is not a hard
-    /// stop of the independent owner and never claims that execution ended.
+    /// Asks one native task to stop cooperatively. It does not stop the owning
+    /// resident and does not report that execution ended.
     Cancel {
         nonce: String,
     },
 }
 
-/// Renders the typed outcome as a stable model-visible message while keeping
-/// the transport strongly typed and separate from ordinary user text.
+/// Renders the outcome as the fixed-format text the model reads. The transport
+/// stays typed and separate from ordinary user text.
 pub fn spawn_outcome_notice_text(operation_id: &str, result: &SpawnResult) -> String {
     format!(
         "Tunel independent launch outcome: {}",
@@ -547,9 +545,9 @@ pub fn grant_outcome_notice_text(
     }
 }
 
-/// The record shape for a user-authored message: the harness's own stdin
-/// record and the trace store's account of what the operator sent share this
-/// one definition, so they cannot drift apart.
+/// The record shape for a user message. The harness's stdin record and the
+/// trace store's record of what the operator sent share this definition, so
+/// they cannot diverge.
 pub fn user_message_value(text: &str) -> serde_json::Value {
     serde_json::json!({
         "type": "user",
@@ -564,12 +562,12 @@ pub fn user_message_line(text: &str) -> String {
 
 /// The same message, marked as the operator's own for the trace store.
 ///
-/// The marker is deliberately absent from `user_message_line`: that line goes
-/// to the harness's stdin, whose format is not ours to extend, and a harness
-/// that refused it would mean messages silently not reaching the model. It
-/// exists because the operator's message and a record the harness injects into
-/// its own conversation — a skill's body, say — are the same shape on the
-/// wire, and only this side knows which is which.
+/// The marker is absent from `user_message_line`, because that line goes to
+/// the harness's stdin, whose format tunel does not define. A harness that
+/// rejected the extra field would silently drop messages. The marker exists
+/// because the operator's message and a record the harness injects into its
+/// own conversation, such as a skill's body, have the same shape, and only
+/// the control plane can tell them apart.
 pub fn user_message_trace_value(text: &str) -> serde_json::Value {
     let mut v = user_message_value(text);
     v["tunel_origin"] = serde_json::json!("operator");
@@ -582,9 +580,9 @@ mod tests {
 
     #[test]
     fn an_approval_request_names_its_model_like_every_other_message() {
-        // `model_id()` is what binds a connection to an identity on its first
-        // message of any kind; a new variant missing from it would leave a
-        // resident unregistered.
+        // `model_id()` binds a connection to an identity on its first message
+        // of any kind. A variant missing from it would leave a resident
+        // unregistered.
         let msg = ShimToCp::ApprovalRequested {
             model_id: "tunel-abcd".into(),
             request: Box::new(crate::approval::ApprovalRequest {
@@ -623,10 +621,9 @@ mod tests {
 
     #[test]
     fn a_decision_carrying_a_note_round_trips_with_the_note_still_apart() {
-        // The note crosses to the shim here or nowhere: this is the only
-        // message the operator's decision travels in. Folding it into `reply`
-        // instead would put it through the split at `", "` that decides which
-        // tapped label answered which question.
+        // This is the only message that carries the operator's decision to
+        // the shim. Folding the note into `reply` would pass it through the
+        // split at `", "` that matches tapped labels to questions.
         let msg = CpToShim::ApprovalDecided {
             request_id: "r".into(),
             decision: crate::approval::Decision::Answer {
@@ -644,9 +641,9 @@ mod tests {
 
     #[test]
     fn a_decision_with_no_note_is_the_bytes_an_older_shim_already_reads() {
-        // A deploy does not change a resident that is already running, so a
-        // live shim built before the field existed keeps reading this message.
-        // Absent rather than null is what keeps its bytes identical.
+        // A deploy does not replace the shim of a running resident, so a shim
+        // built before the field existed keeps reading this message. Omitting
+        // the field, rather than writing null, keeps its bytes identical.
         let line = serde_json::to_string(&CpToShim::ApprovalDecided {
             request_id: "r".into(),
             decision: crate::approval::Decision::Answer {
@@ -662,8 +659,8 @@ mod tests {
     #[test]
     fn a_user_message_still_decodes_after_the_enum_grew() {
         // The shim and the control plane are deployed together, but a shim that
-        // outlived a restart is talking to a newer daemon; the old verb must not
-        // have moved.
+        // kept running across a restart is connected to a newer daemon, so an existing
+        // verb must keep its bytes.
         let line = r#"{"op":"user_message","text":"hi"}"#;
         assert_eq!(
             serde_json::from_str::<CpToShim>(line).expect("decode"),
@@ -696,12 +693,12 @@ mod tests {
         );
     }
 
-    /// A pin, not a new behaviour: this passes the moment it compiles. It is
-    /// here so a later edit to the enum cannot silently move an old verb.
+    /// Passes as soon as it compiles. It pins an existing verb's bytes so a
+    /// later edit to the enum cannot change them silently.
     #[test]
     fn the_verbs_that_predate_this_one_still_decode() {
-        // The shim and the control plane deploy together, but a shim that
-        // outlived a restart is talking to a newer daemon.
+        // The shim and the control plane deploy together, but a shim that kept
+        // running across a restart is connected to a newer daemon.
         let line = r#"{"op":"hello","model_id":"tunel-abcd"}"#;
         assert_eq!(
             serde_json::from_str::<ShimToCp>(line).expect("decode"),
@@ -727,9 +724,9 @@ mod tests {
 
     #[test]
     fn a_held_item_round_trips_on_the_wire() {
-        // The item crosses as the harness gave it, so the round trip has to
-        // preserve a body this side never reads: the control plane hands it to
-        // the publisher and the app draws it.
+        // The item is forwarded as the harness returned it, so the round trip
+        // must preserve a body the control plane never parses. The control
+        // plane passes it to the publisher and the app draws it.
         let msg = ShimToCp::Held {
             model_id: "tunel-abcd".into(),
             turn_id: "t-1".into(),
@@ -751,9 +748,9 @@ mod tests {
     #[test]
     fn the_end_of_a_held_period_is_its_own_message() {
         // The import computes the boundary and the tail over the WHOLE period
-        // before it publishes anything. Without an end, the control plane
-        // cannot know when it has the period, and must either flood or wait
-        // forever.
+        // before it publishes anything. Without an end message, the control
+        // plane cannot tell when the period is complete, and must either
+        // publish items with no boundary or wait indefinitely.
         let msg = ShimToCp::HeldDone {
             model_id: "tunel-abcd".into(),
         };
@@ -767,10 +764,9 @@ mod tests {
 
     #[test]
     fn a_completed_turn_names_its_model_like_every_other_message() {
-        // The turn id is the one identity that survives the live/resumed
-        // boundary — the same message is a UUID live and `item-1` on resume —
-        // so a turn the tunnel watched can only be recognised on pick-up by
-        // this.
+        // The turn id is the only identity that is the same live and on resume
+        // (the same message is a UUID live and `item-1` on resume), so pick-up
+        // recognises a turn the tunnel relayed only by this id.
         let msg = ShimToCp::TurnCompleted {
             model_id: "tunel-abcd".into(),
             turn_id: "t-1".into(),
@@ -783,13 +779,13 @@ mod tests {
         );
     }
 
-    /// A pin, not a new behaviour: it passes the moment it compiles. It is here
-    /// so growing the enum for the held period cannot silently move a verb a
-    /// running shim is already sending.
+    /// Passes as soon as it compiles. It pins the bytes of the verbs that
+    /// existed before `Held`, so growing the enum cannot silently change a verb
+    /// a running shim already sends.
     #[test]
     fn every_verb_that_predates_the_held_period_still_decodes() {
-        // The shim and the control plane deploy together, but a shim that
-        // outlived a restart is talking to a newer daemon.
+        // The shim and the control plane deploy together, but a shim that kept
+        // running across a restart is connected to a newer daemon.
         let cases: Vec<(&str, ShimToCp)> = vec![
             (
                 r#"{"op":"hello","model_id":"tunel-abcd"}"#,
@@ -877,9 +873,9 @@ mod tests {
 
     #[test]
     fn a_harness_that_gave_no_window_still_reports_what_it_used() {
-        // The state that makes the second of the two "no number" sentences
-        // sayable at all. Sending nothing here would make "reported without a
-        // window" indistinguishable from "never reported", and the operator
+        // This state is what lets the phone show the second of its two "no
+        // number" sentences. Sending nothing here would make "reported without
+        // a window" indistinguishable from "never reported", and the operator
         // would be given one explanation for both.
         let msg = ShimToCp::ContextUsage {
             model_id: "m".into(),
@@ -894,14 +890,13 @@ mod tests {
 
     #[test]
     fn a_compact_outcome_tells_busy_apart_from_failure() {
-        // Two different facts. `busy` means nothing was attempted and asking
-        // again in a moment works; `failed` means the harness tried and could
-        // not. One boolean collapses them and the phone then says the wrong
-        // sentence about a session that is merely working.
-        // The two differ in `busy` and in **nothing else**. An earlier version
-        // of this test gave them different `detail`s, which made `assert_ne!`
-        // pass on the detail alone — it stayed green with the `busy` field
-        // deleted outright, which is the one thing it exists to prevent.
+        // `busy` means nothing was attempted and asking again shortly works.
+        // `failed` means the harness tried and could not. One boolean would
+        // merge them, and the phone would report a failure for a session that
+        // is only busy.
+        // The two values differ in `busy` and in **nothing else**. With
+        // different `detail`s, `assert_ne!` would pass on the detail alone and
+        // stay green with the `busy` field deleted.
         let busy = ShimToCp::CompactOutcome {
             model_id: "m".into(),
             nonce: "n".into(),
@@ -917,7 +912,8 @@ mod tests {
             detail: None,
         };
         assert_ne!(busy, failed, "busy and failed are the same value");
-        // And the distinction survives the wire, not just the type.
+        // The two values also serialize differently, not only compare
+        // differently.
         assert_ne!(
             serde_json::to_string(&busy).unwrap(),
             serde_json::to_string(&failed).unwrap(),
@@ -938,8 +934,8 @@ mod tests {
 
     #[test]
     fn every_verb_that_predates_the_compact_pair_still_decodes() {
-        // Pinned by bytes, so growing the enum cannot silently move an old
-        // verb. All nine that existed before this round, not a sample.
+        // Pinned by bytes, so growing the enum cannot silently change a verb
+        // that existed before `ContextUsage` and `CompactOutcome`.
         for line in [
             r#"{"op":"hello","model_id":"m"}"#,
             r#"{"op":"session_started","model_id":"m","session_id":"s"}"#,
@@ -957,8 +953,8 @@ mod tests {
     #[test]
     fn a_reported_model_names_its_model_id_like_every_other_message() {
         // `model_id()` binds a connection to an identity on its first message
-        // of any kind. And the two words: `model_id` is the resident,
-        // `harness_model` is what it is running.
+        // of any kind. `model_id` is the resident, and `harness_model` is the
+        // AI model it is running.
         let msg = ShimToCp::HarnessModelState {
             model_id: "tunel-abcd".into(),
             harness_model: Some("claude-opus-5".into()),
@@ -982,9 +978,8 @@ mod tests {
     #[test]
     fn a_reported_model_keeps_a_harness_that_did_not_say_apart_from_one_that_did() {
         // "The harness has not named its model" and "the harness named a
-        // model" are different facts the phone answers with different
-        // sentences, so the two must not serialize the same way — and the list
-        // is still worth sending in the first case.
+        // model" are shown with different sentences, so the two must not
+        // serialize the same way. The list is still sent in the first case.
         let unnamed = ShimToCp::HarnessModelState {
             model_id: "m".into(),
             harness_model: None,
@@ -1009,8 +1004,8 @@ mod tests {
     #[test]
     fn a_reported_model_carries_the_offered_list_whole() {
         // The picker draws a row per entry and has no list of its own, so a
-        // list that arrived short or reordered is a screen missing a model the
-        // resident really offers.
+        // list that arrived short or reordered would omit or misorder a model
+        // the resident offers.
         let msg = ShimToCp::HarnessModelState {
             model_id: "m".into(),
             harness_model: Some("claude-opus-5".into()),
@@ -1031,11 +1026,11 @@ mod tests {
 
     #[test]
     fn a_model_switch_outcome_tells_busy_apart_from_failure() {
-        // The same two facts `CompactOutcome` keeps apart, for the same
-        // reason: `busy` means nothing was attempted and asking again in a
-        // moment works, `failed` means the harness tried and could not. The
-        // two values below differ in `busy` and in nothing else, so neither
-        // assertion can pass on a difference in `detail`.
+        // The same two cases `CompactOutcome` separates, for the same reason:
+        // `busy` means nothing was attempted and asking again shortly works,
+        // and `failed` means the harness tried and could not. The two values
+        // differ in `busy` and in nothing else, so neither assertion can pass
+        // on a difference in `detail`.
         let busy = ShimToCp::HarnessModelOutcome {
             model_id: "m".into(),
             nonce: "n".into(),
@@ -1071,9 +1066,9 @@ mod tests {
 
     #[test]
     fn a_model_switch_carries_the_nonce_its_answer_will_quote() {
-        // The control plane is holding a phone's request against this nonce; an
-        // instruction that lost it is an outcome that can never be matched to
-        // the tap that asked for it.
+        // The control plane holds the phone's request under this nonce. An
+        // instruction without it produces an outcome that cannot be matched to
+        // the request.
         let msg = CpToShim::SetHarnessModel {
             harness_model: "sonnet".into(),
             nonce: "abcd".into(),
@@ -1088,8 +1083,8 @@ mod tests {
 
     #[test]
     fn every_verb_that_predates_the_model_pair_still_decodes() {
-        // Pinned by bytes, so growing either enum cannot silently move a verb a
-        // shim that outlived a restart is already sending or reading.
+        // Pinned by bytes, so growing either enum cannot silently change a verb
+        // that a shim running across a restart already sends or reads.
         for line in [
             r#"{"op":"hello","model_id":"m"}"#,
             r#"{"op":"session_started","model_id":"m","session_id":"s"}"#,

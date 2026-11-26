@@ -1,51 +1,35 @@
-//! `tunel-wg-helper` — removes one WireGuard peer, on instruction, and does
-//! nothing else.
+//! The helper removes WireGuard peers and is the only root component dedicated
+//! to network changes. The network-facing `tunneld` cannot remove peers because
+//! it runs as a separate system user without
+//! `CAP_NET_ADMIN`. Keeping this authority in a process with one operation
+//! limits the networking operations available through a compromised daemon.
 //!
-//! This is the only piece of tunel that runs as root purely to touch the
-//! network, and it is deliberately the smallest thing that can do the job.
-//! `tunneld` cannot do it itself: it runs as its own system user with no
-//! `CAP_NET_ADMIN`, which is the property that keeps a compromised tunnel
-//! daemon away from the machine's networking. So the authority is split out
-//! into a process whose entire vocabulary is one verb.
+//! The helper verifies the signed payload against an enrolled signing key
+//! read from `tunneld`'s registry on disk. Root can read that registry, and the
+//! request sender cannot supply a replacement. A valid signature from an
+//! unenrolled key must not authorize removal.
 //!
-//! **It verifies before it acts, and it verifies against its own copy of the
-//! truth.** The request carries a signed payload and the key that signed it,
-//! but that key is only a claim: the helper loads `tunneld`'s device registry
-//! from disk — which root can read and the sender cannot forge — and requires
-//! the signing key to belong to an enrolled device. A self-consistent request
-//! signed by a key nobody enrolled is refused before anything is touched, and
-//! nothing in the request itself could have revealed that.
+//! The signing key identifies the requester. The signed `device_id` identifies
+//! the target, which may be a different device. Requiring requester and target
+//! to match would prevent revoking another device. The helper compares the target
+//! with the request envelope so the sender cannot retarget a signed approval.
 //!
-//! **Two devices are involved and they are not the same one.** The operator
-//! taps a row on their phone to remove *another* device, so the key signing
-//! the request belongs to the **requester** and the `device_id` in it names
-//! the **target**. Requiring them to match would refuse every real revoke.
-//! What ties the two together is that the target is read from *inside* the
-//! signed payload and compared against the envelope: an approval signed to
-//! remove one device cannot be rewrapped to remove a different one.
-//!
-//! **It is outside the deploy bundle's allowlist**, exactly like
-//! `tunel-updated`. `crates/tunel-updated/src/bundle.rs` permits `bin/tunneld`,
-//! `bin/tunel-cp`, `bin/tunel-resident`, `pwa/` and `meta.json` and nothing
-//! else, so a bad build of this helper can never ship itself. Installing it is
-//! a deliberate act at the keyboard.
+//! The deploy bundle allowlist in `crates/tunel-updated/src/bundle.rs` excludes
+//! this helper and `tunel-updated`. Neither can install a replacement of itself
+//! through a phone deploy. It permits only `bin/tunneld`, `bin/tunel-cp`,
+//! `bin/tunel-resident`, `pwa/` and `meta.json`. Both helpers require a desk install.
 
 use std::path::Path;
 
 pub mod verify;
 pub mod wg_lock;
 
-/// Every way this helper can say no.
+/// Refusal strings form a closed set that the phone must distinguish. Adding
+/// one changes the phone's display contract.
 ///
-/// Fixed strings, and the set is closed: the caller shows them to an operator
-/// on a phone and has to be able to tell them apart. Adding one is a change to
-/// what the phone can display, not an implementation detail.
-///
-/// `UnknownAddress` is the one a caller must think about hardest. It does not
-/// mean the request was bad — it means the peer this request would have
-/// removed is already gone from the live interface. Whether that is a failure
-/// or a job already done is the caller's decision and not this helper's; see
-/// the control plane's `revoke::run`.
+/// The `REASON_UNKNOWN_ADDRESS` result means the peer is already absent from
+/// the live interface. The caller decides whether to continue revocation as
+/// an already completed peer removal. See `tunneld`'s `revoke::run`.
 pub const REASON_BAD_SIGNATURE: &str = "bad-signature";
 pub const REASON_NOT_THIS_DEVICE: &str = "not-this-device";
 pub const REASON_UNKNOWN_ADDRESS: &str = "unknown-address";
@@ -54,20 +38,19 @@ pub const REASON_PEER_ENROLLED_AFTER_RECORD: &str = "peer-enrolled-after-record"
 pub const REASON_WG_FAILED: &str = "wg-failed";
 pub const REASON_CONF_FAILED: &str = "conf-failed";
 
-/// The action word the signed payload must carry. A payload signed to do
-/// something else must not be usable here — the same re-kinding defence the
-/// tunnel daemon applies to every signed frame.
+/// Checking the signed action prevents a payload signed for another operation
+/// from authorizing revocation, as in the tunnel daemon's frame validation.
 pub const ACTION_REVOKE_DEVICE: &str = "revoke_device";
 
-/// One request, one reply, one connection.
+/// Each connection carries one request and one reply.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Request {
     pub action: String,
     pub device_id: String,
     pub ip: String,
     pub last_seen_at: u64,
-    /// The exact signed payload string, verbatim — the bytes the signature
-    /// covers. Re-serializing a parsed copy would change them.
+    /// The payload preserves the signed bytes. Serializing a parsed copy could
+    /// change the bytes covered by the signature.
     pub payload: String,
     pub sig: String,
     pub sign_pub: String,
@@ -92,13 +75,9 @@ impl Reply {
     }
 }
 
-/// Where the helper reads and writes, and how it runs `wg`.
-///
-/// `wg_command` is a seam, not a configuration knob: a test points it at a
-/// stub script so the protocol can be exercised without a WireGuard
-/// interface, and the installer leaves it at `wg`. It is deliberately not
-/// something the *request* can set — a caller choosing which program root
-/// executes would be the whole authority of this process handed away.
+/// Tests replace `wg_command` with a stub to exercise the protocol without a
+/// WireGuard interface. The installer leaves it at `wg`. Requests cannot set
+/// the command, since that would let a caller choose what root executes.
 pub struct Paths {
     pub iface: String,
     pub conf: std::path::PathBuf,
@@ -106,21 +85,15 @@ pub struct Paths {
     pub wg_command: String,
 }
 
-/// Whether `sign_pub` is the recorded signing key of some enrolled device.
+/// Reload the registry on each request so a recently revoked key cannot
+/// authorize removal through a cached enrolment.
 ///
-/// **Read fresh on every request**, never cached at startup: a device revoked
-/// a moment ago must not still be able to ask for things because this process
-/// is holding a copy of the registry from when it booted.
-///
-/// Membership, not a lookup by name, because the requester and the target are
-/// different devices. The registry is the only place that can say whether a
-/// key belongs to anybody, and it is the half of the request that the sender
-/// cannot write.
-///
-/// An unreadable or unparseable registry answers `false`. There is no state
-/// in which this process should remove a peer while unable to establish who
-/// asked — failing closed here costs an operator a revoke they can retry, and
-/// failing open costs them a device they cannot put back.
+/// Check key membership rather than the target's name: the requester and
+/// target may be different devices. The registry is independent of the request.
+/// An unreadable or invalid registry returns `false`, preventing peer removal
+/// without an established requester. The operator can retry a refused removal.
+/// Allowing removal without enrolment could disconnect a device the operator
+/// cannot re-enrol remotely.
 pub fn is_enrolled_key(registry: &Path, sign_pub: &str) -> bool {
     let Some(wanted) = proto::identity::normalize_sign_pub(sign_pub) else {
         return false;
@@ -145,14 +118,9 @@ pub fn is_enrolled_key(registry: &Path, sign_pub: &str) -> bool {
     })
 }
 
-/// The public key of the peer holding `ip`, according to the **live
-/// interface** — never the config file.
-///
-/// The file is what the server intends; the interface is what is actually
-/// carrying traffic, and it is the second that has to stop. A peer added by
-/// hand with `wg set` and never written to the file exists only here, and a
-/// revoke that consulted the file alone would report success while that peer
-/// kept its tunnel.
+/// Consult the live interface because it carries the traffic being stopped.
+/// A peer added by `wg set` without a config entry would remain connected if
+/// revocation consulted only the config file.
 pub fn peer_for_address(paths: &Paths, ip: &str) -> anyhow::Result<Option<String>> {
     let out = std::process::Command::new(&paths.wg_command)
         .args(["show", &paths.iface, "allowed-ips"])
@@ -165,7 +133,7 @@ pub fn peer_for_address(paths: &Paths, ip: &str) -> anyhow::Result<Option<String
         let mut fields = line.split_whitespace();
         let Some(key) = fields.next() else { continue };
         for allowed in fields {
-            // `10.7.0.5/32` and a bare `10.7.0.5` both name the address.
+            // Both CIDR and bare-address output can identify the requested address.
             let bare = allowed.split('/').next().unwrap_or(allowed);
             if bare == ip {
                 return Ok(Some(key.to_string()));
@@ -175,11 +143,8 @@ pub fn peer_for_address(paths: &Paths, ip: &str) -> anyhow::Result<Option<String
     Ok(None)
 }
 
-/// How many devices the live interface says hold `ip`.
-///
-/// More than one is not something this helper resolves — it refuses, because
-/// removing "the" peer for an address that two peers claim is a coin toss
-/// with someone's connectivity.
+/// The caller refuses an address assigned to multiple live peers, since
+/// choosing one could disconnect the wrong device.
 pub fn peers_for_address(paths: &Paths, ip: &str) -> anyhow::Result<usize> {
     let out = std::process::Command::new(&paths.wg_command)
         .args(["show", &paths.iface, "allowed-ips"])

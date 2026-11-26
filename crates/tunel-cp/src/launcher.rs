@@ -5,11 +5,10 @@
 //! need neither root nor a system-bus grant, and the unit's cgroup gives stop a
 //! handle on the shim and every subprocess it forks.
 //!
-//! Both launchers still use the operator's UID. A resident retains
-//! operator-level access,
-//! including the ability to use that user's systemd manager or credentials, so
-//! neither the mount sandbox nor remote stop is a security boundary against a
-//! resident exercising the operator's capabilities.
+//! Both launchers use the operator's UID. A resident keeps operator-level
+//! access, including the ability to use that user's systemd manager or
+//! credentials, so neither the mount sandbox nor remote stop is a security
+//! boundary against a resident using the operator's capabilities.
 //!
 //! `SystemdLauncher` confirms stop by freezing the cgroup, sending SIGKILL to
 //! all of it, thawing it so the signal can be delivered, then polling until
@@ -22,10 +21,10 @@
 //! `--no-systemd` and tests that substitute the runtime launcher instead use
 //! `ChildLauncher`, which runs a plain child, stops its process group, and
 //! confirms the leader by reaping it; the systemd/cgroup sequence and version
-//! requirement do not apply to that seam. A process that did not spawn the
-//! resident — `tunel-cp stop` typed in a second terminal — reaches it through
-//! the launch record beside the adapter socket and confirms by observing
-//! `/proc`, because only the spawner may reap.
+//! requirement do not apply to that launcher. A process that did not spawn the
+//! resident (`tunel-cp stop` typed in a second terminal) finds it through the
+//! launch record beside the adapter socket and confirms the stop by reading
+//! `/proc`, because only the spawning process can reap the child.
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -37,69 +36,69 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The whole stop budget; expiry reports failure instead of leaving the caller
-/// waiting or acknowledging an unconfirmed stop.
+/// The whole stop budget. When it expires the stop reports failure, instead of
+/// leaving the caller waiting or acknowledging an unconfirmed stop.
 ///
-/// Crate-visible because the window reconciliation leaves a declared kill in
-/// must outlast it, and that relationship is asserted at compile time.
+/// Crate-visible because the reconciliation sweep's settle window for a
+/// declared kill must be longer than this budget plus [`CHECK_GRACE`], and a
+/// compile-time assertion in `daemon/mod.rs` checks that.
 pub(crate) const STOP_DEADLINE: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-/// Thaw and a fresh state read get this grace even after the main deadline;
-/// otherwise SIGKILL may remain pending in a frozen cgroup. Crate-visible for
+/// Extra time after the main deadline for the thaw and a final state read.
+/// Without it, SIGKILL may stay pending in a frozen cgroup. Crate-visible for
 /// the same reason as `STOP_DEADLINE`: it is the rest of the kill's budget.
 pub(crate) const CHECK_GRACE: Duration = Duration::from_millis(500);
 const LAUNCH_DEADLINE: Duration = Duration::from_secs(10);
-/// Limits exposure to stale same-unit entries; it cannot distinguish an earlier
-/// launch that failed within this window.
+/// Limits how far back the journal read reaches for entries of an earlier
+/// unit with the same name. An earlier launch that failed within this window
+/// cannot be told apart.
 const JOURNAL_WINDOW: &str = "2min";
-/// Bounds diagnosis even when the unit has logged heavily.
+/// Bounds the journal read for diagnosis when the unit has logged heavily.
 const JOURNAL_LINES: usize = 200;
-/// Peer checks time out into refusal, never acceptance.
+/// A peer check that times out refuses the peer, never accepts it.
 const PEER_CHECK_DEADLINE: Duration = Duration::from_secs(2);
 static NEXT_SYNTHETIC_RELAY_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
-/// What one resident is allowed to take from the machine.
+/// The resource ceilings of one resident.
 ///
-/// Held as a group because they are one decision: a memory wall with swap
-/// denied behind it is a kill at the line and nothing softer, and a process
-/// ceiling with no share of the processor is a resident that can still starve
-/// the control plane holding the kill switch. The numbers themselves are the
-/// operator's, read from the control-plane config; these defaults are what a
-/// server that has never named one runs under.
+/// The ceilings are one decision and are kept together: a memory wall with
+/// swap denied kills at the limit and does nothing softer, and a process
+/// ceiling without a processor share still lets a resident starve the control
+/// plane that runs the kill switch. The operator sets the values in the
+/// control-plane config. These defaults apply when the config names none.
 ///
-/// Generous on purpose. The sizing case is a release build and a large package
-/// install, not a hello-world: a ceiling that a resident doing its ordinary
-/// work trips is a ceiling that reads to the operator as a broken machine.
+/// The defaults are generous on purpose. They are sized for a release build
+/// and a large package install. A ceiling that a resident trips during
+/// ordinary work looks to the operator like a broken machine.
 ///
-/// There is deliberately no `MemoryHigh` below the wall. It was tried, and
-/// measured on this host on 6 September 2026: a throttle puts the allocator to
-/// sleep in reclaim instead of killing it, and with swap denied and nothing
-/// reclaimable that sleep is permanent. A resident holding 58 MiB sat at 92%
-/// memory pressure for as long as it was left, never reaching the wall. The
-/// stall counts as pressure on the whole login slice, `systemd-oomd` watches
-/// that slice at 50%, and its tie-break when no cgroup is scanning pages is
-/// size — so it killed the largest sibling, a 3.5 GB coding session, and not
-/// the resident that was stuck. Twice. A wall alone kills the resident that
-/// crossed it, at the line, and harms no neighbour — confirmed on this host on
-/// 7 September 2026, when a resident reached 8 GiB and was killed while the
-/// machine still had 28 GiB free and `systemd-oomd` said nothing. The two
-/// kills were recorded on 6 September 2026.
+/// There is deliberately no `MemoryHigh` below the wall. It was tried and
+/// measured on the development host on 6 September 2026. The throttle makes
+/// the allocator sleep in reclaim instead of being killed, and with swap
+/// denied and nothing reclaimable the sleep never ends. A resident holding
+/// 58 MiB stayed at 92% memory pressure for as long as it was left, never
+/// reaching the wall. The stall counts as pressure on the whole login slice,
+/// `systemd-oomd` acts on that slice at 50%, and when no cgroup is scanning
+/// pages it picks the largest cgroup. It therefore killed the largest
+/// sibling, a 3.5 GB coding session, and not the stalled resident, twice. A
+/// wall alone kills the resident that crossed it, at the limit, and no other
+/// process. That was confirmed on the same host on 7 September 2026, when a
+/// resident reached 8 GiB and was killed while the machine still had 28 GiB
+/// free and `systemd-oomd` took no action.
 ///
-/// Whether the operator is *told* is a separate mechanism, and not a property
-/// of the wall: the row carries `lifecycle::REASON_MEMORY_LIMIT` only once a
-/// sweep has read the manager's verdict out of the journal. That same
-/// 7 September kill went unexplained on the phone, so this comment no longer
-/// claims the row says so.
+/// Telling the operator is a separate mechanism. The row carries
+/// `lifecycle::REASON_MEMORY_LIMIT` only after a sweep has read the manager's
+/// result from the journal. The 7 September kill was not explained on the
+/// phone, which showed that the wall alone does not inform the operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResidentLimits {
-    /// The wall. Past it the kernel kills something inside the unit, and under
-    /// systemd's default OOM policy that takes the whole unit down. Swap is
-    /// denied to the unit so that this is where the kill happens, rather than
-    /// after the swapfile has been filled on the resident's behalf.
+    /// The memory wall. Past it the kernel kills a process inside the unit,
+    /// and systemd's default OOM policy then stops the whole unit. Swap is
+    /// denied to the unit so the kill happens at this limit, not after the
+    /// resident has filled the swapfile.
     pub memory_max: String,
     pub tasks_max: u32,
     /// A share, not a cap. The control plane is a sibling in the same slice,
-    /// so this is what decides who runs when the machine is busy.
+    /// so the weight decides which of them runs when the machine is busy.
     pub cpu_weight: u32,
 }
 
@@ -119,12 +118,12 @@ pub struct LaunchSpec {
     pub unit: String,
     pub dir: PathBuf,
     pub resident_bin: PathBuf,
-    /// The binary for the harness named below. Not a Claude path: the caller
-    /// picks it per harness, and the two are chosen together.
+    /// The binary for `harness`. It is not always a Claude path: the caller
+    /// chooses it together with `harness`.
     pub harness_bin: String,
-    /// Which harness this resident is. It decides the shim's mode. It no
-    /// longer decides which state directories the unit may write: every
-    /// harness's is writable, because a resident routinely runs another
+    /// The resident's harness, which selects the shim's mode. It does not
+    /// decide which state directories the unit may write: every harness's
+    /// directory is writable, because a resident routinely runs another
     /// harness as a tool.
     pub harness: proto::harness::Harness,
     /// The resident must reach this socket to send its trace.
@@ -134,41 +133,43 @@ pub struct LaunchSpec {
     pub tunnel_socket: PathBuf,
     pub registry_path: PathBuf,
     pub store_dir: PathBuf,
-    /// The user manager fixes the runtime identity; this name is retained only
-    /// to diagnose failure to reach that manager.
+    /// The user manager determines the runtime identity. This name is kept
+    /// only to diagnose a failure to reach that manager.
     pub user: String,
-    /// HOME selects the harness's credential and resumable session state;
-    /// both harnesses keep theirs in a directory beneath it.
+    /// HOME selects the harness's credentials and resumable session state.
+    /// Both harnesses keep theirs in a directory beneath it.
     pub home: PathBuf,
     pub prompt: Option<String>,
     pub resume: Option<String>,
     pub allowed_tools: Option<String>,
-    /// The model the harness is to run, where the operator has chosen one.
+    /// The model the harness runs, when the operator has chosen one.
     ///
     /// **Not `model_id`, which is this resident.** This is the AI model behind
-    /// it, in the harness's own vocabulary and unmapped.
+    /// it, in the harness's own vocabulary, unmapped.
     ///
-    /// `None` means nobody has chosen and the harness's own configuration
-    /// decides, which is what a first launch does; a name invented here would
-    /// override a decision the operator made somewhere this process cannot see.
-    /// A relaunch reads the stored choice off the registry record, because a
-    /// relaunch has no session to send a switch into.
+    /// `None` means no model was chosen and the harness's own configuration
+    /// decides, as on a first launch. A default chosen here would override the
+    /// harness configuration the operator set, which this process does not
+    /// read. A relaunch reads the stored choice from the registry record,
+    /// because a relaunch has no running session to send a switch to.
     pub harness_model: Option<String>,
-    /// Who serves the model, where it is not the harness's own vendor. A
-    /// relaunch reads it off the registry record beside `harness_model`, so a
-    /// pick-up stays on the provider the session was started on.
+    /// The provider serving the model, when it is not the harness's own
+    /// vendor. A relaunch reads it from the registry record with
+    /// `harness_model`, so a pick-up stays on the provider the session started
+    /// on.
     pub provider: Option<proto::harness::Provider>,
     /// The activation whose authenticated registration may make the compiled
     /// policy effective. Both values are absent for a legacy resident whose
     /// current authority has never been registered.
     pub authority_generation: Option<String>,
-    /// Exact systemd path policy. It may be present without evidence on a
-    /// legacy relaunch; that does not invent a revision or authorize children.
+    /// Exact systemd path policy. A legacy relaunch may carry it without a
+    /// registered generation, and it then creates no revision and authorizes
+    /// no children.
     pub authority_policy: Option<crate::grant::AuthorityPolicy>,
-    /// What this resident may take from the machine. Carried on the spec
-    /// rather than held by the launcher because it comes from the config the
-    /// launch was decided from, and a launcher is constructed once for the
-    /// life of the process.
+    /// The resident's resource ceilings. They are carried on the spec, not
+    /// held by the launcher, because they come from the config the launch was
+    /// made under, and a launcher is constructed once for the life of the
+    /// process.
     pub limits: ResidentLimits,
     /// The `tunel-sandbox` binary the unit is started through, which builds
     /// its write boundary. Production code always names
@@ -193,8 +194,9 @@ impl LaunchSpec {
         {
             anyhow::bail!("an authority generation requires a compiled policy");
         }
-        // The trace socket must remain outside every path hidden from the
-        // resident; reject an invalid layout before launching a silent shim.
+        // The trace socket must be outside every path hidden from the
+        // resident. An invalid layout is rejected here, before launching a shim
+        // that could send no trace.
         if let Some(blocking) = unreachable_paths(self)
             .iter()
             .find(|blocked| self.adapter_socket.starts_with(blocked))
@@ -213,11 +215,11 @@ impl LaunchSpec {
 
 /// Control-plane paths hidden inside the resident's mount namespace.
 ///
-/// The resident shares the operator's socket credentials, so filesystem
-/// read-only rules alone would still let it connect to `tunneld`, forge control
-/// traffic, or hold its accept slot. Registry, trace, and lock paths are hidden
-/// as well: readable locks can stall the stop path, and writable state can make
-/// the phone display events that never happened.
+/// The resident shares the operator's socket credentials, so read-only rules
+/// alone would still let it connect to `tunneld`, forge control traffic, or
+/// occupy its accept slot. Registry, trace and lock paths are hidden as well:
+/// a lock the resident can open can stall the stop path, and writable state
+/// can make the phone display events that never happened.
 pub fn unreachable_paths(spec: &LaunchSpec) -> Vec<PathBuf> {
     control_paths(
         &spec.tunnel_socket,
@@ -243,17 +245,17 @@ pub fn control_paths(
         crate::lockfile::sibling(adapter_socket, ".pid"),
         crate::resident_slice::admission_lock_path(adapter_socket),
         crate::resident_slice::disk_admission_lock_path(adapter_socket),
-        // The root updater has state and two privileged sockets. Keep its
-        // deliberately resident-accessible stage.sock outside this list: it
-        // exists so a resident can deliver a built deploy bundle.
+        // The root updater has state and two privileged sockets. Its
+        // `stage.sock` is deliberately not in this list, because a resident
+        // uses it to deliver a built deploy bundle.
         PathBuf::from("/var/lib/tunel-updated"),
         PathBuf::from("/run/tunel-updated/card.sock"),
         PathBuf::from("/run/tunel-updated/admin.sock"),
     ]
 }
 
-/// Sensitive nested paths which must stay read-only even when a future grant
-/// opens a parent such as the home directory or `/`.
+/// Sensitive nested paths that stay read-only even when a later grant makes a
+/// parent such as the home directory or `/` writable.
 pub fn sensitive_authority_pins(home: &Path, harness: proto::harness::Harness) -> Vec<PathBuf> {
     let mut paths = vec![
         home.join(".ssh"),
@@ -270,9 +272,9 @@ pub fn sensitive_authority_pins(home: &Path, harness: proto::harness::Harness) -
     paths
 }
 
-/// The current baseline before any signed authority expansion: the workspace
-/// plus each harness's transcript/state directory, with all nested pins and
-/// permanent control-plane exclusions represented in one policy.
+/// The baseline policy before any signed authority expansion: the workspace
+/// plus each harness's transcript and state directory, with all nested pins
+/// and permanent control-plane exclusions in one policy.
 pub fn baseline_authority_policy(
     spec: &LaunchSpec,
 ) -> anyhow::Result<crate::grant::AuthorityPolicy> {
@@ -280,12 +282,13 @@ pub fn baseline_authority_policy(
         .chain(writable_state_dirs(&spec.home, spec.harness))
         .collect();
     let mut permanent_exclusions = unreachable_paths(spec);
-    // This socket is inside the unit's private tmp and must remain usable by
-    // MCP. It is still excluded from any policy intersection so a broad root
-    // cannot accidentally treat a private control endpoint as delegated work.
+    // This socket is inside the unit's private tmp and must stay usable by
+    // MCP. It is still a permanent exclusion, so a broad granted root never
+    // includes the private control endpoint.
     permanent_exclusions.push(PathBuf::from(crate::mcp::RELAY_SOCKET_PATH));
-    // The resident connects to this socket, so it cannot be made inaccessible;
-    // it must nevertheless remain outside every delegated filesystem root.
+    // The resident connects to this socket, so it cannot be made
+    // inaccessible. It must still stay outside every delegated filesystem
+    // root.
     permanent_exclusions.push(spec.adapter_socket.clone());
     crate::grant::AuthorityPolicy::compile(crate::grant::PolicyInput {
         writable_roots,
@@ -311,8 +314,8 @@ pub fn writable_roots(spec: &LaunchSpec) -> Vec<PathBuf> {
         })
 }
 
-/// Read-only overlays consumed by the actual unit, matching the compiler's
-/// nested sensitive pins.
+/// The read-only overlays the unit applies: the policy's sensitive pins that
+/// lie under a writable root.
 pub fn authority_readonly_pins(spec: &LaunchSpec) -> Vec<PathBuf> {
     let default_roots: Vec<PathBuf> = std::iter::once(spec.dir.clone())
         .chain(writable_state_dirs(&spec.home, spec.harness))
@@ -331,9 +334,10 @@ pub fn authority_readonly_pins(spec: &LaunchSpec) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Paths made inaccessible by the actual unit. The MCP relay lives inside
-/// the unit's private tmp and must remain usable there, even though broad grant
-/// classification records its socket as permanently outside resident roots.
+/// Paths the unit makes inaccessible. The MCP relay socket and the adapter
+/// socket are left out: the relay is inside the unit's private tmp and must
+/// stay usable there, and the resident connects to the adapter socket, even
+/// though grant classification records both as permanent exclusions.
 pub fn inaccessible_paths(spec: &LaunchSpec) -> Vec<PathBuf> {
     let mut paths = control_paths(
         &spec.tunnel_socket,
@@ -366,7 +370,7 @@ pub enum StopOutcome {
 }
 
 /// What a launcher can establish about a resident it started. `Unknown` is not
-/// `Gone`: unreadable state cannot justify changing the registry to stopped.
+/// `Gone`: unreadable state must not move the registry record to stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Liveness {
     Alive,
@@ -381,8 +385,8 @@ pub trait ResidentLauncher: Send + Sync {
     fn stop_resident_slice(&self) -> anyhow::Result<()> {
         Ok(())
     }
-    /// `false` means explicit unmanaged development/test mode. It does not
-    /// claim that any shared cgroup boundary exists.
+    /// `false` means the explicit unmanaged development and test mode, in
+    /// which no shared cgroup boundary is claimed.
     fn configure_resident_slice(&self) -> anyhow::Result<bool> {
         Ok(false)
     }
@@ -390,61 +394,61 @@ pub trait ResidentLauncher: Send + Sync {
     fn launch(&self, spec: &LaunchSpec) -> anyhow::Result<()>;
     fn stop(&self, unit: &str) -> anyhow::Result<StopOutcome>;
 
-    /// Whether this launcher applies and can attest the compiled systemd
-    /// filesystem authority policy. A launcher that cannot prove the mount
-    /// boundary must not establish effective authority for delegation.
+    /// Whether this launcher applies the compiled systemd filesystem
+    /// authority policy and can attest to it. A launcher that cannot prove the
+    /// mount boundary must not establish effective authority for delegation.
     fn attests_authority_policy(&self) -> bool {
         false
     }
 
-    /// Reconciles persistent records with a positive live/gone observation;
-    /// inability to observe the unit remains `Unknown`.
+    /// Observes whether the unit is live or gone, for reconciling persistent
+    /// records. A unit that cannot be observed is `Unknown`.
     fn liveness(&self, unit: &str) -> Liveness;
 
-    /// Authenticates the process behind an adapter connection. Socket ownership
-    /// is insufficient because every resident shares the operator UID; failure
-    /// to establish launcher-specific identity refuses the connection.
+    /// Authenticates the process behind an adapter connection. Socket
+    /// ownership is insufficient because every resident shares the operator
+    /// UID. When the launcher-specific identity cannot be established, the
+    /// connection is refused.
     fn verify_peer(&self, model_id: &str, peer: Peer) -> anyhow::Result<()>;
 
-    /// Whether this unit is part-way through dying: the manager has begun
-    /// stopping it and its processes are still there.
+    /// Whether the manager has begun stopping this unit while its processes
+    /// still exist.
     ///
-    /// Asked only of a unit the caller has already established is *not* gone,
-    /// which is the only condition it can be true under, so a sweep pays for
-    /// it once per record it found still alive.
+    /// Callers ask only about a unit already established as *not* gone, the
+    /// only state in which the answer can be true, so a sweep makes one query
+    /// per record it found alive.
     ///
-    /// `false` by default, which is what a launcher with no unit manager can
-    /// honestly say: it has nothing to read, and the operator is shown a
-    /// sentence about a stop only where something positively observed one.
+    /// `false` by default, because a launcher with no unit manager has
+    /// nothing to read. The operator is shown a sentence about a stop only
+    /// when a stop was actually observed.
     fn is_deactivating(&self, _unit: &str) -> bool {
         false
     }
 
-    /// Whether this unit went down because it hit one of its ceilings, asked
-    /// of a unit the caller has already established is gone.
+    /// Whether this unit stopped because it hit one of its ceilings. Callers
+    /// ask only about a unit already established as gone.
     ///
-    /// `false` by default, which is what a launcher with no cgroup to speak of
-    /// can honestly say: a resident that is gone is reported as gone, which is
-    /// true, rather than as stopped at a limit, which would not be. Only the
-    /// systemd launcher sets ceilings, so only it can answer.
+    /// `false` by default, because a launcher without a cgroup sets no
+    /// ceilings: its resident is reported as gone, not as stopped at a limit.
+    /// Only the systemd launcher sets ceilings, so only it can answer `true`.
     fn oom_killed(&self, _unit: &str, _since_ms: u64) -> bool {
         false
     }
 
     /// The unit's main pid and every pid in it, the main one included.
     ///
-    /// Read for display only: what it feeds is the list of Claude Code
-    /// processes a resident started with a shell command, never a control.
-    /// `None` by default, which is what a launcher with no unit to speak of can
-    /// honestly say, and what any launcher answers when it cannot read the
-    /// unit: no list, which shows no rows, rather than an empty one claimed as
-    /// fact.
+    /// Read for display only: it feeds the list of Claude Code processes a
+    /// resident started with a shell command, never a control. `None` by
+    /// default, for a launcher with no unit, and from any launcher that cannot
+    /// read the unit. `None` shows no rows, whereas an empty list would state
+    /// that the unit has no processes.
     fn unit_processes(&self, _unit: &str) -> Option<(i32, Vec<i32>)> {
         None
     }
 }
 
-/// Derives the same unit identity for the registry and peer verifier.
+/// The unit name for a resident id, shared by the registry and the peer
+/// verifier.
 pub fn unit_for(model_id: &str) -> String {
     format!("resident-{model_id}.service")
 }
@@ -457,8 +461,8 @@ pub struct Peer {
     pub pid: i32,
     pub uid: u32,
     pub gid: u32,
-    /// Uptime sampled after accept; a process starting later cannot be the peer
-    /// for which `SO_PEERCRED` supplied this PID.
+    /// Uptime sampled after accept. A process that started later cannot be the
+    /// peer for which `SO_PEERCRED` supplied this pid.
     pub accepted_at: u64,
 }
 
@@ -646,16 +650,17 @@ pub struct PeerFacts<'a> {
     /// `None` is an unreadable identity, not a match.
     pub main_pid: Option<i32>,
     pub peer: Peer,
-    /// Read last so reuse during the preceding checks is visible.
+    /// Read last, so a pid reused during the preceding checks is detected.
     pub start_ticks: u64,
 }
 
 /// Combines three independent facts about the claimed resident. Kernel cgroup
-/// membership binds the peer to the claimed unit; systemd `MainPID` narrows it
-/// from any unit subprocess to the shim and still refuses a forged cgroup name;
-/// the PID start time closes reuse between `SO_PEERCRED` and these later reads.
-/// A passing peer is authenticated as the unit's current main process, not as a
-/// security principal narrower than that unit.
+/// membership binds the peer to the claimed unit. systemd's `MainPID` narrows
+/// it from any process in the unit to the shim, and also refuses a forged
+/// cgroup name. The pid start time detects pid reuse between `SO_PEERCRED` and
+/// these later reads. A peer that passes is authenticated as the unit's
+/// current main process, not as a security principal narrower than that
+/// unit.
 pub fn verify_resident_peer(facts: &PeerFacts) -> Result<(), String> {
     if !cgroup_names_unit(facts.cgroup, facts.unit) {
         return Err(format!(
@@ -761,9 +766,9 @@ pub fn prompt_staging_path(spec: &LaunchSpec) -> PathBuf {
     spec.store_dir.join(format!(".prompt-{}", spec.unit))
 }
 
-/// The credential name the shim is told to read. One name, used by both the
-/// `LoadCredential=` property and the shim's own argument, so the two cannot
-/// drift apart into a resident that starts fine and finds nothing to say.
+/// The credential name the shim reads. The `LoadCredential=` property and the
+/// shim's argument both use this one constant, so they cannot diverge into a
+/// resident that starts but finds no prompt.
 pub const PROMPT_CREDENTIAL: &str = "prompt";
 
 fn shim_argv(spec: &LaunchSpec) -> Vec<String> {
@@ -775,9 +780,9 @@ fn shim_argv(spec: &LaunchSpec) -> Vec<String> {
         spec.adapter_socket.display().to_string(),
         "--dir".into(),
         spec.dir.display().to_string(),
-        // The shim is told what to become and what to run as two separate
-        // arguments: the mode decides how it speaks, the path decides what it
-        // speaks to, and a deployment may relocate either without the other.
+        // The harness kind and the harness binary are two separate arguments.
+        // The kind selects the shim's protocol mode, the path selects the
+        // program it starts, and a deployment may change either alone.
         "--harness".into(),
         spec.harness.as_str().to_string(),
         "--harness-bin".into(),
@@ -789,11 +794,11 @@ fn shim_argv(spec: &LaunchSpec) -> Vec<String> {
         v.push("--authority-revision".into());
         v.push(policy.revision.clone());
     }
-    // The prompt is deliberately *not* here. It is the operator's own words,
-    // and an argument vector is world-readable through `/proc/<pid>/cmdline`
-    // by anything running as this user — which is every other resident on the
-    // machine. Each launcher adds its own way of handing it over instead:
-    // systemd gets a credential, a plain child gets a file it unlinks.
+    // The prompt is deliberately *not* an argument. It is the operator's own
+    // text, and an argument vector is readable through `/proc/<pid>/cmdline`
+    // by every process running as this user, which includes every other
+    // resident. Each launcher passes it another way: systemd as a credential,
+    // a plain child as a file the child unlinks.
     if let Some(r) = &spec.resume {
         v.push("--resume".into());
         v.push(r.clone());
@@ -802,11 +807,11 @@ fn shim_argv(spec: &LaunchSpec) -> Vec<String> {
         v.push("--allowed-tools".into());
         v.push(t.clone());
     }
-    // Absent rather than named-and-empty where nobody has chosen: the shim
-    // reads an absent argument as "the harness's configuration decides", and an
-    // empty string would be a model name no harness knows.
-    // Before the model, so the two read as one phrase: the shim starts the
-    // harness on this provider, and the model is the provider's name for it.
+    // When no choice was made the argument is omitted, not passed empty: the
+    // shim reads an omitted argument as "the harness's configuration decides",
+    // and an empty string would be a model name no harness accepts.
+    // The provider comes before the model, because the model is the
+    // provider's name for it.
     if let Some(p) = spec.provider {
         v.push("--provider".into());
         v.push(p.as_str().to_string());
@@ -823,9 +828,9 @@ fn shim_argv(spec: &LaunchSpec) -> Vec<String> {
 pub fn child_argv(spec: &LaunchSpec) -> Vec<String> {
     let mut v = shim_argv(spec);
     // A plain child has no manager and so no credential directory. It gets a
-    // path instead, and the shim unlinks the file once it has read it — the
-    // window is short and the file is 0600, which is the best a launcher with
-    // no namespace to work with can do.
+    // path instead, and the shim unlinks the file once it has read it. The
+    // file exists only briefly and is 0600, which is the most a launcher
+    // without a namespace can do.
     if spec.prompt.is_some() {
         v.push("--prompt-file".into());
         v.push(prompt_staging_path(spec).display().to_string());
@@ -842,47 +847,48 @@ pub fn child_argv(spec: &LaunchSpec) -> Vec<String> {
 
 /// The `systemd-run` command that starts one resident.
 ///
-/// The unit's command is `tunel-sandbox --policy <file> -- <shim argv>`: the
-/// sandbox builds the write boundary the policy at `layout.policy()` names
-/// (see [`crate::sandbox_policy::resident_policy`]) in a user and mount
-/// namespace of its own, then becomes the shim in the same process. No
-/// systemd namespace property is set, so nothing here depends on whether the
-/// user manager itself may build a namespace, and there is nothing systemd
-/// could skip in silence.
+/// The unit's command is `tunel-sandbox --policy <file> -- <shim argv>`. The
+/// sandbox builds the write boundary that the policy at `layout.policy()`
+/// names (see [`crate::sandbox_policy::resident_policy`]) in its own user and
+/// mount namespace, then execs the shim in the same process. No systemd
+/// namespace property is set, so the launch does not depend on whether the
+/// user manager may build a namespace, and systemd has no namespace setting
+/// it could silently skip.
 pub fn systemd_run_argv(
     spec: &LaunchSpec,
     layout: &crate::sandbox_policy::SandboxLayout,
 ) -> Vec<String> {
     let mut v = vec![
         "systemd-run".to_string(),
-        // The user manager runs the unit as its own unprivileged user. Adding a
-        // `User=` property would require privileges it lacks and fail launch.
+        // The user manager runs the unit as its own unprivileged user. A
+        // `User=` property would need privileges the manager lacks, and the
+        // launch would fail.
         "--user".into(),
         format!("--slice={}", crate::resident_slice::SLICE_NAME),
         format!("--unit={}", spec.unit),
         "--collect".into(),
-        // Never turn a configuration error into an authentication prompt that
-        // wedges the remote action.
+        // A configuration error must fail, not become an authentication
+        // prompt that blocks the remote action.
         "--no-ask-password".into(),
-        // The command's words are paths and names, never variable
-        // references: a directory whose name holds a `$` reaches the sandbox
-        // and the shim as written.
+        // The command's arguments are paths and names, never variable
+        // references, so a directory name containing `$` reaches the sandbox
+        // and the shim unchanged.
         "--expand-environment=no".into(),
         format!("--working-directory={}", spec.dir.display()),
         // Both harnesses resolve credentials and resumable session state
         // through HOME.
         format!("--setenv=HOME={}", spec.home.display()),
-        // The shim sends `READY=1` itself, from the unit's main pid, once it
-        // has read its opening prompt, so a launch is acknowledged only once
-        // the sandbox has built the view and the shim is running inside it. A
-        // sandbox refusal, a missing binary or an unreadable credential is a
-        // failed start, never a live unit.
+        // The shim sends `READY=1` itself, from the unit's main pid, after it
+        // has read its opening prompt, so a launch is acknowledged only after
+        // the sandbox has built its mount view and the shim is running inside
+        // it. A sandbox refusal, a missing binary or an unreadable credential
+        // is a failed start, never a live unit.
         "--property=Type=notify".into(),
-        // The sandbox forks nothing and becomes the shim, so the main pid is
-        // the only process the manager need hear from.
+        // The sandbox forks nothing and execs the shim, so the main pid is the
+        // only process that needs to send notifications.
         "--property=NotifyAccess=main".into(),
-        // The manager gives up on the start when the launcher does, so a
-        // start that never reports ready cannot outlive the answer.
+        // The manager abandons the start at the launcher's own deadline, so a
+        // start that never reports ready does not outlast the launch answer.
         format!(
             "--property=TimeoutStartSec={}ms",
             LAUNCH_DEADLINE.as_millis()
@@ -892,36 +898,37 @@ pub fn systemd_run_argv(
             crate::mcp::RELAY_SOCKET_ENV,
             crate::mcp::RELAY_SOCKET_PATH
         ),
-        // The ceilings, memory first, because memory is the quantity that can
-        // take the control plane down with the resident. A model that spins
-        // makes the machine slow; a model that swaps makes the kill switch
-        // stop answering, and the kill switch is the one thing that has to
-        // work when a resident is misbehaving.
+        // The ceilings, memory first, because memory exhaustion can take the
+        // control plane down with the resident. A model that spins makes the
+        // machine slow. A model that swaps makes the kill switch stop
+        // answering, and the kill switch must work when a resident
+        // misbehaves.
         //
-        // `OOMScoreAdjust` is the cheapest of these and the one that matters
-        // most: a user unit may raise its own score and cannot lower the
-        // control plane's, so this makes the resident the kernel's preferred
-        // victim rather than the process holding the stop. Nothing sets
-        // `OOMPolicy` — its default, `stop`, is what takes the unit down when
-        // a *child* is the victim, which is the usual shape, and what makes
-        // systemd report the kill as `oom-kill` at all.
+        // `OOMScoreAdjust` decides which process the kernel's OOM killer kills
+        // first. A user unit may raise its own score and cannot lower the
+        // control plane's, so this makes the OOM killer choose the resident
+        // before the process that performs the stop. `OOMPolicy` is not set. Its default, `stop`,
+        // stops the unit when a *child* process is killed, which is the usual
+        // case, and is what makes systemd report the kill as `oom-kill`.
         //
-        // `MemoryMax` is the wall, and swap is denied so that it is one: on a
+        // `MemoryMax` is the wall, and swap is denied so the wall is hard. On a
         // host with swap the kernel answers the ceiling by paging the cgroup
-        // out, and the kill comes only once the swapfile is full too — which
-        // is the machine-wide thrash these ceilings exist to prevent.
+        // out, and the kill comes only after the swapfile is also full, which
+        // is the machine-wide thrashing these ceilings exist to prevent.
         //
-        // No `MemoryHigh` below it, on measurement rather than taste: a
-        // throttle stalls the allocator without killing it, the stall reads
+        // There is no `MemoryHigh` below it, based on measurement: the
+        // throttle stalls the allocator without killing it, the stall counts
         // as pressure on the whole login slice, and `systemd-oomd` then kills
-        // the largest sibling rather than the resident that is stuck. A wall
-        // alone is a hard kill at the line, of the resident that crossed it.
-        // `ResidentLimits` carries the evidence. Nor `ManagedOOMMemoryPressure`
-        // on the unit itself: `systemd-oomd` only ever kills a monitored
-        // unit's *descendants*, and a service has none.
+        // the largest sibling instead of the stalled resident. A wall alone is
+        // a hard kill at the limit, of the resident that crossed it.
+        // `ResidentLimits` records the measurements. There is no
+        // `ManagedOOMMemoryPressure` on the unit either, because `systemd-oomd`
+        // only kills a monitored unit's *descendant* cgroups, and a service
+        // has none.
         //
-        // No `IOWeight`: the `io` controller is not delegated to the user
-        // manager here, so it would be a ceiling that silently does nothing.
+        // There is no `IOWeight`: the `io` controller is not delegated to the
+        // user manager on this host, so the setting would silently do
+        // nothing.
         "--property=OOMScoreAdjust=1000".into(),
         format!("--property=MemoryMax={}", spec.limits.memory_max),
         "--property=MemorySwapMax=0".into(),
@@ -931,11 +938,11 @@ pub fn systemd_run_argv(
     if spec.prompt.is_some() {
         // The manager reads this file before `execve` and places its contents
         // at `$CREDENTIALS_DIRECTORY/prompt`, mode 0400, under the user
-        // manager's credential tree. The operator's words never appear in
-        // argv, never on the bus, and never in the repository the model works
-        // in. The sandbox hides that whole tree from every unit and binds
-        // back only this unit's own directory, read-only; the staging file
-        // itself is inside the hidden `store_dir`.
+        // manager's credential tree. The operator's text never appears in
+        // argv, on the bus, or in the repository the model works in. The
+        // sandbox hides that whole tree from every unit and binds back only
+        // this unit's own directory, read-only. The staging file itself is
+        // inside the hidden `store_dir`.
         v.push(format!(
             "--property=LoadCredential={PROMPT_CREDENTIAL}:{}",
             prompt_staging_path(spec).display()
@@ -955,9 +962,9 @@ pub fn systemd_run_argv(
 
 /// Where one harness keeps its transcripts, resumable threads and credential.
 ///
-/// An exhaustive match, so a third harness cannot be added without this choice
-/// being made for it — a unit handed the wrong directory starts fine and then
-/// cannot persist a session, which nothing at launch would report.
+/// The match is exhaustive, so adding a third harness requires choosing its
+/// directory here. A unit given the wrong directory starts normally and then
+/// cannot persist a session, and nothing at launch would report it.
 fn harness_state_dir(home: &Path, harness: proto::harness::Harness) -> PathBuf {
     match harness {
         proto::harness::Harness::ClaudeCode => home.join(".claude"),
@@ -965,20 +972,6 @@ fn harness_state_dir(home: &Path, harness: proto::harness::Harness) -> PathBuf {
     }
 }
 
-/// Every harness state directory a resident may need to write, its own first.
-///
-/// Not only its own, because a resident routinely runs *another* harness as a
-/// tool — driving Claude Code from a Codex resident, or the reverse — and that
-/// nested process keeps its own transcript and per-session shell state under
-/// its own directory. Granting the resident's alone left a nested Claude Code
-/// failing every Bash call at `mkdir ~/.claude/session-env/<id>` with EROFS
-/// and writing no transcript at all, while authentication, the model and its
-/// MCP tools all worked. Nothing about that reads as a mount option: it looks
-/// like a broken harness, and the missing transcript then silently disables
-/// anything downstream that detects a completed turn by reading it.
-///
-/// The cost is stated where it is paid: the read-only set below has to cover
-/// every harness's executable configuration once this does.
 /// The state directories of the harnesses other than `harness`, by the
 /// paths [`writable_roots`] lists them under, and by their canonical form,
 /// which is how a compiled policy lists them. A resident's sandbox writes
@@ -999,6 +992,22 @@ pub fn other_harness_state_dirs(home: &Path, harness: proto::harness::Harness) -
     dirs
 }
 
+// Every harness state directory a resident may need to write, its own first.
+//
+// Every harness's directory is included because a resident routinely runs
+// *another* harness as a tool (Claude Code from a Codex resident, or the
+// reverse), and that nested process keeps its transcript and per-session
+// shell state under its own directory. With only the resident's own
+// directory writable, a nested Claude Code failed every Bash call at
+// `mkdir ~/.claude/session-env/<id>` with EROFS and wrote no transcript,
+// while authentication, the model and its MCP tools all worked. The failure
+// does not look like a mount option. It looks like a broken harness, and the
+// missing transcript then silently disables any downstream code that detects
+// a completed turn by reading the transcript.
+//
+// The consequence is that the read-only set (`every_operator_config_path`)
+// must cover every harness's executable configuration, not only the
+// resident's own.
 pub fn writable_state_dirs(home: &Path, harness: proto::harness::Harness) -> Vec<PathBuf> {
     std::iter::once(harness)
         .chain(harness.others().iter().copied())
@@ -1009,12 +1018,12 @@ pub fn writable_state_dirs(home: &Path, harness: proto::harness::Harness) -> Vec
 /// Executable operator configuration for every harness, made read-only when it
 /// exists at unit setup.
 ///
-/// The union rather than this resident's own, and that is load-bearing: a
-/// resident may write every harness's state directory, so protecting only its
-/// own would let a Claude resident rewrite `~/.codex/rules` — which decides
-/// which commands Codex runs without anyone being asked — or a Codex resident
-/// rewrite Claude's hooks. Both are executable configuration that later
-/// interactive sessions obey, outside the resident's mount namespace.
+/// The list covers every harness, not only this resident's. A resident may
+/// write every harness's state directory, so protecting only its own would let
+/// a Claude resident rewrite `~/.codex/rules`, which decides which commands
+/// Codex runs without asking, or a Codex resident rewrite Claude's hooks. Both
+/// are executable configuration that later interactive sessions apply,
+/// outside the resident's mount namespace.
 pub fn every_operator_config_path(home: &Path, harness: proto::harness::Harness) -> Vec<PathBuf> {
     std::iter::once(harness)
         .chain(harness.others().iter().copied())
@@ -1023,7 +1032,7 @@ pub fn every_operator_config_path(home: &Path, harness: proto::harness::Harness)
 }
 
 /// Executable operator configuration made read-only when it exists at unit
-/// setup. Later interactive sessions obey these settings and run these hooks
+/// setup. Later interactive sessions apply these settings and run these hooks
 /// and plugins outside the resident's mount namespace.
 pub fn operator_config_paths(home: &Path, harness: proto::harness::Harness) -> Vec<PathBuf> {
     let mut paths = match harness {
@@ -1032,13 +1041,13 @@ pub fn operator_config_paths(home: &Path, harness: proto::harness::Harness) -> V
         proto::harness::Harness::ClaudeCode => vec![home.join(".claude").join("settings.json")],
         // Codex's equivalent file, `config.toml`, is deliberately left
         // writable. Codex writes a project trust entry into it on the first
-        // launch that asks for a writable workspace in a given repository —
-        // and the entry names the enclosing git repository root, not the
-        // launch directory. Because it is written once per project, holding
-        // the file read-only would break only the first launch in each
-        // repository and leave every later one working: the quietest failure
-        // available. The write is also an atomic rename over the path, so a
-        // mode bit would not stop it in any case.
+        // launch that asks for a writable workspace in a given repository, and
+        // the entry names the enclosing git repository root, not the launch
+        // directory. Because the entry is written once per project, a
+        // read-only file would break only the first launch in each repository
+        // and every later launch would work, a failure that is hard to notice.
+        // The write is also an atomic rename over the path, so a mode bit
+        // would not prevent it anyway.
         proto::harness::Harness::Codex => Vec::new(),
     };
     paths.extend(operator_config_dirs(home, harness));
@@ -1058,14 +1067,11 @@ fn operator_config_dirs(home: &Path, harness: proto::harness::Harness) -> Vec<Pa
                 // `hooks` directory beside them: a hook belongs to a plugin
                 // root, not to the home.
                 codex.join("plugins"),
-                // The execpolicy. `rules/default.rules` is what decides which
-                // commands run without anyone being asked, and Codex has an
-                // amend path that rewrites it. Leaving it writable would let a
-                // resident widen the set of commands it may run without a card
-                // ever reaching the phone — which is the approval channel this
-                // harness was integrated for. It is also the structural half
-                // of the operator's decision that a phone tap may grant only a
-                // session-scoped allowance and never a durable rule.
+                // The execpolicy file `rules/default.rules` controls which commands run
+                // without asking, and Codex can amend it. Keeping it read-only prevents a
+                // resident from expanding that set without an approval card reaching the
+                // phone, the approval channel this harness integration provides. A phone
+                // approval grants only a session-scoped allowance, never a durable rule.
                 codex.join("rules"),
                 codex.join("skills"),
             ]
@@ -1078,14 +1084,14 @@ fn operator_config_dirs(home: &Path, harness: proto::harness::Harness) -> Vec<Pa
 /// creation leaves the optional entry absent and therefore unprotected. A
 /// settings file is never invented because it is operator-chosen configuration.
 pub fn ensure_operator_config_dirs(home: &Path, harness: proto::harness::Harness) {
-    // Every harness, not just this resident's. A resident may write every
-    // harness state directory, and a read-only entry for a directory that does
-    // not exist yet is skipped in silence — so skipping the pre-creation for
-    // the other harnesses would leave their hooks and execpolicy writable by
-    // exactly the residents this protects against.
+    // Every harness, not only this resident's. A resident may write every
+    // harness state directory, and a read-only entry for a directory that
+    // does not exist yet is silently skipped. Without pre-creating the other
+    // harnesses' directories, their hooks and execpolicy would stay writable
+    // by the residents this protection is for.
     for harness in std::iter::once(harness).chain(harness.others().iter().copied()) {
-        // Nothing is created where the harness has never run: the directory
-        // tree is the harness's to author, not the control plane's.
+        // Nothing is created where the harness has never run, because the
+        // harness creates its own state directory, not the control plane.
         if !harness_state_dir(home, harness).is_dir() {
             continue;
         }
@@ -1105,25 +1111,24 @@ pub fn ensure_operator_config_dirs(home: &Path, harness: proto::harness::Harness
     }
 }
 
-/// systemd's verdict on a *unit* it stopped because something inside it was
-/// killed for memory.
+/// systemd's result line for a *unit* it stopped because a process inside it
+/// was killed for memory.
 ///
 /// Deliberately not `A process of this unit has been killed by the OOM
-/// killer.`, which is the other line the same kill writes. The two are
-/// different claims: that one is written whenever anything in the cgroup is
-/// killed, including where the unit went on running afterwards, so reading it
-/// would report a working resident as stopped. This line is systemd's verdict
-/// on the unit itself, and it is present whenever the unit really did go down
-/// for that reason.
+/// killer.`, the other line the same kill writes. That line is written
+/// whenever any process in the cgroup is killed, including when the unit keeps
+/// running, so matching it would report a working resident as stopped. This
+/// line is systemd's result for the unit itself, and is present whenever the
+/// unit stopped for that reason.
 const OOM_KILL_VERDICT: &str = "Failed with result 'oom-kill'.";
 
-/// Bounds the read; a unit's last words are all this question needs.
+/// Bounds the read. The result line is among the unit's last journal lines.
 const OOM_JOURNAL_LINES: usize = 50;
 
 /// The journal read that answers whether a unit was stopped at a ceiling.
 ///
 /// `--since=@<seconds>` from the record's own `state_since`, so the window is
-/// the life of the state being asked about rather than a fixed age.
+/// the lifetime of the state being checked, not a fixed age.
 pub fn oom_journal_argv(unit: &str, since_ms: u64) -> Vec<String> {
     vec![
         "journalctl".to_string(),
@@ -1138,7 +1143,7 @@ pub fn oom_journal_argv(unit: &str, since_ms: u64) -> Vec<String> {
     ]
 }
 
-/// Whether this journal carries systemd's own oom-kill verdict on the unit.
+/// Whether this journal contains systemd's oom-kill result for the unit.
 pub fn parse_oom_kill(journal: &str) -> bool {
     journal.contains(OOM_KILL_VERDICT)
 }
@@ -1200,16 +1205,16 @@ impl UnitState {
         !matches!(self.load_state.as_str(), "" | "not-found")
     }
 
-    /// Whether the unit has finished dying. `deactivating` is not gone: its
-    /// processes are still there.
+    /// Whether the unit has finished stopping. `deactivating` is not gone,
+    /// because its processes still exist.
     pub fn is_gone(&self) -> bool {
         !self.is_loaded() || matches!(self.active_state.as_str(), "inactive" | "failed")
     }
 
-    /// Whether the unit is part-way through dying. **Not the negation of
-    /// [`UnitState::is_gone`]** — an ordinary running unit is neither, and a
-    /// reader that treated "not gone" as "on its way down" would put a
-    /// sentence about a stop on every live resident there is.
+    /// Whether the unit is stopping. **Not the negation of
+    /// [`UnitState::is_gone`]**: an ordinary running unit is neither, and a
+    /// caller that treated "not gone" as "stopping" would show a stop sentence
+    /// on every live resident.
     pub fn is_deactivating(&self) -> bool {
         self.is_loaded() && self.active_state == "deactivating"
     }
@@ -1273,7 +1278,7 @@ impl Ran {
         }
     }
 
-    /// The deadline passed before the command answered.
+    /// The deadline passed before the command exited.
     pub(crate) fn did_time_out(&self) -> bool {
         self.status.is_none()
     }
@@ -1290,12 +1295,12 @@ impl Ran {
     }
 }
 
-/// Bounds every manager command so a wedged D-Bus cannot wedge remote stop.
+/// Bounds every manager command, so a hung D-Bus cannot block remote stop.
 pub(crate) fn run_bounded(argv: &[String], deadline: Instant) -> anyhow::Result<Ran> {
     let mut child = Command::new(tool_path(&argv[0]))
         .args(&argv[1..])
-        // Select this UID's user bus explicitly; ambient service state may name
-        // another directory or omit it.
+        // This UID's user bus is selected explicitly, because the inherited
+        // environment may name another directory or none.
         .env("XDG_RUNTIME_DIR", runtime_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1331,7 +1336,7 @@ pub struct SystemdLauncher {
     cgroup_root: PathBuf,
 }
 
-/// Where the unified cgroup hierarchy is mounted on every host this runs on.
+/// Where the unified cgroup hierarchy is mounted on every supported host.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 impl Default for SystemdLauncher {
@@ -1380,9 +1385,9 @@ impl SystemdLauncher {
         self
     }
 
-    /// Searches a bounded same-unit journal after `--collect` removes the
-    /// unit, for what the sandbox said about it. Entries carry no launch
-    /// identity, so an earlier failure inside the window may qualify; an
+    /// Searches a bounded journal read for this unit name, after `--collect`
+    /// has removed the unit, for the lines the sandbox wrote. Entries carry no
+    /// launch identity, so an earlier failure inside the window may match. An
     /// unreadable journal falls back to the generic launch error.
     fn sandbox_journal(
         &self,
@@ -1393,12 +1398,12 @@ impl SystemdLauncher {
             "journalctl".to_string(),
             "--user".to_string(),
             "--no-pager".to_string(),
-            // The messages alone, so a line the sandbox wrote is read as it
-            // wrote it.
+            // Message text only, so a sandbox line is read exactly as written.
             "-o".to_string(),
             "cat".to_string(),
-            // Bound age and count to limit stale-entry exposure and journal size;
-            // this does not isolate the current launch from a recent same-unit one.
+            // Age and count are bounded to limit stale entries and output size.
+            // This does not separate the current launch from a recent launch of
+            // the same unit name.
             format!("--since=-{}", JOURNAL_WINDOW),
             format!("--lines={JOURNAL_LINES}"),
             "-u".to_string(),
@@ -1410,20 +1415,20 @@ impl SystemdLauncher {
         )
     }
 
-    /// Whether the journal says systemd took this unit down at a ceiling.
+    /// Whether the journal shows that systemd stopped this unit at a ceiling.
     ///
-    /// Read from the journal rather than from `Result=`, and that is measured
-    /// rather than assumed: a resident is launched with `--collect`, so by the
-    /// time anything asks, the unit is gone and `systemctl show` answers for a
-    /// name it does not know — `Result=success`, `LoadState=not-found`. A
-    /// reader keying off `Result=` sees a clean exit on a unit that was killed.
+    /// The journal is read instead of `Result=`, based on measurement: a
+    /// resident is launched with `--collect`, so by the time a sweep asks, the
+    /// unit is gone and `systemctl show` answers for an unknown name with
+    /// `Result=success`, `LoadState=not-found`. Code reading `Result=` finds a
+    /// clean exit on a unit that was killed.
     ///
-    /// Bounded by the record's own `state_since` rather than by a fixed age,
-    /// because a sweep reads this long after the fact: a fixed window would
+    /// The read starts at the record's own `state_since`, not at a fixed age,
+    /// because a sweep may read long after the kill. A fixed window would
     /// either miss the kill or attribute an earlier same-named unit's kill to
-    /// this one. Journal entries still carry no launch identity, so a unit
-    /// name reused *within* one record's lifetime is the residual case, the
-    /// same one the sandbox-journal read after a failed launch carries.
+    /// this one. Journal entries carry no launch identity, so a unit name
+    /// reused *within* one record's lifetime remains unhandled, as in the
+    /// sandbox journal read after a failed launch.
     fn oom_killed_by_journal(&self, unit: &str, since_ms: u64) -> bool {
         let Ok(ran) = (self.run)(
             &oom_journal_argv(unit, since_ms),
@@ -1434,7 +1439,7 @@ impl SystemdLauncher {
         parse_oom_kill(&ran.stdout)
     }
 
-    /// An unreadable `MainPID` is no identity evidence and remains `None`.
+    /// An unreadable `MainPID` proves no identity and is `None`.
     fn main_pid(&self, unit: &str) -> Option<i32> {
         let argv = vec![
             "systemctl".to_string(),
@@ -1452,9 +1457,9 @@ impl SystemdLauncher {
         parse_main_pid(&ran.stdout)
     }
 
-    /// Gives every verdict a fresh state read. Failure or timeout is `None`
-    /// (unknown), never the empty `LoadState` that parsing would mistake for a
-    /// positively absent unit.
+    /// Reads the unit state afresh for each decision. A failure or timeout is
+    /// `None` (unknown), never the empty `LoadState` that parsing would treat
+    /// as a unit confirmed absent.
     fn probe(&self, plan: &StopPlan, deadline: Instant) -> anyhow::Result<Option<UnitState>> {
         let ran = (self.run)(&plan.probe, deadline.max(Instant::now() + CHECK_GRACE))?;
         if !ran.ok() {
@@ -1533,8 +1538,8 @@ impl ResidentLauncher for SystemdLauncher {
     }
 
     fn oom_killed(&self, unit: &str, since_ms: u64) -> bool {
-        // A unit name is interpolated into a journalctl argument, so it is
-        // validated here exactly as every other launcher command validates it.
+        // The unit name is inserted into a journalctl argument, so it is
+        // validated here as every other launcher command validates it.
         if validate_unit_name(unit).is_err() {
             return false;
         }
@@ -1544,9 +1549,10 @@ impl ResidentLauncher for SystemdLauncher {
     fn launch(&self, spec: &LaunchSpec) -> anyhow::Result<()> {
         use crate::sandbox_policy as sandbox;
         spec.validate()?;
-        // The sandbox is asked which interface it speaks before anything is
-        // written: a missing or older one is the operator's to fix at the
-        // desk, and is never a reason to start the resident some other way.
+        // The sandbox's interface version is checked before anything is
+        // written. A missing or older sandbox must be fixed by the operator
+        // with a desk install, and never leads to starting the resident
+        // without it.
         sandbox::check_interface(&spec.sandbox_bin, |argv| {
             (self.run)(argv, Instant::now() + PEER_CHECK_DEADLINE)
         })
@@ -1571,8 +1577,8 @@ impl ResidentLauncher for SystemdLauncher {
             );
             return Err(err.context(format!("{} was not started", spec.unit)));
         }
-        // Attempt optional configuration-directory creation before the
-        // sandbox evaluates their read-only entries.
+        // The optional configuration directories are created, where possible,
+        // before the sandbox evaluates their read-only entries.
         ensure_operator_config_dirs(&spec.home, spec.harness);
         if let Err(err) = sandbox::ensure_credentials_tree(&layout.credentials) {
             sandbox::remove_launch_dir_in(
@@ -1583,11 +1589,11 @@ impl ResidentLauncher for SystemdLauncher {
             );
             return Err(err);
         }
-        // Staged before `systemd-run` and removed the moment it returns.
-        // `Type=notify` is what makes that safe: the manager does not report
-        // success until the shim has read the credential, and the manager
-        // itself read the file before `execve`. The file is 0600, inside
-        // `store_dir`, which every unit's policy hides.
+        // The prompt is staged before `systemd-run` and removed as soon as it
+        // returns. `Type=notify` makes that safe: the manager reads the file
+        // before `execve`, and does not report success until the shim has
+        // read the credential. The file is 0600, inside `store_dir`, which
+        // every unit's policy hides.
         if let Err(err) = stage_prompt(spec) {
             sandbox::remove_launch_dir_in(
                 &self.private_tmp_base,
@@ -1622,9 +1628,9 @@ impl ResidentLauncher for SystemdLauncher {
             }
         };
         if ran.ok() {
-            // The manager confirmed this start, so the unit's name now
-            // belongs to this launch alone: whatever an earlier launch of it
-            // left behind can go.
+            // The manager confirmed this start, so no earlier launch of this
+            // unit name is running, and the launch directories earlier
+            // launches left behind are removed.
             sandbox::remove_unit_launch_dirs_in(
                 &self.private_tmp_base,
                 &spec.store_dir,
@@ -1634,9 +1640,9 @@ impl ResidentLauncher for SystemdLauncher {
             return Ok(());
         }
         if ran.status.is_none() {
-            // The deadline passed with the start unanswered. The unit may
-            // still be activating; it is stopped before the launch answers,
-            // so a refused launch never leaves a resident coming up behind it.
+            // The deadline passed before the start finished. The unit may
+            // still be activating, so it is stopped before the launch answers,
+            // and a refused launch never leaves a resident starting afterwards.
             match self.stop(&spec.unit) {
                 Ok(StopOutcome::Stopped | StopOutcome::NotFound) => {
                     sandbox::remove_launch_dir_in(
@@ -1694,8 +1700,8 @@ impl ResidentLauncher for SystemdLauncher {
         );
     }
 
-    /// Only a readable unit state can establish `Alive` or `Gone`; a failed bus
-    /// read remains `Unknown` rather than being parsed as absence.
+    /// Only a readable unit state can establish `Alive` or `Gone`. A failed bus
+    /// read is `Unknown`, never parsed as absence.
     fn liveness(&self, unit: &str) -> Liveness {
         if let Err(err) = validate_unit_name(unit) {
             return Liveness::Unknown(format!("{unit} is not a resident unit name: {err}"));
@@ -1709,9 +1715,9 @@ impl ResidentLauncher for SystemdLauncher {
         }
     }
 
-    /// A unit that cannot be read is reported as not deactivating. The only
-    /// use of this answer is a sentence explaining a stop that will not
-    /// finish, and a failed probe is no evidence for one.
+    /// A unit that cannot be read is reported as not deactivating. The answer
+    /// is used only to show a sentence explaining a stop that is not
+    /// finishing, and a failed probe is no evidence of one.
     fn is_deactivating(&self, unit: &str) -> bool {
         if validate_unit_name(unit).is_err() {
             return false;
@@ -1725,19 +1731,20 @@ impl ResidentLauncher for SystemdLauncher {
 
     fn verify_peer(&self, model_id: &str, peer: Peer) -> anyhow::Result<()> {
         let unit = unit_for(model_id);
-        // Validate the untrusted model-derived unit before systemctl can parse
-        // it as a glob.
+        // The unit name is derived from an untrusted model id, so it is
+        // validated before systemctl can parse it as a glob.
         validate_unit_name(&unit)?;
         let cgroup = std::fs::read_to_string(format!("/proc/{}/cgroup", peer.pid))
             .map_err(|err| anyhow::anyhow!("could not read /proc/{}/cgroup: {err}", peer.pid))?;
-        // Read MainPID only after kernel cgroup membership passes; failure to
-        // read it still refuses identity below.
+        // MainPID is read only after kernel cgroup membership passes. A failed
+        // read leaves `None`, which `verify_resident_peer` refuses.
         let main_pid = if cgroup_names_unit(&cgroup, &unit) {
             self.main_pid(&unit)
         } else {
             None
         };
-        // Read start time last to expose PID reuse during either prior check.
+        // The start time is read last, to detect pid reuse during either
+        // earlier check.
         let start_ticks = start_ticks(peer.pid)?;
         verify_resident_peer(&PeerFacts {
             unit: &unit,
@@ -1765,7 +1772,8 @@ impl ResidentLauncher for SystemdLauncher {
             return Ok(StopOutcome::NotFound);
         }
 
-        // Freeze first so a forking resident cannot outrun the kill.
+        // The freeze comes first, so a forking resident cannot create new
+        // processes that the kill misses.
         let frozen = (self.run)(&plan.freeze, deadline)?;
         if !frozen.ok() {
             tracing::warn!(
@@ -1777,12 +1785,13 @@ impl ResidentLauncher for SystemdLauncher {
 
         let killed = (self.run)(&plan.kill, deadline)?;
 
-        // Thaw whatever the kill did, and even past the deadline: a cgroup left
-        // frozen holds the SIGKILL undelivered.
+        // The thaw runs whatever the kill returned, even past the deadline,
+        // because a cgroup left frozen keeps the SIGKILL undelivered.
         let thawed = (self.run)(&plan.thaw, deadline.max(Instant::now() + CHECK_GRACE))?;
         if frozen.ok() && !thawed.ok() {
-            // A failed thaw is harmless only if a fresh read proves the unit
-            // gone; unreadable state may hide a frozen cgroup and pending kill.
+            // A failed thaw is harmless only if a fresh read shows the unit
+            // gone. Unreadable state may mean a frozen cgroup with the kill
+            // pending.
             let confirmed_gone = self
                 .probe(&plan, deadline)?
                 .is_some_and(|state| state.is_gone());
@@ -1797,9 +1806,9 @@ impl ResidentLauncher for SystemdLauncher {
 
         if !killed.ok() {
             // `--collect` may remove a transient unit while `systemctl kill` is
-            // still in flight. Since the initial probe proved it loaded, only a
-            // fresh positive-gone state turns that command failure into Stopped;
-            // unreadable or live state remains failure.
+            // still running. The first probe showed the unit loaded, so the
+            // command failure becomes `Stopped` only when a fresh read shows the
+            // unit gone. Unreadable or live state is a failure.
             match self.probe(&plan, deadline)? {
                 Some(state) if state.is_gone() => return Ok(StopOutcome::Stopped),
                 Some(_) => {
@@ -1817,8 +1826,9 @@ impl ResidentLauncher for SystemdLauncher {
             }
         }
 
-        // Signal delivery is not termination. Poll until positive absence;
-        // uninterruptible processes and unreadable state fail at the deadline.
+        // Signal delivery is not termination. The loop polls until the unit is
+        // read as gone. Uninterruptible processes and unreadable state fail at
+        // the deadline.
         loop {
             let state = self.probe(&plan, deadline)?;
             if state.as_ref().is_some_and(UnitState::is_gone) {
@@ -1841,39 +1851,42 @@ impl ResidentLauncher for SystemdLauncher {
 }
 
 /// Plain-child launcher that signals a dedicated process group, then confirms
-/// only its leader by reaping it; it provides no cgroup-wide or every-child proof.
+/// only its leader by reaping it. It cannot confirm that every process in the
+/// group, or every child, has exited.
 ///
-/// Its stop reaches only the units this instance launched. For any other unit
-/// it signals nothing and answers `NotFound` — which a caller reads as a
-/// confirmed death — while that resident keeps running and stays connected. On
-/// the way out it also removes the launch record beside the adapter socket,
-/// which is the only cross-process evidence `liveness` has for a unit whose
-/// child handle it does not hold, so no later probe can correct the record it
-/// just settled.
+/// Its stop reaches only the units this instance launched, or whose launch
+/// record is readable and current. For any other unit it signals nothing and
+/// answers `NotFound`, which a caller reads as a confirmed stop, while that
+/// resident keeps running and stays connected. A stop also removes the launch
+/// record beside the adapter socket, which is the only cross-process evidence
+/// `liveness` has for a unit whose child handle this process does not hold,
+/// so no later probe can correct the record the stop just wrote.
 ///
-/// That makes it a development launcher, not one for a deployment where more
-/// than one process operates the same residents: a stop or handoff issued from
-/// a second process leaves a record that authorizes an irreversible removal and
-/// a resume onto a transcript that still has a writer. `SystemdLauncher`
-/// answers `NotFound` only for a unit the manager does not have loaded, which
-/// is positive evidence of death rather than the absence of a handle.
+/// It is therefore a development launcher, not one for a deployment where more
+/// than one process operates the same residents. A stop or handoff issued from
+/// a second process can leave a record that authorizes an irreversible removal
+/// and a resume onto a transcript another process is still writing.
+/// `SystemdLauncher` answers `NotFound` only for a unit the manager does not
+/// have loaded, which is evidence that the unit is gone, not only that a
+/// handle is missing.
 #[derive(Default)]
 pub struct ChildLauncher {
     children: Mutex<HashMap<String, std::process::Child>>,
-    /// Cross-process launch identity beside the adapter socket. A process that
-    /// owns the child handle uses it instead, because an unreaped child PID
-    /// cannot be recycled.
+    /// Directory of the cross-process launch records, beside the adapter
+    /// socket. A process that owns the child handle uses the handle instead,
+    /// because the pid of an unreaped child cannot be reused.
     records: Option<PathBuf>,
-    /// Units whose last launch the debug-only sandbox refusal switch turned
-    /// away. Nothing was spawned for them, so they are gone, the way a unit
-    /// the production launcher's sandbox refused is gone to systemd. Release
-    /// builds have no switch, so nothing is ever written here.
+    /// Units whose last launch the debug-only sandbox refusal switch refused.
+    /// Nothing was spawned for them, so they are gone, as a unit refused by
+    /// the production launcher's sandbox is gone to systemd. Release builds
+    /// have no switch and never write here.
     refused: Mutex<std::collections::HashSet<String>>,
 }
 
-/// How long a cross-process stop waits for the kernel to tear the resident
-/// down before reporting that it could not confirm. SIGKILL is uncatchable, so
-/// this covers only unswappable teardown, not a process choosing to linger.
+/// How long a cross-process stop waits for the kernel to finish removing the
+/// resident before reporting that the stop is unconfirmed. SIGKILL cannot be
+/// caught, so the wait covers only the kernel's own teardown time, not a
+/// process delaying its exit.
 const CHILD_STOP_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn synthetic_authority_attestation_enabled() -> bool {
@@ -1906,7 +1919,7 @@ impl ChildLauncher {
 
     fn leader_of(&self, unit: &str) -> anyhow::Result<i32> {
         if let Some(child) = self.children.lock().expect("children lock").get(unit) {
-            // An unreaped child handle keeps its PID reserved.
+            // The pid of an unreaped child cannot be reused.
             return Ok(child.id() as i32);
         }
         let path = self
@@ -1916,7 +1929,7 @@ impl ChildLauncher {
             .map_err(|err| anyhow::anyhow!("no launch recorded for {unit}: {err}"))?;
         let (pid, recorded_start) = parse_child_record(&text)
             .ok_or_else(|| anyhow::anyhow!("unreadable launch record for {unit}: {text:?}"))?;
-        // The recorded start time binds a persistent PID number to this launch.
+        // The recorded start time ties the recorded pid to this launch.
         if start_ticks(pid)? != recorded_start {
             anyhow::bail!(
                 "the process recorded for {unit} (pid {pid}) is gone; that pid now belongs to another process"
@@ -1925,9 +1938,10 @@ impl ChildLauncher {
         Ok(pid)
     }
 
-    /// The stop path for a process this one did not spawn: `tunel-cp stop`
-    /// typed in a second terminal holds no child handle, and the launch record
-    /// beside the adapter socket is the only thing the two processes share.
+    /// The stop path for a resident this process did not spawn. `tunel-cp
+    /// stop` typed in a second terminal holds no child handle, and the launch
+    /// record beside the adapter socket is the only state the two processes
+    /// share.
     fn stop_by_record(&self, unit: &str) -> anyhow::Result<StopOutcome> {
         let Some(path) = self.record_path(unit) else {
             return Ok(StopOutcome::NotFound);
@@ -1938,8 +1952,8 @@ impl ChildLauncher {
         let Some((pid, recorded_start)) = parse_child_record(&text) else {
             return Ok(StopOutcome::NotFound);
         };
-        // A recycled pid belongs to some other process; signalling it would
-        // kill a stranger and call it a stop.
+        // A reused pid belongs to another process. Signalling it would kill an
+        // unrelated process and report that as a stop.
         if start_ticks(pid).ok() != Some(recorded_start) {
             return Ok(StopOutcome::NotFound);
         }
@@ -1951,11 +1965,12 @@ impl ChildLauncher {
                 )));
             }
         }
-        // Only the owning process may `wait()`, so confirmation is by
-        // observation. A zombie keeps its `/proc` entry and its start ticks
-        // until its owner reaps it, and it is a process with nothing left to
-        // kill, so state `Z` counts as gone. Acking without this is the defect:
-        // an unconfirmed kill must be reported as a failure.
+        // Only the spawning process can `wait()`, so the stop is confirmed by
+        // reading `/proc`. A zombie keeps its `/proc` entry and start ticks
+        // until its parent reaps it, and has nothing left to kill, so state
+        // `Z` counts as gone. Acknowledging the stop without this check would
+        // report an unconfirmed kill as a stop. It must be reported as a
+        // failure.
         let deadline = std::time::Instant::now() + CHILD_STOP_CONFIRM_TIMEOUT;
         loop {
             let gone = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -1979,7 +1994,7 @@ impl ChildLauncher {
         }
     }
 
-    /// What the launch record beside the adapter socket says about a unit
+    /// Liveness from the launch record beside the adapter socket, for a unit
     /// whose child handle this process does not hold.
     fn liveness_by_record(&self, unit: &str) -> Liveness {
         let Some(path) = self.record_path(unit) else {
@@ -2012,13 +2027,15 @@ impl ChildLauncher {
                 "the process recorded for {unit} (pid {pid}) could not be read: no start time in /proc/{pid}/stat: {stat:?}"
             ));
         };
-        // A start-time mismatch proves this reused PID is not the resident.
+        // A start-time mismatch shows the pid was reused and is not the
+        // resident.
         if start != recorded_start {
             return Liveness::Gone;
         }
-        // Only the process that spawned it may reap it, so a resident killed
-        // from another terminal keeps a `/proc` entry with matching start ticks
-        // until its owner waits. A zombie has no process left to stop.
+        // Only the spawning process can reap the resident, so a resident
+        // killed from another terminal keeps a `/proc` entry with matching
+        // start ticks until its parent waits. A zombie has nothing left to
+        // stop.
         if parse_proc_state(&stat) == Some('Z') {
             return Liveness::Gone;
         }
@@ -2035,9 +2052,10 @@ pub fn parse_child_record(text: &str) -> Option<(i32, u64)> {
 
 impl ResidentLauncher for ChildLauncher {
     /// The launched child as the main process, and every process descended
-    /// from it. A plain child has no cgroup, so its tree stands in for one; a
-    /// process that left the tree (reparented to an init after its parent
-    /// exited) is not reported, which a cgroup would still have held.
+    /// from it. A plain child has no cgroup, so its process tree is used
+    /// instead. A process that left the tree (reparented to an init process
+    /// after its parent exited) is not reported, although a cgroup would still
+    /// contain it.
     fn unit_processes(&self, unit: &str) -> Option<(i32, Vec<i32>)> {
         let main = self.leader_of(unit).ok()?;
         Some((main, descendants_of(main)))
@@ -2045,19 +2063,20 @@ impl ResidentLauncher for ChildLauncher {
 
     fn attests_authority_policy(&self) -> bool {
         // Test-only synthetic attestation for the fake-daemon walkthrough.
-        // ChildLauncher does not apply systemd mounts; release builds and all
-        // ordinary ChildLauncher runs retain the production fail-closed path.
+        // ChildLauncher does not apply systemd mounts. Release builds and every
+        // ChildLauncher run without the opt-in keep the production fail-closed
+        // behaviour.
         synthetic_authority_attestation_enabled()
     }
 
     /// Missing cross-process evidence is `Unknown`. A held child is `Gone` only
-    /// after it finishes; a recorded PID is also `Gone` when `Path::exists`
-    /// reports no `/proc` entry (including a collapsed metadata error), when
-    /// its readable start time proves the PID was reused, or when it has become
-    /// a zombie — an entry only the spawning process can clear, and a process
-    /// with nothing left to stop. In a debug build, a unit whose last launch
-    /// the sandbox refusal switch turned away is `Gone` where the record
-    /// alone would answer `Unknown`: nothing was spawned for it.
+    /// after it exits. A recorded pid is `Gone` when `Path::exists` reports no
+    /// `/proc` entry (a metadata error also reads as absent), when its readable
+    /// start time shows the pid was reused, or when it is a zombie, whose entry
+    /// only the spawning process can clear and which has nothing left to stop.
+    /// In a debug build, a unit whose last launch the sandbox refusal switch
+    /// refused is `Gone` where the record alone would answer `Unknown`, because
+    /// nothing was spawned for it.
     fn liveness(&self, unit: &str) -> Liveness {
         if let Some(child) = self.children.lock().expect("children lock").get_mut(unit) {
             return match child.try_wait() {
@@ -2068,8 +2087,8 @@ impl ResidentLauncher for ChildLauncher {
         }
         let by_record = self.liveness_by_record(unit);
         // A unit whose last launch the switch refused had nothing spawned for
-        // it. Only the absence of evidence gives way to that: a record that
-        // still shows a live process is believed.
+        // it. That overrides only an `Unknown` answer. A record that shows a
+        // live process still returns `Alive`.
         if cfg!(debug_assertions)
             && matches!(by_record, Liveness::Unknown(_))
             && self.refused.lock().expect("refused lock").contains(unit)
@@ -2092,7 +2111,8 @@ impl ResidentLauncher for ChildLauncher {
                 peer.pid
             );
         }
-        // Read start time after membership so PID reuse during the check fails.
+        // The start time is read after the membership check, so pid reuse
+        // during that check fails verification.
         if start_ticks(peer.pid)? > peer.accepted_at {
             anyhow::bail!(
                 "pid {} started after the connection was accepted, so it is not the process that opened it",
@@ -2166,16 +2186,17 @@ impl ResidentLauncher for ChildLauncher {
             children.remove(&spec.unit);
         }
         let child = cmd.spawn()?;
-        // This process's `children` mutex orders its handle and record update.
-        // Cross-process verification reads the pidfile and fails closed if its
-        // contents are absent or partial.
+        // The `children` mutex orders this process's handle and record
+        // updates. Cross-process verification reads the record file and fails
+        // closed if its contents are absent or partial.
         if let Some(path) = self.record_path(&spec.unit) {
             let pid = child.id() as i32;
             match start_ticks(pid) {
                 Ok(start) => {
                     if let Err(err) = std::fs::write(&path, format!("{pid} {start}\n")) {
-                        // This process can still use its child handle; another
-                        // serving process will fail closed and refuse the peer.
+                        // This process can still use its child handle. Another
+                        // process serving the socket fails closed and refuses the
+                        // peer.
                         tracing::warn!(
                             unit = %spec.unit,
                             path = %path.display(),
@@ -2195,9 +2216,9 @@ impl ResidentLauncher for ChildLauncher {
         Ok(())
     }
 
-    /// The record beside the adapter socket is removed only once the resident
-    /// is positively gone. A stop that could not confirm leaves it for the next
-    /// attempt: destroying it would erase the only cross-process handle on a
+    /// The record beside the adapter socket is removed only after the resident
+    /// is confirmed gone. An unconfirmed stop leaves it for the next attempt,
+    /// because removing it would delete the only cross-process reference to a
     /// process that is still running.
     fn stop(&self, unit: &str) -> anyhow::Result<StopOutcome> {
         validate_unit_name(unit)?;
@@ -2214,7 +2235,7 @@ impl ResidentLauncher for ChildLauncher {
         }
 
         let pgid = child.id() as libc::pid_t;
-        // A negative PID targets SIGKILL at the whole process group.
+        // A negative pid sends SIGKILL to the whole process group.
         if unsafe { libc::kill(-pgid, libc::SIGKILL) } == -1 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::ESRCH) {
@@ -2223,8 +2244,8 @@ impl ResidentLauncher for ChildLauncher {
                 )));
             }
         }
-        // Reap the leader to confirm termination; SIGKILL is uncatchable by the
-        // rest of its process group.
+        // Reaping the leader confirms its termination. The rest of the process
+        // group cannot catch SIGKILL, but is not waited for.
         child.wait()?;
         if let Some(path) = self.record_path(unit) {
             let _ = std::fs::remove_file(path);
@@ -2246,8 +2267,8 @@ mod tests {
         assert!(synthetic_authority_attestation_opt_in(true, Some("1")));
     }
 
-    /// `shim_argv` is private, so these have to live in the file that defines
-    /// it; `tests/launcher.rs` is a separate crate and cannot reach it.
+    /// `shim_argv` is private, so these tests are in the file that defines it.
+    /// `tests/launcher.rs` is a separate crate and cannot call it.
     fn spec_with_harness(harness: Harness) -> LaunchSpec {
         LaunchSpec {
             model_id: "tunel-abcd".into(),
@@ -2290,9 +2311,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "private words");
     }
 
-    /// The paths one kind of policy line names, so a test asserts on the line
-    /// a path actually lands in: `~/.claude` named *somewhere* in a policy is
-    /// also true when it is hidden, which is the opposite of what these check.
+    /// The paths named by one kind of policy line (`rw` or `ro`), so a test
+    /// asserts on the line a path is in. `~/.claude` appearing *somewhere* in a
+    /// policy is also true when it is hidden, which is the opposite of what
+    /// these tests check.
     fn policy_paths(spec: &LaunchSpec, rw: bool) -> Vec<String> {
         let layout = crate::sandbox_policy::SandboxLayout::new(
             Path::new("/tmp/tunel-sandbox-1000-test"),
@@ -2314,8 +2336,8 @@ mod tests {
 
     #[test]
     fn a_codex_unit_may_write_the_codex_home_and_not_the_claude_one() {
-        // Getting this wrong is invisible: the resident starts and then cannot
-        // persist a thread. Assert the exact property, both directions.
+        // A wrong directory is not visible at launch: the resident starts and
+        // then cannot persist a thread. The test asserts the exact path.
         let spec = spec_with_harness(Harness::Codex);
         let writable = policy_paths(&spec, true);
         assert!(
@@ -2324,8 +2346,8 @@ mod tests {
         );
     }
 
-    /// A pin: this passes today. It is what catches a later edit that stops
-    /// giving a unit the state directory it persists sessions in.
+    /// A regression test: it fails if a later edit stops giving a unit the
+    /// state directory it persists sessions in.
     #[test]
     fn a_claude_unit_is_unchanged_by_the_arrival_of_a_second_harness() {
         let spec = spec_with_harness(Harness::ClaudeCode);
@@ -2339,8 +2361,8 @@ mod tests {
         // its own state directory was writable, a Claude Code nested inside a
         // Codex resident failed every Bash call at
         // `mkdir ~/.claude/session-env/<id>` with EROFS and could write no
-        // transcript, while the harness itself worked fine — a mount option
-        // that reads as a broken harness.
+        // transcript, while the harness itself worked. A mount option failure
+        // looked like a broken harness.
         for (harness, nested) in [(Harness::Codex, ".claude"), (Harness::ClaudeCode, ".codex")] {
             let spec = spec_with_harness(harness);
             let writable = policy_paths(&spec, true);
@@ -2354,12 +2376,12 @@ mod tests {
 
     #[test]
     fn a_resident_may_not_write_any_harness_executable_configuration() {
-        // Widening the writable set above is only safe because every harness's
-        // hooks, plugins and execpolicy are held read-only here — not just the
-        // ones belonging to the harness this resident runs. `~/.codex/rules`
-        // decides which commands run without anyone being asked, so a Claude
-        // resident able to rewrite it could widen what it may run without a
-        // card ever reaching the phone.
+        // Making every harness's state directory writable is safe only because
+        // every harness's hooks, plugins and execpolicy are read-only, not only
+        // those of this resident's harness. `~/.codex/rules` decides which
+        // commands run without asking, so a Claude resident able to rewrite it
+        // could widen what it may run without an approval card reaching the
+        // phone.
         for (harness, protected) in [
             (
                 Harness::Codex,
@@ -2391,9 +2413,9 @@ mod tests {
         assert_eq!(argv[i + 1], "codex");
     }
 
-    /// The chosen model reaches the shim on argv or it reaches it nowhere: a
-    /// relaunch has no session to send a switch into, so this argument is the
-    /// whole of how a stored choice survives a stop.
+    /// The chosen model reaches the shim only through argv. A relaunch has no
+    /// running session to send a switch to, so this argument is the only way
+    /// a stored choice persists across a stop.
     #[test]
     fn a_chosen_model_reaches_the_shim_on_argv() {
         let mut spec = spec_with_harness(Harness::ClaudeCode);
@@ -2409,8 +2431,8 @@ mod tests {
             "a launch on the harness's own backend named a provider: {argv:?}"
         );
 
-        // A Codex resident on Ollama says so beside the model it runs, so the
-        // shim can start Codex on that provider.
+        // A Codex resident on Ollama passes the provider before the model, so
+        // the shim can start Codex on that provider.
         let mut spec = spec_with_harness(Harness::Codex);
         spec.provider = Some(proto::harness::Provider::Ollama);
         spec.harness_model = Some("qwen3:0.6b".into());
@@ -2426,10 +2448,10 @@ mod tests {
         );
     }
 
-    /// A launch nobody has chosen a model for says nothing at all, rather than
-    /// naming an empty one. The shim reads an absent argument as "the harness's
-    /// own configuration decides"; an empty string is a model name no harness
-    /// knows, and the resident would die on arrival.
+    /// A launch with no chosen model omits the argument instead of passing an
+    /// empty one. The shim reads an absent argument as "the harness's own
+    /// configuration decides". An empty string is a model name no harness
+    /// accepts, and the resident would fail at start.
     #[test]
     fn a_launch_with_no_chosen_model_names_none() {
         let argv = shim_argv(&spec_with_harness(Harness::ClaudeCode));
@@ -2441,10 +2463,9 @@ mod tests {
 
     #[test]
     fn codex_configuration_is_readable_and_not_writable() {
-        // The operator chose to mirror Claude's shape: a resident works the way
-        // they have set Codex up, without rewriting it. This guards against
-        // accident and is not a boundary — a resident is not sandboxed from the
-        // operator.
+        // Match Claude's layout by making the account's Codex plugins, skills and rules
+        // read-only for residents. This guards against accidents rather than establishing
+        // a security boundary: residents share the dedicated host's trust domain.
         let home = std::path::Path::new("/home/op");
         let paths = operator_config_paths(home, Harness::Codex);
         let shown: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
@@ -2457,17 +2478,18 @@ mod tests {
             "{shown:?}"
         );
         // There is no `~/.codex/hooks`. A hook belongs to a plugin root, and a
-        // read-only entry for a directory that does not exist is skipped in
-        // silence — so naming the wrong path protects nothing and says nothing.
+        // read-only entry for a directory that does not exist is silently
+        // skipped, so naming that path would protect nothing and report no
+        // error.
         assert!(
             !shown.iter().any(|p| p.ends_with(".codex/hooks")),
             "{shown:?}"
         );
         assert!(!shown.iter().any(|p| p.contains(".claude")), "{shown:?}");
-        // config.toml is deliberately NOT held read-only: Codex writes a
-        // project trust entry into it on the first workspace-write launch in
-        // a repository, and holding it would break exactly that first launch
-        // while every later one worked.
+        // `config.toml` is deliberately NOT read-only. Codex writes a project
+        // trust entry into it on the first workspace-write launch in a
+        // repository, and a read-only file would break that first launch while
+        // every later one worked.
         assert!(
             !shown.iter().any(|p| p.ends_with(".codex/config.toml")),
             "{shown:?}"
@@ -2476,11 +2498,11 @@ mod tests {
 
     #[test]
     fn a_codex_resident_cannot_rewrite_the_rules_that_decide_what_it_may_run() {
-        // `~/.codex/rules/default.rules` is the execpolicy: it is what says
-        // which commands run without anyone being asked. Codex can amend it.
-        // A resident that could widen it would be widening the set of things
-        // it may do without a card ever reaching the phone, which is the whole
-        // reason this harness was given an approval channel.
+        // `~/.codex/rules/default.rules` is the execpolicy, which decides
+        // which commands run without asking, and Codex can amend it. A
+        // resident that could widen it would widen what it may do without an
+        // approval card reaching the phone, which defeats the approval channel
+        // this harness was given.
         let shown: Vec<String> =
             operator_config_paths(std::path::Path::new("/home/op"), Harness::Codex)
                 .iter()

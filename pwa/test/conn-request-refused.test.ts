@@ -1,8 +1,5 @@
-/**
- * A `request_refused` ends whichever request this device holds under its
- * nonce, at once, with the outcome that request's own deadline gives. Nothing
- * new is drawn: the phone already says what it says when a deadline passes,
- * and a refusal is that same silence, learned early.
+/** Settle a `request_refused` immediately by nonce using that request's deadline
+ * outcome, so existing unanswered feedback applies without waiting for expiry.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import 'fake-indexeddb/auto';
@@ -31,8 +28,9 @@ function deliver(link: Linked, frame: Frame): void {
 
 interface Family {
   name: string;
-  /** The private field holding this family's deadline, or null where the
-   *  deadline is not this connection's (deploy enrolment). */
+  /** Names the connection's timeout field, or is null when the shell owns the deadline,
+   * as with deploy enrolment.
+   */
   deadline: string | null;
   start: (conn: Conn, link: Linked) => Promise<string>;
   outcome: (nonce: string) => ConnEvent;
@@ -68,7 +66,6 @@ const families: Family[] = [
     outcome: (nonce) => ({ kind: 'forget', modelId: 'm1', nonce, state: 'unacknowledged' }),
   },
   {
-    // The first batch goes out under the operation's own nonce.
     name: 'forget-many', deadline: 'stopAckTimeoutMs', start: async (c) => c.sendForgetMany(['m1', 'm2']),
     outcome: (nonce) => ({ kind: 'forget-many', modelIds: ['m1', 'm2'], nonce, state: 'unacknowledged' }),
   },
@@ -157,8 +154,8 @@ describe('request_refused', () => {
   });
 
   it('a refusal naming a root approval leaves it waiting', async () => {
-    // Real timers: unwrapping the deploy key awaits work fake timers would
-    // hold, and an approval arms no deadline to advance past.
+    // Use real timers so deploy-key unwrap can finish. Root approvals have no deadline
+    // to advance.
     const link = pairedConn();
     const { conn, events } = link;
     await saveDeployKey(await wrapDeployKey(generateDeployKey().signPriv, '2468'));
@@ -170,13 +167,12 @@ describe('request_refused', () => {
 
     expect(events.slice(before)).toEqual([]);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    expect((conn as any).pendingRootResponse).toEqual({ requestId: ROOT_CARD.request_id, nonce });
-    // The updater's result still ends it, as it does without a refusal.
+    expect((conn as any).deploy.pendingRootResponse).toEqual({ requestId: ROOT_CARD.request_id, nonce });
     deliver(link, rootFrame(4, 'root_result', {
       request_id: ROOT_CARD.request_id, outcome: 'ran', exit_code: 0,
     }));
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    expect((conn as any).pendingRootResponse).toBeNull();
+    expect((conn as any).deploy.pendingRootResponse).toBeNull();
   });
 
   it('a refusal naming no pending nonce changes nothing', () => {
@@ -192,7 +188,6 @@ describe('request_refused', () => {
     deliver(link, { ...refusal(stop), body: { command: 'stop', nonce: '' } });
 
     expect(events.slice(before)).toEqual([]);
-    // Both are still waiting, each on its own deadline.
     expect(vi.getTimerCount()).toBe(2);
     deliver(link, refusal(preview));
     expect(events.slice(before)).toEqual([{ kind: 'preview-unanswered', modelId: 'm1', path: 'doc.pdf' }]);

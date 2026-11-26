@@ -13,35 +13,37 @@
 //! Running ──the unit ends──▶ Empty                         (Ran{exit_code})
 //! ```
 //!
-//! Taking `Running` publishes a `running` result at once, and a new card
-//! connection is offered it for as long as the command runs
-//! ([`RootSlot::running_result`]), so an approved card reads as running on
-//! every phone, a reloaded one included, until the final result replaces it.
+//! The move to `Running` publishes a `running` result at once, and every new
+//! card connection is sent it while the command runs
+//! ([`RootSlot::running_result`]). An approved card therefore shows as
+//! running on every phone, a reloaded one included, until the final result
+//! replaces it.
 //!
 //! A request while the slot is not empty, or while the unit is active, is
-//! answered `busy`. The approval rechecks, under the slot lock, that the id
-//! still names the pending request, that the caller is still connected, that
-//! the card has not expired and that the id was never used, and only then
-//! marks it used and moves to `Running`.
+//! answered `busy`. Under the slot lock, the approval checks again that the
+//! id still names the pending request, that the caller is still connected,
+//! that the card has not expired and that the id was never used. Only then
+//! does it mark the id used and move to `Running`.
 //!
 //! ## Exclusion with deploys
 //!
 //! No lock is held across a run. A root approval refuses if the cross-socket
-//! gate is held (a deploy is installing) or `watchdog.json` exists, and takes
-//! `Running` while holding a `try_lock` of that gate for the instant of the
+//! gate is held (a deploy is installing) or `watchdog.json` exists, and
+//! moves to `Running` while holding a `try_lock` of that gate for the
 //! transition only. A deploy approval refuses while the slot is `Running` or
-//! the unit is active ([`RootSlot::blocks_install`]): the slot covers the
-//! instant between taking `Running` and the unit starting, the unit covers an
-//! updater restart. Commits and the watchdog's recovery never wait on a root
-//! command.
+//! the unit is active ([`RootSlot::blocks_install`]). The slot state covers
+//! the interval between the move to `Running` and the unit starting. The
+//! unit's ActiveState covers an updater restart during a run. Commits and
+//! the watchdog's recovery never wait on a root command.
 //!
 //! ## Why a transient unit
 //!
 //! The updater runs inside its own hardened service (no network, a
-//! read-only system, a narrow capability set), and a child it executed would
-//! inherit all of that. `systemd-run` asks PID 1 for a fresh unit instead.
-//! Its name is fixed, so systemd itself refuses a second start while one is
-//! active, and an updater that restarts mid-run still sees it.
+//! read-only system, a narrow capability set), and a child process would
+//! inherit all of that. `systemd-run` asks PID 1 to start a new unit
+//! instead. Its name is fixed, so systemd refuses a second start while one
+//! is active, and an updater that restarts during a run finds the unit
+//! active.
 //!
 //! ## What the phone signs
 //!
@@ -79,13 +81,13 @@ pub const ROOT_OUTPUT_CAP: usize = 64 * 1024;
 /// The wall-clock ceiling on one root command (`RuntimeMaxSec=`).
 pub const ROOT_COMMAND_LIMIT: Duration = Duration::from_secs(30 * 60);
 
-/// The file, in the updater's store directory (`--store`, by default the
-/// unit's `StateDirectory`: on disk, 0700, root), the root command's
-/// standard output is written to. The unit writes it itself, so what the
-/// command printed does not depend on the `systemd-run` client staying
-/// alive. On disk rather than under memory-backed `/run`, so a command that
-/// prints without bound is held back by disk and the time limit, not by
-/// memory. The next run truncates it; nothing removes it.
+/// The file in the updater's store directory (`--store`, by default the
+/// unit's `StateDirectory`: on disk, 0700, root) that the root command's
+/// standard output is written to. The unit writes it itself, so the
+/// command's output does not depend on the `systemd-run` client staying
+/// alive. It is on disk rather than under memory-backed `/run`, so a command
+/// that prints without bound is limited by disk space and the time limit,
+/// not by memory. The next run truncates the file, and nothing removes it.
 pub const ROOT_STDOUT_FILE: &str = "root-stdout";
 /// The file in the store directory the root command's standard error is
 /// written to. See [`ROOT_STDOUT_FILE`].
@@ -95,8 +97,8 @@ pub const ROOT_STDERR_FILE: &str = "root-stderr";
 const ACTIVE_PROBE_LIMIT: Duration = Duration::from_secs(10);
 
 /// How far past the unit's own ceiling the `systemd-run` client may run
-/// before it is killed. The unit is stopped by `RuntimeMaxSec`; this only
-/// bounds a client that never returns.
+/// before it is killed. `RuntimeMaxSec` stops the unit itself, and this
+/// margin only bounds a client that never returns.
 const CLIENT_MARGIN: Duration = Duration::from_secs(60);
 
 /// How often a held caller is checked for a hang-up and its card for expiry.
@@ -106,9 +108,9 @@ pub const LIVENESS_TICK: Duration = Duration::from_millis(100);
 const CHILD_POLL: Duration = Duration::from_millis(50);
 
 /// How long, once the child has exited, its output is still awaited. A
-/// command that hands its stdout or stderr to a process living on outside
-/// it would otherwise hold the pipe open, and the slot, for as long as that
-/// process lives. What arrived by then is kept and marked cut.
+/// command that passes its stdout or stderr to a process that outlives it
+/// would otherwise hold the pipe open, and the slot, for as long as that
+/// process runs. What arrived by then is kept and marked cut.
 pub const OUTPUT_GRACE_AFTER_EXIT: Duration = Duration::from_secs(5);
 
 /// How long a root approval keeps trying the cross-socket gate when it is
@@ -137,8 +139,6 @@ pub const COULD_NOT_START: &str = "Not run: the updater could not start it.";
 const KEY_NOT_TRUSTED: &str = "Not run: this device's deploy key is not trusted.";
 const NO_LONGER_WAITING: &str = "Not run: the request is no longer waiting.";
 const UNREADABLE: &str = "Not run: the approval could not be read.";
-
-// ------------------------------------------------------------------ running
 
 /// What a run produced. `exit_code` is absent when the process ended on a
 /// signal.
@@ -346,11 +346,11 @@ fn read_capped(path: &Path) -> (Vec<u8>, bool) {
 }
 
 /// The exact command line a root command runs under. `argv` follows `--`
-/// unchanged: `--expand-environment=no` keeps systemd from expanding `$X`
-/// or `%h` in it, and no shell is involved unless `argv` names one. The
-/// unit writes its own output to `stdout_path` and `stderr_path` and reads
-/// nothing, so an updater restart during the run does not break what the
-/// command prints; `--wait` is only for the exit status.
+/// unchanged: `--expand-environment=no` stops systemd from expanding `$X`
+/// or `%h` in it, and no shell is involved unless `argv` names one. The unit
+/// writes its own output to `stdout_path` and `stderr_path` and reads
+/// nothing, so an updater restart during the run does not lose the
+/// command's output. `--wait` is used only to receive the exit status.
 pub fn systemd_run_argv(
     argv: &[String],
     cwd: &str,
@@ -444,7 +444,7 @@ impl RootRunner for SystemdRootRunner {
             stdout,
             stderr,
             truncated: out_cut || err_cut,
-            // `RuntimeMaxSec` stops the unit at `limit`; the client then
+            // `RuntimeMaxSec` stops the unit at `limit` and the client then
             // returns, so a run that lasted that long was stopped.
             timed_out: client.timed_out || started.elapsed() >= limit,
         })
@@ -458,8 +458,6 @@ impl RootRunner for SystemdRootRunner {
         )
     }
 }
-
-// ------------------------------------------------------------------ session
 
 /// Which resident a connection on `stage.sock` comes from, if any.
 pub trait PeerSession: Send + Sync {
@@ -508,8 +506,6 @@ impl Default for RootConfig {
     }
 }
 
-// --------------------------------------------------------------------- slot
-
 /// The updater's own record of a pending request: what the phone was shown
 /// and what an approval is checked against.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -539,7 +535,7 @@ impl PendingRoot {
 #[derive(Debug)]
 pub enum RootAnswer {
     Ran(RunOutput),
-    /// Approved, but not run; the sentence says why.
+    /// Approved but not run. The string is the reason.
     Refused(String),
     Declined,
     Expired,
@@ -582,8 +578,8 @@ enum SlotState {
 struct Inner {
     state: SlotState,
     used: HashSet<String>,
-    /// When the last request was put on the phone; see
-    /// [`ROOT_REGISTER_MIN_INTERVAL`].
+    /// When the last request was put on the phone (see
+    /// [`ROOT_REGISTER_MIN_INTERVAL`]).
     last_registered: Option<Instant>,
 }
 
@@ -612,8 +608,8 @@ impl Drop for InstallMark<'_> {
 
 impl RootSlot {
     /// A slot over `store`. If the unit is active now (an updater restarted
-    /// while a command ran), the slot starts as running, with no card, until
-    /// a sweep sees the unit gone.
+    /// while a command ran), the slot starts as running, with no card, until a
+    /// sweep finds the unit stopped.
     pub fn new(store: Arc<Store>, runner: Arc<dyn RootRunner>, config: RootConfig) -> Self {
         let state = if runner.active() {
             tracing::warn!(
@@ -770,7 +766,7 @@ impl RootSlot {
     }
 
     /// Moves a pending `id` to empty with `outcome` (withdrawn, expired or
-    /// declined), publishing it and telling the caller.
+    /// declined), publishes the outcome and sends the caller its answer.
     fn end_pending(&self, id: &str, outcome: RootOutcome) -> bool {
         let mut inner = self.lock();
         let SlotState::Pending { record, .. } = &inner.state else {
@@ -828,11 +824,10 @@ impl RootSlot {
         }
     }
 
-    /// The phone's answer to a root card. Declines and approvals of a pending
-    /// request are published to every connection; anything refused is
-    /// returned for the asking connection alone. An approval that verifies
-    /// is handed to a thread of its own, so the card reader never waits on a
-    /// command.
+    /// Handles the phone's answer to a root card. A decline or approval of the
+    /// pending request is published to every connection. A refusal is returned
+    /// for the asking connection alone. A verified approval is run on its own
+    /// thread, so the card reader never waits on a command.
     pub fn respond(self: &Arc<Self>, payload: &Value, gate: &Mutex<()>) -> Option<RootResult> {
         let claimed_id = payload
             .get("request_id")
@@ -863,9 +858,9 @@ impl RootSlot {
             return self.end_refused(&id, message, &err.to_string());
         }
 
-        // Held for the transition alone, never across the run. A brief hold
-        // by a sweep, a cancel or a commit is waited out for a moment; an
-        // install is not.
+        // The gate is held for the transition only, never across the run. A
+        // brief hold by a sweep, a cancel or a commit is retried for up to
+        // `gate_retry`. A hold by an install is refused at once.
         let tried_until = Instant::now() + self.config.gate_retry;
         let _gate = loop {
             match gate.try_lock() {
@@ -899,10 +894,10 @@ impl RootSlot {
                 let id_for_failure = record.request_id.clone();
                 let spawned = (self.config.spawner)(Box::new(move || slot.run_and_finish(&record)));
                 if let Err(err) = spawned {
-                    // Never run inline: this is the card reader's thread, and
-                    // a command there would leave every later frame, a
-                    // deploy's commit included, unread for its whole run.
-                    // The id stays used, so it can never run later.
+                    // Never run inline: this is the card reader's thread, and a command
+                    // running there would leave every later frame, a deploy's commit
+                    // included, unread until it ended. The id stays marked used, so it can
+                    // never run later.
                     tracing::error!(error = %err, "root: could not start the run thread; not run");
                     self.fail_start(&id_for_failure, &err.to_string());
                 }
@@ -1048,9 +1043,9 @@ impl RootSlot {
             answer: Some(answer),
         };
         inner.used.insert(id.to_string());
-        // Published under the lock and before the run is handed to its
-        // thread: from here until the final result, every phone reads the
-        // command as running, never as a card it could approve again.
+        // Published under the lock and before the run is passed to its thread.
+        // From here until the final result, every phone shows the command as
+        // running and never as a card it could approve again.
         let _ = self
             .events
             .send(UpdaterToTun::RootResult(running_result(id)));
@@ -1171,8 +1166,6 @@ pub fn hung_up(stream: &UnixStream) -> bool {
     fd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
-// ------------------------------------------------------------------- verify
-
 /// Checks a root approval's inner signature against a pinned deploy key,
 /// over [`root_inner_string`] built from `pending`, the updater's own
 /// record. Nothing but `request_id`, `decision` and `root_sig` is read from
@@ -1208,8 +1201,6 @@ pub fn verify_root(
     }
     Ok(())
 }
-
-// -------------------------------------------------------------------- tests
 
 #[cfg(test)]
 mod tests {
@@ -1250,9 +1241,9 @@ mod tests {
     }
 
     /// Rule: the argument list reaches `systemd-run` after `--`, element for
-    /// element and byte for byte, with variable expansion turned off; the
-    /// unit reads nothing and writes its own output to the two fixed files;
-    /// the whole command line is pinned.
+    /// element and byte for byte, with variable expansion turned off. The unit
+    /// reads nothing and writes its own output to the two fixed files. The test
+    /// compares the whole command line.
     ///
     /// Mutation: drop `--expand-environment=no`, or join `argv` into one
     /// string, or put `--pipe` back. Run: the vector differs and the
@@ -1583,8 +1574,8 @@ mod tests {
         );
         let (ours, theirs) = UnixStream::pair().unwrap();
         slot.register(record("r1"), ours).unwrap();
-        // Verification has passed (it reads only the record); now the caller
-        // goes away before the transition.
+        // Verification has passed (it reads only the record). The caller now
+        // disconnects before the transition.
         let snapshot = slot.pending_record("r1").expect("still pending");
         assert_eq!(snapshot.request_id, "r1");
         drop(theirs);
@@ -1638,10 +1629,10 @@ mod tests {
         assert!(out.truncated);
     }
 
-    /// Rule: the moment an approval takes the slot to running, and before
-    /// the command is handed to the runner, a `running` result is published
-    /// for it; while it runs a new card connection is offered that result,
-    /// and once it ends nothing is.
+    /// Rule: when an approval moves the slot to running, a `running` result is
+    /// published before the command is passed to the runner. While the command
+    /// runs, a new card connection is sent that result, and after it ends no
+    /// result is sent.
     ///
     /// Mutation: drop the `publish(.., Running, ..)` in `take_running`. Run:
     /// the subscriber holds nothing after the transition. Second mutation:
@@ -1714,8 +1705,8 @@ mod tests {
         }
     }
 
-    /// Rule: an id taken once is never taken again, even if the slot were
-    /// somehow to hold it as pending a second time.
+    /// Rule: an id taken once is never taken again, even if the slot held it
+    /// as pending a second time.
     ///
     /// Mutation: drop the `used` check in `take_running`. Run: the second
     /// take returns `Running`.

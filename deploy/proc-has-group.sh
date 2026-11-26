@@ -1,21 +1,14 @@
 #!/usr/bin/env bash
-# Does a running process carry a given supplementary group?
+# Usage: proc-has-group.sh <pid> <gid>
+# Exit 0 if the running process has the supplementary group, 1 otherwise.
 #
-#   proc-has-group.sh <pid> <gid>     exit 0 if it does, 1 if it does not
-#
-# Supplementary groups are fixed when a process starts. Adding an account to a
-# group does nothing for anything already running under it -- including its
-# systemd user manager, which is the parent of every user service it later
-# launches. A control plane started by such a manager comes up perfectly and
-# then cannot open the tunnel socket, retrying forever while the unit reports
-# itself active the whole time.
-#
-# So "is the unit active" cannot answer this. The kernel's own record of the
-# process's groups can, and that is what this reads.
-#
-# A process that cannot be read is reported as NOT holding the group: an
-# unreadable process is unknown, and unknown must not pass a check whose whole
-# job is to catch a missing grant.
+# Supplementary groups are fixed at process start. Adding an account to a
+# group does not update its running systemd user manager or the services that
+# manager subsequently launches. The control plane can therefore report
+# active while retrying a tunnel socket it has no permission to open.
+# Read the kernel's process group list rather than relying on unit activity.
+# Treat unreadable process state as a failed check, because it cannot prove
+# that the required group is present.
 set -uo pipefail
 
 pid=${1:-}
@@ -28,14 +21,10 @@ fi
 status=/proc/$pid/status
 [ -r "$status" ] || exit 1
 
-# Matched whole-word, because gid 100 is not gid 1000 and a substring match
-# would report a boundary intact when it is not.
-#
-# The kernel separates the label from the list with a TAB, so the first gid
-# carries no leading space and a naive " $gid " match silently misses it --
-# which is the entry a check like this is most likely to be looking for. Tabs
-# are folded to spaces first, and the list is padded on both sides so the first
-# and last entries match on the same rule as the rest.
+# Match complete group IDs so 100 cannot match 1000.
+# The kernel uses a tab after `Groups:`, so the first ID may have no leading
+# space. Convert tabs to spaces and pad the list to match the first and last
+# IDs by the same rule as the other entries.
 groups_line=$(grep '^Groups:' "$status" 2>/dev/null) || exit 1
 groups_line=${groups_line#Groups:}
 groups_line=${groups_line//$'\t'/ }

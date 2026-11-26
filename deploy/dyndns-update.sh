@@ -1,25 +1,18 @@
 #!/usr/bin/env bash
-# Minimal dynamic-DNS updater.
+# Update the public IP behind the WireGuard endpoint's dynamic DNS name so
+# the endpoint published in the pairing QR remains reachable. The systemd
+# timer runs this idempotent request every five minutes.
 #
-# tunel's WireGuard endpoint is a home connection with no static IP. This
-# script pushes the current public IP to a dyndns provider so the
-# `[wg] endpoint` published in the pairing QR stays reachable. Run it
-# periodically (see deploy/dyndns-update.timer + deploy/dyndns-update.service,
-# or the cron entry documented there) — it is idempotent and cheap (a single
-# curl call), so a tight interval (every 5 minutes) is fine.
+# Set DYNDNS_URL_TEMPLATE for providers whose API differs from DuckDNS's
+# default. Providers such as No-IP and dyn.com have similar GET update APIs
+# but may require different host, token/password and IP parameters.
 #
-# Home connections often have no static address, so this targets a generic
-# provider's update API.
-# (e.g. duckdns.org, No-IP, dyn.com — all expose a similar
-# "GET https://.../update?hostname=...&token/password=...&ip=..." shape).
-# Adjust DYNDNS_URL_TEMPLATE for your provider if it differs.
-#
-# Required env:
-#   DYNDNS_HOST      the dyndns hostname to update (e.g. "myhouse.duckdns.org")
-#   DYNDNS_TOKEN     the provider's API token / password
-# Optional env:
-#   DYNDNS_URL_TEMPLATE   URL with __HOST__ and __TOKEN__ placeholders.
-#                         Default: DuckDNS's update API.
+# Required environment variables:
+#   DYNDNS_HOST           hostname to update, e.g. myhouse.duckdns.org
+#   DYNDNS_TOKEN          provider API token or password
+# Optional environment variable:
+#   DYNDNS_URL_TEMPLATE   URL containing __HOST__ and __TOKEN__ placeholders.
+#                        Defaults to DuckDNS's update API.
 #
 # Usage:
 #   DYNDNS_HOST=myhouse.duckdns.org DYNDNS_TOKEN=xxxx ./deploy/dyndns-update.sh

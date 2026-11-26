@@ -15,14 +15,12 @@ test('relative time reads the way a person would say it', () => {
 });
 
 test('a future timestamp does not read as negative', () => {
-  // Server and phone clocks disagree. "in -3 seconds" is worse than "just now".
+  // Clock disagreement must not produce a negative relative age.
   expect(relativeTime(NOW + 5_000, NOW)).toBe('just now');
 });
 
-// Built from local wall-clock components (year, month, day, hour, minute)
-// rather than an epoch constant, so the round trip through clockTime() is
-// exact no matter what zone the test happens to run in — the timestamp
-// already means "09:05 local" wherever that is.
+// Construct 09:05 from local wall-clock components so the expected output
+// is independent of the test machine's time zone.
 test('clockTime renders a zero-padded HH:MM in local time', () => {
   const ts = new Date(2026, 0, 1, 9, 5).getTime();
   expect(clockTime(ts)).toBe('09:05');
@@ -38,7 +36,7 @@ test('state is carried by more than colour', () => {
   const stopped = statePill('stopped');
   expect(running.textContent).toContain('Running');
   expect(stopped.textContent).toContain('Stopped');
-  // A filled dot vs a hollow ring, so the two differ without colour vision.
+  // Filled and hollow dots distinguish state without relying on color.
   expect(running.querySelector('.dot:not(.is-hollow)')).toBeTruthy();
   expect(stopped.querySelector('.dot.is-hollow')).toBeTruthy();
 });
@@ -53,9 +51,8 @@ test('assertTargets names controls that are too small to hit', () => {
   expect(assertTargets(root)).toHaveLength(1);
 });
 
-// A tool disclosure's <summary> is a real tappable control — the
-// most-tapped one on the trace screen — and was previously invisible to
-// this gate entirely, which is how it shipped at roughly 39px.
+// Tool summaries are tappable. Excluding them from measurement allowed
+// a roughly 39px disclosure control to pass the target check.
 test('assertTargets also measures a tool disclosure\'s <summary>', () => {
   const root = document.createElement('div');
   const details = document.createElement('details');
@@ -70,7 +67,7 @@ test('assertTargets also measures a tool disclosure\'s <summary>', () => {
   expect(bad[0]).toContain('39');
 });
 
-/** A control's measured box, for a gate whose whole subject is geometry. */
+// Supply geometry explicitly because jsdom has no layout.
 function rect(el: Element, box: { height: number; left?: number; width?: number }): void {
   const left = box.left ?? 0;
   const width = box.width ?? 200;
@@ -81,11 +78,9 @@ function rect(el: Element, box: { height: number; left?: number; width?: number 
   });
 }
 
-// The `measured` flag is what separates the two callers. Under jsdom every
-// measurement is zero, so a gate that read zero as a failure would fail every
-// control on every screen; in the Chromium harness zero means the control is
-// not there at all, which is the worst version of the defect this gate exists
-// for, not an exemption from it.
+// jsdom reports zero dimensions for every control. With `measured` false
+// those zeros are skipped, but Chromium must report a zero-height control
+// as missing rather than exempt it from the target check.
 test('a control collapsed to no height passes unmeasured and fails measured', () => {
   const root = document.createElement('div');
   rect(root, { height: 800, left: 0, width: 390 });
@@ -99,9 +94,8 @@ test('a control collapsed to no height passes unmeasured and fails measured', ()
   expect(measured[0]).toContain('no height');
 });
 
-// A div control is invisible to a selector listing tag names, and two
-// sliders nearly shipped unmeasured for exactly that reason. `data-tap` is
-// the opt-in for a control built from anything else.
+// Tag selectors miss custom controls such as slider divs. The `data-tap`
+// attribute opts them into target measurement.
 test('measures a control that is neither a button nor a link', () => {
   const root = document.createElement('div');
   const control = document.createElement('div');
@@ -109,20 +103,17 @@ test('measures a control that is neither a button nor a link', () => {
   control.className = 'custom-control';
   root.appendChild(control);
 
-  // jsdom measures nothing, so `measured` is false and a zero-height control
-  // is skipped rather than failed. What is being asserted here is that the
-  // selector reaches it at all: with `measured` true a zero height is the
-  // "absent, not small" failure, and that only happens if it was selected.
+  // A zero-height failure with `measured` true proves that the selector
+  // includes this custom control, even without jsdom layout.
   expect(assertTargets(root, true).join(' ')).toContain('custom-control');
 });
 
-// The other way a control goes wrong while measuring a healthy 44px: a
-// negative margin that assumes a padded parent it does not have puts it half
-// under the bezel, where it reads as broken and taps badly.
+// A 44px box can still be off screen. A negative margin that assumes
+// parent padding can move the control beyond the left edge.
 test('a control sitting off the left edge is named, measured', () => {
   const root = document.createElement('div');
   rect(root, { height: 800, left: 0, width: 390 });
-  const backBtn = el('button', { className: 'back-btn' }, '‹ Sessions');
+  const backBtn = el('button', { className: 'back-btn' }, 'Sessions');
   rect(backBtn, { height: 44, left: -8 });
   root.appendChild(backBtn);
 
@@ -132,31 +123,29 @@ test('a control sitting off the left edge is named, measured', () => {
   expect(measured[0]).toContain('left edge');
 });
 
-// An absolute path is one unbreakable token on a phone, and the whole of it
-// was never the useful part: what tells a reader where they are is the end.
-// Ellipsising in CSS alone would hide exactly the end, so the shortening has
-// to happen in the text.
+// Keep the informative end of long absolute paths. CSS ellipsis alone
+// would hide the last components instead.
 test('a working directory is named by the end of it, which is the part that says where you are', () => {
   expect(shortDir('/home/op/Programs/my_projects/tunel')).toBe('…/my_projects/tunel');
 });
 
-// Shortening a path that was already short would only add a character and
-// take away the one thing an absolute path tells you for free.
+// Shortening an already short path would add an ellipsis and lose
+// its absolute-path indication.
 test('a path with nothing to cut is shown whole', () => {
   expect(shortDir('/home/op')).toBe('/home/op');
   expect(shortDir('/home')).toBe('/home');
   expect(shortDir('/')).toBe('/');
 });
 
-// A trailing slash is the same directory, and must not read as an empty last
-// component — the leaf is the whole point of keeping the end.
+// Ignore a trailing slash so it does not replace the final folder name
+// with an empty component.
 test('a trailing slash does not eat the name of the folder', () => {
   expect(shortDir('/home/op/Programs/tunel/')).toBe('…/Programs/tunel');
 });
 
-// Operator, verbatim: "the orphan 'you' looks ugly all alone." Each part of the
-// grey line is one piece the engine may not break inside, so the line can only
-// wrap between parts.
+// A metadata phrase wrapped with its final word `you` alone on a line.
+// Allow wrapping only between metadata parts so phrases such as
+// waiting for you cannot leave you alone on a line.
 test('metaLine keeps the words exactly and makes each part one unbreakable piece', () => {
   const parts = ['Claude Code', 'Coordinator', 'Running', 'waiting for you'];
   const line = metaLine(parts);

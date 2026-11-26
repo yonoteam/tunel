@@ -1,4 +1,5 @@
-//! The closed MCP surface a resident may use through its private shim relay.
+//! The fixed set of MCP methods and tools a resident may use through its
+//! private shim relay.
 
 use crate::adapter::{CpToShim, McpRequest, McpResponse};
 use serde::{Deserialize, Serialize};
@@ -18,62 +19,64 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18"];
 pub const RELAY_SOCKET_ENV: &str = "TUNEL_MCP_RELAY_SOCKET";
 pub const RELAY_SOCKET_PATH: &str = "/tmp/tunel-mcp-relay.sock";
 const UNIX_SOCKET_PATH_MAX: usize = 107;
-/// Debug-only walkthrough opt-in for fake clients exercising the real MCP
+/// Debug-only walkthrough switch that lets fake clients use the real MCP
 /// relay under `ChildLauncher`, which otherwise removes the host socket path.
 pub const TEST_ONLY_MCP_RELAY_ENV: &str = "TUNEL_TEST_MCP_RELAY";
-/// Per-launch discriminator for the synthetic relay only. ChildLauncher sets
-/// it for each debug walkthrough start so a stopped process's filesystem
-/// socket cannot block a replacement launch of the same resident.
+/// A per-launch suffix for the synthetic relay socket only. `ChildLauncher`
+/// sets it for each debug walkthrough start, so a socket file left by a
+/// stopped process cannot block a replacement launch of the same resident.
 pub const TEST_ONLY_MCP_RELAY_INSTANCE_ENV: &str = "TUNEL_TEST_MCP_RELAY_INSTANCE";
-/// Debug-only stand-in for the ChildLauncher authority boundary in fake
-/// walkthroughs. It does not apply kernel confinement and is not production
-/// evidence of enforced filesystem authority.
+/// Debug-only stand-in for the `ChildLauncher` filesystem boundary in fake
+/// walkthroughs. It applies no kernel confinement, so a walkthrough using it
+/// does not show that production enforces filesystem limits.
 pub const TEST_ONLY_SYNTHETIC_AUTHORITY_ENV: &str = "TUNEL_TEST_SYNTHETIC_AUTHORITY";
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum complete newline-delimited request line, including its delimiter.
+/// Maximum request line, including its newline delimiter.
 pub const MCP_RELAY_MAX_REQUEST_BYTES: usize = 48 * 1024;
-/// Maximum complete newline-delimited response line, including its delimiter.
+/// Maximum response line, including its newline delimiter.
 pub const MCP_RELAY_MAX_RESPONSE_BYTES: usize = 48 * 1024;
-/// Maximum relay clients admitted before a handler thread is created.
+/// Maximum concurrent relay clients. A client past it is refused before a
+/// handler thread is created.
 pub const MAX_MCP_RELAY_CLIENTS: usize = 32;
 /// The `instructions` string of the `initialize` result (an optional field of
-/// the MCP spec's InitializeResult). Two sentences, because it is read on every
-/// session start.
+/// the MCP spec's `InitializeResult`). It is kept to two sentences because the
+/// harness reads it at every session start.
 pub const ROOT_INSTRUCTIONS: &str = "To run one command as root, run `tunel-resident sudo -- <command> [args...]`: the operator approves it on the phone, and stdin is closed, so the command must not wait for input (use `apt-get -y`). The call blocks until the operator answers, so give it your harness's longest tool timeout or run it in the background.";
 
-/// Claude 2.1.296's no-turn initialize/tools/list exchange was measured with
-/// stdin kept open; the envelope (`initialize` at `2025-11-25`, `tools/call`
-/// params) was measured identical on 2.1.304. Transport admission still requires the version probe to
-/// find a binary that names itself Claude Code (`claude_mcp_supported`); it
-/// does not require that version.
+/// Claude 2.1.296's `initialize` and `tools/list` exchange, without a turn,
+/// was measured with stdin kept open. The envelope (`initialize` at
+/// `2025-11-25`, `tools/call` params) was measured identical on 2.1.304. The
+/// transport is still enabled only when the version probe finds a binary
+/// that names itself Claude Code (`claude_mcp_supported`), whatever its
+/// version.
 pub const CLAUDE_MCP_ADOPTION_ENABLED: bool = true;
-/// Isolated Codex 0.157.0 MCP servers were observed to initialize and list
-/// tools while the seeded config and auth bytes stayed identical; the
-/// envelope (`initialize` at `2025-06-18`, `tools/call` metadata) was measured
-/// identical on 0.163.0. Transport
-/// admission still requires the version probe to find a binary that names
-/// itself `codex-cli` (`codex_mcp_supported`); it does not require that version.
+/// Codex 0.157.0, run with an isolated home, was observed to initialize MCP
+/// servers and list their tools while the seeded config and auth bytes stayed
+/// unchanged. The envelope (`initialize` at `2025-06-18`, `tools/call`
+/// metadata) was measured identical on 0.163.0. The transport is still
+/// enabled only when the version probe finds a binary that names itself
+/// `codex-cli` (`codex_mcp_supported`), whatever its version.
 pub const CODEX_MCP_ADOPTION_ENABLED: bool = true;
-/// Claude versions whose exact correlated transcript echo has been measured.
+/// Claude versions whose correlated transcript echo has been measured.
 ///
 /// 2.1.312 was recorded with `--replay-user-messages`, an exact UUID and
-/// payload match, and a marker-only negative control. A version not named here continues to settle at the
-/// transport outcome; harness naming alone is not evidence of this separate
-/// reaction contract.
+/// payload match, and a marker-only negative control. A message to a version
+/// not named here settles at the transport outcome. A binary naming itself
+/// Claude Code does not show that it echoes messages this way.
 const CLAUDE_CORRELATED_ECHO_ACCEPTANCE_VERSIONS: &[&str] = &["2.1.312"];
-/// Exact fake Claude fixture opt-in for the debug-only end-to-end composition
+/// Names the fake Claude fixture for the debug-only end-to-end composition
 /// story. Release builds ignore this variable.
 pub const TEST_ONLY_CLAUDE_ECHO_FIXTURE_ENV: &str = "TUNEL_TEST_CLAUDE_CORRELATED_ECHO_FIXTURE";
 
-/// Whether an exact Claude CLI version has measured correlated-echo evidence.
-/// `None` is the production default while no version is admitted.
+/// Whether this exact Claude CLI version is listed as having a measured
+/// correlated echo. An unknown version (`None`) returns false.
 pub fn claude_correlated_echo_acceptance_enabled(version: Option<&str>) -> bool {
     version.is_some_and(|version| CLAUDE_CORRELATED_ECHO_ACCEPTANCE_VERSIONS.contains(&version))
 }
 
-/// The fake Claude composition story can exercise the positive adapter path,
-/// but only in debug builds, with the synthetic relay already opted in, and
-/// when both paths name this repository's exact walkthrough fixture.
+/// Lets the fake Claude composition story use the accepted-echo adapter path,
+/// only in debug builds, with the synthetic relay already enabled, and when
+/// both paths resolve to this repository's walkthrough fixture.
 pub fn synthetic_claude_correlated_echo_acceptance_enabled(
     harness_bin: &Path,
     opted_fixture: Option<&Path>,
@@ -97,13 +100,14 @@ pub fn synthetic_claude_correlated_echo_acceptance_enabled(
     opted_fixture == exact_fixture && harness_bin == exact_fixture
 }
 
-/// Automatic resident launch is a separate capability from MCP transport.
-/// No model-selected zero-card result is recorded, so production keeps this
-/// false even for a Codex version whose MCP transport is supported.
+/// A resident launch requested by the model is a separate capability from
+/// the MCP transport. No passing result has been recorded for a launch the
+/// model chose that raised no approval card, so production keeps this false
+/// even for a Codex version whose MCP transport is supported.
 pub const MCP_LAUNCH_RESIDENT_COMPATIBILITY_ENABLED: bool = false;
-/// Local debug walkthroughs can exercise the authenticated launch path with a
-/// fake harness. This is not present in release builds and is not evidence of
-/// model-selected zero-card compatibility.
+/// Lets local debug walkthroughs use the authenticated launch path with a
+/// fake harness. Release builds ignore it, and a walkthrough using it says
+/// nothing about a real model's launches.
 pub const TEST_ONLY_MCP_LAUNCH_RESIDENT_ENV: &str = "TUNEL_TEST_MCP_LAUNCH_RESIDENT";
 const CODEX_VERSION_OUTPUT_MAX_BYTES: usize = 128;
 
@@ -122,10 +126,10 @@ pub fn synthetic_mcp_relay_enabled() -> bool {
 }
 
 /// A deterministic socket path for a fake-harness walkthrough using the
-/// non-systemd ChildLauncher. It must stay below one of the exact authorized
-/// project scratch roots and below Linux `sockaddr_un.sun_path`'s 108-byte
-/// buffer (including its terminating NUL). Production continues to use its
-/// unit-private path.
+/// non-systemd `ChildLauncher`. It must stay below one of the authorized
+/// project scratch roots and within Linux `sockaddr_un.sun_path`'s 108-byte
+/// buffer (including its terminating NUL). Production uses the unit-private
+/// path.
 pub fn synthetic_relay_socket_path(
     adapter_socket: &Path,
     model_id: &str,
@@ -133,9 +137,9 @@ pub fn synthetic_relay_socket_path(
     synthetic_relay_socket_path_for_instance(adapter_socket, model_id, "")
 }
 
-/// A per-launch synthetic socket path for the same resident identity. Unix
-/// socket files are not removed when a process is SIGKILLed, so the test-only
-/// plain-child launcher must not reuse one across a stop/relaunch cycle.
+/// A per-launch synthetic socket path for one resident. A Unix socket file is
+/// not removed when its process is killed with SIGKILL, so the test-only
+/// plain-child launcher must not reuse one across a stop and relaunch.
 pub fn synthetic_relay_socket_path_for_instance(
     adapter_socket: &Path,
     model_id: &str,
@@ -197,10 +201,9 @@ pub fn harness_mcp_enabled(
     }
 }
 
-/// The one compatibility decision shared by coordinator admission and the
-/// resident's MCP surface. The explicit synthetic opt-in is debug-only and
-/// exists solely for the fake-harness walkthrough; it never changes release
-/// support.
+/// The single compatibility decision used by both coordinator admission and
+/// the resident's MCP surface. The synthetic opt-in is debug-only and exists
+/// for the fake-harness walkthrough. It never changes a release build.
 pub fn resident_mcp_enabled(
     harness: proto::harness::Harness,
     codex_version_supported: bool,
@@ -212,35 +215,37 @@ pub fn resident_mcp_enabled(
             && synthetic_fake_harness_opt_in)
 }
 
-/// Runs only the Codex no-turn `--version` path in a sanitized environment.
-/// The isolated home prevents inspection of operator config/auth, runtime is
-/// bounded, and only a bounded prefix of the output is kept. The binary is
-/// admitted when it answers in time and the first line of its answer names
-/// Codex (`codex-cli <version>`), whatever the version and whatever follows
-/// that line: the tool surface is not the security boundary — the
-/// authenticated relay is — so a harness update must not silently strip a
-/// resident's tools. A binary that hangs, fails, gives no complete first line
-/// within the bound, or names something else is refused.
+/// Runs only Codex's `--version`, which starts no turn, in a sanitized
+/// environment. The isolated home keeps the probe from reading the operator's
+/// config and credentials, the run time is bounded, and only a bounded prefix
+/// of the output is kept. The binary is admitted when it answers in time and
+/// the first line names Codex (`codex-cli <version>`), whatever the version
+/// and whatever follows that line. The tool surface is not the security
+/// boundary, the authenticated relay is, so a harness update must not remove
+/// a resident's tools without notice. A binary that hangs, fails, gives no
+/// complete first line within the bound, or names something else is
+/// refused.
 pub fn codex_mcp_supported(harness_bin: &str) -> bool {
     codex_mcp_supported_with_timeout(harness_bin, RELAY_TIMEOUT)
 }
 
-/// No turn, credentials, operator configuration, or inferred control support.
-/// Admitted on the same rule as Codex: the first line of the `--version`
-/// answer names Claude Code (`<version> (Claude Code)`), whatever the version.
+/// Uses no turn, no credentials and no operator configuration. Admitted on the
+/// same rule as Codex: the first line of the `--version` answer names Claude
+/// Code (`<version> (Claude Code)`), whatever the version.
 pub fn claude_mcp_supported(harness_bin: &str) -> bool {
     claude_version(harness_bin).is_some()
 }
 
-/// The exact version from the same bounded, private probe used for Claude MCP
-/// admission. Returning the version lets separately measured behavior remain
-/// exact-version gated without running an unsandboxed second probe.
+/// The exact version, from the same bounded, private probe used for Claude
+/// MCP admission. Returning it lets behaviour measured on specific versions
+/// stay gated on those versions without a second, unsandboxed probe.
 pub fn claude_version(harness_bin: &str) -> Option<String> {
     let Ok(home) = PrivateCodexHome::create_at(Path::new("/tmp")) else {
         return None;
     };
-    // Ordinary residents must still start if an unknown binary ignores
-    // --version. MCP admission is optional, not a 30-second startup gate.
+    // A resident must still start promptly when an unknown binary ignores
+    // `--version`. MCP is optional, so this probe gets two seconds, not the
+    // 30-second `RELAY_TIMEOUT`.
     let version = run_version_probe(
         harness_bin,
         Duration::from_secs(2),
@@ -251,7 +256,6 @@ pub fn claude_version(harness_bin: &str) -> Option<String> {
     home.cleanup().ok().and(version)
 }
 
-/// Injectable deadline used by bounded compatibility tests.
 pub fn codex_mcp_supported_with_timeout(harness_bin: &str, timeout: Duration) -> bool {
     codex_mcp_supported_with_directories(
         harness_bin,
@@ -261,7 +265,8 @@ pub fn codex_mcp_supported_with_timeout(harness_bin: &str, timeout: Duration) ->
     )
 }
 
-/// Injectable private-home parent for compatibility tests and runtime probes.
+/// Takes the parent directory of the private home, for compatibility tests
+/// and runtime probes.
 pub fn codex_mcp_supported_with_home_parent(
     harness_bin: &str,
     timeout: Duration,
@@ -315,8 +320,8 @@ fn run_version_probe(
         .env_clear()
         .env("CODEX_HOME", codex_home)
         .env("CLAUDE_CONFIG_DIR", codex_home)
-        // Codex 0.157.0 refuses PATH aliases when its temp root is beneath
-        // /tmp; keep the alias workspace separate from its isolated home.
+        // Codex 0.157.0 refuses PATH aliases when its temp root is under
+        // `/tmp`, so the alias workspace is kept apart from its isolated home.
         .env("TMPDIR", temp_dir)
         .env("HOME", "/nonexistent")
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -340,11 +345,11 @@ fn run_version_probe(
         let result = (&mut stdout)
             .take((CODEX_VERSION_OUTPUT_MAX_BYTES + 1) as u64)
             .read_to_end(&mut output)
-            // Whatever follows the bound is read and discarded rather than
-            // left unread: a harness still writing merged stderr would
-            // otherwise block on a full pipe, or die of SIGPIPE, and be
-            // refused for a failure this probe caused. The probe's deadline
-            // still bounds how long that can take.
+            // Output past the bound is read and discarded rather than left
+            // unread. A harness still writing merged stderr would otherwise
+            // block on a full pipe or die of SIGPIPE, and be refused for a
+            // failure the probe caused. The probe's deadline still bounds how
+            // long the discard can take.
             .and_then(|_| io::copy(&mut stdout, &mut io::sink()));
         let _ = output_tx.send(result.map(|_| output));
     });
@@ -396,10 +401,10 @@ fn run_version_probe(
     }
 }
 
-/// The first line of a `--version` answer, trimmed. Only that line is read:
-/// stderr is merged into the same output, and a harness that adds a warning
-/// after its version — however long — must not lose its tools for it. A
-/// warning *before* the version is a different answer and is refused.
+/// The first line of a `--version` answer, trimmed. Only that line is read,
+/// because stderr is merged into the same output and a harness that prints a
+/// warning of any length after its version must keep its tools. A warning
+/// *before* the version makes the first line something else, and is refused.
 ///
 /// `output` holds at most one byte more than `CODEX_VERSION_OUTPUT_MAX_BYTES`.
 /// The first line must be complete inside that bound: ended by a newline
@@ -484,8 +489,8 @@ impl Drop for PrivateCodexHome {
 }
 
 fn kill_probe_group(pid: u32) -> io::Result<()> {
-    // The probe is a process group of its own so a wrapper cannot keep stdout
-    // open in a child after its bounded parent exits.
+    // The probe runs in its own process group, so the whole group is killed
+    // and a wrapper's child cannot keep stdout open after the parent exits.
     let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
     if result == 0 {
         Ok(())
@@ -494,7 +499,8 @@ fn kill_probe_group(pid: u32) -> io::Result<()> {
     }
 }
 
-/// Codex process-local `-c` overrides for the same-binary resident relay.
+/// Codex `-c` overrides, for this process only, that register
+/// `tunel-resident --mcp-bridge` as the `tunel` MCP server.
 pub fn codex_process_config_args(resident_bin: &Path, enabled: bool) -> Vec<String> {
     if !enabled {
         return Vec::new();
@@ -516,9 +522,11 @@ pub fn codex_process_config_args(resident_bin: &Path, enabled: bool) -> Vec<Stri
     ]
 }
 
-/// Claude's measured non-strict additive source. It is built inline for this
-/// launch. A no-turn probe verifies additive discovery across the production
-/// read-only global-config boundary; model-selected delegation has its own gate.
+/// Claude's `--mcp-config`, built inline for this launch and passed without
+/// `--strict-mcp-config`, so it adds to the operator's servers. A probe that
+/// starts no turn verified that Claude discovers the added server with the
+/// global config read-only, as it is in production. A launch the model
+/// requests has its own gate.
 pub fn claude_process_config_args(resident_bin: &Path) -> Vec<String> {
     let config = json!({
         "mcpServers": {
@@ -546,14 +554,16 @@ pub struct RelayReply {
     pub response: McpResponse,
 }
 
-/// Read-only view of durable operations used by the restricted status tool.
-/// The owner comes from the authenticated shim connection, never MCP params.
+/// Read-only view of durable operations, used by the restricted status tool.
+/// The owner comes from the authenticated shim connection, never from MCP
+/// params.
 pub trait DurableOperationLookup {
     fn get(&self, operation_id: &str) -> Option<(String, Value)>;
 }
 
 /// Returns a status only when the durable operation belongs to this
-/// authenticated owner. Missing and foreign ids have the same result.
+/// authenticated owner. A missing id and another owner's id give the same
+/// result.
 pub fn operation_status_for_owner(
     store: &impl DurableOperationLookup,
     owner_id: &str,
@@ -611,14 +621,15 @@ pub fn relay_call_with_id(
 }
 
 /// Reads one newline-delimited frame without growing the returned buffer past
-/// `limit`. The delimiter counts toward the limit; EOF before it is truncated.
+/// `limit`. The delimiter counts toward the limit. EOF before the delimiter
+/// is a truncated frame.
 pub fn read_bounded_line(reader: &mut impl BufRead, limit: usize) -> io::Result<Vec<u8>> {
     read_bounded_line_with_hook(reader, limit, || Ok(()))
 }
 
-/// Reads a relay line under one absolute deadline, resetting the underlying
-/// socket's inactivity timeout to the remaining budget before each blocking
-/// read. A peer cannot extend the budget by periodically dripping bytes.
+/// Reads a relay line under one absolute deadline, setting the socket's read
+/// timeout to the remaining time before each blocking read. A peer sending a
+/// byte at a time cannot extend the deadline.
 pub fn read_bounded_line_until(
     reader: &mut BufReader<UnixStream>,
     limit: usize,
@@ -725,7 +736,7 @@ impl Write for BoundedBuffer {
     }
 }
 
-/// MCP stdio entry point used by the existing tunel-resident executable.
+/// MCP stdio entry point, run by `tunel-resident --mcp-bridge`.
 pub fn run_stdio_bridge() -> anyhow::Result<()> {
     let socket = std::env::var_os(RELAY_SOCKET_ENV)
         .map(std::path::PathBuf::from)
@@ -846,8 +857,9 @@ fn bridge_message(message: &Value, socket: &Path) -> Option<Value> {
     }
 }
 
-/// The guide a resident reads before building an app. Answered here, without
-/// the relay: it is static text and the control plane has nothing to add.
+/// The guide a resident reads before building an app. The bridge answers it
+/// without the relay, because it is static text and the control plane adds
+/// nothing to it.
 const APP_GUIDE: &str = include_str!("app_guide.md");
 
 fn app_guide_answer(id: Value, arguments: &Value) -> Value {
@@ -1051,10 +1063,10 @@ pub fn handle_json_rpc(message: &Value) -> Option<Value> {
 }
 
 /// The key MCP reserves on every request's and notification's params for
-/// client metadata. Both measured harnesses send it — Claude Code and Codex on
-/// every `tools/call`, Codex on `tools/list` too — so it is accepted wherever
-/// the bridge reads params and ignored: nothing in it is read, and nothing in
-/// it reaches the relay.
+/// client metadata. Both measured harnesses send it (Claude Code and Codex on
+/// every `tools/call`, Codex on `tools/list` too), so it is accepted wherever
+/// the bridge reads params. Its content is never read and never sent to the
+/// relay.
 const META: &str = "_meta";
 
 /// `_meta`, when present, is an object, as the MCP schema declares it.
@@ -1062,8 +1074,8 @@ fn meta_is_well_formed(params: &serde_json::Map<String, Value>) -> bool {
     params.get(META).is_none_or(Value::is_object)
 }
 
-/// `tools/list` takes no parameters of its own; absent params, `{}`, and
-/// params carrying only `_meta` all mean the same request.
+/// `tools/list` takes no parameters of its own. Absent params, `{}` and
+/// params carrying only `_meta` are the same request.
 fn tools_list_params_are_empty(params: Option<&Value>) -> bool {
     match params {
         None => true,
@@ -1333,8 +1345,9 @@ mod bridge_result_tests {
 mod envelope_tests {
     use super::*;
 
-    /// Refused for its params, not for anything after them: an accepted
-    /// `tools/list` with no relay behind it is an error too, with another code.
+    /// Refused because of its params, identified by code -32602. An accepted
+    /// `tools/list` with no relay behind it is also an error, with another
+    /// code.
     fn refused(answer: Option<Value>) -> bool {
         answer.is_some_and(|answer| answer["error"]["code"] == -32602)
     }

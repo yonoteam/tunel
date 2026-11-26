@@ -1,8 +1,9 @@
-//! Durable automatic spawn operations and bound-refusal coalescing state.
+//! Durable automatic spawn operations, and the state that merges repeated
+//! bound refusals into one report.
 //!
-//! The store owns stable request identity, launch progress, and the compact
-//! counters handlers need to report repeated bound refusals. It does not enter
-//! a launcher or decide whether a request has authority.
+//! The store holds each request's stable identity, its launch progress, and
+//! the counters handlers need to report repeated bound refusals. It does not
+//! call a launcher or decide whether a request is authorised.
 
 use crate::lifecycle::ResidentState;
 use crate::lockfile::{self, FileLock};
@@ -42,8 +43,8 @@ pub struct LifecycleGeneration {
 
 /// Versioned, stable identity of an automatic spawn request.
 ///
-/// The visible prefix is validated while loading, so an untagged v1 digest is
-/// never interpreted as a v2 key.
+/// The version prefix is validated while loading, so an unprefixed v1 digest
+/// is never read as a v2 key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpawnKeyV2(String);
 
@@ -96,8 +97,8 @@ impl<'de> Deserialize<'de> for SpawnKeyV2 {
     }
 }
 
-/// Whether launch is still known not to have started or may already be in
-/// flight. The child id is present in both phases.
+/// Whether the launch has certainly not started, or may already have started.
+/// The child id is present in both phases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LaunchPhase {
@@ -119,7 +120,7 @@ pub enum SpawnState {
     },
 }
 
-/// A terminal result recorded after the operation no longer needs recovery.
+/// A terminal result, recorded once the operation no longer needs recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SpawnResult {
@@ -129,11 +130,12 @@ pub enum SpawnResult {
     Cancelled,
 }
 
-/// Durable delivery state for the parent-directed terminal MCP notice.
-/// `Dispatching` is replayable after reconnect because the shim suppresses a
-/// repeated operation id for its process lifetime and acknowledges after the
-/// harness sink accepts the first delivery. A known `NotConnected` outcome
-/// safely returns the operation to `Owed`.
+/// Durable delivery state of the terminal MCP notice sent to the parent.
+/// A notice in `Dispatching` can be sent again after a reconnect, because the
+/// shim drops a repeated operation id for its process lifetime and
+/// acknowledges only after the harness sink accepts the first delivery. A
+/// write that ended `NotConnected` sent no bytes, so it returns the notice to
+/// `Owed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeNoticeDelivery {
@@ -142,7 +144,8 @@ pub enum OutcomeNoticeDelivery {
     Delivered,
 }
 
-/// Exact request fields plus the state the store will recover after restart.
+/// The exact request fields, plus the state the store recovers after a
+/// restart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnRequest {
@@ -156,18 +159,20 @@ pub struct SpawnRequest {
     pub canonical_directory: PathBuf,
     pub prompt: String,
     pub state: SpawnState,
-    /// Child reservation cleanup that remains owed after a terminal result.
-    /// Written with the terminal edge so restart can finish the cross-file
-    /// cleanup without ever relaunching the operation.
+    /// The reserved child whose registry entry is still to be removed after a
+    /// terminal result. It is written with the terminal transition, so a
+    /// restart can finish the removal in the other file without relaunching
+    /// the operation.
     #[serde(default)]
     pub cleanup_child_id: Option<String>,
-    /// Durable receipt that the terminal trace event was serialized. Unlike
-    /// rescanning bounded trace history, this remains valid after eviction.
+    /// Set once the terminal trace event has been appended. Unlike a rescan of
+    /// the bounded trace history, this flag stays correct after eviction.
     #[serde(default)]
     pub terminal_trace_projected: bool,
     #[serde(default)]
     pub terminal_trace_projection_claimed: bool,
-    /// `None` is a pre-notice-schema operation or a nonterminal operation.
+    /// `None` for an operation that is not terminal, or that was written
+    /// before this field existed.
     #[serde(default)]
     pub outcome_notice_delivery: Option<OutcomeNoticeDelivery>,
 }
@@ -295,7 +300,7 @@ pub enum BoundKind {
     NativeConcurrency,
 }
 
-/// The durable coalescing identity for one authority owner's refusal window.
+/// The durable key that groups one authority owner's refusals into a window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundRefusalKey {
@@ -314,7 +319,7 @@ pub struct BoundRefusalState {
     pub closed_at_ms: Option<u64>,
 }
 
-/// A one-time fact for the later handler to append to the parent's trace.
+/// An event, appended once to the parent's trace by a later handler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BoundRefusalEvent {
@@ -362,15 +367,16 @@ struct PersistedStore {
     claimed_bound_refusal_event_ids: std::collections::BTreeSet<String>,
 }
 
-/// One exclusive owner of the durable v2 spawn state file.
+/// The durable v2 spawn state file, held under an exclusive lock.
 pub struct SpawnStore {
     path: PathBuf,
     operations: BTreeMap<SpawnKeyV2, SpawnRequest>,
     bound_refusals: Vec<StoredBoundRefusal>,
     pending_bound_refusal_events: Vec<BoundRefusalEvent>,
     next_bound_refusal_event_id: u64,
-    // Claims are reset in memory on open: the file lock proves no projector
-    // from the prior daemon remains, so interrupted claims are recoverable.
+    // Claims are held only in memory and start empty on open. Holding the
+    // file lock means no trace writer from the previous daemon is still
+    // running, so an interrupted claim can be retried.
     claimed_bound_refusal_event_ids: std::collections::BTreeSet<String>,
     #[cfg(feature = "testing")]
     fail_next_terminal_projection_ack: bool,
@@ -380,8 +386,9 @@ pub struct SpawnStore {
 }
 
 impl SpawnStore {
-    /// Opens the v2 state file beneath the trace store. The distinct filename
-    /// and strict key parser leave v1 records in place without migration.
+    /// Opens the v2 state file below the trace store. A v1 file has a
+    /// different name and its keys fail the strict parser, so v1 records are
+    /// left in place and not migrated.
     pub fn open(store_dir: &Path) -> anyhow::Result<Self> {
         let control = store_dir.join(CONTROL_DIR);
         std::fs::create_dir_all(&control)
@@ -420,9 +427,10 @@ impl SpawnStore {
                 anyhow::bail!("spawn state contains a duplicate v2 key");
             }
         }
-        // The exclusive state-file lock excludes all prior projectors. Any
-        // durable claim was interrupted with its process, so it is safe to
-        // release in memory and let recovery dedupe against the trace.
+        // Holding the exclusive lock means no earlier process is still
+        // appending trace records. Any stored claim was interrupted with its
+        // process, so it is released here and recovery deduplicates against
+        // the trace.
         for operation in operations.values_mut() {
             operation.terminal_trace_projection_claimed = false;
         }
@@ -470,7 +478,7 @@ impl SpawnStore {
         self.fail_next_bound_refusal_ack = true;
     }
 
-    /// Returns the durable v2 state and sibling lock paths.
+    /// Returns the v2 state file path and its sibling lock path.
     pub fn paths_below(store_dir: &Path) -> (PathBuf, PathBuf) {
         let data = store_dir.join(CONTROL_DIR).join(SPAWN_FILE);
         let lock = lockfile::sibling(&data, ".lock");
@@ -488,8 +496,8 @@ impl SpawnStore {
         self.operations.values().cloned().collect()
     }
 
-    /// Inserts by the complete v2 key. Retries return the current durable
-    /// state, including any execution progress or terminal result.
+    /// Inserts by the complete v2 key. A retry returns the stored request,
+    /// including any execution progress or terminal result.
     pub fn insert_or_get(&mut self, request: SpawnRequest) -> anyhow::Result<SpawnRequest> {
         request.validate()?;
         if request.state != SpawnState::Queued {
@@ -547,7 +555,8 @@ impl SpawnStore {
         Ok(true)
     }
 
-    /// Atomically writes a terminal edge and its owed registry cleanup id.
+    /// Writes a terminal transition and the child id whose registry entry is
+    /// still to be removed, in one save.
     pub fn finish_with_cleanup(
         &mut self,
         operation_id: &str,
@@ -575,7 +584,8 @@ impl SpawnStore {
         Ok(true)
     }
 
-    /// Clears cleanup only after the corresponding registry removal succeeded.
+    /// Clears `cleanup_child_id`. Call it only after the registry removal has
+    /// succeeded.
     pub fn acknowledge_child_cleanup(
         &mut self,
         operation_id: &str,
@@ -602,7 +612,8 @@ impl SpawnStore {
         Ok(true)
     }
 
-    /// Persists that the terminal event is represented in the trace channel.
+    /// Records that the terminal event has been appended to the trace
+    /// channel.
     pub fn acknowledge_terminal_trace_projection(
         &mut self,
         operation_id: &str,
@@ -631,8 +642,8 @@ impl SpawnStore {
         Ok(true)
     }
 
-    /// Claims a terminal trace append so concurrent projection paths cannot
-    /// serialize the same terminal record twice.
+    /// Claims a terminal trace append, so two concurrent paths cannot append
+    /// the same terminal record twice.
     pub fn claim_terminal_trace_projection(&mut self, operation_id: &str) -> anyhow::Result<bool> {
         let Some(current) = self.get(operation_id) else {
             return Ok(false);
@@ -679,9 +690,10 @@ impl SpawnStore {
         Ok(true)
     }
 
-    /// Terminal results owed to this parent. `Dispatching` is deliberately
-    /// included because the shim deduplicates by stable operation id and
-    /// acknowledges only after its harness sink accepts the notice.
+    /// Terminal results whose notice this parent has not acknowledged.
+    /// `Dispatching` is deliberately included, because the shim deduplicates
+    /// by stable operation id and acknowledges only after its harness sink
+    /// accepts the notice.
     pub fn pending_outcome_notices(&self, parent_id: &str) -> Vec<SpawnRequest> {
         self.operations
             .values()
@@ -697,8 +709,9 @@ impl SpawnStore {
             .collect()
     }
 
-    /// Claims an owed notice before writing it to the shim. A durable claim
-    /// serializes simultaneous projection/reconnect attempts.
+    /// Moves an `Owed` notice to `Dispatching` before it is written to the
+    /// shim. The durable claim keeps the trace-projection path and a
+    /// reconnect from both sending it.
     pub fn begin_outcome_notice_dispatch(&mut self, operation_id: &str) -> anyhow::Result<bool> {
         let Some(current) = self.get(operation_id) else {
             return Ok(false);
@@ -721,8 +734,8 @@ impl SpawnStore {
         )
     }
 
-    /// Releases only a known no-connection attempt, for which no bytes could
-    /// have reached the shim.
+    /// Returns a notice to `Owed`. Use it only after a `NotConnected` write,
+    /// for which no bytes can have reached the shim.
     pub fn release_outcome_notice(&mut self, operation_id: &str) -> anyhow::Result<bool> {
         self.transition_outcome_notice(
             operation_id,
@@ -731,7 +744,8 @@ impl SpawnStore {
         )
     }
 
-    /// Acknowledges only a successful bounded shim write.
+    /// Marks the notice `Delivered`. Use it only after a successful bounded
+    /// shim write.
     pub fn acknowledge_outcome_notice(&mut self, operation_id: &str) -> anyhow::Result<bool> {
         self.transition_outcome_notice(
             operation_id,
@@ -767,9 +781,9 @@ impl SpawnStore {
         Ok(true)
     }
 
-    /// Records one refusal using the caller's timestamp. A refusal before the
-    /// window boundary increments the durable counter; at or beyond the
-    /// boundary it closes the old count and opens one new window.
+    /// Records one refusal at the caller's timestamp. A refusal before the
+    /// window boundary increments the durable counter. One at or past the
+    /// boundary closes the old window and opens a new one.
     pub fn record_bound_refusal(
         &mut self,
         key: BoundRefusalKey,
@@ -881,13 +895,13 @@ impl SpawnStore {
             .map(|refusal| refusal.state.clone()))
     }
 
-    /// Lists projected facts still awaiting durable acknowledgement.
-    /// Reading this outbox never consumes or rewrites any event.
+    /// Lists the events not yet acknowledged as appended to a trace. Reading
+    /// the list neither removes nor rewrites any event.
     pub fn pending_bound_refusal_events(&self) -> Vec<BoundRefusalEvent> {
         self.pending_bound_refusal_events.clone()
     }
 
-    /// Serializes concurrent terminal projections for one pending event.
+    /// Claims one pending event, so concurrent paths do not both append it.
     pub fn claim_bound_refusal_event(&mut self, event_id: &str) -> anyhow::Result<bool> {
         if !self
             .pending_bound_refusal_events
@@ -909,8 +923,8 @@ impl SpawnStore {
         Ok(true)
     }
 
-    /// Releases a claim after a failed trace append; restart also releases all
-    /// claims because this store's exclusive lock has changed owners.
+    /// Releases a claim after a failed trace append. A restart also releases
+    /// every claim, because claims are held only in memory.
     pub fn release_bound_refusal_event(&mut self, event_id: &str) -> anyhow::Result<bool> {
         if !self.claimed_bound_refusal_event_ids.contains(event_id) {
             return Ok(false);
@@ -927,8 +941,8 @@ impl SpawnStore {
         Ok(true)
     }
 
-    /// Durably removes one fact after its stable event id has been projected.
-    /// A repeated or unknown id is an idempotent no-op and returns false.
+    /// Durably removes one event after it has been appended to the trace. A
+    /// repeated or unknown id changes nothing and returns false.
     pub fn acknowledge_bound_refusal_event(&mut self, event_id: &str) -> anyhow::Result<bool> {
         #[cfg(feature = "testing")]
         if std::mem::take(&mut self.fail_next_bound_refusal_ack) {

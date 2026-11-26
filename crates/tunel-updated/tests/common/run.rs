@@ -1,14 +1,13 @@
 use proto::testing::{PROCESS_START, WAIT};
 use std::process::{Command, Stdio};
 
-/// Runs `cmd` to completion, bounded by a real `timeout` — never a bare
-/// `Command::output()`, whose only bound is `cargo test`'s own (nonexistent)
-/// per-test timeout. Spawns the child, then waits for its output on a
-/// separate OS thread so this function can itself apply a deadline via
-/// `mpsc::Receiver::recv_timeout`; on timeout, the child is killed by pid
-/// (captured before the child is moved into that thread) and this function
-/// panics with a clear message naming the command and the bound, rather
-/// than letting the caller's own assertions run unreachable past a hang.
+/// Runs `cmd` to completion under a deadline. A bare `Command::output()` has
+/// no bound, because `cargo test` applies no per-test timeout. The child's
+/// output is collected on a separate thread so that
+/// `mpsc::Receiver::recv_timeout` can bound the wait. On timeout the child is
+/// killed by the pid read before the child moved into that thread, and the
+/// function panics naming the command and the bound, so a hung child fails
+/// the test instead of blocking it.
 pub(crate) fn run_with_timeout(
     mut cmd: Command,
     what: &str,
@@ -30,8 +29,8 @@ pub(crate) fn run_with_timeout(
         Ok(Err(e)) => panic!("{what} failed: {e}"),
         Err(_) => {
             // SAFETY: `pid` was read from the live `Child` before it moved
-            // into the waiter thread; `kill` with a plain integer signal is
-            // not a memory operation.
+            // into the waiter thread. `kill` with an integer signal performs
+            // no memory access.
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGKILL);
             }

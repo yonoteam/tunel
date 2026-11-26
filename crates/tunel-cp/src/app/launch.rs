@@ -3,7 +3,7 @@
 //!
 //! An app is stopped the way a service is, not the way a resident is: SIGTERM,
 //! then [`APP_STOP_GRACE`] to save, then SIGKILL. A resident is frozen and
-//! killed at once because a wedged harness must not delay the kill switch; an
+//! killed at once because a wedged harness must not delay the kill switch. An
 //! app holds the operator's data and is told to save first.
 
 use std::path::{Path, PathBuf};
@@ -23,35 +23,34 @@ use crate::sandbox_policy::{self as sandbox, SandboxLayout};
 /// How long an app has to save and exit after SIGTERM before it is killed.
 pub const APP_STOP_GRACE: Duration = Duration::from_secs(10);
 
-/// How long `systemd-run` may take to report the unit started: the sandbox
-/// has built the view and the app's own `execve` has happened.
+/// The time `systemd-run` has to report the unit started. The report comes
+/// after the sandbox has built its view and the app's `execve` has succeeded.
 pub const START_DEADLINE: Duration = Duration::from_secs(10);
-/// A manager query that is not a stop.
+/// The deadline for a user-manager query other than a stop.
 pub const QUERY_DEADLINE: Duration = Duration::from_secs(5);
-/// What a stop may take beyond the grace systemd applies itself.
+/// The time a stop may take beyond the `TimeoutStopSec` grace systemd applies.
 pub const STOP_MARGIN: Duration = Duration::from_secs(5);
-/// How long the sandbox may take to say which interface it speaks.
+/// The deadline for the sandbox's interface version check.
 pub const INTERFACE_DEADLINE: Duration = Duration::from_secs(2);
-/// How long a SIGKILLed group may take to disappear.
+/// The time a process group has to exit after SIGKILL.
 const KILL_DEADLINE: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-/// How far back, and how much, of a failed unit's journal is read for what
-/// the sandbox said. `--collect` removes the unit, so the journal is all that
-/// is left of why it did not start.
+/// How far back, and how many lines, of a failed unit's journal are read for
+/// the sandbox's error. `--collect` removes the unit, so the journal is the
+/// only remaining record of why it did not start.
 const JOURNAL_WINDOW: &str = "2min";
 const JOURNAL_LINES: usize = 200;
 
 const UNIT_PREFIX: &str = "tunel-app-";
 const UNIT_SUFFIX: &str = ".service";
 
-/// Everything needed to start one app.
 #[derive(Debug, Clone)]
 pub struct AppLaunch {
     pub unit: String,
     pub spec: AppSpec,
     pub loopback_port: u16,
     pub app_origin: String,
-    /// Runs a static app, as `tunel-cp serve-static`.
+    /// The binary that serves a static app, as `tunel-cp serve-static`.
     pub tunel_cp_bin: PathBuf,
     /// Made inaccessible inside the unit. Includes the adapter socket itself:
     /// an app, unlike a resident, has no trace to send.
@@ -59,7 +58,7 @@ pub struct AppLaunch {
     pub limits: ResidentLimits,
     pub home: PathBuf,
     /// The public port was held by another folder before this one, so the
-    /// origin's storage is not this app's.
+    /// origin's storage may hold that folder's data.
     pub reassigned: bool,
     /// `tunel-cp`'s store, which holds this launch's own directory (its
     /// policy and its tmp) and which every unit hides.
@@ -69,7 +68,6 @@ pub struct AppLaunch {
     pub sandbox_bin: PathBuf,
 }
 
-/// The unit of the app whose public port is `public`.
 pub fn unit_for_port(public: u16) -> String {
     format!("{UNIT_PREFIX}{public}{UNIT_SUFFIX}")
 }
@@ -83,9 +81,9 @@ pub fn is_app_unit(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Where an app's program is. An absolute path is used as written: a system
-/// program such as `/usr/bin/python3` is the operator's to run, and the unit's
-/// confinement governs what it may write. A name with no `/` is left to
+/// Resolves an app's program path. An absolute path is used as written,
+/// because a system program such as `/usr/bin/python3` may run and the unit's
+/// confinement limits what it may write. A name with no `/` is left to
 /// `PATH`. A relative path with a `/` is resolved against the app folder,
 /// canonicalised, and must stay inside it, so `./run.sh` means the folder's
 /// script under either launcher.
@@ -143,7 +141,7 @@ pub fn app_command(l: &AppLaunch) -> anyhow::Result<Vec<String>> {
     })
 }
 
-/// The environment an app is given, either launcher.
+/// The environment both launchers give an app.
 fn app_env(l: &AppLaunch) -> [(&'static str, String); 3] {
     [
         ("HOME", l.home.display().to_string()),
@@ -154,12 +152,13 @@ fn app_env(l: &AppLaunch) -> [(&'static str, String); 3] {
 
 /// The `systemd-run` command line that starts an app as a confined unit.
 ///
-/// The unit's command is `tunel-sandbox --policy <file> -- <app command>`:
-/// the sandbox builds the write boundary the policy at `layout.policy()`
-/// names (see [`crate::sandbox_policy::app_policy`]), a resident's narrowed,
-/// then becomes the app. No systemd namespace property is set, so there is
-/// nothing a user manager unable to build a namespace could skip in silence.
-/// The ceilings and the stop behaviour stay systemd's.
+/// The unit's command is `tunel-sandbox --policy <file> -- <app command>`.
+/// The sandbox builds the write boundary named by the policy at
+/// `layout.policy()` (see [`crate::sandbox_policy::app_policy`]), a narrowed
+/// form of a resident's, then executes the app command. No systemd namespace
+/// property is set, so a user manager unable to build a namespace has no
+/// property to skip silently. The ceilings and the stop behaviour remain
+/// systemd properties.
 ///
 /// The command's arguments are passed as written: neither launcher expands
 /// variables in them, so an app reads `PORT` from its environment.
@@ -178,17 +177,17 @@ pub fn app_run_argv(l: &AppLaunch, layout: &SandboxLayout) -> anyhow::Result<Vec
         v.push(format!("--setenv={key}={value}"));
     }
     v.extend([
-        // Launch success waits for the sandbox's helper, which says ready
-        // only once the app's own `execve` has happened: a refused view or a
-        // missing program is a failed start rather than a unit that dies a
-        // moment later.
+        // The start completes when the sandbox's helper sends `READY=1`, which
+        // it does only after the app's `execve` succeeds. A refused view or a
+        // missing program is then a failed start rather than a unit that exits
+        // a moment later.
         "--property=Type=notify".to_string(),
-        // The helper is a process the sandbox forks, not the main one. Its
-        // message locks notification again (`NOTIFYACCESS=none`), so the app
-        // itself has nothing to say to the manager after it starts.
+        // The helper is a process the sandbox forks, not the main process, so
+        // `all` is required. Its message sets `NOTIFYACCESS=none`, after which
+        // the app cannot send notifications to the manager.
         "--property=NotifyAccess=all".into(),
-        // The manager gives up on the start when the launcher does, so a
-        // start that never reports ready cannot outlive the answer.
+        // The manager abandons the start at the launcher's deadline, so a start
+        // that never reports ready cannot continue after the open is answered.
         format!(
             "--property=TimeoutStartSec={}ms",
             START_DEADLINE.as_millis()
@@ -214,13 +213,14 @@ pub trait AppLauncher: Send + Sync {
     fn private_tmp_base(&self) -> &Path {
         Path::new("/tmp")
     }
-    /// Startup admission cannot mistake a failed manager listing for no Apps.
+    /// Unlike `running_units`, reports a failed manager listing as an error, so
+    /// startup admission does not read it as no running apps.
     fn units_for_rollout(&self) -> anyhow::Result<Vec<String>> {
         Ok(self.running_units())
     }
     fn start(&self, l: &AppLaunch) -> anyhow::Result<()>;
-    /// Stops the app, giving it [`APP_STOP_GRACE`] to save. An app that is not
-    /// running is already stopped.
+    /// Stops the app, giving it [`APP_STOP_GRACE`] to save. Stopping an app
+    /// that is not running succeeds.
     fn stop(&self, unit: &str) -> anyhow::Result<()>;
     fn is_running(&self, unit: &str) -> bool;
     fn running_units(&self) -> Vec<String>;
@@ -281,16 +281,16 @@ impl SystemdAppLauncher {
         (self.run)(&argv, Instant::now() + within)
     }
 
-    /// What the sandbox said about a failed start, if anything. Entries
-    /// carry no launch identity, so an earlier failure of the same unit
-    /// inside the window may qualify; an unreadable journal says nothing.
+    /// The sandbox's journal line for a failed start, if any. Journal entries
+    /// carry no launch identity, so an earlier failure of the same unit inside
+    /// the window may be returned. An unreadable journal yields `None`.
     fn sandbox_journal(&self, unit: &str) -> Option<sandbox::SandboxJournal> {
         let argv: Vec<String> = [
             "journalctl",
             "--user",
             "--no-pager",
-            // The messages alone, so a line the sandbox wrote is read as it
-            // wrote it.
+            // Message text only, so the sandbox's line is read without journal
+            // metadata.
             "-o",
             "cat",
             &format!("--since=-{JOURNAL_WINDOW}"),
@@ -328,17 +328,16 @@ impl AppLauncher for SystemdAppLauncher {
     fn private_tmp_base(&self) -> &Path {
         &self.private_tmp_base
     }
-    /// Asks the sandbox which interface it speaks, prepares this launch's
-    /// own directory, and starts the unit. A start that fails or times out
-    /// removes that directory once nothing can be running in it; a confirmed
-    /// one removes what earlier launches of the same unit left.
+    /// Checks the sandbox's interface version, prepares this launch's
+    /// directory, and starts the unit. A start that fails or times out removes
+    /// that directory once no process can be running in it. A confirmed start
+    /// removes the directories earlier launches of the same unit left.
     fn start(&self, l: &AppLaunch) -> anyhow::Result<()> {
         if !is_app_unit(&l.unit) {
             anyhow::bail!("{:?} is not an app unit name", l.unit);
         }
-        // Before anything is written: a missing or older sandbox is the
-        // operator's to fix at the desk, and never a reason to start the app
-        // some other way.
+        // Checked before anything is written. A missing or older sandbox is
+        // fixed by a desk install, and the app is never started without it.
         sandbox::check_interface(&l.sandbox_bin, |argv| {
             (self.run)(argv, Instant::now() + INTERFACE_DEADLINE)
         })
@@ -390,8 +389,9 @@ impl AppLauncher for SystemdAppLauncher {
             }
         };
         if ran.ok() {
-            // The manager confirmed this start, so the unit's name belongs to
-            // this launch alone: whatever an earlier one left can go.
+            // The manager confirmed this start, so no earlier launch of this
+            // unit is running and the directories those launches left can be
+            // removed.
             sandbox::remove_unit_launch_dirs_in(
                 &self.private_tmp_base,
                 &l.store_dir,
@@ -401,9 +401,9 @@ impl AppLauncher for SystemdAppLauncher {
             return Ok(());
         }
         if ran.did_time_out() {
-            // The deadline passed with the start unanswered. The unit may
-            // still be activating; it is stopped before the open answers, so
-            // a refused open never leaves an app coming up behind it.
+            // The deadline passed with the start unanswered, and the unit may
+            // still be activating. It is stopped before the open is answered,
+            // so a refused open never leaves an app starting behind it.
             match self.stop(&l.unit) {
                 Ok(()) => sandbox::remove_launch_dir_in(
                     &self.private_tmp_base,
@@ -457,8 +457,8 @@ impl AppLauncher for SystemdAppLauncher {
         if ran.ok() {
             return Ok(());
         }
-        // A unit that is not loaded fails `stop` and is exactly what a stop
-        // wants.
+        // `stop` fails for a unit that is not loaded, which counts as
+        // stopped.
         match self.gone(unit) {
             Some(true) => Ok(()),
             _ => anyhow::bail!("systemctl stop {unit} failed ({})", ran.describe()),
@@ -503,7 +503,7 @@ impl AppLauncher for SystemdAppLauncher {
 // ------------------------------------------------------------------ child
 
 /// One child app, as recorded in the state file so that a later `tunel-cp`
-/// can find a child an earlier one left running.
+/// process can find children an earlier one left running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildRecord {
     pub unit: String,
@@ -567,7 +567,8 @@ fn leader_alive(r: &ChildRecord) -> bool {
 /// Whether any process is left in the group. A zombie still counts until it
 /// is reaped.
 fn group_exists(pgid: i32) -> bool {
-    // SAFETY: signal 0 delivers nothing; it only asks whether the group exists.
+    // SAFETY: signal 0 delivers no signal and only checks whether the group
+    // exists.
     unsafe { libc::killpg(pgid, 0) == 0 }
 }
 
@@ -619,7 +620,8 @@ impl AppLauncher for ChildAppLauncher {
             .ok()
             .and_then(|stat| parse_start_ticks(&stat));
         let Some(start_time) = start_time else {
-            // Exited before it could be recorded; nothing is left to find.
+            // The child exited before its start time could be read, so there
+            // is no group to record.
             let _ = child.wait();
             anyhow::bail!("{} exited as it started", l.unit);
         };

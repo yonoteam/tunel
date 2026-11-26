@@ -56,12 +56,11 @@ class DistilWhisperBackend:
     def __init__(self, model_path, model_lock):
         model_path = Path(model_path)
         verify_model(model_path, model_lock)
-        # faster-whisper constructs a disabled tqdm bar for every decode. Its
-        # default lock is a multiprocessing.RLock, whose named semaphore
-        # survives until the service exits when a wedged inference child has
-        # to be terminated. This worker is single-process and serialised by
-        # WorkerSupervisor, so a thread lock provides the needed coordination
-        # without creating a child-owned multiprocessing resource.
+        # Each faster-whisper decode constructs a disabled tqdm bar. Its default
+        # lock is a multiprocessing.RLock whose named semaphore remains until service
+        # exit if the inference child is terminated. WorkerSupervisor serializes
+        # this single-process worker, so a thread lock provides coordination without
+        # creating a child-owned multiprocessing resource.
         import_module("tqdm").tqdm.set_lock(threading.RLock())
         faster_whisper = import_module("faster_whisper")
         self._numpy = import_module("numpy")
@@ -73,8 +72,8 @@ class DistilWhisperBackend:
         return BackendCapabilities("en", True, True, True)
 
     def transcribe(self, pcm: memoryview, context: DecodeContext, final: bool):
-        # ``frombuffer`` is the zero-copy PCM view.  ``astype`` is the one owned
-        # float32 inference snapshot, so later appends cannot mutate it.
+        # The zero-copy `frombuffer` view is copied by `astype` into an owned
+        # float32 inference snapshot so later PCM appends cannot mutate it.
         samples = self._numpy.frombuffer(pcm, dtype="<i2").astype(self._numpy.float32, copy=True)
         samples /= 32768.0
         prompt = _bounded_utf8(context.left_context, CONTEXT_MAX_BYTES)

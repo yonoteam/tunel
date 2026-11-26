@@ -1,29 +1,17 @@
-# systemd unit template for tunel-updated, the root-owned, phone-approved
-# software updater.
+# The installer renders this template, copies it to
+# `/etc/systemd/system/tunel-updated.service`, and enables it outside DRY_RUN.
+# The PREFIX placeholder has two leading and trailing underscores. Do not
+# repeat the wrapped placeholder in explanatory text: sed substitutes every
+# occurrence, including comments.
 #
-# `install.sh` renders this into the prefix directory as
-# `tunel-updated.service` (substituting the PREFIX placeholder, written
-# below in its wrapped form as two leading/trailing underscores around
-# PREFIX) and, outside DRY_RUN, copies it to
-# /etc/systemd/system/tunel-updated.service and runs
-# `systemctl enable --now`.
+# The updater has no TOML config. Paths are CLI flags with built-in defaults
+# in `crates/tunel-updated/src/main.rs` (`Cli` and `Cmd::Run`). This unit passes
+# the operator account and overrides `--pwa-dir` for non-default prefixes.
+# The binary default `/usr/local/bin` matches the install target, and the
+# socket/store defaults match RuntimeDirectory=/StateDirectory= below.
 #
-# NOTE: because substitution is a blind sed pass, this comment spells the
-# placeholder's name without its underscore wrapper — writing the wrapped
-# form here would itself get substituted away.
-#
-# tunel-updated has NO toml config file: every path it needs is a CLI flag
-# with a built-in default (see crates/tunel-updated/src/main.rs's `Cli` /
-# `Cmd::Run`). The only flag this unit passes is `--pwa-dir`, so that a
-# non-default PREFIX still points the daemon at the right `pwa/` directory —
-# every other default already names the real deployed path: `bin_dir`
-# defaults to /usr/local/bin (where install.sh installs every binary), and
-# the socket/store paths below are exactly what StateDirectory=/
-# RuntimeDirectory= (see below) resolve to, on purpose.
-#
-# This daemon is deliberately OUTSIDE its own deploy set
-# (crates/tunel-updated/src/bundle.rs's allowlist never names this binary):
-# nothing a phone-approved deploy installs can replace it.
+# The bundle allowlist in `crates/tunel-updated/src/bundle.rs` excludes this
+# binary so a phone-approved deploy cannot replace its own updater.
 
 [Unit]
 Description=tunel phone-approved software updater
@@ -35,31 +23,24 @@ ExecStart=/usr/local/bin/tunel-updated run --operator __OPERATOR__ --pwa-dir __P
 Restart=on-failure
 RestartSec=2
 
-# Nothing this daemon creates outside its two sockets is meant for another
-# account to read — matching tunneld.service's own reasoning. The sockets'
-# own modes (set explicitly by the daemon itself right after bind, narrowed
-# from this floor — see main.rs's module doc, "Socket ownership and modes")
-# are what actually gate card.sock and stage.sock; this umask is only the
-# floor under anything else the daemon might ever create.
+# Keep updater-created files private to root by default. The daemon binds
+# sockets owner-only, then sets card.sock and stage.sock to their required
+# groups and modes after bind to grant their peers access.
 UMask=0077
 
-# tunel-updated runs as root (User=/Group= deliberately absent): it installs
-# root-owned binaries into /usr/local/bin and __PREFIX__/pwa, and restarts a
-# system unit (tunneld) plus a user unit (tunel-cp, over
-# `systemctl --user -M`) — both need root. Root is also what makes this
-# daemon unimpersonable by a resident running as the operator: a resident is
-# not sandboxed from the operator, and nothing it can start runs as this
-# account.
+# Root ownership prevents an operator-UID resident from impersonating this
+# daemon. Root is also required to install root-owned binaries and PWA files
+# and restart tunneld's system unit and tunel-cp's user unit through
+# `systemctl --user -M`. User=/Group= are therefore absent.
 NoNewPrivileges=true
-# `read-only`, not `true` (tunneld.service's own choice) -- `true` makes
-# /run/user EMPTY, not merely read-only, and this daemon's own restart step
-# for tunel-cp (`systemctl --user -M <operator>@ restart tunel-cp`, in
-# crates/tunel-updated/src/install.rs) needs the operator's user bus, which
-# lives under /run/user/<uid>. `true` here would let every install step
-# before that restart succeed and then fail silently at the one step whose
-# whole job is putting new code into service -- an operator would see "the
-# deploy completed" while tunel-cp kept running the OLD binary. Do not
-# "harden this further" back to `true` without re-solving that.
+# Unlike tunneld.service, use ProtectHome=read-only. ProtectHome=true hides
+# `/run/user`, including the operator's bus used by
+# `systemctl --user -M <operator>@ restart tunel-cp`
+# in `crates/tunel-updated/src/install.rs`. Hiding it would allow file
+# installation but prevent the restart, leaving tunel-cp on the old binary.
+# A deploy can appear complete while `tunel-cp` still runs the old binary.
+# Completion requires restarting `tunel-cp` with the installed binary.
+# Any stronger restriction must preserve access to that bus.
 ProtectHome=read-only
 ProtectSystem=strict
 PrivateTmp=true
@@ -70,41 +51,32 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 RestrictRealtime=true
 LockPersonality=true
-# This daemon binds only Unix sockets (card.sock, stage.sock, admin.sock)
-# and its two restart commands (systemctl, systemctl --user -M) also speak
-# D-Bus over a Unix socket -- no other address family is ever needed. The
-# cheapest hardening still on the table for a root daemon, so it stays even
-# though the house pattern (tunneld.service) does not carry it.
+# The daemon binds card.sock, stage.sock and admin.sock. Its systemctl
+# commands also use Unix sockets for D-Bus, so no other address family is
+# needed. Keep this address-family restriction on the root updater even
+# though tunneld.service omits it.
 RestrictAddressFamilies=AF_UNIX
 
-# Root by default carries the whole capability set; narrowed here to what
-# writing/renaming root-owned files under ReadWritePaths actually needs.
-# Restarting units over the D-Bus/logind path (systemctl, systemctl --user
-# -M) needs no capability beyond UID 0 itself, so nothing service-management
-# related is added here.
+# These capabilities permit writing and renaming root-owned install targets.
+# Restarting system/user units over D-Bus requires UID 0, without additional
+# service-management capabilities.
 CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_FSETID
 
-# The only paths this daemon may write outside its own state/runtime
-# directories (added automatically by StateDirectory=/RuntimeDirectory=
-# below): /usr/local/bin (the three server binaries) and __PREFIX__/pwa (the
-# PWA asset tree) — the two install targets crate::bundle's allowlist names.
+# The bundle's binary and PWA targets require writable /usr/local/bin and
+# the PWA directory. StateDirectory=/RuntimeDirectory= also grant writes to
+# the updater's own directories.
 ReadWritePaths=/usr/local/bin __PREFIX__/pwa
 
-# 0700, root: log.jsonl, the trust store, and the staged/installed bundles —
-# as sensitive as tunneld's own state directory, for the same reason.
+# Keep log.jsonl, trust records and staged/installed bundles private to root.
 StateDirectory=tunel-updated
 StateDirectoryMode=0700
 
-# Deliberately NOT 0700 (the natural copy of StateDirectoryMode above, and
-# the wrong one here). tunneld must traverse into this directory to reach
-# card.sock, and the operator — and therefore every resident, since a resident
-# is not sandboxed from the operator — must traverse into it to
-# reach stage.sock. The per-socket modes (0660 root:tunneld and 0660
-# root:tunel-link, set by main.rs's `bind_narrowed` right after each bind)
-# are what actually gate each socket; a 0700 directory here would block both
-# traversals before either mode ever gets a chance to matter. That failure
-# surfaces as "cardlink won't connect" or "stage.sock: permission denied",
-# with nothing pointing at a runtime-directory mode as the cause.
+# Leave the runtime directory at its default 0755. The tunneld account must
+# traverse it to card.sock, and the operator and residents must traverse it
+# to stage.sock. The daemon sets those sockets to 0660 root:tunneld and
+# 0660 root:tunel-link respectively. A 0700 directory would block both
+# accounts before socket permissions are checked, causing card connection
+# failures or stage.sock permission errors.
 RuntimeDirectory=tunel-updated
 
 [Install]

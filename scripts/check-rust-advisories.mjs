@@ -28,12 +28,10 @@ function parse(output, command) {
 }
 
 try {
-  // `cargo audit` writes its advisory database under `$CARGO_HOME` by default,
-  // which a resident cannot do: residents run under `ProtectHome=read-only`, so
-  // `~/.cargo` is mounted read-only and the fetch fails before a crate is
-  // scanned. `CARGO_AUDIT_DB` redirects it. The database is a cache re-fetched
-  // from RustSec on every run, so moving it changes where this can run, not
-  // what it checks. Unset, the command line is exactly what it always was.
+  // The resident sandbox mounts `~/.cargo` read-only, so the default database
+  // fetch can fail before scanning crates. The `CARGO_AUDIT_DB` override selects a writable
+  // cache location. RustSec is fetched on every run regardless of that location.
+  // With the override unset, the command remains `cargo audit --json`.
   const dbArgs = process.env.CARGO_AUDIT_DB ? ['--db', process.env.CARGO_AUDIT_DB] : [];
   const auditResult = run('cargo', ['audit', '--json', ...dbArgs]);
   // Keep the original report in the gate log, including findings on failure.

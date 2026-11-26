@@ -2,24 +2,24 @@
 //!
 //! `pending` is never held across a registry call, a socket write, a publish,
 //! or the mirror's own file lock: [`Cp::save_pending`] takes that lock first
-//! and `pending` only long enough to copy. That is a discipline every caller
-//! used to have to remember on its own. Keeping `pending` private to this
-//! module is what turns it into a boundary instead of a comment: no caller
-//! outside this file can hold it across anything, because no caller outside
-//! this file can reach it at all.
+//! and `pending` only long enough to copy. Because `pending` is private to
+//! this module, the compiler enforces that rule: no code outside this file
+//! can reach the lock at all.
 //!
-//! Unlike `Shims` and `Trace`, this owner's own methods are not the primary
-//! interface — the functions that actually hold, answer and expire a request
-//! dispatch across the registry, the shims, the store, the outbox and the
-//! trace, the same collaborators `shims.rs`'s `serve_shim` and
-//! `announce_lost_resident` cross. They are written as `Cp` methods, kept
-//! here rather than in `mod.rs`, so that they are the only code able to
-//! combine holding `pending` with any of those other calls — which is
-//! exactly the property this module exists to enforce.
+//! Unlike `Shims` and `Trace`, the methods of `Approvals` are not the main
+//! interface. The functions that hold, answer and expire a request call into
+//! the registry, the shims, the store, the outbox and the trace, the same
+//! components that `serve_shim` and `announce_lost_resident` in `shims.rs`
+//! use. They are `Cp` methods kept here rather than in `mod.rs`, so that they
+//! are the only code that can combine holding `pending` with any of those
+//! calls.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
+
+use super::lifecycle_claims::{LifecycleClaim, LocalClaim};
+use super::DaemonParts;
 #[cfg(feature = "testing")]
 use std::time::Duration;
 
@@ -35,12 +35,13 @@ use crate::registry::{Registry, ResidentState};
 use super::shims::ShimWrite;
 use super::{Answered, Cp, CpConfig, LaunchOptions, Resolution};
 
-/// Requests a resident is blocked on, keyed by model and request id, and the
-/// mirror rule that survives a control-plane restart.
+/// Requests a resident is blocked on, keyed by model and request id, and
+/// whether this process writes them to the on-disk mirror.
 ///
-/// The authority for what can still be answered, and mirrored to disk after
-/// every change so a control-plane restart does not orphan a blocked harness
-/// — see `crates/tunel-cp/src/pending.rs`. `pending` is never held across a
+/// The authoritative set of requests that can still be answered. It is
+/// mirrored to disk after every change, so a control-plane restart does not
+/// leave a blocked harness with no request to answer (see
+/// `crates/tunel-cp/src/pending.rs`). `pending` is never held across a
 /// registry call, a socket write, a publish, or the mirror's own file lock:
 /// `Cp::save_pending` takes that lock first and this one only long enough to
 /// copy.
@@ -49,15 +50,15 @@ pub(crate) struct Approvals {
     /// Orders local threads before the pending mirror's cross-process file
     /// lock, as `RegistryGate`'s own mutex does for the registry.
     pending_lock: Mutex<()>,
-    /// Whether this process owns the mirror. Only the daemon does.
+    /// Whether this process writes the mirror. Only the daemon does.
     ///
-    /// Every process reads the mirror at build — a one-shot CLI included —
-    /// but only the daemon takes new requests, so only the daemon's copy
-    /// tracks what is really held. A CLI's copy is a snapshot that starts
-    /// going stale the moment it is taken, and writing it back would erase
-    /// every request the daemon has accepted since. The reverse loss does not
-    /// happen: what a CLI kills, it records in the registry, and the daemon's
-    /// own reload filter reads that.
+    /// Every process, a one-shot CLI included, reads the mirror when it is
+    /// constructed, but only the daemon accepts new requests, so only the
+    /// daemon's copy is current. A CLI's copy is a snapshot that goes out of
+    /// date immediately, and writing it back would erase every request the
+    /// daemon has accepted since. The reverse loss does not occur: a resident
+    /// a CLI kills is recorded in the registry, and the daemon's reload
+    /// filter reads that.
     persist: bool,
 }
 
@@ -71,9 +72,9 @@ impl Approvals {
     }
 
     /// Counts how many requests each resident is blocked on, for the activity
-    /// map. Locked only long enough to count: the read this feeds and the
-    /// publish it feeds must never see this lock held alongside either — see
-    /// the constraint on `pending` at its declaration.
+    /// map. The lock is held only while counting and never across the
+    /// registry read or the publish that use the counts (see the constraint
+    /// on `pending` in the module documentation).
     pub(crate) fn pending_approval_counts(&self) -> HashMap<String, usize> {
         let mut counts: HashMap<String, usize> = HashMap::new();
         let pending = self.pending.lock().expect("pending approvals");
@@ -183,12 +184,12 @@ impl Approvals {
     }
 }
 
-/// One question a resident is blocked on, with the clock reading it arrived at.
+/// One question a resident is blocked on, with the time it arrived.
 ///
-/// Aged in wall-clock milliseconds, as every other timed record this daemon
-/// keeps is, rather than by a monotonic instant: a stamp can then be moved into
-/// the past without depending on how long the machine has been up, which is
-/// what lets an expiry be exercised on a freshly booted host.
+/// Aged in wall-clock milliseconds, like every other timed record this daemon
+/// keeps, rather than by a monotonic instant. A test can then move a stamp
+/// into the past regardless of the machine's uptime, so an expiry can be
+/// exercised on a freshly booted host.
 #[derive(Clone)]
 struct PendingApproval {
     request: ApprovalRequest,
@@ -217,25 +218,24 @@ impl fmt::Display for PendingWriteGrantCapacity {
 
 impl std::error::Error for PendingWriteGrantCapacity {}
 
-/// What one device said about a request, beyond which request it is.
+/// One device's answer to a request, apart from the request's identity.
 ///
-/// A struct rather than four more arguments, and not only for the argument
-/// count: `word`, `reply` and `note` are all strings, and two of them swapped
-/// would be answered `invalid` with the card still pending and nothing said
-/// about why.
+/// A struct rather than four more arguments because `word`, `reply` and
+/// `note` are all strings. Swapping two of them would produce an `invalid`
+/// answer with the card still pending and no reason given.
 pub(super) struct DeviceAnswer {
-    /// The decision word as the device sent it, deliberately not narrowed to a
-    /// closed set on the way here.
+    /// The decision word as the device sent it, deliberately not parsed into a
+    /// closed set before this point.
     pub(super) word: String,
-    /// An absent reply arrives as an empty one: both are an answer with no
-    /// words in it, and neither has anything to carry to the model.
+    /// An absent reply arrives as an empty string. Both mean an answer with no
+    /// text, and neither passes anything to the model.
     pub(super) reply: String,
-    /// The operator's words about the whole card, on a card that asked more
-    /// than one question. Apart from `reply` because `reply` is one joined
-    /// string that the harness adapters take apart at `", "` to decide which
-    /// tapped label answered which question.
+    /// The operator's text about the whole card, on a card that asked more
+    /// than one question. Separate from `reply` because `reply` is one joined
+    /// string that the harness adapters split at `", "` to match each tapped
+    /// label to its question.
     pub(super) note: Option<String>,
-    /// The harness's own "don't ask again" offer, carried back unread.
+    /// The harness's own "don't ask again" offer, returned to it unparsed.
     pub(super) offered: Option<serde_json::Value>,
 }
 
@@ -245,9 +245,9 @@ impl Cp {
         &self,
         operation: crate::grant::GrantOperation,
     ) -> anyhow::Result<()> {
-        self.grant_store
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("grant store unavailable"))?
+        self.daemon()
+            .map_err(|not| not.saying("grant store unavailable"))?
+            .grants()
             .lock()
             .map_err(|_| anyhow::anyhow!("grant store lock poisoned"))?
             .request(operation)?;
@@ -259,8 +259,9 @@ impl Cp {
         &self,
         operation_id: &str,
     ) -> Option<crate::grant::GrantOperation> {
-        self.grant_store
-            .as_ref()?
+        self.daemon()
+            .ok()?
+            .grants()
             .lock()
             .ok()?
             .get(operation_id)
@@ -275,9 +276,9 @@ impl Cp {
         to: crate::grant::GrantPhase,
         evidence: crate::grant::GrantTransitionEvidence,
     ) -> anyhow::Result<()> {
-        self.grant_store
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("grant store unavailable"))?
+        self.daemon()
+            .map_err(|not| not.saying("grant store unavailable"))?
+            .grants()
             .lock()
             .map_err(|_| anyhow::anyhow!("grant store lock poisoned"))?
             .compare_and_set(operation_id, from, to, evidence)?;
@@ -300,13 +301,17 @@ impl Cp {
     }
 
     pub(crate) fn acknowledge_grant_outcome(&self, owner_id: &str, operation_id: &str) {
-        let acknowledged = self.grant_store.as_ref().and_then(|store| {
-            let mut store = store.lock().ok()?;
-            let operation = store.get(operation_id)?;
-            (operation.owner_id == owner_id)
-                .then(|| store.acknowledge_outcome_notice(operation_id).ok())
-                .flatten()
-        });
+        let acknowledged = self
+            .daemon()
+            .ok()
+            .map(DaemonParts::grants)
+            .and_then(|store| {
+                let mut store = store.lock().ok()?;
+                let operation = store.get(operation_id)?;
+                (operation.owner_id == owner_id)
+                    .then(|| store.acknowledge_outcome_notice(operation_id).ok())
+                    .flatten()
+            });
         if acknowledged == Some(true) {
             tracing::debug!(
                 owner_id,
@@ -317,13 +322,17 @@ impl Cp {
     }
 
     fn deliver_grant_outcome_notice(&self, operation: &crate::grant::GrantOperation) {
-        let claimed = self.grant_store.as_ref().and_then(|store| {
-            store
-                .lock()
-                .ok()?
-                .begin_outcome_notice_dispatch(&operation.id)
-                .ok()
-        });
+        let claimed = self
+            .daemon()
+            .ok()
+            .map(DaemonParts::grants)
+            .and_then(|store| {
+                store
+                    .lock()
+                    .ok()?
+                    .begin_outcome_notice_dispatch(&operation.id)
+                    .ok()
+            });
         if claimed != Some(true) {
             return;
         }
@@ -337,7 +346,7 @@ impl Cp {
         match self.shims.send(&operation.owner_id, &message) {
             crate::daemon::shims::ShimWrite::Sent => {}
             crate::daemon::shims::ShimWrite::NotConnected => {
-                if let Some(store) = &self.grant_store {
+                if let Some(store) = self.daemon().ok().map(DaemonParts::grants) {
                     let _ = store
                         .lock()
                         .expect("grant store")
@@ -355,8 +364,9 @@ impl Cp {
 
     pub(crate) fn drain_grant_outcome_notices(&self, owner_id: &str) {
         let operations = self
-            .grant_store
-            .as_ref()
+            .daemon()
+            .ok()
+            .map(DaemonParts::grants)
             .and_then(|store| {
                 store
                     .lock()
@@ -369,32 +379,26 @@ impl Cp {
         }
     }
 
-    pub(crate) fn settle_write_grants_after_stop(&self, model_id: &str) {
+    pub(super) fn settle_write_grants_after_stop(&self, claim: &LifecycleClaim<'_>) {
+        let model_id = claim.model_id();
         // A one-shot `Cp::open` has no durable GrantStore and cannot safely
-        // write the daemon-owned trace channel. It performs no projection.
-        let Some(grant_store) = self.grant_store.as_ref() else {
+        // write the trace channel the daemon holds, so it projects nothing.
+        let Some(grant_store) = self.daemon().ok().map(DaemonParts::grants) else {
             return;
         };
-        let operations = self
-            .grant_store
-            .as_ref()
-            .map(|store| {
-                store
-                    .lock()
-                    .expect("grant store")
-                    .operations()
-                    .filter(|operation| {
-                        operation.owner_id == model_id
-                            && !matches!(
-                                operation.phase,
-                                crate::grant::GrantPhase::Effective
-                                    | crate::grant::GrantPhase::Failed
-                            )
-                    })
-                    .map(|operation| (operation.id.clone(), operation.phase))
-                    .collect::<Vec<_>>()
+        let operations = grant_store
+            .lock()
+            .expect("grant store")
+            .operations()
+            .filter(|operation| {
+                operation.owner_id == model_id
+                    && !matches!(
+                        operation.phase,
+                        crate::grant::GrantPhase::Effective | crate::grant::GrantPhase::Failed
+                    )
             })
-            .unwrap_or_default();
+            .map(|operation| (operation.id.clone(), operation.phase))
+            .collect::<Vec<_>>();
         for (id, phase) in operations {
             let result = grant_store.lock().expect("grant store").compare_and_set(
                 &id,
@@ -421,8 +425,9 @@ impl Cp {
 
     pub(crate) fn recover_write_grants(self: &std::sync::Arc<Self>) {
         let operations = self
-            .grant_store
-            .as_ref()
+            .daemon()
+            .ok()
+            .map(DaemonParts::grants)
             .map(|store| {
                 store
                     .lock()
@@ -459,12 +464,12 @@ impl Cp {
         let Some(cp) = self.clone_for_worker() else {
             return;
         };
-        let inserted = cp
-            .grant_workers
-            .lock()
-            .expect("grant workers")
-            .insert(operation_id.to_owned());
-        if !inserted {
+        // Every id scheduled here was read from the grant store, which only
+        // the daemon holds.
+        let Ok(daemon) = cp.daemon() else {
+            return;
+        };
+        if !daemon.grants().claim_worker(operation_id) {
             return;
         }
         let id = operation_id.to_owned();
@@ -477,10 +482,10 @@ impl Cp {
             .spawn(move || {
                 let _slot = slot;
                 let _claim = claim;
-                let phase = cp
-                    .grant_store
-                    .as_ref()
-                    .and_then(|store| store.lock().ok()?.get(&id).map(|operation| operation.phase));
+                let phase =
+                    cp.daemon().ok().map(DaemonParts::grants).and_then(|store| {
+                        store.lock().ok()?.get(&id).map(|operation| operation.phase)
+                    });
                 if phase == Some(crate::grant::GrantPhase::RollingBack) {
                     cp.run_grant_rollback(&id);
                 } else {
@@ -499,9 +504,8 @@ impl Cp {
         revision: &str,
         sandbox: crate::grant::ResolvedSandbox,
     ) {
-        let operations = self
-            .grant_store
-            .as_ref()
+        let grants = self.daemon().ok().map(DaemonParts::grants);
+        let operations = grants
             .map(|store| {
                 store
                     .lock()
@@ -518,9 +522,7 @@ impl Cp {
             })
             .unwrap_or_default();
         for id in operations {
-            let result = self
-                .grant_store
-                .as_ref()
+            let result = grants
                 .expect("daemon grant store")
                 .lock()
                 .expect("grant store")
@@ -559,9 +561,7 @@ impl Cp {
                     self.publish_models_now();
                 }
                 Err(crate::grant::GrantStoreError::RegistrationMismatch) => {
-                    let _ = self
-                        .grant_store
-                        .as_ref()
+                    let _ = grants
                         .expect("daemon grant store")
                         .lock()
                         .expect("grant store")
@@ -586,9 +586,7 @@ impl Cp {
                 Ok(_) => {}
             }
         }
-        let rollback_ids = self
-            .grant_store
-            .as_ref()
+        let rollback_ids = grants
             .map(|store| {
                 store
                     .lock()
@@ -606,9 +604,7 @@ impl Cp {
             })
             .unwrap_or_default();
         for id in rollback_ids {
-            let result = self
-                .grant_store
-                .as_ref()
+            let result = grants
                 .expect("daemon grant store")
                 .lock()
                 .expect("grant store")
@@ -644,10 +640,12 @@ impl Cp {
         }
     }
 
-    /// Advances only durable grant phases. The per-owner gate serializes this
-    /// with Stop/resume. Registry/grant transactions release before launcher
-    /// calls; the process-admission lease spans the final launch decision.
+    /// Advances a grant through its durable phases only. The per-owner gate
+    /// serializes this with stop and resume. Registry and grant transactions
+    /// are released before each launcher call, and the process-admission lease
+    /// is held through the final launch decision.
     pub(crate) fn run_write_grant(&self, operation_id: &str) {
+        let grants = self.daemon().ok().map(DaemonParts::grants);
         let _resource_admission = match self.acquire_resident_admission() {
             Ok(guard) => guard,
             Err(error) => {
@@ -656,24 +654,21 @@ impl Cp {
             }
         };
         #[cfg(feature = "testing")]
-        self.grant_gate_hook_for_test("grant-worker-start");
-        let Some(initial) = self
-            .grant_store
-            .as_ref()
-            .and_then(|store| store.lock().ok()?.get(operation_id).cloned())
+        self.test_hooks.grant_gate("grant-worker-start");
+        let Some(initial) = grants.and_then(|store| store.lock().ok()?.get(operation_id).cloned())
         else {
             return;
         };
         #[cfg(feature = "testing")]
-        self.grant_gate_hook_for_test("grant-worker-before-gate");
-        let gate = self.stop_gate(&initial.owner_id);
-        let _owner_gate = gate.lock().expect("resident stop gate");
+        self.test_hooks.grant_gate("grant-worker-before-gate");
+        // Only the local gate is taken. It serialises with this daemon's stops,
+        // not with a one-shot command in another process.
+        let gate = self.lifecycle.gate(&initial.owner_id);
+        let owner_gate = gate.lock();
         #[cfg(feature = "testing")]
-        self.grant_gate_hook_for_test("grant-worker-gate-acquired");
-        let Some(mut operation) = self
-            .grant_store
-            .as_ref()
-            .and_then(|store| store.lock().ok()?.get(operation_id).cloned())
+        self.test_hooks.grant_gate("grant-worker-gate-acquired");
+        let Some(mut operation) =
+            grants.and_then(|store| store.lock().ok()?.get(operation_id).cloned())
         else {
             return;
         };
@@ -697,9 +692,7 @@ impl Cp {
             }
         }
         if operation.phase == crate::grant::GrantPhase::ApprovedDesired {
-            let effect = self
-                .grant_store
-                .as_ref()
+            let effect = grants
                 .expect("daemon grant store")
                 .lock()
                 .expect("grant store")
@@ -719,13 +712,24 @@ impl Cp {
                     return;
                 }
             }
-            self.record_grant_phase(&operation.owner_id, operation_id, "stopping-old", None);
+            if let Err(stopped) =
+                self.record_grant_phase(&owner_gate, operation_id, "stopping-old", None)
+            {
+                self.settle_grant_after_untraced_stop(
+                    &operation.owner_id,
+                    operation_id,
+                    crate::grant::GrantPhase::StoppingOld,
+                    stopped,
+                );
+                return;
+            }
             operation.phase = crate::grant::GrantPhase::StoppingOld;
         }
         if operation.phase == crate::grant::GrantPhase::StoppingOld {
-            // The phase CAS and this Registry effect are separate durable
-            // files. Reapply the effect after a crash between them; the
-            // lifecycle event is idempotent while already reconfiguring.
+            // The phase compare-and-set and this registry effect are in
+            // separate durable files, so the effect is applied again in case
+            // of a crash between them. The lifecycle event is idempotent while
+            // the resident is already reconfiguring.
             if self
                 .registry
                 .with(|registry| {
@@ -760,9 +764,7 @@ impl Cp {
                 ) => {}
                 Ok(crate::launcher::StopOutcome::Failed(_)) | Err(_) => return,
             }
-            if self
-                .grant_store
-                .as_ref()
+            if grants
                 .expect("daemon grant store")
                 .lock()
                 .expect("grant store")
@@ -777,7 +779,17 @@ impl Cp {
                 return;
             }
             operation.phase = crate::grant::GrantPhase::StartingNew;
-            self.record_grant_phase(&operation.owner_id, operation_id, "starting-new", None);
+            if let Err(stopped) =
+                self.record_grant_phase(&owner_gate, operation_id, "starting-new", None)
+            {
+                self.settle_grant_after_untraced_stop(
+                    &operation.owner_id,
+                    operation_id,
+                    crate::grant::GrantPhase::StartingNew,
+                    stopped,
+                );
+                return;
+            }
         }
         if operation.phase != crate::grant::GrantPhase::StartingNew {
             return;
@@ -796,9 +808,10 @@ impl Cp {
             == Some(operation.owner_generation.as_str())
             && record.execution.authority.effective.as_ref() == Some(&operation.effective_policy);
         // `set_launch_authority` is deliberately written before the launcher
-        // boundary. A crash after that write but before the phase CAS leaves
-        // StartingNew with no effective marker, but the exact replacement
-        // reservation is durable and safe to reuse; anything else is stale.
+        // call. A crash after that write but before the phase compare-and-set
+        // leaves StartingNew with no effective marker. The exact replacement
+        // reservation is durable and safe to reuse, and any other launch
+        // authority is stale.
         let replacement_already_reserved = operation.phase == crate::grant::GrantPhase::StartingNew
             && record.execution.authority.launch_generation.as_deref()
                 == Some(operation.replacement_generation.as_str())
@@ -823,12 +836,10 @@ impl Cp {
         {
             return;
         }
-        // This durable phase is written before entering systemd. If the daemon
-        // dies on either side of launch, recovery will wait for registration
-        // rather than start a second transcript writer.
-        if self
-            .grant_store
-            .as_ref()
+        // This durable phase is written before the systemd call. If the daemon
+        // exits on either side of the launch, recovery waits for registration
+        // rather than starting a second process writing the transcript.
+        if grants
             .expect("daemon grant store")
             .lock()
             .expect("grant store")
@@ -842,12 +853,20 @@ impl Cp {
         {
             return;
         }
-        self.record_grant_phase(
-            &operation.owner_id,
-            operation_id,
-            "awaiting-registration",
-            None,
-        );
+        // A failed append must never be followed by the launch below: the
+        // trace-failure path has just stopped (or tried to stop) this owner,
+        // and a replacement would run with no trace.
+        if let Err(stopped) =
+            self.record_grant_phase(&owner_gate, operation_id, "awaiting-registration", None)
+        {
+            self.settle_grant_after_untraced_stop(
+                &operation.owner_id,
+                operation_id,
+                crate::grant::GrantPhase::AwaitingRegistration,
+                stopped,
+            );
+            return;
+        }
         let spec = self.launch_spec_for(
             &operation.owner_id,
             &record.dir,
@@ -863,38 +882,50 @@ impl Cp {
         );
         if let Err(error) = self.launcher.launch(&spec) {
             tracing::warn!(operation_id, error = %error, "write-grant replacement launch outcome remains unknown");
-            // The phase stays what it is: the launch's outcome is still not
-            // known as far as the grant is concerned. Only the reason is new,
-            // so the phone can say what the operator can do about it, and it
-            // is written only while the store still holds that phase.
+            // The phase is unchanged, because for the grant the launch outcome
+            // is still unknown. Only the reason is added, so the phone can tell
+            // the operator what to do, and it is written only while the store
+            // still holds that phase.
             if crate::sandbox_policy::SandboxUnavailable::in_chain(&error)
                 && self.grant_phase_is(operation_id, crate::grant::GrantPhase::AwaitingRegistration)
             {
-                self.record_grant_phase(
-                    &operation.owner_id,
+                if let Err(stopped) = self.record_grant_phase(
+                    &owner_gate,
                     operation_id,
                     "awaiting-registration",
                     Some(super::launch_refusal::SANDBOX),
-                );
+                ) {
+                    self.settle_grant_after_untraced_stop(
+                        &operation.owner_id,
+                        operation_id,
+                        crate::grant::GrantPhase::AwaitingRegistration,
+                        stopped,
+                    );
+                }
             }
         }
     }
 
-    /// Whether the grant store holds `operation_id` at `phase` right now.
     fn grant_phase_is(&self, operation_id: &str, phase: crate::grant::GrantPhase) -> bool {
-        self.grant_store
-            .as_ref()
+        self.daemon()
+            .ok()
+            .map(DaemonParts::grants)
             .and_then(|store| Some(store.lock().ok()?.get(operation_id)?.phase == phase))
             .unwrap_or(false)
     }
 
+    /// Appends a durable grant phase to the owner's trace. The worker holds
+    /// the owner's lifecycle gate (`held`), so a failed append stops the owner
+    /// under that gate. The error says whether the stop was confirmed, and the
+    /// worker settles the grant accordingly.
     fn record_grant_phase(
         &self,
-        owner_id: &str,
+        held: &LocalClaim<'_>,
         operation_id: &str,
         phase: &str,
         reason: Option<&str>,
-    ) {
+    ) -> Result<(), super::UntracedStop> {
+        let owner_id = held.model_id();
         let mut record = serde_json::json!({
             "type":"tunel", "subtype":"write-grant-phase",
             "operation_id":operation_id, "phase":phase
@@ -902,9 +933,48 @@ impl Cp {
         if let Some(reason) = reason {
             record["reason"] = reason.into();
         }
-        if let Err(error) = self.record_trace(owner_id, record) {
-            tracing::warn!(owner_id, operation_id, phase, %error,
-                "write-grant phase could not be projected to the owner trace");
+        self.record_trace_claimed(held, record)
+            .inspect_err(|stopped| {
+                tracing::warn!(
+                    owner_id,
+                    operation_id,
+                    phase,
+                    ?stopped,
+                    "write-grant phase could not be projected to the owner trace"
+                );
+            })
+    }
+
+    /// Settles a grant after a phase append failed and the owner was stopped
+    /// because of it. A confirmed stop means no process of the owner remains,
+    /// so the grant moves from its phase to failed and nothing is launched. An
+    /// unconfirmed stop changes nothing: the operation stays in its phase for
+    /// recovery, as after a crash in that phase, because a replacement must
+    /// never start beside an owner that may still be running. A grant that is
+    /// no longer in phase `from` is not moved.
+    fn settle_grant_after_untraced_stop(
+        &self,
+        owner_id: &str,
+        operation_id: &str,
+        from: crate::grant::GrantPhase,
+        stopped: super::UntracedStop,
+    ) {
+        if stopped != super::UntracedStop::Confirmed {
+            return;
+        }
+        let Some(store) = self.daemon().ok().map(DaemonParts::grants) else {
+            return;
+        };
+        let effect = store.lock().expect("grant store").compare_and_set(
+            operation_id,
+            from,
+            crate::grant::GrantPhase::Failed,
+            crate::grant::GrantTransitionEvidence::NoProcessesRemain,
+        );
+        if let Some(event) = effect.ok().and_then(|effect| effect.lifecycle_event()) {
+            let _ = self
+                .registry
+                .with(|registry| registry.apply(owner_id, &event).map(|_| ()));
         }
     }
 
@@ -913,12 +983,14 @@ impl Cp {
     }
 
     fn clone_for_worker(&self) -> Option<std::sync::Arc<Self>> {
-        // `Cp` is always shared through Arc while its inbound handlers run.
-        // This hook is supplied by the weak self-reference installed at build.
+        // `Cp` is always shared through an `Arc` while its inbound handlers
+        // run, and `self_ref` holds the weak reference installed at
+        // construction.
         self.self_ref.lock().ok()?.upgrade()
     }
 
     fn run_grant_rollback(&self, operation_id: &str) {
+        let grants = self.daemon().ok().map(DaemonParts::grants);
         let _resource_admission = match self.acquire_resident_admission() {
             Ok(guard) => guard,
             Err(error) => {
@@ -927,11 +999,9 @@ impl Cp {
             }
         };
         #[cfg(feature = "testing")]
-        self.grant_gate_hook_for_test("grant-worker-start");
-        let Some(operation) = self
-            .grant_store
-            .as_ref()
-            .and_then(|store| store.lock().ok()?.get(operation_id).cloned())
+        self.test_hooks.grant_gate("grant-worker-start");
+        let Some(operation) =
+            grants.and_then(|store| store.lock().ok()?.get(operation_id).cloned())
         else {
             return;
         };
@@ -939,15 +1009,15 @@ impl Cp {
             return;
         }
         #[cfg(feature = "testing")]
-        self.grant_gate_hook_for_test("grant-worker-before-gate");
-        let gate = self.stop_gate(&operation.owner_id);
-        let _owner_gate = gate.lock().expect("resident stop gate");
+        self.test_hooks.grant_gate("grant-worker-before-gate");
+        // Only the local gate is taken. It serialises with this daemon's stops,
+        // not with a one-shot command in another process.
+        let gate = self.lifecycle.gate(&operation.owner_id);
+        let owner_gate = gate.lock();
         #[cfg(feature = "testing")]
-        self.grant_gate_hook_for_test("grant-worker-gate-acquired");
-        let Some(operation) = self
-            .grant_store
-            .as_ref()
-            .and_then(|store| store.lock().ok()?.get(operation_id).cloned())
+        self.test_hooks.grant_gate("grant-worker-gate-acquired");
+        let Some(operation) =
+            grants.and_then(|store| store.lock().ok()?.get(operation_id).cloned())
         else {
             return;
         };
@@ -966,9 +1036,7 @@ impl Cp {
                 self.launcher.liveness(&record.unit),
                 crate::launcher::Liveness::Gone
             ) {
-                if let Ok(crate::grant::GrantTransitionEffect::ConfirmedStopped) = self
-                    .grant_store
-                    .as_ref()
+                if let Ok(crate::grant::GrantTransitionEffect::ConfirmedStopped) = grants
                     .expect("daemon grant store")
                     .lock()
                     .expect("grant store")
@@ -988,10 +1056,21 @@ impl Cp {
                             .map(|_| ())
                     });
                     // The phone's last record for this grant may say it is
-                    // still rolling back; it is told the grant failed. No
-                    // launch happened on this pass, so there is no cause to
-                    // give.
-                    self.record_grant_phase(&operation.owner_id, operation_id, "failed", None);
+                    // still rolling back, so a `failed` record is appended. No
+                    // launch happened on this pass, so no reason is given.
+                    // The grant is already failed, so if this append fails
+                    // the settle below is refused as stale and moves
+                    // nothing.
+                    if let Err(stopped) =
+                        self.record_grant_phase(&owner_gate, operation_id, "failed", None)
+                    {
+                        self.settle_grant_after_untraced_stop(
+                            &operation.owner_id,
+                            operation_id,
+                            crate::grant::GrantPhase::RollingBack,
+                            stopped,
+                        );
+                    }
                 }
             }
             return;
@@ -1003,9 +1082,7 @@ impl Cp {
                 ) => {}
                 _ => return,
             }
-            if self
-                .grant_store
-                .as_ref()
+            if grants
                 .expect("daemon grant store")
                 .lock()
                 .expect("grant store")
@@ -1043,9 +1120,7 @@ impl Cp {
         {
             return;
         }
-        if self
-            .grant_store
-            .as_ref()
+        if grants
             .expect("daemon grant store")
             .lock()
             .expect("grant store")
@@ -1080,9 +1155,7 @@ impl Cp {
                 self.launcher.liveness(&record.unit),
                 crate::launcher::Liveness::Gone
             ) {
-                if let Ok(crate::grant::GrantTransitionEffect::ConfirmedStopped) = self
-                    .grant_store
-                    .as_ref()
+                if let Ok(crate::grant::GrantTransitionEffect::ConfirmedStopped) = grants
                     .expect("daemon grant store")
                     .lock()
                     .expect("grant store")
@@ -1105,10 +1178,11 @@ impl Cp {
                 }
             }
             tracing::warn!(operation_id, error = %error, "previous authority rollback launch did not complete");
-            // A sandbox the server cannot use is said on the phone, on the
-            // phase the store now holds: `failed` when the transition above
-            // was made, `rolling-back` when the grant is still there. A grant
-            // that has moved on gets nothing, never a phase it no longer has.
+            // An unusable sandbox is reported to the phone with the phase the
+            // store now holds: `failed` when the transition above was made,
+            // `rolling-back` when the grant is still in that phase. A grant in
+            // any other phase gets no record, so no record names a phase the
+            // grant has left.
             if crate::sandbox_policy::SandboxUnavailable::in_chain(&error) {
                 let phase = if failed {
                     Some("failed")
@@ -1118,20 +1192,28 @@ impl Cp {
                     None
                 };
                 if let Some(phase) = phase {
-                    self.record_grant_phase(
-                        &operation.owner_id,
+                    if let Err(stopped) = self.record_grant_phase(
+                        &owner_gate,
                         operation_id,
                         phase,
                         Some(super::launch_refusal::SANDBOX),
-                    );
+                    ) {
+                        self.settle_grant_after_untraced_stop(
+                            &operation.owner_id,
+                            operation_id,
+                            crate::grant::GrantPhase::RollingBack,
+                            stopped,
+                        );
+                    }
                 }
             }
         }
     }
 
-    /// Converts a signed allow into durable authority only after the stored
-    /// subtype/card and every live authority binding have been revalidated.
-    /// It deliberately performs no launcher or shim I/O on the link reader.
+    /// Converts a signed allow into durable authority, only after the stored
+    /// card's subtype and every live authority binding have been revalidated.
+    /// It deliberately performs no launcher or shim I/O on the link reader
+    /// thread.
     pub(crate) fn approve_write_grant(
         &self,
         model_id: &str,
@@ -1199,9 +1281,12 @@ impl Cp {
             return "invalid";
         }
         #[cfg(feature = "testing")]
-        self.grant_gate_hook_for_test("write-grant-approval-before-gate");
-        let owner_gate = self.stop_gate(model_id);
-        let _owner_gate = owner_gate.lock().expect("resident stop gate");
+        self.test_hooks
+            .grant_gate("write-grant-approval-before-gate");
+        // Only the local gate is taken. It serialises with this daemon's stops,
+        // not with a one-shot command in another process.
+        let owner_gate = self.lifecycle.gate(model_id);
+        let _owner_gate = owner_gate.lock();
         let Some((current_request, current_operation_id, current_asked_at, current_binding)) =
             self.approvals.write_grant_request(model_id, request_id)
         else {
@@ -1242,8 +1327,9 @@ impl Cp {
             }
         };
         #[cfg(feature = "testing")]
-        self.grant_gate_hook_for_test("write-grant-approval-after-revalidation");
-        let Some(store) = &self.grant_store else {
+        self.test_hooks
+            .grant_gate("write-grant-approval-after-revalidation");
+        let Some(store) = self.daemon().ok().map(DaemonParts::grants) else {
             return "busy";
         };
         if store
@@ -1255,10 +1341,12 @@ impl Cp {
             return "stale";
         }
         #[cfg(feature = "testing")]
-        self.grant_gate_hook_for_test("write-grant-approval-operation-inserted");
+        self.test_hooks
+            .grant_gate("write-grant-approval-operation-inserted");
         // The GrantStore's `ApprovedDesired` is written first. A crash before
-        // this mirror removal leaves an idempotently replayable signed tap,
-        // never an approved-looking pending card with no authority record.
+        // this mirror removal leaves a signed answer that can be replayed
+        // idempotently, never a pending card that looks approved but has no
+        // authority record.
         if self
             .approvals
             .remove_write_grant_request(model_id, request_id, operation_id)
@@ -1408,19 +1496,19 @@ impl Cp {
         Ok(operation)
     }
 
-    /// Counts how many requests each resident is blocked on. Read-only and
-    /// touches only the in-memory map — never `pending_lock`, never the
-    /// mirror's file lock — which is what makes it useful as a probe for
-    /// whether something else is holding `pending` for longer than it
-    /// should: see `tests/approval.rs`'s deadlock-shaped regression test for
-    /// the invariant this owner's own doc comment states.
+    /// Counts how many requests each resident is blocked on. Read-only, and
+    /// takes only the in-memory map's lock, never `pending_lock` or the
+    /// mirror's file lock. That makes it a probe for whether other code holds
+    /// `pending` across a call it must not: the deadlock regression test in
+    /// `tests/approval.rs` uses it to check the constraint stated on
+    /// `Approvals`.
     #[cfg(feature = "testing")]
     pub(crate) fn pending_approval_counts(&self) -> HashMap<String, usize> {
         self.approvals.pending_approval_counts()
     }
 
-    /// Moves every pending request's stamp into the past, so an expiry can be
-    /// exercised without waiting one out.
+    /// Moves every pending request's stamp into the past by `by`, so a test
+    /// can exercise an expiry without waiting for it.
     #[cfg(feature = "testing")]
     pub(crate) fn age_pending_approvals(&self, by: Duration) {
         {
@@ -1433,19 +1521,18 @@ impl Cp {
     }
 
     /// Mirrors the pending set to disk, so a control-plane restart does not
-    /// leave a blocked harness with nothing that can ever answer it.
+    /// leave a blocked harness with a request nothing can answer.
     ///
-    /// The file lock is taken *before* the map is read, and the map is released
-    /// before anything is written: that ordering is what makes two savers
-    /// agree — the second one to reach the lock takes its copy after the first
-    /// has published, so the file ends up holding the later state — and it
-    /// keeps the map's own lock off every path that does file work while
-    /// holding it.
+    /// The file lock is taken *before* the map is read, and the map's lock is
+    /// released before anything is written. With two concurrent savers, the
+    /// second to take the file lock copies the map after the first has
+    /// written, so the file ends up holding the later state. The ordering also
+    /// keeps the map's lock from being held during file work.
     ///
-    /// Best effort by design. A request that is held in memory but not on disk
-    /// still answers the phone and still expires; failing the operation that
-    /// produced it would turn a mirror that could not be written into a
-    /// resident that cannot be answered at all.
+    /// Best effort by design. A request held in memory but not on disk can
+    /// still be answered from the phone and still expires. Failing the
+    /// operation that produced it would instead turn an unwritable mirror into
+    /// a resident that cannot be answered at all.
     pub(super) fn save_pending(&self) {
         let _ = self.save_pending_checked();
     }
@@ -1474,9 +1561,9 @@ impl Cp {
                         },
                     )
                     .collect();
-                // A map has no order, and an unordered file would differ from
-                // itself on every save — which makes any diff of it unreadable
-                // and any comparison of two saves meaningless.
+                // A map has no order. Sorting keeps the file identical across
+                // saves of the same set, so two saves can be compared and a
+                // diff of the file is readable.
                 records.sort_by(|a, b| {
                     (&a.model_id, &a.request_id).cmp(&(&b.model_id, &b.request_id))
                 });
@@ -1487,12 +1574,13 @@ impl Cp {
         saved
     }
 
-    /// Holds a question a resident is blocked on, records it in the transcript,
-    /// and wakes the devices that asked to hear from this session.
+    /// Stores a question a resident is blocked on, records it in the
+    /// transcript, and sends a push notification to the devices subscribed to
+    /// this session.
     ///
-    /// The pending entry is written before the record and taken back if the
-    /// record cannot be stored, so there is no moment in which the phone has
-    /// been shown a card this map has never heard of.
+    /// The pending entry is inserted before the record and removed if the
+    /// record cannot be stored, so the phone is never shown a card that is
+    /// absent from this map.
     pub(crate) fn on_approval_requested(
         &self,
         model_id: String,
@@ -1523,9 +1611,10 @@ impl Cp {
             }
         };
         if collision {
-            // The harness and phone approval namespace share request ids; the
-            // subtype, not the id, decides who can answer. Keep the grant card
-            // intact and release only the colliding harness request as absent.
+            // Harness requests and phone write-grant cards share one request id
+            // namespace, and the target subtype, not the id, decides which
+            // answer applies. The grant card is kept intact and only the
+            // colliding harness request is answered `Expired`.
             let _ = self.shims.send(
                 &model_id,
                 &CpToShim::ApprovalDecided {
@@ -1536,15 +1625,14 @@ impl Cp {
             );
             return Ok(());
         }
-        // Written down before the operator is told about it, for the same
-        // reason the entry precedes the record: a card the phone has been shown
-        // must not be one that a restart could leave nothing able to answer.
+        // Saved before the operator is notified, for the same reason the
+        // entry precedes the record: after a restart, every card the phone has
+        // been shown must still be answerable.
         self.save_pending();
-        // Through `record_trace`, not a publish of its own: the card belongs in
-        // the transcript in the order the harness produced it, and the store is
-        // what replays it to a phone that reconnects. It is also the one path
-        // that treats a resident whose trace cannot be stored as one that must
-        // not go on acting.
+        // Through `record_trace`, not a separate publish: the card belongs in
+        // the transcript in the order the harness produced it, and the store
+        // replays it to a phone that reconnects. `record_trace` is also the
+        // path that stops a resident whose trace cannot be stored.
         if let Err(err) = self.record_trace(&model_id, record) {
             self.approvals
                 .pending
@@ -1552,17 +1640,17 @@ impl Cp {
                 .expect("pending approvals")
                 .remove(&key);
             self.save_pending();
-            // A request that cannot be shown to anybody is answered rather than
+            // A request that cannot be shown to anyone is answered rather than
             // left in the harness's stdin queue. By this point `record_trace`
-            // has already tried to stop the unit — an untraced resident must
-            // not go on acting — so in production this usually reaches a
-            // process that is being killed, and lands only in the case where
-            // that stop could not be confirmed. It is written anyway because
-            // that is exactly the case where the harness is still running.
+            // has already tried to stop the unit, because a resident without a
+            // trace must not keep running. In production this answer usually
+            // goes to a process being killed and takes effect only when that
+            // stop could not be confirmed, which is exactly the case where the
+            // harness is still running.
             //
             // `Expired` and not `Declined`: no answer will arrive and the
-            // operator has not refused anything, which is what the expiry
-            // message says and the declined one does not.
+            // operator has refused nothing, which the expiry message states
+            // and the declined message does not.
             let answer = CpToShim::ApprovalDecided {
                 request_id: key.1.clone(),
                 decision: Decision::Expired,
@@ -1578,16 +1666,17 @@ impl Cp {
             }
             return Err(err);
         }
-        self.notify(Some(&model_id), "approval_requested");
-        // Immediately, not on the next heartbeat: a card the transcript
-        // already has is a card the map should already be counting.
+        self.notify(Some(&model_id), proto::push::PushKind::ApprovalRequested);
+        // Published now, not on the next heartbeat, so the map's pending count
+        // includes a card the transcript already shows.
         self.publish_models_now();
         Ok(())
     }
 
     /// Persists and projects a phone-authorized write-grant card. Its target
-    /// subtype and operation binding are saved before the phone sees it, so a
-    /// legacy harness answer with the same request id cannot consume it.
+    /// subtype and operation binding are saved before the phone is shown the
+    /// card, so a harness permission answer with the same request id cannot
+    /// consume it.
     pub(crate) fn on_write_grant_requested(
         &self,
         model_id: String,
@@ -1646,33 +1735,32 @@ impl Cp {
             self.save_pending();
             return Err(err);
         }
-        self.notify(Some(&model_id), "approval_requested");
+        self.notify(Some(&model_id), proto::push::PushKind::ApprovalRequested);
         self.publish_models_now();
         Ok(true)
     }
 
     /// Answers a pending request, reporting whether it was answered.
     ///
-    /// Removal under the lock is what makes a second tap a no-op: a slow link
-    /// invites the operator to press twice, and the second press must not write
-    /// a second control response into a harness that has already moved on.
+    /// Removing the entry under the lock makes a second tap a no-op. On a slow
+    /// link the operator may press twice, and the second press must not write
+    /// a second control response to a harness that has already continued.
     ///
-    /// The decision goes to the shim *before* the outcome is recorded, and a
-    /// device's decision goes back into the pending set if it did not get
-    /// there. The alternative — record, then write, then log a failure — leaves
-    /// a harness blocked on a control response that was dropped, with nothing
-    /// left in the pending set for the sweep to expire, while the transcript
-    /// says it was answered. Neither a socket that timed out nor one that is
-    /// not registered is evidence that the harness is gone: the first is a slow
-    /// reader, the second a shim between connections. Put back, the request can
-    /// be answered again by a second tap and is expired by the sweep if it
-    /// never is. The cost is that the record now lands just after the harness
-    /// was unblocked rather than just before, so a very fast tool could in
-    /// principle produce a record between the two.
+    /// The decision is sent to the shim *before* the outcome is recorded, and a
+    /// device's decision that was not delivered goes back into the pending
+    /// set. Recording first, then writing and logging a failure, would leave a
+    /// harness blocked on a dropped control response, with no pending entry
+    /// for the sweep to expire, while the transcript says it was answered. A
+    /// socket write that timed out and a shim that is not registered are not
+    /// evidence that the harness is gone: the first is a slow reader, the
+    /// second a shim between connections. Once put back, the request can be
+    /// answered by another tap, and the sweep expires it if none comes. The
+    /// cost is that the record is appended just after the harness was
+    /// unblocked rather than just before, so a very fast tool could append a
+    /// record between the two.
     ///
-    /// `by` decides what a failed write means; see [`Answered`]. An expiry
-    /// keeps nothing back, because there is no later attempt for it to keep
-    /// anything for.
+    /// `by` decides what a failed write means (see [`Answered`]). An expiry
+    /// is never put back, because no later attempt will follow it.
     pub(crate) fn resolve_approval(
         &self,
         model_id: &str,
@@ -1707,11 +1795,11 @@ impl Cp {
             ShimWrite::NotConnected | ShimWrite::Failed(_) => false,
         };
         if !reached && by == Answered::ByDevice {
-            // Back under its original stamp, so the fifteen minutes run
-            // from when the resident asked and not from this attempt.
-            // `or_insert` rather than a plain insert: a request that
-            // arrived under this id while the write was blocking is newer
-            // than what was taken out, and must not be overwritten by it.
+            // Put back with its original stamp, so `APPROVAL_EXPIRY` counts
+            // from when the resident asked, not from this attempt.
+            // `or_insert` rather than a plain insert: a request that arrived
+            // under this id while the write was blocking is newer than the
+            // removed one and must not be overwritten by it.
             self.approvals
                 .pending
                 .lock()
@@ -1745,13 +1833,13 @@ impl Cp {
                  anyway, so nothing here holds it, but a harness still running is blocked"
             );
         }
-        // Recorded only once the answer has gone, so the transcript cannot
-        // claim a *decision* the harness never received — the branch above
-        // returns before this on every decision that did not land. An expiry
-        // reaches here either way: it is a fact about the window running out,
-        // which is true whether or not anything was there to be told, and a
-        // card that left the pending set without a record beside it would go on
-        // offering the operator controls that can no longer do anything.
+        // Recorded only after the answer was sent, so the transcript never
+        // records a *decision* the harness did not receive: the branch above
+        // returns before this for every undelivered device decision. An expiry
+        // reaches here whether or not it was delivered, because the window has
+        // run out either way. A card removed from the pending set without a
+        // record would keep showing the operator controls that no longer do
+        // anything.
         if let Err(err) = self.record_trace(model_id, record) {
             tracing::warn!(
                 model_id,
@@ -1760,25 +1848,24 @@ impl Cp {
                 "an answered approval could not be recorded in the trace"
             );
         }
-        // Immediately, not on the next heartbeat: the row's count just
-        // dropped, and a resident that is no longer blocked should stop
-        // reading that way at once.
+        // Published now, not on the next heartbeat, so the row's pending count
+        // drops as soon as the resident is no longer blocked.
         self.publish_models_now();
         Resolution::Resolved
     }
 
-    /// Turns one device's decision into a resolution and tells the device what
-    /// became of it.
+    /// Resolves one device's decision and acknowledges the result to the
+    /// device.
     ///
     /// Runs on a worker thread rather than the tunnel reader: the write to the
     /// harness is bounded but not instant, and a harness that has stopped
-    /// reading holds it for the whole write timeout.
+    /// reading blocks it for the whole write timeout.
     ///
-    /// Two arrivals are not decisions at all and share one outcome: a word this
-    /// control plane cannot read, and an answer carrying no words. Both leave
-    /// the request pending and are acked `invalid`. They are diagnosed apart in
-    /// the log and nowhere else — a second `invalid` path would be a second
-    /// place for the pending set and the ack to fall out of step.
+    /// Two inputs are not decisions and share one outcome: an unknown decision
+    /// word, and an answer with no text. Both leave the request pending and are
+    /// acknowledged `invalid`. Only the log distinguishes them, because a
+    /// second `invalid` path would be a second place where the pending set and
+    /// the acknowledgement could disagree.
     pub(super) fn decide_and_ack(
         &self,
         model_id: String,
@@ -1792,10 +1879,10 @@ impl Cp {
             note,
             offered,
         } = answer;
-        // Whitespace is not a note, and an absent one and an empty one mean the
-        // same thing. Normalised once, here, because what follows asks twice
-        // whether there is a note at all: the guard that decides whether this
-        // is a decision, and the decision itself.
+        // A whitespace-only note counts as absent, and an absent note and an
+        // empty one mean the same. Normalised once here because the code below
+        // checks twice for a note: in the guard that decides whether this is a
+        // decision, and in the decision itself.
         let note = note.filter(|n| !n.trim().is_empty());
         let decision = match word.as_str() {
             "allow" => Some(Decision::Allow {
@@ -1803,30 +1890,25 @@ impl Cp {
                     .and_then(|offered| self.offered_suggestion(&model_id, &request_id, &offered)),
             }),
             "decline" => Some(Decision::Declined),
-            // A note can stand on its own. On a card whose every question
-            // offers something to tap there was no way to say "none of these,
-            // do this instead" without tapping an option the operator did not
-            // mean, so a card that came back with only a note is a decision.
-            // Each side downstream measures the empty reply for itself rather
-            // than being handed an answer that is not one: the deny message
-            // says the questions went unanswered instead of announcing an
-            // answer and stopping, and the Codex response files no entry for a
-            // question nobody chose from.
+            // A note alone is a decision. When every question offers options, a note must
+            // allow rejecting all options and proposing an alternative without selecting
+            // an unintended option. Each harness adapter checks the empty reply rather
+            // than receiving a placeholder answer: the deny message says the questions
+            // went unanswered, and the Codex response omits entries for questions with no
+            // option chosen.
             "answer" if !reply.trim().is_empty() || note.is_some() => {
                 Some(Decision::Answer { reply, note })
             }
-            // What is left is a card that came back with nothing in it at all,
-            // and that is still refused. It would reach the model as a deny
-            // message that stops after its prefix, telling it nothing. It is a
-            // malfunction rather than a decision, and is refused as one: a
-            // refusal the operator never made reaches the model as an
-            // instruction, and a model that reads a malfunction as a refusal
-            // stops doing what nothing in fact told it not to do. This is the
-            // distinction the expiry already draws, from the other side.
+            // The remaining case is a card answered with no reply and no note,
+            // which is still refused. It would reach the model as a deny
+            // message with only its prefix, giving no information. It is a
+            // malfunction, not a decision: sent as a refusal the operator never
+            // made, it would act as an instruction, and the model would stop
+            // work nobody told it to stop. The expiry makes the same
+            // distinction between no answer and a refusal.
             //
-            // An absent `reply` arrives here as an empty one and is refused
-            // with it: both are an answer with no words in it, and neither has
-            // anything to carry to the model.
+            // An absent `reply` arrives as an empty string and is refused
+            // together with it, since neither carries any text to the model.
             "answer" => {
                 tracing::warn!(
                     model_id,
@@ -1847,9 +1929,9 @@ impl Cp {
                 None
             }
         };
-        // Left pending on purpose: what arrived was not a decision, and the
-        // operator must still be able to make one. The ack says so, so the
-        // phone does not sit on a card it believes it has answered.
+        // Left pending on purpose: the input was not a decision, and the
+        // operator must still be able to make one. The `invalid` ack tells the
+        // phone so, and the phone does not treat the card as answered.
         let Some(decision) = decision else {
             self.publish_approval_ack(&model_id, &request_id, &nonce, "invalid");
             return;
@@ -1863,14 +1945,14 @@ impl Cp {
         self.publish_approval_ack(&model_id, &request_id, &nonce, result);
     }
 
-    /// The stored offer equal to what the device returned, if the request made
-    /// that offer at all.
+    /// The stored offer equal to the one the device returned, if the request
+    /// made that offer.
     ///
-    /// What travels back to the harness is the harness's own object, never the
-    /// device's copy of it, so a "don't ask again" means exactly what the
-    /// harness meant by it. A device that returns anything else gets `None` and
-    /// the allow goes on without a rule: writing one the harness never offered
-    /// would be the tunnel deciding policy.
+    /// The harness receives its own stored object, never the device's copy,
+    /// so a "don't ask again" rule is exactly the one the harness offered. For
+    /// any other value this returns `None` and the allow proceeds without a
+    /// rule, because writing a rule the harness never offered would let the
+    /// tunnel set permission policy.
     fn offered_suggestion(
         &self,
         model_id: &str,
@@ -1885,13 +1967,12 @@ impl Cp {
                 .cloned();
             (entry.is_some(), found)
         };
-        // The two absences are told apart on purpose. No entry at all is the
-        // ordinary case — a second tap on a card already answered, or one whose
-        // request has expired — and `resolve_approval` is about to report it as
-        // stale; sending someone to look for a device inventing rules over that
-        // is a hunt with nothing at the end of it. An entry that is here but
-        // never made this offer is the one worth reading: it is a rule that did
-        // not come from the harness.
+        // The two `None` cases are logged differently on purpose. No entry is
+        // the ordinary case (a second tap on an answered card, or an expired
+        // request), and `resolve_approval` reports it as stale, so a warning
+        // there would send someone looking for a fault that does not exist. An
+        // entry that never made this offer is worth a warning: the device sent
+        // a rule that did not come from the harness.
         match (held, &found) {
             (true, None) => tracing::warn!(
                 model_id,
@@ -1909,36 +1990,36 @@ impl Cp {
         found
     }
 
-    /// Tells the device what became of the decision it sent.
+    /// Publishes the result of the decision a device sent.
     ///
-    /// The body is [`ApprovalAck`] itself rather than a literal that agrees
-    /// with it: the shape crossing the link is now stated in one place both
-    /// languages are written against, and a field renamed or dropped here
-    /// fails to compile instead of reaching the phone as a card that will not
-    /// retire.
+    /// The body is built from [`ApprovalAck`] rather than a JSON literal, so
+    /// the wire shape is defined in one place that both the Rust and the
+    /// TypeScript code are written against. A field renamed or dropped here
+    /// fails to compile instead of reaching the phone as a card that never
+    /// closes.
     ///
-    /// The whole `result` vocabulary, and what each word asks the operator to
-    /// do next — this is the contract the app draws its card against:
+    /// The complete `result` vocabulary and the next step for each word. The
+    /// app renders its card according to this table:
     ///
     /// | `result` | means | retry? |
     /// | --- | --- | --- |
-    /// | `resolved` | no longer pending, recorded in the transcript: the harness has it, or no harness was listening | nothing left to do |
-    /// | `stale` | there was no such pending request — already answered, expired, or its resident is gone | no; the card is dead and should stop offering controls |
-    /// | `undelivered` | the harness did not take it; still pending | yes, the same tap will try again |
-    /// | `busy` | too many inbound frames at once; nothing was attempted | yes |
-    /// | `invalid` | the decision word was not one this control plane knows; still pending | not by the operator — the sender is at fault |
+    /// | `resolved` | no longer pending, recorded in the transcript: the harness received it, or no shim was registered | nothing left to do |
+    /// | `stale` | no such pending request: already answered, expired, or its resident is gone | no, the card should stop offering controls |
+    /// | `undelivered` | the harness did not accept it, still pending | yes, the same tap retries |
+    /// | `busy` | too many inbound frames at once, nothing was attempted | yes |
+    /// | `invalid` | the decision word is unknown to this control plane, or the answer was empty, still pending | not by the operator, the sender is at fault |
     ///
-    /// `stale` and `undelivered` are the pair worth care: both are failures
-    /// and they mean opposite things. Nothing here can be answered any more,
-    /// versus the harness did not take this one and a second tap will try
-    /// again. `resolved` is not a receipt from the harness — see
-    /// [`Resolution`] for why an absent shim resolves rather than fails.
+    /// `stale` and `undelivered` need care: both are failures with opposite
+    /// meanings. `stale` means the request can no longer be answered,
+    /// `undelivered` that the harness did not accept the answer and another
+    /// tap will retry. `resolved` is not a receipt from the harness (see
+    /// [`Resolution`] for why an absent shim resolves rather than fails).
     ///
-    /// The ack names the request as well as the nonce, because a phone can be
-    /// holding several cards for one session at once. A payload signed for
-    /// some other action is answered with nothing at all: it is not an
-    /// approval response, so there is no request for an ack to name, and the
-    /// `forget` arm refuses the same shape the same way.
+    /// The ack names the request as well as the nonce, because a phone can
+    /// show several cards for one session at once. A payload signed for any
+    /// other action gets no ack at all: it is not an approval response, so
+    /// there is no request for an ack to name, and the `forget` arm refuses
+    /// such a payload the same way.
     pub(super) fn publish_approval_ack(
         &self,
         model_id: &str,
@@ -1970,14 +2051,14 @@ impl Cp {
     /// Answers for every request older than [`super::APPROVAL_EXPIRY`].
     ///
     /// The keys are collected under the lock and resolved outside it, because
-    /// resolving writes the trace store and a shim socket and neither may run
-    /// while the pending map is held.
+    /// resolving writes the trace store and a shim socket, and neither may
+    /// happen while the pending map is locked.
     ///
     /// Resolved as [`Answered::ByExpiry`], which releases the entry whatever
-    /// the write did. There is nobody here to try again: a decision that did
-    /// not land is put back for the operator's next tap, but an expiry that is
-    /// put back is one every later sweep finds again, resolves again and puts
-    /// back again, for as long as the daemon runs.
+    /// the write's result. No retry follows: an undelivered decision is put
+    /// back for the operator's next tap, but an expiry put back would be found,
+    /// resolved and put back again by every later sweep for as long as the
+    /// daemon runs.
     pub(crate) fn sweep_expired_approvals(&self) {
         let expired: Vec<(String, String, ApprovalTargetKind, Option<String>)> = {
             let pending = self.approvals.pending.lock().expect("pending approvals");
@@ -2035,29 +2116,29 @@ impl Cp {
 
     /// Releases a request the harness itself took back.
     ///
-    /// A harness can abandon a question it asked: a turn ends, or is
-    /// interrupted, and what it was blocked on is gone. Nothing else here
-    /// resolves a request except a device's tap, the fifteen-minute sweep and
-    /// the resident's death — so without this the card sits on the phone
-    /// asking about work that is already over, and a tap on it reaches a
+    /// A harness can abandon a question it asked: when a turn ends or is
+    /// interrupted, the request it was blocked on no longer exists. Otherwise
+    /// a request is resolved only by a device's tap, the `APPROVAL_EXPIRY`
+    /// sweep or the resident's death, so without this the card would stay on
+    /// the phone asking about finished work, and a tap on it would address a
     /// request that no longer exists.
     ///
     /// Three things it deliberately does not do:
     ///
-    /// - **Nothing is written back to the harness.** The withdrawal is the
-    ///   harness speaking; a control response to a request it has already let
-    ///   go is a second answer to a question that is gone.
+    /// - **Nothing is written back to the harness.** The withdrawal came from
+    ///   the harness, and a control response to a request it has already
+    ///   dropped would be a second answer to a question that no longer exists.
     /// - **Nothing happens for a request that is not held.** The same
-    ///   withdrawal can arrive twice — once for the request and once as a turn
-    ///   ends — and a second record would fold a second card into the
-    ///   transcript for a question asked once.
-    /// - **The outcome word is its own.** `expired` would tell the operator
-    ///   they missed a question when nothing was ever theirs to answer; see
-    ///   [`Outcome`].
+    ///   withdrawal can arrive twice, once for the request and once when a turn
+    ///   ends, and a second record would add a second card to the transcript
+    ///   for a question asked once.
+    /// - **The outcome word is `withdrawn`.** `expired` would tell the operator
+    ///   they missed a question when there was nothing for them to answer (see
+    ///   [`Outcome`]).
     ///
     /// The mirror is written as well as the map. Held requests are durable and
     /// restored after a restart on purpose, so an outage does not answer on
-    /// the operator's behalf — and a withdrawal that cleared only memory would
+    /// the operator's behalf, and a withdrawal that cleared only memory would
     /// bring the card back on the next restart.
     pub fn withdraw_approval(&self, model_id: &str, request_id: &str) {
         let key = (model_id.to_string(), request_id.to_string());
@@ -2075,10 +2156,10 @@ impl Cp {
             return;
         }
         self.save_pending();
-        // Through `record_trace`, as the question itself was: the card is
-        // drawn from the transcript and replayed from the store to a phone
-        // that reconnects, so an empty pending set on its own is invisible to
-        // the operator.
+        // Through `record_trace`, like the question itself: the card is drawn
+        // from the transcript and replayed from the store to a phone that
+        // reconnects, so removing the pending entry alone would change nothing
+        // the operator sees.
         if let Err(err) = self.record_trace(model_id, withdrawn_record(request_id)) {
             tracing::warn!(
                 model_id,
@@ -2094,25 +2175,23 @@ impl Cp {
             "the harness took back a question it had put to the operator; the card was \
              cleared without an answer, because none was given"
         );
-        // Immediately, not on the next heartbeat: the row's count just
-        // dropped, and a resident that is no longer blocked should stop
-        // reading that way at once.
+        // Published now, not on the next heartbeat, so the row's pending count
+        // drops as soon as the resident is no longer blocked.
         self.publish_models_now();
     }
 
-    /// Forgets what a resident was waiting on, for a resident confirmed down.
+    /// Drops every pending request of a resident confirmed down.
     ///
-    /// Nothing is written back, and that is not in tension with the expiry
-    /// sweep, which does write a record for every request it releases. The
-    /// record exists for one job: to stop the phone drawing Allow and Decline
-    /// on a card whose request no longer exists. A sweep releases a request
-    /// whose resident is still up — `canDecide` would go on offering those
-    /// controls — so it owes the transcript a record. Here the resident is
-    /// confirmed down, its state already withdraws the controls, and a record
-    /// would be actively wrong: after a removal it recreates the very trace
-    /// file the removal deleted, and on any other confirmed death it says the
-    /// operator was asked about something that had already stopped being a
-    /// question.
+    /// No record is written, unlike the expiry sweep, which writes one for
+    /// every request it releases. That record has one purpose: to stop the
+    /// phone showing Allow and Decline on a card whose request no longer
+    /// exists. The sweep releases requests of a resident that is still up,
+    /// where `canDecide` would keep offering those controls, so it must append
+    /// a record. Here the resident is confirmed down and its state already
+    /// hides the controls, and a record would be wrong: after a removal it
+    /// would recreate the trace file the removal deleted, and after any other
+    /// confirmed death it would say the operator was asked about something
+    /// that was no longer a question.
     pub(crate) fn drop_pending_approvals(&self, model_id: &str) {
         let dropped = self.release_pending(model_id, |_| true);
         if dropped > 0 {
@@ -2124,50 +2203,52 @@ impl Cp {
         }
     }
 
-    /// Forgets what a resident was waiting on *before* its current state was
-    /// written, for a resident that has come back as a different harness.
+    /// Drops the pending requests that were asked *before* the resident's
+    /// current state was written, for a resident relaunched as a new harness
+    /// process.
     ///
-    /// This is what closes the relaunch: `tunel-cp stop --interrupt` runs in a
-    /// one-shot CLI, declares its restart, kills, and starts a new harness that
-    /// knows none of the old request ids. Nothing in the daemon sees that kill.
-    /// The old connection's close may never reach `announce_lost_resident` at
-    /// all — the replacement can register first, and then the close is not that
-    /// resident's any more — and where it does reach it, the record reads
-    /// `Starting`, which is a launch in flight as often as it is a kill.
+    /// This releases the requests left by a relaunch. `tunel-cp stop
+    /// --interrupt` runs in a one-shot CLI, declares its restart, kills, and
+    /// starts a new harness that has none of the old request ids. The daemon
+    /// does not observe that kill. The old connection's close may never reach
+    /// `announce_lost_resident` (the replacement can register first, and then
+    /// the close no longer belongs to that resident), and when it does, the
+    /// record reads `Starting`, which is as often a launch in progress as a
+    /// kill.
     ///
-    /// The pair `(state, state_since)` is what tells those apart, and it is
-    /// read at the moment the *new* harness first speaks, which is the one
-    /// event a relaunch cannot skip. A question can only have been asked
-    /// against a `Running` record — `serve_shim` promotes on any harness
-    /// message, before the message is handled, so the promotion always precedes
-    /// the request — and the only events that write `Starting` over a record
-    /// that could hold questions are a restart declaration and a relaunch out
-    /// of a confirmed death. Both end the harness that asked. So a question
-    /// stamped earlier than the state being left belonged to that harness, and
-    /// a question stamped later was asked under the state now ending and is
-    /// still its own resident's to answer — which is what keeps an ordinary
-    /// shim redial, and a request restored across a control-plane restart, from
-    /// being thrown away here.
+    /// The pair `(state, state_since)` distinguishes those cases, and it is
+    /// read when the *new* harness sends its first message, an event no
+    /// relaunch can skip. A question can only have been asked against a
+    /// `Running` record, because `serve_shim` promotes the record on any
+    /// harness message before handling it, so the promotion always precedes
+    /// the request. The only events that write `Starting` over a record that
+    /// could hold questions are a restart declaration and a relaunch after a
+    /// confirmed death, and both end the harness that asked. So a question
+    /// stamped earlier than the state being left belonged to that harness. A
+    /// question stamped later was asked under the state now ending and still
+    /// belongs to the current harness, which keeps an ordinary shim reconnect,
+    /// and a request restored across a control-plane restart, from being
+    /// dropped here.
     ///
-    /// **Only ever called for a record leaving `Starting`,** and that
-    /// restriction is the argument above rather than an extra caution on top of
-    /// it: `HarnessSpoke` lifts five states to `Running`, and the reasoning
-    /// holds for exactly one of them. In each of the other four the harness on
-    /// the new connection may be the very one that asked:
+    /// **Called only for a record leaving `Starting`**, and that restriction
+    /// follows from the argument above: `HarnessSpoke` moves five states to
+    /// `Running`, and the reasoning holds for exactly one of them. In each of
+    /// the other four the harness on the new connection may be the one that
+    /// asked:
     ///
     /// - `Unreachable` is written when a shim closed and the launcher would not
     ///   confirm the unit dead, and `announce_lost_resident` deliberately
-    ///   releases nothing there because the harness may still be blocked and
-    ///   reachable once it reconnects. That reconnection is this event.
-    ///   Releasing here would make the reconnection those questions were kept
-    ///   for the thing that destroys them.
-    /// - `HandingOff` is a kill in flight and unconfirmed. A kill that fails
-    ///   puts the record back to `Running` with its harness alive, still
-    ///   holding its own question.
-    /// - `HandedOff` and `Stopped` are confirmed down, and a confirmed death
-    ///   already released what it was holding — so there is nothing here to
-    ///   release, and anything that survived into them is not made safe to
-    ///   throw away by a later harness speaking.
+    ///   releases nothing there, because the harness may still be blocked and
+    ///   reachable once it reconnects. That reconnection is this event, so
+    ///   releasing here would drop the questions at the reconnection they were
+    ///   kept for.
+    /// - `HandingOff` is an unconfirmed kill in progress. A kill that fails
+    ///   puts the record back to `Running` with its harness alive and still
+    ///   blocked on its own question.
+    /// - `HandedOff` and `Stopped` are confirmed down, and the confirmed death
+    ///   already released the resident's requests. Nothing is left to release,
+    ///   and a later harness message does not make any remaining request safe
+    ///   to drop.
     pub(super) fn drop_pending_approvals_asked_before(&self, model_id: &str, stamped: u64) {
         let dropped = self.release_pending(model_id, |entry| entry.asked_at < stamped);
         if dropped > 0 {
@@ -2180,9 +2261,9 @@ impl Cp {
         }
     }
 
-    /// Drops every pending request of `model_id` that `dead` accepts, mirrors
-    /// the result, and answers how many went. Silent: each caller says what its
-    /// own removal means.
+    /// Drops every pending request of `model_id` for which `dead` returns
+    /// true, mirrors the result, and returns how many were dropped. Logs
+    /// nothing, because each caller logs what its own removal means.
     fn release_pending(&self, model_id: &str, dead: impl Fn(&PendingApproval) -> bool) -> usize {
         let dropped = {
             let mut pending = self.approvals.pending.lock().expect("pending approvals");
@@ -2197,17 +2278,17 @@ impl Cp {
     }
 }
 
-/// The word every record here carries in `type`, which is what tells a record
-/// this tunnel wrote from one the harness produced.
+/// The `type` value of every record written here, which distinguishes a
+/// record written by the tunnel from one the harness produced.
 const TUNEL: &str = "tunel";
 
-/// What the operator is being asked, as the record the phone draws the card
-/// from.
+/// The question put to the operator, as the record from which the phone draws
+/// the card.
 ///
 /// Serialized from a type rather than assembled field by field, so the names
-/// the app reads are declared once. Every field is a fixed type: the one place
-/// this record carries something unread is `suggestions`, and that is a
-/// property of the harness's offers rather than a gap here — see the field.
+/// the app reads are declared once. Every field has a fixed type except
+/// `suggestions`, which is unparsed JSON because the harness's offers must be
+/// returned unchanged (see the field).
 #[derive(Serialize)]
 struct RequestRecord<'a> {
     #[serde(rename = "type")]
@@ -2216,28 +2297,29 @@ struct RequestRecord<'a> {
     request_id: &'a str,
     tool_name: &'a str,
     display_name: &'a str,
-    /// Null rather than absent where the harness gave none, which is the shape
-    /// the app has always been sent.
+    /// Null rather than absent when the harness gave none, the shape the app
+    /// expects.
     description: Option<&'a str>,
     reason: Option<&'a str>,
     card: &'a crate::approval::ApprovalCard,
-    /// The harness's own "don't ask again" offers, carried out and back
-    /// untouched. Deliberately unread JSON: an allow is honoured only when what
-    /// the device returns equals one of these whole, so any reading of them
-    /// here would be a reading that comparison then has to reproduce exactly.
-    /// A normalised offer is one that stops matching, and a "don't ask again"
-    /// that quietly writes no rule.
+    /// The harness's own "don't ask again" offers, sent to the device and
+    /// returned unchanged. Deliberately unparsed JSON: an allow applies an
+    /// offer only when the device returns one equal to it in full, so any
+    /// parsing here would have to be reproduced exactly by that comparison. A
+    /// normalised offer would no longer match, and its "don't ask again" would
+    /// silently write no rule.
     suggestions: &'a [serde_json::Value],
 }
 
-/// What became of it. The store is append-only and the view folds the two, so
-/// an answer is a new record rather than an edit of the first.
+/// The resolution of a request. The store is append-only and the view merges
+/// the request and resolution records, so an answer is a new record rather
+/// than an edit of the first.
 ///
-/// The two optional fields are absent rather than null when they do not apply,
-/// which is not decoration: a decline and an expiry are read by a person, and
-/// an expiry carrying an empty `reply` beside a decline invites both to be read
-/// as the same kind of answer. They are not — an expiry is the operator being
-/// away, and a decline is the operator saying no.
+/// The optional fields are absent rather than null when they do not apply.
+/// Declines and expiries are read by a person, and an expiry with an empty
+/// `reply` next to a decline would suggest they are the same kind of answer.
+/// They are not: an expiry means the operator was away, a decline means the
+/// operator said no.
 #[derive(Serialize)]
 struct ResolvedRecord<'a> {
     #[serde(rename = "type")]
@@ -2245,43 +2327,41 @@ struct ResolvedRecord<'a> {
     subtype: &'static str,
     request_id: &'a str,
     outcome: Outcome,
-    /// Only an answer carries words back to the model, so only an answer says
-    /// what they were.
+    /// Only an answer sends text back to the model, so only an answer records
+    /// that text.
     #[serde(skip_serializing_if = "Option::is_none")]
     reply: Option<&'a str>,
-    /// Whether the harness's own offer travelled with the allow. A device that
-    /// returns an offer the request never made has it dropped before it reaches
-    /// here, and the transcript must show that it was not applied rather than
-    /// leave the operator believing a rule was written.
+    /// Whether the harness's own offer was sent with the allow. An offer the
+    /// request never made is dropped before this point, and the transcript
+    /// shows that it was not applied, so the operator does not assume a rule
+    /// was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     suggestion_applied: Option<bool>,
-    /// Set only where words were given and the question they answer was marked
+    /// Set only when text was given and the question it answers was marked
     /// secret. This record is persisted to the trace store and broadcast to
-    /// every enrolled device, so an answer to a secret question written here is
-    /// a secret in plain sight; the flag is what tells the operator that the
-    /// answer they typed reached the model and is deliberately not shown back.
-    /// Absent where nothing was kept back, including on a decline or an expiry
-    /// of a secret question: neither carries words, and claiming a withheld
-    /// answer for one would report something the operator never said.
+    /// every enrolled device, so writing a secret answer here would expose it.
+    /// The flag tells the operator that the typed answer reached the model and
+    /// is deliberately not shown. Absent when nothing was withheld, including
+    /// on a decline or an expiry of a secret question: neither carries text,
+    /// and reporting a withheld answer for one would claim the operator typed
+    /// something they did not.
     #[serde(skip_serializing_if = "Option::is_none")]
     answer_withheld: Option<bool>,
-    /// The operator's own words about the card as a whole, where they wrote
-    /// any. Written unconditionally — see `resolved_record` for why that is a
-    /// choice the operator made rather than a rule this record enforces.
+    /// The operator's text about the card as a whole, if any. Written even on
+    /// a card whose answer is withheld (see `resolved_record` for why).
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<&'a str>,
 }
 
-/// The words a resolution can carry, as a closed set: the phone folds the card
-/// on them, and one this app has not been taught draws as a raw line while the
-/// card keeps its buttons.
+/// The outcome words of a resolution, as a closed set: the phone closes the
+/// card on one of them, and a word the app does not recognise is drawn as a
+/// raw line while the card keeps its buttons.
 ///
-/// `Withdrawn` is not `Expired` wearing another name. An expiry says the
-/// operator was asked and the window ran out — the model is told they are away
-/// — whereas a withdrawal says the harness took the question back before
-/// anyone was owed an answer. Told apart because the operator reads these: one
-/// of them means they missed something, and the other means nothing was ever
-/// theirs to miss.
+/// `Withdrawn` is distinct from `Expired`. An expiry means the operator was
+/// asked and the window ran out, and the model is told the operator is away.
+/// A withdrawal means the harness took the question back before any answer
+/// was due. The operator reads these, and only the first means they missed
+/// something.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
@@ -2293,9 +2373,9 @@ enum Outcome {
 }
 
 fn request_record(request: &ApprovalRequest) -> serde_json::Value {
-    // Infallible in practice and stated as such rather than handled: every
-    // field is a string, a bool or a `serde_json::Value` that was itself parsed
-    // from JSON, and none of those has a shape `to_value` can refuse.
+    // Cannot fail, so it is asserted rather than handled: every field is a
+    // string, a bool or a `serde_json::Value` that was itself parsed from
+    // JSON, and `to_value` cannot refuse any of those.
     serde_json::to_value(RequestRecord {
         record_type: TUNEL,
         subtype: "approval_request",
@@ -2310,14 +2390,14 @@ fn request_record(request: &ApprovalRequest) -> serde_json::Value {
     .expect("an approval request record is strings and parsed JSON")
 }
 
-/// Whether the operator's words answer a question the harness marked secret.
+/// Whether the operator's reply answers a question the harness marked secret.
 ///
 /// Read from the request's own input rather than from the card, and from the
-/// question rather than from the answer: secrecy is a property of what was
-/// asked, and nothing about the reply itself distinguishes a passphrase from
-/// any other string. Any one secret question in the list is enough — the
-/// answer is a single piece of text covering all of them, so there is no half
-/// of it that is safe to write down.
+/// question rather than from the answer: secrecy is a property of the
+/// question, and nothing in the reply distinguishes a passphrase from any
+/// other string. One secret question in the list is enough, because the
+/// answer is a single text covering all of them, so no part of it is safe to
+/// record.
 fn answer_is_secret(request: &ApprovalRequest) -> bool {
     request
         .input
@@ -2330,47 +2410,42 @@ fn answer_is_secret(request: &ApprovalRequest) -> bool {
         })
 }
 
-/// The record an answered, allowed, declined or expired request leaves behind.
+/// The resolution record for an answered, allowed, declined or expired
+/// request.
 ///
-/// Takes the whole request and not just its id, because whether the reply may
-/// be written down is decided by the question rather than by the decision, and
-/// this is the only place that holds both.
+/// Takes the whole request, not only its id, because whether the reply may be
+/// recorded depends on the question rather than the decision, and this
+/// function is the only place that has both.
 fn resolved_record(request: &ApprovalRequest, decision: &Decision) -> serde_json::Value {
-    // One match, so the outcome word and the fields that outcome has cannot
-    // drift apart: a variant that grew a field it does not carry would not
-    // compile rather than reaching a phone.
+    // One match sets the outcome word together with that outcome's fields, so
+    // the two cannot diverge: a variant with a field it should not carry fails
+    // to compile instead of reaching a phone.
     let (outcome, reply, suggestion_applied, note) = match decision {
         Decision::Allow { suggestion } => {
             (Outcome::Allowed, None, Some(suggestion.is_some()), None)
         }
         Decision::Declined => (Outcome::Declined, None, None, None),
-        // The note is always written into this record, and the operator chose
-        // that with the consequence in front of them: unlike an answer, a note
-        // belongs to no question, so the withholding rule below — which reads
-        // the *question* — has nothing it could read to decide the note was
-        // meant to be kept back. It is therefore written even on a card whose
-        // answer is withheld, into a record that is appended to the store and
-        // broadcast to every enrolled device. Asked which they wanted, they
-        // chose to see their own note in their own trace. The card says so
-        // beside the box wherever a question on it is secret, which is the
-        // only moment the operator can be told before they type.
+        // The note is always included in the trace record, which is appended to the store
+        // and broadcast to every enrolled device. A note belongs to no question, so the
+        // withholding rule below, which reads the question, cannot classify it for
+        // withholding. The note therefore remains visible even when the card's answer is
+        // withheld. When any question is secret, the card states this beside the note
+        // field before text is entered.
         Decision::Answer { reply, note } => (
             Outcome::Answered,
-            // Only where there are words. A note may now travel with no answer
-            // beside it, and an empty `reply` field is not something the
-            // operator wrote — it would draw as an empty answer in their own
-            // transcript, and it would make the withholding rule below report
-            // an answer kept back where none was ever given.
+            // Only when there is text. A note can arrive without an answer, and
+            // an empty `reply` is not something the operator wrote: it would be
+            // drawn as an empty answer in the transcript, and the withholding
+            // rule below would report a withheld answer where none was given.
             Some(reply.as_str()).filter(|r| !r.trim().is_empty()),
             None,
             note.as_deref(),
         ),
         Decision::Expired => (Outcome::Expired, None, None, None),
     };
-    // Withheld only where there are words to withhold. The store is
-    // append-only and this record is broadcast to every enrolled device, so
-    // dropping the reply here is the last moment at which it can be kept out
-    // of both.
+    // Withheld only when there is text to withhold. The store is append-only
+    // and this record is broadcast to every enrolled device, so this is the
+    // last point at which the reply can be kept out of both.
     let withheld = reply.is_some() && answer_is_secret(request);
     serde_json::to_value(ResolvedRecord {
         record_type: TUNEL,
@@ -2385,19 +2460,19 @@ fn resolved_record(request: &ApprovalRequest, decision: &Decision) -> serde_json
     .expect("an approval resolution record is strings and a bool")
 }
 
-/// The record a request the harness took back leaves behind.
+/// The resolution record for a request the harness withdrew.
 ///
-/// Written through the same type as every other resolution, so the card folds
-/// on it exactly as it does on an answer: the phone draws the card from the
-/// transcript, and an empty pending set is invisible to it.
+/// Uses the same type as every other resolution, so the phone closes the card
+/// on it exactly as on an answer. The phone draws the card from the
+/// transcript, so removing the pending entry alone would not close it.
 fn withdrawn_record(request_id: &str) -> serde_json::Value {
     serde_json::to_value(ResolvedRecord {
         record_type: TUNEL,
         subtype: "approval_resolved",
         request_id,
         outcome: Outcome::Withdrawn,
-        // A withdrawal carries no words and applies no rule, and nothing was
-        // kept back — nobody answered.
+        // A withdrawal carries no text, applies no rule and withholds nothing,
+        // because nobody answered.
         reply: None,
         suggestion_applied: None,
         answer_withheld: None,
@@ -2406,36 +2481,35 @@ fn withdrawn_record(request_id: &str) -> serde_json::Value {
     .expect("an approval withdrawal record is strings")
 }
 
-/// Brings back the requests residents were blocked on when whatever ran before
-/// this process ended.
+/// Restores the requests residents were blocked on when the previous
+/// control-plane process ended.
 ///
-/// Residents outlive the control plane — they are transient units in the
-/// operator's own manager, and the shim treats a closed adapter socket as
-/// something to redial rather than as a reason to die — so a restart leaves
-/// harnesses blocked on control responses only this map can produce. Without
-/// this, the phone replays the card from the trace, the tap is answered "there
-/// is nothing here to answer", and nothing is left to expire the request.
+/// Residents outlive the control plane: they are transient units in the
+/// operator's own manager, and the shim redials a closed adapter socket
+/// instead of exiting. A restart therefore leaves harnesses blocked on control
+/// responses that only this map can produce. Without the reload, the phone
+/// replays the card from the trace, a tap on it is answered as stale, and
+/// nothing remains to expire the request.
 ///
-/// A reloaded entry is kept only where a harness could still be alive to read
+/// A reloaded entry is kept only when a harness could still be alive to read
 /// the answer:
 ///
-/// - `Running` and `Starting`: the shim redials, and once it does the entry can
-///   be answered exactly as it could before the restart.
-/// - `Unreachable`: absence of evidence is not death. A shim that is gone may
-///   yet come back, and if it does not the fifteen-minute window — measured
-///   from when the resident asked, on a wall clock that survives a reboot —
-///   answers for it.
-/// - Everything else is dropped: `Stopped` is positively confirmed down, the
-///   two handoff states record a kill somebody asked for, and a record that is
-///   not there at all belongs to a resident that was removed. In each of those
-///   the harness that asked has ended, and keeping the entry would have the
-///   sweep write an `expired` outcome into a transcript for a question nothing
-///   was ever told — after a removal, recreating the very trace file the
-///   removal deleted.
+/// - `Running` and `Starting`: the shim redials, and then the entry can be
+///   answered exactly as before the restart.
+/// - `Unreachable`: the unit is not confirmed dead. The shim may reconnect,
+///   and if it does not, the `APPROVAL_EXPIRY` window, measured from when the
+///   resident asked on a wall clock that persists across a reboot, expires
+///   the request.
+/// - Every other entry is dropped: `Stopped` is confirmed down, the two
+///   handoff states record a requested kill, and a missing record belongs to
+///   a removed resident. In each case the harness that asked has ended, and
+///   keeping the entry would make the sweep write an `expired` outcome into a
+///   transcript for a question no harness is waiting on, and after a removal
+///   recreate the trace file the removal deleted.
 ///
-/// Failure to read the mirror leaves the map empty rather than failing the
-/// build: a control plane that will not start answers nothing at all and takes
-/// the kill switch with it.
+/// A failure to read the mirror leaves the map empty rather than failing
+/// construction: a control plane that does not start answers nothing, and
+/// the kill switch is unavailable with it.
 fn reload_pending(cfg: &CpConfig) -> HashMap<(String, String), PendingApproval> {
     let path = crate::pending::path_beside(&cfg.registry_path);
     let records = match crate::pending::PendingStore::load_or_create(&path) {

@@ -1,6 +1,7 @@
-//! Durable identity and lifecycle state for owner-authenticated harness-native
-//! conversations. Native records are routing identities below an independent
-//! resident; they never acquire a unit or an independent process principal.
+//! Durable identity and lifecycle state for a harness's native child
+//! conversations, keyed by the authenticated owner. A native record is a
+//! routing identity below an independent resident. It never has a unit or a
+//! process identity of its own.
 
 use proto::payload::{NativeCapabilities, NativeExecutionScope, NativeState};
 use serde::{Deserialize, Serialize};
@@ -16,8 +17,8 @@ const NATIVE_STORE_FILE: &str = "native.json";
 
 pub mod finished;
 
-/// Complete harness identity. The execution owner is supplied by the
-/// authenticated shim connection, never by a frame body.
+/// The complete harness identity of a native child. The execution owner comes
+/// from the authenticated shim connection, never from a frame body.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NativeKey {
     pub execution_owner_id: String,
@@ -56,12 +57,12 @@ impl NativeKey {
     }
 }
 
-/// The normalized details kept beside a durable native identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeBindingRecord {
     pub key: NativeKey,
-    /// Exact thread ancestry from versioned metadata; absent on legacy
-    /// bindings, whose immediate parent is the independent owner.
+    /// The parent thread, from versioned metadata. Bindings written before
+    /// the field existed lack it, and their immediate parent is the
+    /// independent owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,14 +75,14 @@ pub struct NativeBindingRecord {
     pub scope: NativeExecutionScope,
     pub state: NativeState,
     pub capabilities: NativeCapabilities,
-    /// Durable distinction between a cancellation prepared for a route and a
-    /// command whose socket write may have started. `NativeState::Cancelling`
-    /// alone cannot prove that a write was attempted.
+    /// Records whether a cancellation is only prepared or its socket write may
+    /// have started. `NativeState::Cancelling` alone does not show that a
+    /// write was attempted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_operation: Option<NativeCancelOperation>,
-    /// One bounded acknowledgement debt for the most recent cancellation.
-    /// It survives later generations until its typed ack is durably appended;
-    /// another cancellation is refused while this slot is occupied.
+    /// The acknowledgement not yet appended for the most recent cancellation.
+    /// It is kept across later generations until its typed ack is durably
+    /// appended, and another cancellation is refused while it is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_settlement: Option<NativeCancelSettlementReceipt>,
     pub tombstoned: bool,
@@ -185,8 +186,9 @@ pub enum NativeStoreOutcome {
     Unknown,
 }
 
-/// Evidence-driven native lifecycle changes. Snapshot events are only raised
-/// from an authenticated adapter envelope for the bound session.
+/// Native lifecycle changes, each raised from something the harness or the
+/// owner reported. Snapshot events are raised only from an authenticated
+/// adapter envelope for the bound session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeLifecycleEvent {
     Discovered,
@@ -206,9 +208,9 @@ pub enum NativeLifecycleEvent {
     Retire,
 }
 
-/// A positively established outcome for an independent execution owner.
-/// Kept separate from the owner's final state word because `Stopped` alone
-/// cannot distinguish an operator stop from a handoff or an unprompted death.
+/// A confirmed outcome for an independent execution owner. It is kept apart
+/// from the owner's final state word, because `Stopped` alone does not
+/// distinguish an operator stop from a handoff or an unrequested exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeOwnerLifecycleOutcome {
@@ -217,10 +219,11 @@ pub enum NativeOwnerLifecycleOutcome {
     HandedOff,
 }
 
-/// A durable, exact child-generation effect recorded in the shared Registry
-/// with the confirmed owner transition. A one-shot CLI can write this without
-/// opening the daemon-exclusive NativeStore; the daemon applies it and clears
-/// it only after Registry projection is durable.
+/// An owner outcome not yet applied to its native children, stored in the
+/// shared `Registry` together with the confirmed owner transition and naming
+/// the exact child generation. A one-shot CLI can write it without opening the
+/// `NativeStore`, which only the daemon opens. The daemon applies it and clears
+/// it only after the registry projection is durable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeOwnerLifecycleDebt {
     pub owner_id: String,
@@ -240,13 +243,13 @@ impl NativeOwnerLifecycleOutcome {
     }
 }
 
-/// What a shim reports about one native child. The harness states these
-/// facts on its own stream; the shim only keys them.
+/// What a shim reports about one native child. The harness emits these facts
+/// on its own stream, and the shim only attaches the child key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NativeEventKind {
-    /// The child exists, or its state moved. `parent: None` is the owner
-    /// itself; otherwise it names another child of the same session.
+    /// The child exists, or its state changed. `parent: None` means the owner
+    /// itself, and otherwise it names another child of the same session.
     /// `Running` on a settled child is a follow-up: a new generation of the
     /// same conversation, never a second row.
     Child {
@@ -260,13 +263,14 @@ pub enum NativeEventKind {
     Record { record: serde_json::Value },
 }
 
-/// The envelope's agent id for a record the shim could not key. It reaches
-/// the phone on the owner's unidentified channel, never the owner's own.
+/// The envelope's agent id for a record the shim could not key. The record is
+/// published on the owner's unidentified channel, never on the owner's own.
 pub const UNIDENTIFIED_AGENT: &str = "unidentified";
 
-/// A native event always carries the authenticated owner's harness session
-/// plus the opaque child key and source cursor. The daemon must compare the
-/// session with the registered owner before any parent or child state changes.
+/// A native event always carries the authenticated owner's harness session,
+/// the opaque child key and the source cursor. The daemon must compare the
+/// session with the registered owner before changing any parent or child
+/// state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeEventEnvelope {
@@ -282,9 +286,9 @@ struct NativeFile {
     records: BTreeMap<String, NativeBindingRecord>,
 }
 
-/// Exclusive, durable store. Its private control directory is separate from
-/// trace JSONL files, so trace enumeration and eviction cannot mutate native
-/// authorization or tombstones.
+/// Durable store, opened exclusively by one process. Its private control
+/// directory is separate from the trace JSONL files, so trace enumeration and
+/// eviction cannot change native bindings or tombstones.
 pub struct NativeStore {
     path: PathBuf,
     _lock: crate::lockfile::FileLock,
@@ -312,10 +316,10 @@ impl NativeStore {
         )
     }
 
-    /// A child the harness itself announced. It starts `Running`, and it runs
-    /// inside the owner's unit: both harnesses were measured ending their
-    /// children with the owner process, so an owner stop settles it as
-    /// cancelled or failed rather than leaving it detached.
+    /// Binds a child the harness announced. It starts `Running` and runs
+    /// inside the owner's unit. Both harnesses were measured ending their
+    /// children with the owner process, so an owner stop settles the child as
+    /// cancelled or failed instead of leaving it detached.
     pub fn bind_child(
         &self,
         key: NativeKey,
@@ -368,8 +372,8 @@ impl NativeStore {
             if display_name_hint.is_some() {
                 refreshed.display_name_hint = display_name_hint;
             }
-            // Partial metadata supplies no replacement evidence. Absence or
-            // malformed input is not a revocation of the last verified label.
+            // Partial metadata replaces nothing. An absent or malformed label
+            // keeps the last verified label instead of clearing it.
             if native_task_label.is_some() {
                 refreshed.native_task_label = native_task_label;
             }
@@ -553,9 +557,9 @@ impl NativeStore {
         self.lookup(key).0
     }
 
-    /// Reads the admission verdict and matching binding from one locked
-    /// snapshot, so a caller cannot check a tombstone and then use a record
-    /// observed on the other side of a concurrent retirement.
+    /// Reads the admission verdict and the matching binding under one lock, so
+    /// a caller cannot check for a tombstone and then use a record read after a
+    /// concurrent retirement.
     pub fn lookup(&self, key: &NativeKey) -> (NativeStoreOutcome, Option<NativeBindingRecord>) {
         let file = self.file.lock().expect("native store");
         match file.records.get(&key.stable_id()) {
@@ -574,9 +578,9 @@ impl NativeStore {
         self.lookup(key).1
     }
 
-    /// Durably prepares one cancellation after its current owner lease has
-    /// passed final authorization. Preparation does not change the native
-    /// lifecycle state and proves that no socket write has been entered yet.
+    /// Durably records one cancellation as prepared, after its owner lease has
+    /// passed final authorization. It does not change the native lifecycle
+    /// state, and the `Prepared` phase records that no socket write has started.
     pub fn prepare_cancellation(
         &self,
         key: &NativeKey,
@@ -613,8 +617,9 @@ impl NativeStore {
                 anyhow::bail!("native cancellation delivery is already ambiguous");
             }
         } else if record.state == NativeState::Cancelling {
-            // Never infer delivery from the lifecycle word alone. A record
-            // written by an older build has no phase evidence to retry safely.
+            // Delivery is never inferred from the lifecycle word alone. A
+            // record written before the phase field existed has no phase, so a
+            // retry cannot be shown safe.
             anyhow::bail!("native cancellation delivery phase is unavailable");
         }
 
@@ -633,9 +638,10 @@ impl NativeStore {
         Ok(())
     }
 
-    /// Atomically changes the lifecycle and delivery phase immediately before
-    /// entering the socket write. From this point onward a retry must not
-    /// blindly emit another command, even if the write or process fails.
+    /// Changes the lifecycle state and the delivery phase in one save,
+    /// immediately before the socket write. After it, a retry must not send
+    /// another command unconditionally, even if the write or the process
+    /// fails.
     pub fn mark_cancellation_write_entered(
         &self,
         key: &NativeKey,
@@ -688,9 +694,10 @@ impl NativeStore {
         Ok(())
     }
 
-    /// Records a successful full write without touching lifecycle state. If a
-    /// terminal outcome raced the write, its handler cleared the operation and
-    /// this deliberately becomes a no-op instead of regressing that outcome.
+    /// Records a successful full write without changing the lifecycle state.
+    /// If a terminal outcome arrived during the write, its handler has cleared
+    /// the operation, and this returns `false` without changing anything
+    /// instead of reverting that outcome.
     pub fn mark_cancellation_sent(
         &self,
         key: &NativeKey,
@@ -797,10 +804,10 @@ impl NativeStore {
                 | NativeState::Unknown
                 | NativeState::Detached
         );
-        // `Unknown` is closed to ordinary late activity, but is not a proven
-        // terminal outcome: owner death/handoff is stronger evidence that
-        // settles it according to scope. The other four states below already
-        // have an exact terminal or detached account and must never be revived.
+        // `Unknown` refuses ordinary late activity but is not a confirmed
+        // terminal outcome: an owner exit or handoff settles it according to
+        // scope. The four states below already record an exact terminal or
+        // detached outcome and must never return to an active state.
         let settled = matches!(
             record.state,
             NativeState::Completed
@@ -925,10 +932,10 @@ impl NativeStore {
         Ok(next)
     }
 
-    /// Tombstones a group already admitted by the retirement coordinator in
-    /// one durable replacement. Each record is still revalidated here; the
-    /// caller's broader admission snapshot cannot turn a stale generation or
-    /// a live child into a retirement.
+    /// Tombstones a group the retirement coordinator has already admitted, in
+    /// one durable replacement. Each record is checked again here, so the
+    /// caller's earlier snapshot cannot retire a stale generation or a live
+    /// child.
     pub(crate) fn retire_many(
         &self,
         bindings: &[(NativeKey, u64)],

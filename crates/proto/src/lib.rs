@@ -11,9 +11,11 @@ pub mod lockfile;
 pub mod noise;
 pub mod payload;
 pub mod preview;
+pub mod push;
 pub mod replay;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod update;
 pub mod wg_conf;
 pub mod wire;
+pub mod write;

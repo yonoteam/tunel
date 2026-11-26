@@ -1,30 +1,30 @@
-//! tunel-sandbox: builds a resident's or an app's write boundary itself, then
-//! becomes the target.
+//! Filesystem write restrictions for residents and apps, applied before
+//! executing the target in place.
 //!
 //!   tunel-sandbox --interface-version
 //!   tunel-sandbox --policy <file> -- <argv...>
 //!
-//! One process, no fork of the target (the target must stay the unit's main
-//! process, which the shim's peer check relies on): unshare a user and a
-//! mount namespace, map the caller's own uid and gid (never 0), build the
-//! view, chdir back into it, check the target resolves there, and execve it
-//! in place. The policy format is `tunel_sandbox::policy`.
+//! The target must remain the unit's main process for the shim's peer check,
+//! so it is never forked. The sandbox creates user and mount namespaces,
+//! maps the caller's own uid and gid (never 0), applies the mounts, re-enters
+//! the working directory, resolves the target and calls `execve` in place.
+//! The policy format is `tunel_sandbox::policy`.
 //!
-//! Any step that fails prints one line, `tunel-sandbox: <step> <path>:
+//! A setup refusal prints one line, `tunel-sandbox: <step> <path>:
 //! <errno>`, writes the same line into the app shape's status pipe, and exits
-//! 70 before execve, so nothing runs with less than the policy asked for. The
-//! namespace steps are named `unshare`, `setgroups`, `uid_map` and `gid_map`;
-//! `tunel-cp` tells a sandbox that cannot create its namespace from any other
-//! refusal by those names.
+//! 70 before execve, so the target cannot run after a setup failure. The
+//! namespace steps are named `unshare`, `setgroups`, `uid_map` and `gid_map`.
+//! The control plane distinguishes namespace creation failures from other
+//! refusals by those names.
 //!
-//! The view is built by kind, in this order: the read-only pass
+//! Mounts are applied by kind, in this order: the read-only pass
 //! (`ProtectSystem=strict`, `ProtectHome=read-only`), the `rw`/`ro` binds
 //! (ordered by real path, parents first and `ro` after `rw` at one path, so
-//! a read-only pin inside a writable path holds), the
+//! a nested read-only bind remains read-only), the
 //! hides and the credential cover, private `/tmp` and `/var/tmp`, and the
 //! read-only cgroup tree. The private tmp sources and the unit's own
 //! credential directory are opened before anything is hidden, and bound
-//! through those descriptors, so a hide above them does not stop them.
+//! through those descriptors, so hiding a parent does not prevent the binds.
 
 mod helper;
 mod mounts;
@@ -45,27 +45,25 @@ use tunel_sandbox::policy::{self, Directive, Ready, INTERFACE_VERSION};
 const EXIT_REFUSED: i32 = 70;
 const EXIT_USAGE: i32 = 64;
 
-/// The largest policy file read. A real one is a few kilobytes.
+/// Policy files are normally a few kilobytes. Bound reads before parsing.
 const POLICY_MAX: u64 = 1 << 20;
 
-/// Mount points the read-only pass leaves alone, as ProtectSystem=strict does
-/// (its table keeps /proc, /sys and /dev writable and makes everything else,
-/// /run included, read-only). The cgroup tree under /sys is the `ro-cgroup`
-/// entry's business, as ProtectControlGroups= is systemd's.
+/// The sandbox matches `ProtectSystem=strict`: it leaves `/proc`, `/sys` and
+/// `/dev` writable while making other mounts, including `/run`, read-only.
+/// The `ro-cgroup` directive restricts the cgroup tree under `/sys` separately, as
+/// `ProtectControlGroups=` does in systemd.
 const API_TREES: &[&str] = &["/proc", "/sys", "/dev"];
 
-/// ProtectHome=read-only.
 const HOME_TREES: &[&str] = &["/home", "/root", "/run/user"];
 
-/// Where the hide step briefly mounts the tmpfs that holds its placeholders.
-/// Targets are opened before it is mounted and bound through those
-/// descriptors, so a target under this path is still reached. Its inode
-/// budget holds the root, the shared directory and file placeholders, the
-/// credential cover and the one mount point inside it.
+/// Open hide targets before mounting the placeholder tmpfs here, then bind
+/// through their descriptors so targets under this path remain reachable.
+/// The inode budget covers the root, shared directory and file placeholders,
+/// credential cover and the unit's credential mount point inside it.
 const STAGING: &str = "/tmp";
 const STAGING_OPTS: &str = "mode=0700,size=64k,nr_inodes=16";
 
-/// What a refusal needs: the app shape's status pipe, when there is one.
+/// App refusals also go to the readiness helper through its status pipe.
 pub struct Ctx {
     status_fd: Option<RawFd>,
 }
@@ -98,8 +96,8 @@ pub fn errname(e: i32) -> &'static str {
     }
 }
 
-/// A path as a refusal line prints it: control bytes and `%` escaped, so a
-/// path can never end the line early or forge a second one.
+/// Escape control bytes and `%` so a refusal path cannot end the line early
+/// or forge a second line.
 pub fn show(p: &Path) -> String {
     let mut out = String::new();
     for ch in String::from_utf8_lossy(p.as_os_str().as_bytes()).chars() {
@@ -116,9 +114,8 @@ pub fn show(p: &Path) -> String {
 }
 
 impl Ctx {
-    /// Refuses: names the step, the path and the errno, records the same
-    /// line for the helper when there is one, and exits 70. Nothing has been
-    /// executed.
+    /// The sandbox reports the step, path and errno to stderr and the app helper,
+    /// if any, then exits 70 before the target executes.
     pub fn fail(&self, step: &str, path: &str, e: i32) -> ! {
         let desc = std::io::Error::from_raw_os_error(e);
         self.refuse(&format!("{step} {path}: {} ({desc})", errname(e)))
@@ -154,7 +151,6 @@ fn depth(path: &Path) -> usize {
     path.components().count()
 }
 
-/// `O_PATH` descriptor for `path`; `dir` adds `O_DIRECTORY`.
 fn open_path(path: &Path, dir: bool) -> Result<RawFd, i32> {
     let c = cstr(path);
     let flags = libc::O_PATH | libc::O_CLOEXEC | if dir { libc::O_DIRECTORY } else { 0 };
@@ -170,8 +166,8 @@ fn via(fd: RawFd) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{fd}"))
 }
 
-/// The directory a `private-tmp` source names, opened and checked: a
-/// directory of mode 1777, as systemd's private tmp is.
+/// The sandbox requires mode 1777 for private tmp sources, matching systemd's
+/// private tmp.
 fn open_tmp_source(cx: &Ctx, host: &Path) -> RawFd {
     let fd = open_path(host, true).unwrap_or_else(|e| cx.fail("private-tmp", &show(host), e));
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -184,8 +180,8 @@ fn open_tmp_source(cx: &Ctx, host: &Path) -> RawFd {
     fd
 }
 
-/// Finds the target in the new view: a path, or the first match on $PATH.
-/// It must be a regular file with an execute bit that access(2) accepts.
+/// Resolve the target after applying mounts, using its path or the first
+/// executable regular file on `$PATH` accepted by `access(2)`.
 fn resolve(cx: &Ctx, argv0: &OsString) -> PathBuf {
     let shown = Path::new(argv0);
     let candidates: Vec<PathBuf> = if argv0.as_bytes().contains(&b'/') {
@@ -240,12 +236,11 @@ fn read_policy(cx: &Ctx, file: &Path) -> Vec<Directive> {
     }
 }
 
-/// The textual check in the policy cannot see symlinks: refuse a restriction
-/// whose real location is at or under /tmp or /var/tmp beside private-tmp,
-/// since the private directories would cover it; or at or under a
-/// private-tmp source, since that source is bound recursively onto /tmp and
-/// remounted read-write throughout, so a pin, hide or cover placed inside it
-/// would be copied there and made writable.
+/// Policy validation checks literal paths, so resolve symlinks here.
+/// With `private-tmp`, refuse restrictions at or under `/tmp` or `/var/tmp`,
+/// where private mounts would cover them. Also refuse restrictions at or
+/// under a tmp source: its recursive bind and read-write remount would copy
+/// any read-only bind, hide or credential cover there and make it writable.
 fn refuse_covered_by_private_tmp(cx: &Ctx, ds: &[Directive]) {
     let sources: Vec<&Path> = ds
         .iter()
@@ -326,8 +321,8 @@ fn main() {
     refuse_covered_by_private_tmp(&cx, &ds);
 
     if ds.contains(&Directive::Ready(Ready::App)) {
-        // The helper tells a target that has run from this binary that died
-        // before its execve by comparing images; without our own, it cannot.
+        // The helper needs this image's path to distinguish successful execve
+        // from a sandbox killed before execve.
         let own_exe = std::fs::read_link("/proc/self/exe").unwrap_or_else(|e| {
             cx.fail(
                 "helper",
@@ -358,8 +353,8 @@ fn main() {
         &format!("{gid} {gid} 1\n"),
     );
 
-    // Private, not slave as systemd does: nothing mounted on the host later
-    // propagates into the view.
+    // Use private propagation rather than systemd's slave propagation so
+    // subsequent host mounts cannot propagate into this namespace.
     let root = cstr(Path::new("/"));
     if unsafe {
         libc::mount(
@@ -376,8 +371,8 @@ fn main() {
 
     remount_all_readonly(&cx, "readonly", API_TREES);
 
-    // ProtectHome=read-only. Normally already true after the pass above; a
-    // tree that is not, is bound onto itself and made read-only.
+    // Apply `ProtectHome=read-only` even if `remount_all_readonly` left one
+    // of these trees writable.
     for h in HOME_TREES {
         let hp = Path::new(h);
         if !hp.exists() {
@@ -419,13 +414,12 @@ fn main() {
     exec(&cx, &path, &target);
 }
 
-/// rw / ro, ordered by where each path really is: a mount lands where its
-/// path resolves, so every path is canonicalised first, then bound parent
-/// first and, at the same path, `ro` after `rw`. A read-only pin inside a
-/// writable path is therefore always bound after it and stays on top; the
-/// writable path's recursive self-bind and read-write remount never meet it.
-/// Ordering by the literal path instead would let a pin reached through a
-/// symlink be bound first, copied by the writable bind and made writable.
+/// Order binds by canonical path depth, parents first and `ro` after `rw`
+/// at equal depth. A read-only bind nested in a writable path is applied
+/// after the writable bind, so the writable path's recursive self-bind and
+/// read-write remount never copy the read-only bind.
+/// Sorting literal paths could apply a symlinked read-only bind first,
+/// allowing a later writable parent bind to copy it and make it writable.
 fn build_binds(cx: &Ctx, ds: &[Directive]) {
     let mut binds: Vec<(PathBuf, bool, &Path)> = Vec::new();
     for d in ds {
@@ -447,14 +441,15 @@ fn build_binds(cx: &Ctx, ds: &[Directive]) {
     }
 }
 
-/// The unit's own credential directory, opened before the cover.
+/// The sandbox keeps the unit's credential directory open before covering
+/// the tree.
 struct Own {
     fd: RawFd,
     name: OsString,
 }
 
-/// Opens the private tmp sources and the unit's own credential directory
-/// before anything is hidden, so a hide above either does not stop it.
+/// Open tmp sources and the unit's credentials before hiding their parents
+/// so their descriptors remain usable for subsequent binds.
 fn open_before_hiding(cx: &Ctx, ds: &[Directive]) -> (Option<(RawFd, RawFd)>, Option<Own>) {
     let mut tmp = None;
     let mut own = None;
@@ -466,7 +461,8 @@ fn open_before_hiding(cx: &Ctx, ds: &[Directive]) -> (Option<(RawFd, RawFd)>, Op
             Directive::CredentialsOwn(dir) => {
                 let fd =
                     open_path(dir, true).unwrap_or_else(|e| cx.fail("credentials", &show(dir), e));
-                // The policy only accepts a direct child, so it has a name.
+                // Validation requires a direct child of the credential tree,
+                // so `file_name` is present.
                 let name = dir
                     .file_name()
                     .map(|n| n.to_os_string())
@@ -479,10 +475,10 @@ fn open_before_hiding(cx: &Ctx, ds: &[Directive]) -> (Option<(RawFd, RawFd)>, Op
     (tmp, own)
 }
 
-/// Every `hide`, as a mode-000 inode of the matching type, and the credential
-/// cover, an empty directory of its own. Each target is opened first, then a
-/// small tmpfs is mounted at STAGING for the placeholders, each is bound
-/// through its descriptor, and the staging mount is detached again.
+/// Cover hide targets with matching mode-000 placeholders and the credential
+/// tree with a separate empty directory. Open targets before mounting the
+/// staging tmpfs, then bind placeholders through those descriptors so the
+/// staging mount cannot obstruct a target. Detach staging after the binds.
 fn build_hides(cx: &Ctx, ds: &[Directive], own: Option<Own>) {
     let mut hides: Vec<(&Path, bool)> = ds
         .iter()
@@ -500,8 +496,8 @@ fn build_hides(cx: &Ctx, ds: &[Directive], own: Option<Own>) {
             Ok(m) => m,
         };
         let fd = open_path(path, false).unwrap_or_else(|e| cx.fail("hide", &show(path), e));
-        // Anything not a directory (a file, a socket) is covered by the file
-        // placeholder, as systemd does.
+        // Use a file placeholder for all non-directories, including sockets,
+        // matching systemd.
         targets.push((path, fd, m.is_dir()));
     }
     let tree = ds
@@ -559,8 +555,8 @@ fn build_hides(cx: &Ctx, ds: &[Directive], own: Option<Own>) {
     chmod(&d, 0, "hide");
     chmod(&f, 0, "hide");
 
-    // The credential cover: search-only with the unit's own directory's
-    // mount point inside it, or mode 000 when the unit has none.
+    // Allow search without listing when the unit has its own credentials.
+    // Without credentials, deny all access to the cover with mode 000.
     mkdir(&cover, 0o700, "credentials");
     if let Some(o) = &own {
         mkdir(&cover.join(&o.name), 0o500, "credentials");

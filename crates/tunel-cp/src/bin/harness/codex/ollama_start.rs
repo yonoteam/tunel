@@ -1,42 +1,43 @@
 use std::time::Duration;
 
-/// What a resident on Ollama learned from Ollama before its app-server
-/// started.
+/// The values read from Ollama, and the catalog written, before an Ollama
+/// resident's app-server starts.
 pub(crate) struct OllamaLaunch {
-    /// The context window Ollama serves the chosen model with, where it could
-    /// be read.
+    /// The context window Ollama serves the chosen model with, or `None` when
+    /// it could not be read.
     pub window: Option<u64>,
-    /// This session's Codex model catalog, one entry per offered model, where
-    /// it could be written. Without it every turn on a model Codex does not
-    /// know prints its fallback-metadata warning.
+    /// This session's Codex model catalog, one entry per offered model, or
+    /// `None` when it could not be written. Without it every turn on a model
+    /// missing from Codex's catalog prints the fallback-metadata warning.
     pub catalog: Option<std::path::PathBuf>,
 }
 
-/// What a resident on Ollama is offered and started with.
+/// The model list offered to an Ollama resident and the values it starts with.
 pub(super) struct OllamaStart {
     pub(super) launch: OllamaLaunch,
-    /// Ollama's own names, which is what the operator may switch between.
-    /// Empty when Ollama did not answer, which the phone reads as "no list".
+    /// Ollama's own model names, the ones the operator may switch between.
+    /// Empty when Ollama did not answer, which the phone shows as "no list".
     pub(super) offer: Vec<String>,
 }
 
-/// Ask Ollama, once, before the app-server starts: what it runs is the offer,
-/// the chosen model's served window goes on the argv, and a catalog naming
-/// every offered model is written for Codex.
+/// Queries Ollama once, before the app-server starts. The models it lists
+/// become the offer, the chosen model's served window goes on the argv, and a
+/// catalog naming every offered model is written for Codex.
 ///
-/// The offer is the shared discovery's (`ollama::discover_within`): this
-/// computer's models, then the cloud catalogue's under their run names. The
-/// launched model is always in it, even when the catalogue did not answer,
-/// and is a cloud one when discovery says so or, absent from it, when its
-/// name has a cloud tag. A cloud model's window is read from `/api/show`, and
-/// it is never loaded here.
+/// The offer comes from the shared discovery (`ollama::discover_within`): this
+/// computer's models, then the cloud catalogue's models under their run names.
+/// The launched model is always in the offer, even when the catalogue did not
+/// answer. It counts as a cloud model when discovery lists it as one or, when
+/// discovery does not list it, when its name has a cloud tag. A cloud model's
+/// window is read from `/api/show`, and this function never loads it.
 ///
-/// **`model/list` is not the offer for this provider**: measured, it answers
-/// OpenAI's models under the Ollama provider. Nothing here refuses a start:
-/// an Ollama that is down still lets the thread open, and its first turn then
-/// fails in Ollama's own words, which is where the operator can read them.
-/// A local Ollama that does not answer leaves no offer, no window and no
-/// catalog, since a load would only wait on the same silence.
+/// **`model/list` is not the offer for this provider**: measured, it returns
+/// OpenAI's models under the Ollama provider. Nothing here refuses a start.
+/// When Ollama is down the thread still opens, and its first turn fails with
+/// Ollama's own error text, which the operator can read in the trace. A local
+/// Ollama that does not answer the listing leaves no offer, no window and no
+/// catalog, because a window request would wait on the same unresponsive
+/// server.
 pub(super) fn ask_ollama(
     base: &str,
     catalog: Option<&str>,

@@ -1,5 +1,4 @@
-//! What a launch can offer to run: the models each harness row puts on the
-//! launch picker's wheel.
+//! The models each harness row offers on the launch picker's wheel.
 
 pub mod codex;
 pub mod recents;
@@ -19,26 +18,28 @@ use crate::usage::UsageProbeConfig;
 use codex::CodexModels;
 use recents::RecentModels;
 
-/// The models this shim offers, in the vocabulary the harness switches by.
+/// The Claude Code models offered by the launch picker and the Claude shim,
+/// as the aliases the harness accepts in `/model`.
 ///
-/// A constant, and deliberately not a list read from the harness. The harness
-/// does enumerate its own models — `/model` with no argument answers
-/// `Available: sonnet, opus, haiku, fable, best, …` — but it answers as an
-/// assistant message, so asking would post that list into the operator's own
-/// conversation and spend a turn in the transcript they are reading. The
-/// captured answer is a probe capture of 31 August 2026, which also shows
-/// why parsing it would be a parse of prose the harness is free to reword.
+/// The list is a constant, deliberately not read from the harness. The
+/// harness does list its models (`/model` with no argument answers
+/// `Available: sonnet, opus, haiku, fable, best, …`), but it answers as an
+/// assistant message, so asking would post that list into the operator's
+/// conversation and add a turn to the transcript. The probe capture of 31
+/// August 2026 also shows that the answer is prose, which the harness may
+/// reword at any release.
 ///
-/// It is four entries where the harness names more because four is what the
-/// operator chose; `best` and `default` were rejected by name.
+/// The harness lists more models than the offered aliases.
+/// Deliberate choice: offer `opus`, `sonnet`, `haiku`, and `fable`, excluding `best` and `default`.
 ///
 /// These are aliases, and the harness reports a full id (`claude-opus-5`) for
-/// the model it is running. An entry here therefore never compares equal to
-/// the reported name, and nothing on either side of the link may pretend it
-/// does.
+/// the model it is running. An entry here therefore never equals the reported
+/// name, and code on either side of the link must not compare them as if it
+/// could.
 pub const HARNESS_MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 
-/// One row of the launch picker: a harness, and who serves its model.
+/// One row of the launch picker: a harness, and the provider that serves its
+/// model (`None` for the harness's own backend).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchRow {
     pub harness: Harness,
@@ -46,8 +47,9 @@ pub struct LaunchRow {
 }
 
 impl LaunchRow {
-    /// The row's name in the recents file and the remembered offers: the
-    /// harness's word, then `/` and the provider's word when there is one.
+    /// The row's key in the recents file and in the answered offers: the
+    /// harness's wire word, then `/` and the provider's wire word when there is
+    /// a provider.
     pub fn key(&self) -> String {
         match self.provider {
             None => self.harness.as_str().to_string(),
@@ -56,18 +58,17 @@ impl LaunchRow {
     }
 }
 
-/// What one row offers right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     pub models: Vec<LaunchModelEntry>,
-    /// The model the wheel opens on when nothing has been used yet: the
+    /// The model the wheel opens on when the row has no recent model: the
     /// harness's own default.
     pub default: Option<String>,
     /// Whether `models` is everything the row can run. A launch naming a model
-    /// outside an incomplete offer is not refused, since the part that did not
-    /// answer may list it.
+    /// outside an incomplete offer is not refused, because the source that did
+    /// not answer may list it.
     pub complete: bool,
-    /// The source of the list did not answer.
+    /// Whether the source of the list did not answer.
     pub unreachable: bool,
 }
 
@@ -92,8 +93,8 @@ pub struct OllamaSource {
 }
 
 impl OllamaSource {
-    /// The control plane's: the local Ollama and the catalogue in force, under
-    /// production's deadlines.
+    /// The production source: the local Ollama and the configured catalogue,
+    /// with the production deadlines.
     pub fn for_control_plane() -> Self {
         Self {
             base: ollama::base_url(),
@@ -108,16 +109,17 @@ impl OllamaSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotOffered;
 
-/// Every row's offer, the last offer each row answered, and the recents.
+/// Builds every row's offer, and holds the last offer answered for each row
+/// and the recent models.
 pub struct LaunchModels {
     probe: UsageProbeConfig,
     codex_flight: Flight<CodexModels>,
     ollama: OllamaSource,
     recents: RecentModels,
-    /// The newest offer answered per row key, read by the launch check,
-    /// beside the ask number it was answered for.
+    /// The newest offer answered per row key, with the request number it
+    /// answered. The launch check reads it.
     answered: Mutex<HashMap<String, (u64, Offer)>>,
-    /// Numbers each ask in arrival order, before its offer is built.
+    /// Numbers each request in arrival order, before its offer is built.
     asks: AtomicU64,
 }
 
@@ -133,9 +135,9 @@ impl LaunchModels {
         }
     }
 
-    /// What `row` offers now. Codex is started and Ollama asked, so this
-    /// blocks for as long as those take; `now` is the clock in unix
-    /// milliseconds for the Codex check's cache and deadline.
+    /// Builds `row`'s current offer. Building it starts Codex or queries
+    /// Ollama, so the call blocks until they answer or time out. `now` is the
+    /// clock in unix milliseconds for the Codex check's cache and deadline.
     pub fn offer(&self, row: LaunchRow, now: impl Fn() -> i64) -> Offer {
         match (row.harness, row.provider) {
             (_, Some(Provider::Ollama)) => self.ollama_offer(),
@@ -162,9 +164,10 @@ impl LaunchModels {
             return Offer::unreachable();
         }
         let mut ids = listed.ids;
-        // The model `config.toml` names is what an untouched launch runs
-        // today, listed or not, so it is offered and the wheel opens on it.
-        // Appended after Codex's own order, as an ordinary row.
+        // A launch with no model chosen runs the model named in `config.toml`,
+        // whether or not Codex lists it, so that model is offered and the
+        // wheel opens on it. It is appended after Codex's own order as an
+        // ordinary row.
         let configured = codex::configured_model(&self.probe.codex_home);
         if let Some(model) = &configured {
             if !ids.contains(model) {
@@ -226,14 +229,16 @@ impl LaunchModels {
         }
     }
 
-    /// The answer to a `launch_models` for `row`: its offer, which is kept as
-    /// the row's last answered offer for [`Self::check_offered`], and the
-    /// row's recent models that the offer still holds, newest first. A recent
-    /// model no longer offered is left out here and kept on disk.
+    /// Answers a `launch_models` request for `row` with its offer and the
+    /// row's recent models that the offer still contains, newest first. The
+    /// offer is stored as the row's last answered offer for
+    /// [`Self::check_offered`]. A recent model no longer offered is left out of
+    /// the answer and kept on disk.
     ///
-    /// Two asks for one row can overlap, and the older can finish last. Its
-    /// offer is still sent to its asker, but it is kept only when no newer
-    /// ask's offer has been kept already, so the check reads the newest.
+    /// Two requests for one row can overlap, and the older can finish last.
+    /// Its offer is still sent to its requester, but it is stored only when no
+    /// newer request's offer is stored already, so the check reads the
+    /// newest.
     pub fn answer(&self, row: LaunchRow, nonce: &str, now: impl Fn() -> i64) -> LaunchModelsAnswer {
         let ask = self.asks.fetch_add(1, Ordering::Relaxed);
         let offer = self.offer(row, now);
@@ -260,10 +265,10 @@ impl LaunchModels {
         answer
     }
 
-    /// Whether a launch of `row` on `harness_model` may go ahead. Does no I/O:
-    /// it reads only the last offer answered for the row. With none, or one
-    /// that was incomplete, the launch goes ahead; only a complete offer that
-    /// lacks the model refuses it.
+    /// Whether a launch of `row` on `harness_model` may go ahead. The check
+    /// does no I/O and reads only the last offer answered for the row. With no
+    /// answered offer, or an incomplete one, the launch goes ahead. Only a
+    /// complete offer that lacks the model refuses it.
     pub fn check_offered(&self, row: LaunchRow, harness_model: &str) -> Result<(), NotOffered> {
         let answered = self.answered.lock().unwrap_or_else(|e| e.into_inner());
         match answered.get(&row.key()) {
@@ -276,13 +281,13 @@ impl LaunchModels {
         }
     }
 
-    /// Records a successful launch or an accepted switch of `row` to
-    /// `harness_model`.
+    /// Records a successful launch, or a switch the harness accepted, of `row`
+    /// to `harness_model`.
     pub fn record(&self, row: LaunchRow, harness_model: &str) {
         self.recents.record(row, harness_model);
     }
 
-    /// The recents, for a test to hold a write on.
+    /// Lets a test hold a recents file write.
     #[cfg(feature = "testing")]
     pub fn recents(&self) -> &RecentModels {
         &self.recents

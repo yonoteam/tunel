@@ -1,18 +1,19 @@
-//! Claude's own account of its sub-agents, keyed as it arrives.
+//! Assigns Claude's sub-agent records to the child that wrote them, as each
+//! record arrives.
 //!
-//! Claude Code states every child on ordinary `stream-json` stdout:
+//! Claude Code reports every child on ordinary `stream-json` stdout:
 //! `system/task_started` names it (`task_id`, `tool_use_id`, `description`,
-//! `spawn_depth`), `system/task_updated` settles it, and with
+//! `spawn_depth`), `system/task_updated` reports its final state, and with
 //! `--forward-subagent-text` each line the child writes carries its `agent_id`
 //! and `parent_tool_use_id`. Measured on 2.1.296
 //! (17 October 2026): a child's
 //! `task_started` always precedes its lines, and a grandchild's `Agent` call is
-//! always seen on its parent's forwarded line before the grandchild starts.
+//! always on its parent's forwarded line before the grandchild starts.
 //!
-//! So nothing waits and nothing is read from disk. A record that names no
-//! child this shim knows, or names two that disagree, goes to the owner's
-//! unidentified channel: never to the owner's own conversation, and never to a
-//! guessed child.
+//! So no record waits for a later one, and nothing is read from disk. A record
+//! that names no child known to this shim, or names two that disagree, goes to
+//! the owner's unidentified channel, never to the owner's own conversation and
+//! never to a guessed child.
 
 use proto::payload::NativeState;
 use serde_json::{json, Value};
@@ -20,15 +21,16 @@ use std::collections::{HashMap, HashSet};
 use tunel_cp::adapter::ShimToCp;
 use tunel_cp::native::{NativeEventEnvelope, NativeEventKind, NativeKey, UNIDENTIFIED_AGENT};
 
-/// Ids remembered per kind. Past it new ids are not remembered, so a later
-/// record naming one is unidentified rather than wrongly keyed.
+/// The maximum number of ids kept per map. Beyond it new ids are not kept, so
+/// a later record naming one goes to the unidentified channel rather than to a
+/// wrong child.
 const MAX_TRACKED: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct Children {
     /// The owner's harness session, from `system/init`.
     pub session: String,
-    /// Agent tasks this shim has seen start, with their parent agent
+    /// Agent tasks whose start this shim has read, with their parent agent
     /// (`None` is the owner).
     agents: HashMap<String, Option<String>>,
     /// Which agent wrote each tool call (`None` is the owner).
@@ -43,16 +45,17 @@ pub(super) struct Children {
 }
 
 impl Children {
-    /// What `record` means for the children. `None` is the owner's record,
-    /// left for the ordinary path; `Some` replaces it entirely.
+    /// Routes `record` for the children. `None` means it is the owner's record
+    /// and takes the ordinary path. `Some` replaces it entirely.
     pub fn route(&mut self, owner: &str, record: &Value) -> Option<Vec<ShimToCp>> {
         if record["type"] == "system" {
             if let Some(routed) = self.system(owner, record) {
                 return Some(routed);
             }
         }
-        // Any record a child wrote says so, whatever its type: a forwarded
-        // message, its tool results, the `result` ending its turn.
+        // A record written by a child carries `agent_id` or
+        // `parent_tool_use_id`, whatever its type: a forwarded message, its
+        // tool results, the `result` ending its turn.
         let agent = nonempty(&record["agent_id"]);
         let call = nonempty(&record["parent_tool_use_id"]);
         if agent.is_none() && call.is_none() {
@@ -61,11 +64,11 @@ impl Children {
             }
             return None;
         }
-        // In order: a stated `agent_id` decides alone, and one naming no child
-        // this shim knows, or disagreeing with the call, is unidentified. Then
-        // the agent the call started. Then whoever made the call: a heartbeat
-        // (`tool_progress`) names the call it reports on, and one for the
-        // owner's own call is the owner's record.
+        // Precedence: a stated `agent_id` decides alone, and one naming no
+        // child known to this shim, or disagreeing with the call, is
+        // unidentified. Next, the agent the call started. Next, the agent that
+        // made the call: a heartbeat (`tool_progress`) names the call it
+        // reports on, and one for the owner's own call is the owner's record.
         let by_call = call.and_then(|call| self.agent_of_call.get(call).cloned());
         let who = match (agent, by_call) {
             (Some(agent), Some(by_call)) if agent != by_call => None,
@@ -94,7 +97,8 @@ impl Children {
                 let agent_task = record["task_type"] == "local_agent"
                     || (record["task_type"].is_null() && !record["subagent_type"].is_null());
                 if !agent_task {
-                    // A background shell, say: it belongs to whoever ran it.
+                    // A non-agent task, such as a background shell, is assigned
+                    // to the agent that ran it.
                     let by = call
                         .and_then(|call| self.tool_owner.get(call).cloned())
                         .flatten();
@@ -105,7 +109,7 @@ impl Children {
                     remember(&mut self.agent_of_call, call, task.to_owned());
                 }
                 let parent = match self.agents.get(task) {
-                    // A follow-up: the same child, under the parent it had.
+                    // A repeated start of a known child keeps the parent it had.
                     Some(parent) => parent.clone(),
                     None => {
                         let depth = record["spawn_depth"].as_u64().unwrap_or(1);
@@ -138,8 +142,8 @@ impl Children {
                     Some("completed") => NativeState::Completed,
                     Some("failed") => NativeState::Failed,
                     Some("killed" | "stopped" | "cancelled") => NativeState::Cancelled,
-                    // `running`, `pending`, or a word not yet measured: the
-                    // child is still there and nothing has settled it.
+                    // `running`, `pending`, or a status not yet measured: the
+                    // child still exists and has not reached a final state.
                     _ => return Some(Vec::new()),
                 };
                 let parent = self.agents.get(task).cloned().flatten();
@@ -176,8 +180,9 @@ impl Children {
         }
     }
 
-    /// Takes the owner's own `Agent` calls and their results out of `record`,
-    /// as compact links to the child. Mixed text stays where it was.
+    /// Removes the owner's own `Agent` calls and their results from `record`
+    /// and returns them as compact links to the child. Other blocks stay in
+    /// place.
     pub fn delegation(&mut self, owner: &str, record: &mut Value) -> Vec<ShimToCp> {
         let mut out = Vec::new();
         let Some(blocks) = record["message"]["content"].as_array().cloned() else {

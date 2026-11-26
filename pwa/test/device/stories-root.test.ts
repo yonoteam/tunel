@@ -1,12 +1,8 @@
-// The root card at iPhone metrics, in real WebKit: the slide takes real
-// pointer capture, Decline, the knob and the PIN field are finger targets, the
-// PIN field does not zoom iOS, a long command with an escaped bidi override
-// stays inside the phone, and an approval verified by the fake updater runs.
-//
-// The operator asked for this in these words: "enabling me to accept sudo
-// commands by typing the registered pin".
-//
-// A pass here is `confirmed in simulator (WebKit, iPhone metrics)`, never
+// Root commands must be approvable by entering the registered deploy-key PIN.
+// Measure root-card pointer capture, touch targets, the 16px PIN font, and
+// containment of long commands with escaped bidi overrides in WebKit at
+// iPhone metrics. Check that the fake updater verifies and accepts approval.
+// A pass is `confirmed in simulator (WebKit, iPhone metrics)`, never
 // `confirmed on device`.
 import { test, expect, afterEach } from 'vitest';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, ACTION_TIMEOUT, type Screen } from './screen.js';
@@ -19,8 +15,8 @@ afterEach(async () => {
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
-/** The deploy key, set up from Settings as a thumb does it; the root card is
- *  approved with the same key and PIN. Leaves the operator on the landing. */
+// Root approval uses the deploy key and PIN. Enrol through Settings and
+// return to the landing before the card appears.
 async function enrolDeployKey(screen: Screen, pin: string): Promise<void> {
   await screen.waitForSelector('[data-open-settings]');
   await screen.page.locator('[data-open-settings]').first().tap();
@@ -61,8 +57,8 @@ runIf('the root card is approved with the slide and the deploy PIN at iPhone met
     expect(knob.width, 'the root slide knob is a finger target').toBeGreaterThanOrEqual(44);
     await screen.shot('root-card');
 
-    // The document-level fallback would cover for a capture that never
-    // happened, so the capture itself is watched, as on the deploy card.
+    // The document-level fallback can hide failed pointer capture. Observe the
+    // capture call directly, as on the deploy card.
     await screen.page.evaluate(() => {
       const proto = HTMLElement.prototype as unknown as { setPointerCapture: (id: number) => void };
       const orig = proto.setPointerCapture;
@@ -97,18 +93,15 @@ runIf('the root card is approved with the slide and the deploy PIN at iPhone met
   });
 }, 90_000);
 
-// The operator, on device on 11 November: "The deploy and sudo cards have
-// some issue on the slider. I slide towards the right, and sometimes, the
-// slider returns to the left without moving to the next step."
-//
-// Measured here first: a slow slide on either card while the landing redraws
-// around it keeps the same knob and its capture, and arms (so a redraw is not
-// the cause). What sets these two sliders apart from Send and Stop, which the
-// operator has not reported, is that they sit in `#app` while it can scroll.
-// A pan taken by that container ends the pointer and snaps the knob back.
-// This engine cannot drive a finger's drag, so the story pins the mechanism
-// that stops the pan: a touch on either knob has its default cancelled, on
-// the landing that scrolls. Confirmed in simulator only as that mechanism.
+// On a phone, sliding deploy and root cards to the right sometimes returned the
+// slider to the left without advancing to PIN entry. A completed slide must advance.
+// A slow slide through landing redraws
+// was measured to preserve the knob and capture and to arm, so a redraw does
+// not explain the reported failure. Unlike Send and Stop, these cards sit in
+// the scrollable `#app`. A container pan cancels the pointer and resets the knob.
+// WebKit cannot synthesize a finger drag, so check cancellation of touch
+// defaults on the knob as the pan-prevention mechanism. This is simulator
+// evidence for the mechanism, not a phone gesture measurement.
 runIf('the deploy and root slides hold the touch on a landing that scrolls, and arm through redraws', async () => {
   await deviceStory('approve-slides-on-a-scrolling-landing', async (stack, screen) => {
     for (const name of ['alpha', 'beta', 'gamma']) await stack.startResident(name);
@@ -121,8 +114,8 @@ runIf('the deploy and root slides hold the touch on a landing that scrolls, and 
     await screen.waitForSelector(`[data-deploy-request="${deployId}"]`);
     await screen.waitForSelector(`[data-root-card="${rootId}"]`);
 
-    // The condition the defect needs: the container holding both cards can
-    // scroll. Without it a cancelled touch proves nothing about this screen.
+    // Require the card container to overflow: cancelling touch defaults in a
+    // non-scrollable landing would not exercise the reported condition.
     const scrolls = await screen.page.evaluate(() => {
       const app = document.getElementById('app')!;
       return app.scrollHeight > app.clientHeight;
@@ -152,8 +145,8 @@ runIf('the deploy and root slides hold the touch on a landing that scrolls, and 
         'knob touchstart': true, 'knob touchmove': true, 'label touchstart': false, 'label touchmove': false,
       });
 
-      // A slow slide while the landing redraws: residents' records arrive
-      // during it. The knob under the finger stays the same node throughout.
+      // Trigger a landing redraw during the slide and require knob identity
+      // to remain stable.
       await screen.page.evaluate((s) => {
         (window as unknown as { __knob: Element | null }).__knob = document.querySelector(`${s} [data-slider-knob]`);
       }, sel);
@@ -163,7 +156,7 @@ runIf('the deploy and root slides hold the touch on a landing that scrolls, and 
       await screen.page.mouse.down();
       const id = await stack.startResident(`${pick}-during`);
       await screen.page.mouse.move(track.x + track.width / 2, y, { steps: 10 });
-      // The new row drawn is a redraw of the landing, mid-slide.
+      // The new resident row signals that the landing redrew during the slide.
       await screen.page.waitForSelector(`[data-resident="${id}"]`, { state: 'attached', timeout: ACTION_TIMEOUT });
       await screen.page.mouse.move(track.x + track.width - 8, y + 3, { steps: 10 });
       const same = await screen.page.evaluate((s) => (window as unknown as { __knob: Element | null }).__knob

@@ -32,13 +32,13 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 
 // ------------------------------------------------------------------ fakes
 
-/// Stands in for `systemd-run`: records every call, answers `active()` from
-/// a flag, and, when built with [`FakeRunner::holding`], parks inside `run`
-/// until the test releases it.
+/// Replaces `systemd-run`: records every call and returns `active()` from a
+/// flag. When built with [`FakeRunner::holding`], `run` blocks until the test
+/// releases it.
 struct FakeRunner {
     calls: Mutex<Vec<(Vec<String>, String)>>,
     active: AtomicBool,
-    /// How many times `active()` was asked.
+    /// How many times `active()` was called.
     active_calls: AtomicUsize,
     /// When set, `run` reports that the run could not start.
     fail_run: AtomicBool,
@@ -46,7 +46,8 @@ struct FakeRunner {
     hold: Option<Hold>,
 }
 
-/// Where a holding runner reports that it started, and waits for release.
+/// A holding runner sends on the first channel when `run` starts, then
+/// receives on the second before returning.
 type Hold = (Mutex<mpsc::Sender<()>>, Mutex<mpsc::Receiver<()>>);
 
 impl FakeRunner {
@@ -110,7 +111,7 @@ impl RootRunner for FakeRunner {
     }
 }
 
-/// Answers every connection as the resident `model_id`, or as no resident.
+/// Returns the same `model_id`, or no resident, for every connection.
 struct FakeSession(Option<String>);
 
 impl PeerSession for FakeSession {
@@ -316,8 +317,8 @@ impl Card {
         }
     }
 
-    /// The next result that ends a request. A `running` result, which every
-    /// approval publishes first, is passed over; `next_root_result` sees it.
+    /// The next result that ends a request. It skips the `running` result
+    /// every approval publishes first, which `next_root_result` returns.
     async fn root_result(&mut self) -> RootResult {
         loop {
             let result = self.next_root_result().await;
@@ -553,8 +554,8 @@ async fn busy_while_the_unit_is_active_at_startup_until_the_sweep_sees_it_end() 
     let mut first = Asker::ask(&stack.stage, &["id"], "/").await;
     assert_eq!(first.answer().await["outcome"], "busy");
 
-    // The unit is reported active, but the slot is what says "running":
-    // with the unit gone the slot must still clear only through the sweep.
+    // The slot's state, not the unit's, makes a request busy. After the unit
+    // stops reading active, only the sweep clears the slot.
     stack.runner.active.store(false, Ordering::SeqCst);
     let root = Arc::clone(&stack.root);
     wait_async("the sweep frees the startup-running slot", || {
@@ -633,8 +634,8 @@ async fn a_caller_hanging_up_withdraws_the_card_and_nothing_runs() {
     let refused = card.root_result().await;
     assert_eq!(refused.outcome, RootOutcome::Refused);
     assert!(stack.runner.calls().is_empty());
-    // A withdrawal decided nothing: it goes to tracing, never to log.jsonl.
-    // Only the refused approval is recorded.
+    // A withdrawal is not an operator decision, so it goes to tracing and
+    // not to log.jsonl. Only the refused approval is recorded.
     assert_eq!(root_log(&stack.store), vec![LogEvent::RootRefused]);
 }
 
@@ -642,8 +643,8 @@ async fn a_caller_hanging_up_withdraws_the_card_and_nothing_runs() {
 /// hang-up. The shipped client never half-closes, so this is the only way a
 /// live client could withdraw itself without closing.
 ///
-/// Mutation: watch only for `POLLHUP`, not `POLLRDHUP`. Run: a half-close
-/// is not seen and no `Withdrawn` arrives.
+/// Mutation: poll only for `POLLHUP`, not `POLLRDHUP`. Run: the half-close
+/// is not detected and no `Withdrawn` arrives.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_half_closed_caller_is_a_hang_up() {
     let stack = start(Options::default()).await;
@@ -833,10 +834,10 @@ async fn a_deploy_inner_signature_for_the_same_id_is_refused() {
 /// Rule: an approval is single-use. The same signed approval sent again
 /// after the command ran is refused and nothing runs a second time.
 ///
-/// The mechanism (an id is taken at most once) is mutation-tested in
+/// The mechanism, taking an id at most once, is mutation-tested in
 /// `root::tests::an_id_is_taken_at_most_once`. Here the slot is already
-/// empty when the replay arrives, so no single mutation of the used-set
-/// alone makes this test fail; it pins the behaviour end to end.
+/// empty when the replay arrives, so no mutation of the used-id set alone
+/// makes this test fail. It checks the behaviour end to end.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reused_id_is_refused() {
     let k = key();
@@ -1277,8 +1278,8 @@ fn deploy_approval(meta: &StagedMeta, serial: u64, key: &SigningKey) -> Value {
     })
 }
 
-/// A positive result waits for protocol completion: a durable install can
-/// outlast the ordinary absence-probe interval. Nextest bounds a true hang.
+/// Reads without a timeout, because an install that writes to disk can take
+/// longer than [`WAIT`]. The nextest timeout bounds a hang.
 async fn deploy_result(card: &mut Card) -> proto::update::DeployResult {
     loop {
         let mut line = String::new();
@@ -1363,8 +1364,8 @@ async fn while_a_root_command_runs_deploys_wait_and_the_reader_does_not() {
     assert_eq!(result.message, "Not installed: a root command is running.");
     assert!(stack.store.pending().is_some());
 
-    // An awaiting deploy written by hand; a commit for it must be answered
-    // while the root command is still parked in the runner.
+    // A hand-written awaiting deploy. Its commit must be answered while the
+    // root command is still blocked in the runner.
     stack.store.clear_pending().unwrap();
     stack
         .store
@@ -1512,7 +1513,7 @@ async fn a_deploy_card_and_a_root_card_each_verify_against_their_own_record() {
     assert_eq!(result.outcome, DeployOutcome::AwaitingCommit, "{result:?}");
 }
 
-// ---------------------------------------------------------- security wave
+// ------------------- log growth, rate limit, connection permits, untrust race
 
 /// Rule: a request that reaches the phone writes nothing to `log.jsonl`
 /// (only decisions and outcomes are logged there), so a resident cannot

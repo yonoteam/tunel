@@ -1,45 +1,27 @@
 /**
- * The confirmation behind the context gauge.
- *
- * The same bottom sheet Remove already uses. This app has exactly one
- * confirmation idiom and a second one would be its own defect — so the shape,
- * the scrim, the dismiss-on-backdrop and the two-button row are all the
- * removal sheet's, and only the words differ.
- *
- * The paragraph about files is the load-bearing one and is a deliberate echo of
- * the removal sheet's "The files are untouched". The fear a person has here is
- * that they are about to lose their work, and the answer to a fear is a
- * sentence, not a tooltip.
+ * Match the removal confirmation's sheet, scrim, backdrop dismissal and button
+ * row so confirmations remain consistent. State visibly that files are
+ * untouched, as in the removal sheet, to address concern about losing work.
  */
 import { dismissible, el } from './parts.js';
 import { noNumberReason } from './gauge.js';
 import type { CompactStatus } from '../model/types.js';
 import type { ModelRow } from './types.js';
 
-/** Roughly, and in the operator's own units. The exact figure is on the gauge;
- *  what the sentence is for is scale. */
 function thousands(n: number): string {
   return n.toLocaleString('en-US');
 }
 
-/** What the sheet says about a session with no number to show.
- *
- *  Two causes, two sentences. The wire keeps them separable precisely so this
- *  can tell them apart: explaining a harness that never reported its window
- *  with the stale-shim sentence would send the operator to stop and restart a
- *  session that would behave identically afterwards. */
+/** Distinguish missing usage from a missing context window. Restarting cannot
+ *  fix a harness that reports usage without a window size. */
 function unknownSentence(row: ModelRow | undefined): string {
   return noNumberReason(row) === 'no-window'
     ? 'No percentage — the harness didn’t say how large its context is.'
     : 'Unknown. Restart the session to see it.';
 }
 
-/** The outcome line, in the operator's words rather than the server's.
- *
- *  Every word the server can answer with gets a sentence of its own, the same
- *  discipline the removal outcomes follow. `busy` in particular is not a
- *  failure and must not read as one: nothing was attempted and asking again in
- *  a moment works. */
+/** The status text gives each outcome its own sentence. In particular, `busy` means nothing
+ *  was attempted and retrying after the turn can succeed. */
 export function compactStatusText(s: CompactStatus): string {
   if (s.state === 'pending') return 'Compacting… this can take a minute.';
   if (s.state === 'unacknowledged') {
@@ -54,18 +36,15 @@ export function compactStatusText(s: CompactStatus): string {
       return 'The session didn’t answer. Restart it, then try again.';
     case 'refused':
     case 'failed':
-      // The harness's own sentence where there is one. It says more than any
-      // word this app would put in its place — a refused compaction on Claude
-      // answers "Not enough messages to compact.", which is actionable in a
-      // way "failed" is not.
+      // Preserve actionable harness detail, such as Claude's
+      // "Not enough messages to compact.", instead of a generic failure.
       return s.detail ?? 'Compacting failed.';
     default:
       return `Failed (${s.result ?? 'unknown'}).`;
   }
 }
 
-/** Which tone the outcome reads as. `busy` is informational: nothing went
- *  wrong and nothing was lost, and there is something to try again. */
+/** The status class treats `busy` as informational: nothing was lost and the operator can retry. */
 export function compactStatusClass(s: CompactStatus): string {
   if (s.state === 'pending') return 'is-pending';
   if (s.state === 'unacknowledged') return 'is-halt';
@@ -78,8 +57,8 @@ export interface CompactSheetView {
   readonly modelId: string;
   readonly row?: ModelRow;
   readonly status?: CompactStatus;
-  /** Context may be readable while compaction is not measured for this
-   *  execution route. Independent sessions retain the historical default. */
+  /** A route can report context usage without a measured compaction action.
+   *  Omission enables compaction for independent sessions. */
   readonly canCompact?: boolean;
 }
 
@@ -94,8 +73,7 @@ export function renderCompactSheet(v: CompactSheetView, h: CompactSheetHandlers)
 
   const wrap = el('div', { className: 'sheetwrap' });
   wrap.setAttribute('data-compact-wrap', '');
-  // Only a tap on the dimmed area itself, never one that started inside the
-  // sheet and bubbled out of it.
+  // A click bubbling from inside the sheet must not dismiss it.
   wrap.addEventListener('click', (ev) => { if (ev.target === wrap) h.onCloseCompact(); });
 
   const sheet = el('div', { className: 'sheet' });
@@ -127,9 +105,8 @@ export function renderCompactSheet(v: CompactSheetView, h: CompactSheetHandlers)
     sheet.appendChild(unavailable);
   }
 
-  // Only where the harness reports one. Codex says how full it is and not what
-  // it does about it, so a Codex sheet omits this rather than inventing a
-  // number the code does not have.
+  // Codex reports usage without an automatic compaction threshold. Do not
+  // infer a threshold from usage alone.
   if (row?.context_threshold_pct !== undefined) {
     const t = el('p', { className: 'hint' },
       `This session compacts itself at about ${row.context_threshold_pct}%, so there is no hurry.`);
@@ -143,8 +120,7 @@ export function renderCompactSheet(v: CompactSheetView, h: CompactSheetHandlers)
     if (status.result !== undefined) line.setAttribute('data-compact-result', status.result);
     line.setAttribute('role', 'status');
     line.appendChild(el('div', { className: 's-main' }, compactStatusText(status)));
-    // Only a red line can be put away, and only this compact: the next tap
-    // signs a new nonce and its outcome shows again.
+    // Key dismissal by nonce so a new compact request shows its outcome again.
     const red = compactStatusClass(status) === 'is-halt';
     const key = `compact:${v.modelId}:${status.nonce ?? `${status.state}:${status.result ?? ''}`}`;
     if (!red || dismissible(line, key)) sheet.appendChild(line);
@@ -153,15 +129,13 @@ export function renderCompactSheet(v: CompactSheetView, h: CompactSheetHandlers)
   const no = el('button', { className: 'btn btn--wide' }, 'Not now') as HTMLButtonElement;
   no.setAttribute('data-compact-no', '');
   no.addEventListener('click', () => h.onCloseCompact());
-  // Accent and deliberately not the halt red that Remove wears. Compacting
-  // costs the model's memory of the detail; it deletes nothing on the server,
-  // and dressing it as a destructive act would make the two look alike.
   sheet.appendChild(no);
   if (canCompact && h.onCompact) {
+    // Use the accent color to distinguish compaction, which loses context detail
+    // but deletes no server files, from destructive removal.
     const yes = el('button', { className: 'btn btn--wide btn--accent' }, 'Compact') as HTMLButtonElement;
     yes.setAttribute('data-compact-yes', '');
-    // Held only while one is actually in flight. A second tap would send a second
-    // signed compact for a conversation the first may already have summarised.
+    // Prevent a second request from compacting an already summarised conversation.
     yes.disabled = status?.state === 'pending';
     yes.addEventListener('click', () => h.onCompact!(v.modelId));
     sheet.appendChild(yes);

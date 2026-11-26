@@ -1,4 +1,3 @@
-// Finished-child count, paging and nesting in real WebKit at iPhone metrics.
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';

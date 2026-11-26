@@ -34,9 +34,8 @@ describe('the span a reader holds', () => {
     expect(s.windows).toHaveLength(2);
   });
 
-  // A rail jump resets the span before it asks, so an append already
-  // in flight for the old span still arrives afterwards. Admitting it would
-  // splice unrelated text into the middle of a file.
+  // A rail jump resets the span before an old append response may arrive.
+  // Reject that response rather than splice unrelated text into the new span.
   it('discards a window that neither abuts the span nor extends the prefix', () => {
     let s = admit(emptySpan('m1', 'f', 100000), w(50000, 'x'.repeat(10)));
     s = admit(s, w(90000, 'y'.repeat(10)));
@@ -46,35 +45,34 @@ describe('the span a reader holds', () => {
 
   it('trims an overlapping prepend in bytes, not in code units', () => {
     let s = admit(emptySpan('m1', 'f', 30), w(20, 'tail'));
-    s = admit(s, w(0, 'é'.repeat(12)));       // 24 bytes, overlapping lo by 4
+    s = admit(s, w(0, 'é'.repeat(12)));       // The 24-byte response overlaps the current start by 4 bytes.
     expect(spanLo(s)).toBe(0);
     expect(spanHi(s)).toBe(24);
     expect(enc.encode(s.windows[0]!.text!).length).toBe(20);
   });
 
-  // `lo` is deliberately far above WINDOW_TARGET_BYTES here. A fixture with
-  // `lo` below it only ever exercises the clamp at zero, which is the one case
-  // that never tests convergence at all.
+  // Keep `lo` above `WINDOW_TARGET_BYTES` to exercise prefix convergence
+  // rather than only the clamp at zero.
   it('buffers a short prepend and asks from where the buffer ends', () => {
     const lo = 60000;
     let s = admit(emptySpan('m1', 'f', 200000), w(lo, 'b'.repeat(100)));
     expect(nextRequest(s, 'top')).toBe(lo - WINDOW_TARGET_BYTES);
-    s = admit(s, w(lo - WINDOW_TARGET_BYTES, 'a'.repeat(500)));   // comes back short
-    expect(spanLo(s)).toBe(lo);                                    // not spliced yet
+    s = admit(s, w(lo - WINDOW_TARGET_BYTES, 'a'.repeat(500)));   // The short response still needs another request to reach the held span.
+    expect(spanLo(s)).toBe(lo);                                    // Do not splice the prefix before it reaches the held span.
     expect(nextRequest(s, 'top')).toBe(lo - WINDOW_TARGET_BYTES + 500);
   });
 
   it('never asks for a negative offset', () => {
-    // The wire's `offset` is a u64. A prepend near the top of a file must
-    // clamp, and the clamp must not be mistaken for the convergence above.
+    // Wire offsets are unsigned `u64`. Test the zero clamp separately
+    // from prefix convergence.
     const s = admit(emptySpan('m1', 'f', 40000), w(1000, 'b'.repeat(100)));
     expect(nextRequest(s, 'top')).toBe(0);
   });
 
   it('splices the prefix in when it finally reaches the span', () => {
     let s = admit(emptySpan('m1', 'f', 40000), w(1000, 'b'.repeat(100)));
-    s = admit(s, w(0, 'a'.repeat(400)));      // short of 1000
-    s = admit(s, w(400, 'a'.repeat(600)));    // now reaches it
+    s = admit(s, w(0, 'a'.repeat(400)));
+    s = admit(s, w(400, 'a'.repeat(600)));
     expect(spanLo(s)).toBe(0);
     expect(s.prefix).toHaveLength(0);
   });
@@ -100,9 +98,8 @@ describe('the cap on what stays in the DOM', () => {
       .toHaveLength(MAX_LOADED_WINDOWS);
   });
 
-  // An evicted window that vanished would shorten the document above the
-  // reader and move the text under their thumb — the defect this round exists
-  // to remove, reintroduced by the fix for it.
+  // Removing an evicted window would shorten the document above the
+  // viewport and shift the text being read. Retain its measured height.
   it('leaves an evicted window behind as a spacer of the height it had', () => {
     const after = evict(filled(), 'bottom');
     expect(after.windows).toHaveLength(MAX_LOADED_WINDOWS + 4);
@@ -116,8 +113,8 @@ describe('the cap on what stays in the DOM', () => {
     expect(s.windows[s.windows.length - 1]!.text).toBeUndefined();
   });
 
-  // A spacer holds a position, so the span still starts at zero and there is
-  // nothing above it to prepend. The missing text is asked for as a refill.
+  // Spacers retain span positions. A missing head is refilled in place
+  // rather than requested as a prepend before offset zero.
   it('has nothing above it to prepend once its head is a spacer', () => {
     const s = evict(filled(), 'bottom');
     expect(spanLo(s)).toBe(0);

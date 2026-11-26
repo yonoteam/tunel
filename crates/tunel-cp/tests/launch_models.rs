@@ -1,9 +1,7 @@
-//! What each harness row offers a launch, which model the wheel opens on, the
-//! models used recently, and the check a launch is held to.
-//!
-//! Codex is a shell fake written into each test's own directory (the idiom of
-//! `tests/launch_models_codex.rs`); Ollama and its cloud catalogue are local
-//! HTTP fakes, so no test reaches ollama.com. The clock is injected.
+//! These tests exercise row offers, defaults, recents and launch validation with an injected clock,
+//! per-test Codex shell fixtures and local HTTP fixtures for Ollama and its catalogue. No test
+//! calls ollama.com. With no prior use, choose Codex's configured model or first listed model,
+//! Claude's opus, and Ollama's first local model or, if absent, its first cloud model.
 //!
 //! The operator's words, for the default the wheel opens on: "When nothing has
 //! been used yet, the wheel opens on the harness default: Codex's configured
@@ -36,30 +34,29 @@ const OLLAMA: LaunchRow = LaunchRow {
     provider: Some(Provider::Ollama),
 };
 
-/// A `model/list` reply cut to the fields that decide the offer; one row is
-/// hidden, and the order is not alphabetical.
+/// The reply includes hidden and visible entries in nonalphabetical order to check filtering without
+/// sorting.
 const MODEL_LIST_REPLY: &str = r#"{"id":2,"result":{"data":[{"id":"gpt-5.6-terra","displayName":"GPT-5.6-Terra","hidden":false},{"id":"gpt-5.6-sol","displayName":"GPT-5.6-Sol","hidden":false},{"id":"gpt-internal-preview","displayName":"Internal","hidden":true},{"id":"codex-mini","displayName":"Codex Mini"}]}}"#;
 
-/// A local listing: one local model, one pulled cloud model.
+/// The tags include a local model and a cloud model already pulled locally.
 const LOCAL_TAGS: &str = r#"{"models":[
   {"name":"qwen3:0.6b","model":"qwen3:0.6b"},
   {"name":"gpt-oss:120b-cloud","model":"gpt-oss:120b-cloud","remote_host":"https://ollama.com:443"}
 ]}"#;
 
-/// A local listing holding only a pulled cloud model.
+/// The tags include only a pulled cloud model to exercise cloud fallback.
 const CLOUD_ONLY_TAGS: &str = r#"{"models":[
   {"name":"gpt-oss:120b-cloud","model":"gpt-oss:120b-cloud","remote_host":"https://ollama.com:443"}
 ]}"#;
 
-/// The catalogue: the pulled model again under its catalogue name, and one
-/// not pulled.
+/// Repeat the pulled cloud model under its catalogue spelling and add an unpulled model to
+/// test deduplication.
 const CATALOGUE: &str = r#"{"models":[{"name":"gpt-oss:120b"},{"name":"deepseek-v4-pro"}]}"#;
 
 fn clock() -> i64 {
     1_000_000
 }
 
-/// A server that answers every request with `body`, on its own thread.
 fn http_fake(body: &str) -> String {
     let body = body.to_string();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -89,7 +86,7 @@ fn read_head(conn: &mut TcpStream) {
     }
 }
 
-/// An address nothing listens on: bound, then released.
+/// Release the bound port to obtain an address expected to refuse connections.
 fn closed_port() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -97,7 +94,6 @@ fn closed_port() -> String {
     base
 }
 
-/// One test's directory: fakes, the Codex home, and the store.
 struct Setup {
     dir: tempfile::TempDir,
 }
@@ -122,8 +118,8 @@ impl Setup {
         std::fs::write(self.path("codex-home").join("config.toml"), text).unwrap();
     }
 
-    /// A Codex app-server that answers `initialize`, reads `initialized` and
-    /// `model/list`, prints `reply`, and keeps its stdin open.
+    /// Complete the app-server handshake and model/list response while keeping stdin open,
+    /// matching the real harness lifecycle.
     fn codex(&self, reply: &str) -> String {
         let reply_file = self.path("model-list.json");
         std::fs::write(&reply_file, format!("{reply}\n")).unwrap();
@@ -168,8 +164,6 @@ impl Setup {
         }
     }
 
-    /// Launch models with Codex answering `MODEL_LIST_REPLY` and Ollama at
-    /// `base` with no catalogue.
     fn models(&self, ollama_base: String) -> LaunchModels {
         LaunchModels::new(
             self.probe(self.codex(MODEL_LIST_REPLY)),
@@ -195,16 +189,12 @@ fn on_disk(store: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(store.join(RECENTS_FILE)).unwrap()).unwrap()
 }
 
-// ----------------------------------------------------------------- the rows
-
 #[test]
 fn row_keys_are_the_harness_word_and_the_provider() {
     assert_eq!(CLAUDE.key(), "claude-code");
     assert_eq!(CODEX.key(), "codex");
     assert_eq!(OLLAMA.key(), "codex/ollama");
 }
-
-// ------------------------------------------------------------------- offers
 
 #[test]
 fn claude_offer_is_the_four_aliases_with_opus_as_default() {
@@ -247,9 +237,8 @@ fn codex_default_is_the_first_listed_when_the_config_names_none() {
     );
 }
 
-/// A configured model Codex does not list is what an untouched launch runs
-/// today, so it is offered as an ordinary row and the wheel opens on it, and
-/// a launch naming it passes the check.
+/// Offer a configured model even if model/list omits it, because an unchanged Codex launch
+/// would still select it.
 #[test]
 fn a_configured_model_codex_does_not_list_is_offered_and_is_the_default() {
     let s = Setup::new();
@@ -325,13 +314,14 @@ fn ollama_default_is_the_first_local_model_or_else_the_first_cloud_one() {
         );
         models.offer(OLLAMA, clock).default
     };
-    // A pulled cloud model listed first is not "the first local model".
+    // Place cloud first to prove the local default is selected by location rather than list
+    // position.
     let mixed = r#"{"models":[
       {"name":"gpt-oss:120b-cloud","remote_host":"https://ollama.com:443"},
       {"name":"qwen3:0.6b"}
     ]}"#;
     assert_eq!(default_for(mixed, None).as_deref(), Some("qwen3:0.6b"));
-    // Nothing local: the first cloud model, pulled or from the catalogue.
+    // Use the first cloud model only when no local model is offered.
     assert_eq!(
         default_for(CLOUD_ONLY_TAGS, Some(CATALOGUE)).as_deref(),
         Some("gpt-oss:120b-cloud")
@@ -372,8 +362,6 @@ fn ollama_unreachable_locally_is_unreachable_even_when_the_catalogue_answers() {
     assert!(!offer.complete);
 }
 
-// ------------------------------------------------------------------ recents
-
 #[test]
 fn recent_is_newest_first_deduplicated_and_capped() {
     let s = Setup::new();
@@ -400,7 +388,6 @@ fn recents_are_kept_per_row() {
     assert_eq!(models.answer(CODEX, "n2", clock).recent, ["gpt-5.6-sol"]);
 }
 
-/// The answer carries the asking nonce, the offer, and the harness default.
 #[test]
 fn an_answer_carries_its_nonce_the_offer_and_the_default() {
     let s = Setup::new();
@@ -466,8 +453,8 @@ fn an_unreadable_recents_file_reads_as_empty_and_is_replaced_on_the_next_record(
     }
 }
 
-/// A reader never waits on a write: with the file write held, the list
-/// already answers with the new model.
+/// Publish recent models in memory before persistence so readers can return the updated list
+/// while a file write is blocked.
 #[test]
 fn a_list_is_answered_while_a_write_is_held() {
     let s = Setup::new();
@@ -491,8 +478,6 @@ fn a_list_is_answered_while_a_write_is_held() {
     );
 }
 
-// -------------------------------------------------------------- the check
-
 #[test]
 fn check_offered_refuses_a_model_missing_from_the_last_complete_offer() {
     let s = Setup::new();
@@ -500,7 +485,8 @@ fn check_offered_refuses_a_model_missing_from_the_last_complete_offer() {
     models.answer(CODEX, "n", clock);
     assert!(models.check_offered(CODEX, "gpt-5.6-sol").is_ok());
     assert!(models.check_offered(CODEX, "gpt-retired").is_err());
-    // The remembered offer is the row's own: Claude's was never answered.
+    // Offer validation is per row. With no Claude answer yet, its check must remain
+    // permissive.
     assert!(models.check_offered(CLAUDE, "gpt-retired").is_ok());
     models.answer(CLAUDE, "n2", clock);
     assert!(models.check_offered(CLAUDE, "gpt-retired").is_err());
@@ -517,7 +503,7 @@ fn check_offered_passes_when_no_offer_was_answered_or_it_was_incomplete() {
     );
     assert!(models.check_offered(OLLAMA, "anything").is_ok());
     models.answer(OLLAMA, "n", clock);
-    // The catalogue did not answer: a cloud model it would list still passes.
+    // An incomplete catalogue cannot establish that an absent cloud model is unavailable.
     assert!(models
         .check_offered(OLLAMA, "deepseek-v4-pro:cloud")
         .is_ok());
@@ -525,8 +511,8 @@ fn check_offered_passes_when_no_offer_was_answered_or_it_was_incomplete() {
     assert!(models.check_offered(CODEX, "gpt-5.6-sol").is_ok());
 }
 
-/// Two asks for the Ollama row overlap, and the older one's Ollama answers
-/// last. The newer offer is the one the check reads.
+/// Order cached offers by request generation, not completion time. An older HTTP response can
+/// finish after and must not replace a newer offer used for validation.
 #[test]
 fn an_older_answer_finishing_last_does_not_replace_a_newer_one() {
     use std::sync::mpsc::channel;
@@ -542,11 +528,11 @@ fn an_older_answer_finishing_last_does_not_replace_a_newer_one() {
                 body.len()
             );
         };
-        // The first ask is held until released, then lists qwen3:0.6b.
+        // Hold the earlier request and return qwen3:0.6b after release.
         let (mut first, _) = listener.accept().unwrap();
         read_head(&mut first);
         held_tx.send(()).unwrap();
-        // The second ask is answered at once, without it.
+        // Return the newer request first, without qwen3:0.6b.
         let (mut second, _) = listener.accept().unwrap();
         read_head(&mut second);
         reply(&mut second, CLOUD_ONLY_TAGS);

@@ -1,18 +1,21 @@
 //! Waiting in tests: one deadline, and no duration at any call site.
 //!
-//! A test that waits says *what* it waits for and *how to tell*, never how
-//! long. A passing wait returns the moment its probe says so, so the deadline
-//! only decides how long a failure takes to report. It is one constant, so
-//! raising it is a reviewed change here rather than a bigger literal at a call
-//! site — and a wait expiring is a symptom to read, not a limit to raise.
+//! A test that waits states *what* it waits for and *how to detect it*, never
+//! how long. A passing wait returns as soon as its probe returns a value, so
+//! the deadline only sets how long a failure takes to report. The deadline is
+//! one constant, so raising it is a reviewed change here rather than a larger
+//! literal at a call site. An expired wait is a failure to diagnose, not a
+//! reason to raise the limit.
 //!
-//! The probe answers `Ok(Some(value))` when ready and `Ok(None)` for "not
-//! yet". `Err` means waiting cannot help — an I/O error, a disconnected
-//! channel, a poisoned lock, a subject process that exited — and fails at
-//! once. A probe holds no lock across the tick; it returns an owned answer.
+//! The probe returns `Ok(Some(value))` when ready and `Ok(None)` when not yet
+//! ready. `Err` means waiting cannot help (an I/O error, a disconnected
+//! channel, a poisoned lock, a subject process that exited), and the wait
+//! fails at once. A probe holds no lock across the tick and returns an owned
+//! value.
 
 /// Shared derivation code for conformance vectors. Vector data stays in one
-/// directory per generator; see `crates/proto/tests/vectors/README.md`.
+/// directory per generator, as `crates/proto/tests/vectors/README.md`
+/// describes.
 pub mod vectors;
 
 use std::future::Future;
@@ -22,8 +25,9 @@ use std::time::{Duration, Instant};
 /// return in milliseconds; this only bounds how long a failure takes to say so.
 pub const WAIT: Duration = Duration::from_secs(2);
 
-/// Bounds a real binary or script coming up under concurrent tests — a process
-/// start, not a product timing. Used as `wait_past(PROCESS_START, …)`.
+/// The time a real binary or script may take to start under concurrent
+/// tests. It bounds a process start, not a product timing. Used as
+/// `wait_past(PROCESS_START, …)`.
 pub const PROCESS_START: Duration = Duration::from_secs(10);
 
 const TICK: Duration = Duration::from_millis(5);
@@ -38,9 +42,9 @@ pub fn wait<T>(what: &str, probe: impl FnMut() -> Result<Option<T>, String>) -> 
     }
 }
 
-/// For a wait that legitimately outlasts [`WAIT`]: `constant` names the product
-/// constant (or [`PROCESS_START`]) it is slow on, and the deadline is that plus
-/// `WAIT`. Never a literal.
+/// For a wait that legitimately outlasts [`WAIT`]: `constant` is the product
+/// constant (or [`PROCESS_START`]) that makes the condition slow, and the
+/// deadline is that plus `WAIT`. Never a literal.
 #[track_caller]
 pub fn wait_past<T>(
     constant: Duration,
@@ -54,7 +58,7 @@ pub fn wait_past<T>(
 }
 
 /// [`wait`] returning the failure instead of panicking, for a caller that adds
-/// its own context — the daemon's state, say — before reporting it.
+/// its own context (the daemon's state, for example) before reporting it.
 pub fn try_wait<T>(
     what: &str,
     probe: impl FnMut() -> Result<Option<T>, String>,
@@ -62,8 +66,8 @@ pub fn try_wait<T>(
     poll(WAIT, what, probe)
 }
 
-/// [`wait_past`] returning the failure, for a caller that must clean up — kill
-/// a child that would otherwise outlive the test — before reporting it.
+/// [`wait_past`] returning the failure, for a caller that must clean up (kill
+/// a child that would otherwise outlive the test) before reporting it.
 pub fn try_wait_past<T>(
     constant: Duration,
     what: &str,
@@ -89,8 +93,8 @@ where
 }
 
 /// The one sanctioned sleep in a test: a deliberate interval in which nothing
-/// should happen. `why` is for the reader; prefer asserting the daemon is idle
-/// where that is the real claim.
+/// should happen. The `why` argument documents the interval for the reader.
+/// Where the real claim is that the daemon is idle, assert that instead.
 pub fn window(interval: Duration, why: &str) {
     let _ = why;
     std::thread::sleep(interval);
@@ -106,7 +110,8 @@ pub async fn window_async(interval: Duration, why: &str) {
 /// `target/<profile>/<name>`. Found from the test executable's own path
 /// (`target/<profile>/deps/<test>`), so it follows `CARGO_TARGET_DIR` and the
 /// profile. `cargo nextest run --workspace`, which the gate runs, builds every
-/// workspace binary; a narrower run may not have, and says so.
+/// workspace binary. After a narrower build the binary may be missing, and
+/// this panics with the command that builds it.
 #[track_caller]
 pub fn workspace_bin(name: &str) -> std::path::PathBuf {
     let exe = std::env::current_exe().expect("the test executable's path");
@@ -138,7 +143,7 @@ fn poll<T>(
     }
 }
 
-/// `None` means ask again after a tick.
+/// Returns `None` when the probe should be called again after a tick.
 fn judge<T>(
     what: &str,
     start: Instant,

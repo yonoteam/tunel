@@ -12,9 +12,9 @@ pub struct Client {
     session: Session,
 }
 
-// Manual impl: `Ws` and `Session` don't derive `Debug`, but tests want to
-// `.unwrap_err()` a `Result<Client, _>` without dragging session secrets
-// into the panic message.
+// The types `Ws` and `Session` do not derive `Debug`. Provide it so tests can
+// call `.unwrap_err()` on `Result<Client, _>` without exposing session secrets
+// in a panic.
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client").finish_non_exhaustive()
@@ -38,7 +38,8 @@ async fn expect_binary(ws: &mut Ws) -> anyhow::Result<Vec<u8>> {
         .ok_or_else(|| anyhow::anyhow!("connection closed mid-handshake"))
 }
 
-/// Pure: build the encrypted msg-3 payload (token + identity + PoP over the hash).
+/// Prepare the message-3 payload with proof of possession over the handshake
+/// hash. The caller encrypts it.
 pub fn build_pair_payload(
     keys: &Keys,
     token: &str,
@@ -61,28 +62,25 @@ pub async fn pair(
     expected_server_pub: &[u8],
 ) -> anyhow::Result<Client> {
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await?;
-    // Plaintext hello carries no secrets — just the intent to pair, and the
-    // schema this client speaks. A server on a different one refuses here.
+    // The plaintext greeting contains no secrets. State the pairing intent
+    // and schema version so an incompatible server can refuse before enrollment.
     ws.send(Message::Text(serde_json::to_string(&Hello::Pair {
         v: proto::frame::PROTO_V,
     })?))
     .await?;
     let mut hs = Handshake::xx_initiator(&keys.noise_priv)?;
-    // msg1
     ws.send(Message::Binary(hs.write_payload(&[])?)).await?;
-    // msg2
     let m2 = expect_binary(&mut ws).await?;
     hs.read_payload(&m2)?;
-    // Pin the server static key from the QR; abort on mismatch (no TOFU).
+    // Require the static key pinned by the QR. Never trust a key on first use.
     let server_pub = hs
         .remote_static()
         .ok_or_else(|| anyhow::anyhow!("server sent no static key"))?;
     if server_pub != expected_server_pub {
         anyhow::bail!("server key mismatch: pinned key from QR does not match responder");
     }
-    // Bind PoP to the session via the post-msg2 handshake hash.
+    // Bind proof of possession to this session using the post-message-2 hash.
     let payload = build_pair_payload(keys, token, name, &hs.handshake_hash());
-    // msg3 carries the encrypted enrollment payload.
     ws.send(Message::Binary(
         hs.write_payload(&serde_json::to_vec(&payload)?)?,
     ))

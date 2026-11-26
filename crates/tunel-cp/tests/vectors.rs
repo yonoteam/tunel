@@ -1,95 +1,45 @@
-//! Conformance vectors for the activity-map lifecycle words and the **trace body vocabulary** — the words this
-//! control plane puts into a resident's trace and the phone reads back out of
-//! it.
+//! Generate lifecycle-word and trace-body conformance vectors under the
+//! contract in `crates/proto/tests/vectors/README.md`. This generator owns
+//! every JSON file in `crates/proto/tests/vectors/tunel-cp/` and rejects
+//! unexpected files there. Vector data, manifests and ordering are local
+//! to each generator. JSON mutation helpers come from `proto::testing::vectors`.
 //!
-//! The format is documented once, in `crates/proto/tests/vectors/README.md`,
-//! and that document is the contract. This file is the second generator
-//! written against it, so it writes its own directory —
-//! `crates/proto/tests/vectors/tunel-cp/` — and owns it completely: it writes
-//! every `*.json` in it and fails on one it did not write. No vector data is
-//! shared with the generator in `crates/proto`: no index, no manifest, no
-//! ordering. The eight JSON mutation primitives come from
-//! `proto::testing::vectors`.
+//! Generate here because `tunel-cp` depends on `proto`, which cannot import
+//! the lifecycle, transcript and approval types defined in this crate.
+//! Construct and serialize Rust values as exemplars. Derive field removal,
+//! retyping, null, empty-string and surplus-field cases at every path.
+//! Measure Rust verdicts with the type's reader. Declare structural cases
+//! that field mutation cannot express, such as a wrong subtype namespace
+//! or the registry refusal representation substituted for wire data.
 //!
-//! ## Why a second generator rather than moving the types
+//! Omit `fault` because these readers define no closed runtime refusal
+//! vocabulary. Trace bodies have no distinguishing frame kind: dispatch
+//! uses body `type` and `subtype`, and `kinds` stays empty. The lifecycle-word
+//! suite also has no distinguishing kind. TypeScript readers route by shape
+//! name. For traces, acceptance means structured rendering and rejection
+//! means raw rendering, preserving unfamiliar records for inspection.
 //!
-//! `crates/proto/tests/vectors.rs` covers the shapes `proto` owns. These are
-//! not among them: `MarkKind`/`MarkDetail`/`MarkerBody` live in
-//! `crates/tunel-cp/src/lifecycle.rs`, the imported boundaries in
-//! `daemon/transcript.rs`, the approval card in `approval.rs`. `tunel-cp`
-//! depends on `proto` and not the reverse, so a generator in `proto` cannot
-//! see any of them, and moving them across would widen a crate boundary that
-//! is inside an open security audit for nothing the gate needs.
+//! A suite's `sides` claims a reader for every shape in that file. Keep
+//! `decision` and `approval_request` Rust-only: the phone sends action
+//! `decline`, not decision `declined`, and receives `request_record`'s
+//! projection rather than the pending request's `tool_use_id` and full `input`.
+//! The stored request has no trace `type` or `subtype`.
 //!
-//! ## What is generated, and what is declared
+//! Preserve distinct expiry and decline words and model messages. An expiry
+//! must tell the model the operator is away, not that permission was denied.
+//! Imported boundary variants separate failure reasons from unreadable-line
+//! counts. Serialization omits unused `unanswered`, `tunel_origin` and
+//! `unreadable_lines` fields. Activity states use kebab-case while Tunel
+//! trace subtypes use snake_case. Mixing namespaces prevents recognition.
 //!
-//! An exemplar is built by constructing the Rust value and serializing it, so
-//! it is the bytes this server writes rather than a fixture somebody typed.
-//! Every must-reject case is then derived from an exemplar mechanically — drop
-//! a field, retype it, null it, empty it, add a field nobody asked for — at
-//! every path in it, and **the verdict is measured by running the type's own
-//! reader**, never asserted by hand.
-//!
-//! Only the *structural* faults are declared: bytes that are not an object, a
-//! subtype from the wrong namespace, the registry file's shape put on the
-//! wire. Each of those is about no field, so nothing can derive them.
-//!
-//! ## No `fault`, and which sides
-//!
-//! **No refusal vocabulary.** Nothing in this system refuses a trace body at
-//! runtime and tells the operator why: these bodies are written here and read
-//! on the phone, and a Rust refusal is the type declining to describe the
-//! bytes rather than a word anybody reads. The format says a side without such
-//! a vocabulary omits `fault`, and these suites do.
-//!
-//! **`sides` is per suite, and it is what decides where a shape is written.**
-//! None of these shapes is identified by a frame kind — they all ride a
-//! `trace` frame and are told apart by `body.type` and `body.subtype`
-//! underneath it — so `kinds` is empty throughout and the TypeScript reader
-//! routes them by shape name instead, through the app's own `toTraceItems`.
-//! On that side "accept" means the app drew the record as the shape it claims
-//! and "reject" means it fell to the raw line, which is the only refusal a
-//! trace body has: `toTraceItems` cannot fail, deliberately, because a record
-//! nothing understands must still be readable.
-//!
-//! Two shapes are `["rust"]` all the same, and the reason is worth reading
-//! before moving one. `decision` is this control plane's own answer vocabulary
-//! and never reaches a phone at all — the word a device sends is the *action*
-//! (`decline`), which is a case in that suite rather than its subject.
-//! `approval_request` is the request as the **pending store** holds it, which
-//! carries `tool_use_id` and the whole tool `input` and carries no `type` or
-//! `subtype`; what a phone receives is `request_record`'s projection of it.
-//! Declaring `ts` on those bytes would measure the phone's card reader against
-//! a body it never sees. They therefore live in their own suite, since `sides`
-//! is a property of a file: a suite declaring a side is claiming a reader for
-//! **every** shape in it.
-//!
-//! ## What these vectors are for
-//!
-//! Four properties, each of which has a way of being got wrong that costs a
-//! record nobody can read:
-//!
-//! - **An expiry is not a decline.** Different words, different message. A
-//!   model that reads one for the other retries what it was told not to do.
-//! - **`keyboard_resume` cannot carry a failure's reason, and `unreadable`
-//!   cannot report lines it did not fail to parse.** The `subtype`-tagged enum
-//!   is what makes both inexpressible.
-//! - **Omitted keys stay omitted.** `unanswered`, `tunel_origin` and
-//!   `unreadable_lines` are read on the phone by *presence*, so a body writing
-//!   one as `null` is a different record.
-//! - **Two vocabularies on one wire.** `ResidentState`'s words are kebab-case
-//!   and ride the activity map; the `{"type":"tunel","subtype":…}` namespace is
-//!   snake_case and rides the trace. Reversing them puts a word in a durable
-//!   trace that no reader is looking for.
-//!
-//! ## Regenerating
+//! Regenerate with:
 //!
 //! ```text
 //! TUNEL_UPDATE_VECTORS=1 cargo test -p tunel-cp --test vectors
 //! ```
 //!
-//! Then read the diff. A change to it is a change to the protocol, and the
-//! point of checking the files in is that the diff is what review sees.
+//! Review the resulting diff because vector changes alter the recorded
+//! protocol contract.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -113,34 +63,28 @@ use tunel_cp::testing::{
     Boundary, ImportedBoundary, ImportedKind, ImportedRecord, Origin, Role, Source,
 };
 
-/// The format version, shared with every other generator. Bumped when a reader
-/// would have to change; see `crates/proto/tests/vectors/README.md`.
+/// Change the shared format version when vector readers must change.
+/// The contract is `crates/proto/tests/vectors/README.md`.
 const FORMAT: &str = "tunel-vectors/1";
 
-/// Which generator wrote the files, recorded in each one so that a reader
-/// holding a file knows where its shape is decided.
+/// The generator path recorded in every file to identify its schema source.
 const GENERATOR: &str = "crates/tunel-cp/tests/vectors.rs";
 
-/// The two side words. `BOTH` is what a suite declares when the phone reads
-/// the shape as well, which is most of this vocabulary.
+/// Declare both sides only for suites the phone also reads.
 const RUST: &str = "rust";
 const TS: &str = "ts";
 const BOTH: [&str; 2] = [RUST, TS];
 
-/// The directory this generator owns, under `crates/proto/tests/vectors/`.
-/// Named after this crate: one directory per generator, so neither has to know
-/// the other's file list.
+/// Each generator uses one directory so file ownership does not require sharing
+/// file lists across generators.
 const OWNED_DIR: &str = "tunel-cp";
 
-/// The field an unknown-field case adds. The same spelling the other generator
-/// uses, so a reader recognises the case without parsing its id.
+/// The surplus-field spelling matches the other generator's so the mutation is
+/// recognizable without decoding case ids.
 const SURPLUS_FIELD: &str = "a_field_from_a_later_server";
 
-/// One instant, used everywhere a body carries a time, so that a diff of these
-/// files is never a diff of the clock.
+/// Fix timestamps so regenerated files do not differ with wall-clock time.
 const WHEN: u64 = 1_786_713_766_236;
-
-// ---------------------------------------------------------------- the format
 
 #[derive(Serialize)]
 struct Suite {
@@ -148,17 +92,15 @@ struct Suite {
     suite: &'static str,
     generator: &'static str,
     surface: &'static str,
-    /// Always `json` here: none of these bodies is a signature's subject, so
-    /// nothing about them survives in bytes and not in a value.
+    /// The subjects are JSON values because these bodies do not require
+    /// byte-exact signature verification.
     subject: &'static str,
     signed: bool,
-    /// The strictness table, per surface rather than per protocol.
+    /// Specify unknown-field policy per surface rather than for the whole protocol.
     unknown_fields: &'static str,
-    /// The languages that assert this suite.
     sides: Vec<&'static str>,
-    /// Where the sides deliberately disagree, with the reason. Empty while
-    /// only one side asserts: a suite no second side reads cannot claim a
-    /// disagreement.
+    /// Declare reader disagreements and their reasons only for suites
+    /// with readers on both sides.
     asymmetries: Vec<Value>,
     shapes: BTreeMap<&'static str, ShapeInfo>,
     cases: Vec<Case>,
@@ -166,9 +108,9 @@ struct Suite {
 
 #[derive(Serialize)]
 struct ShapeInfo {
-    /// The frame kinds that carry this shape — empty throughout, because these
-    /// shapes are not identified by a frame kind. Every one of them rides a
-    /// `trace` frame and is dispatched on `type` and `subtype` inside the body.
+    /// The list is empty because routing uses shape names rather than frame
+    /// kinds. Trace body readers distinguish `type` and `subtype` within
+    /// `trace` frames.
     kinds: Vec<&'static str>,
     note: &'static str,
 }
@@ -204,9 +146,7 @@ struct Input {
 #[derive(Serialize, PartialEq, Eq, Debug)]
 struct Verdict {
     outcome: &'static str,
-    /// Absent throughout, and deliberately: see this file's header. The format
-    /// says a side with no closed refusal vocabulary omits it, and a reader
-    /// that does not have the concept ignores it.
+    /// Omit when no closed refusal vocabulary exists, as the format requires.
     #[serde(skip_serializing_if = "Option::is_none")]
     fault: Option<&'static str>,
 }
@@ -216,33 +156,25 @@ impl Input {
         Self { json }
     }
 
-    /// The artefact as one string, for deduplication only.
+    /// Canonical JSON string used only for case deduplication.
     fn key(&self) -> String {
         self.json.to_string()
     }
 }
 
-/// The two outcome words. Written here rather than spelled at each use, so
-/// that a verdict computed for one side and a verdict declared for the other
-/// cannot differ by a typo.
+/// Measured Rust and declared TypeScript verdicts share outcome spellings to
+/// prevent differences caused by typos.
 const ACCEPT: &str = "accept";
 const REJECT: &str = "reject";
 
-// ----------------------------------------------------- the shapes and probes
-
-/// A real reader, as the derivation reaches it: whether this type describes
-/// these bytes.
+/// A probe that reports whether the shape's reader accepts this JSON value.
 type Probe = Box<dyn Fn(&Value) -> bool>;
 
-/// The probe for a shape is the type's own `Deserialize`.
-///
-/// For `ApprovalRequest` that is a reader production runs: a held request is
-/// written to the pending store and read back by whatever control plane starts
-/// next, so a name that only serializes is a card that comes back from a
-/// restart unanswerable. For the rest it is the declaration of the shape
-/// rather than a parser anything runs — these bodies are written here and read
-/// on the phone — and the unit tests beside each type already treat it that
-/// way.
+/// The probe uses the type's `Deserialize` implementation. Production reloads
+/// `ApprovalRequest` from the pending store, so a serialization-only check
+/// would miss requests that become unanswerable after restart. For trace
+/// bodies, deserialization checks the declared Rust shape while the phone is
+/// the production reader.
 fn reads<T: DeserializeOwned>() -> Probe {
     Box::new(|value: &Value| serde_json::from_value::<T>(value.clone()).is_ok())
 }
@@ -250,10 +182,9 @@ fn reads<T: DeserializeOwned>() -> Probe {
 struct ShapeSpec {
     name: &'static str,
     note: &'static str,
-    /// Named exemplars, each the serialization of a constructed Rust value.
     exemplars: Vec<(&'static str, Value)>,
     probe: Probe,
-    /// Faults that are about no field of any exemplar.
+    /// Structural cases cannot be derived by mutating an exemplar field.
     structural: Vec<(&'static str, Value)>,
 }
 
@@ -352,14 +283,12 @@ fn lifecycle_word_refuses_object_kind() {
     ));
 }
 
-/// The body a mark of this kind becomes, built the way the daemon builds one.
 fn marker(kind: MarkKind, reason: Option<&str>) -> Value {
     MarkerBody::of(kind, WHEN, reason.map(str::to_string)).to_body()
 }
 
-/// The lifecycle's own account of a refused connection, taken from the table
-/// that decides it rather than retyped here — it is the only mark that carries
-/// a sentence, and the sentence is the daemon's.
+/// Obtain the `ConnectionRefused` mark and reason from the lifecycle table
+/// instead of duplicating the server's explanation.
 fn the_one_mark_with_an_account() -> (MarkKind, Option<&'static str>) {
     let mark = lifecycle::mark(
         ResidentState::Starting,
@@ -370,21 +299,13 @@ fn the_one_mark_with_an_account() -> (MarkKind, Option<&'static str>) {
     (mark.kind, mark.reason)
 }
 
-/// One mark per refusal word and one per refused command, named after the pair
-/// it carries.
-///
-/// The twin of `refusal_pairs` in `crates/proto/tests/vectors.rs`, and
-/// deliberately a copy rather than an import: a generator cannot use another
-/// generator's test binary, and this file already carries its own `walk`,
-/// `push` and `escape` for the same reason. The argument for zipping the two
-/// lists rather than crossing them is written out there.
-///
-/// Why it is needed *here* as well as there: the same two words ride two
-/// surfaces. On `control` they are a `refused` frame body, which the phone
-/// reads with `parseRefused` and draws through `model/refusals.ts`; inside a
-/// session's trace they are this mark, which the phone draws through
-/// `trace.ts`. Two tables, two readers, and an exemplar on one surface holds
-/// neither of the other's.
+/// Cover every refused-command and reason word by cycling the shorter list.
+/// An exhaustive cross-product is unnecessary for independent word lookup.
+/// Keep trace exemplars here and control-frame exemplars in the proto
+/// generator: the app reads control refusals through `parseRefused` and
+/// `model/refusals.ts`, and trace refusals through `trace.ts`. Coverage of
+/// one reader does not establish coverage of the other. Each generator
+/// owns its data because one cannot import another's integration-test binary.
 fn refusal_pairs() -> Vec<(&'static str, RefusedCommand, RefusalReason)> {
     let commands = RefusedCommand::ALL;
     let reasons = RefusalReason::ALL;
@@ -392,8 +313,8 @@ fn refusal_pairs() -> Vec<(&'static str, RefusedCommand, RefusalReason)> {
         .map(|i| {
             let command = commands[i % commands.len()];
             let because = reasons[i % reasons.len()];
-            // See the twin: an exemplar name is `&'static str` throughout, and
-            // one built from two wire words has to be made to live that long.
+            // Keep generated exemplar names for the process lifetime because
+            // shape specifications require `&'static str`.
             let name: &'static str =
                 Box::leak(format!("{}_{}", command.as_wire(), because.as_wire()).into_boxed_str());
             (name, command, because)
@@ -423,10 +344,8 @@ fn marker_shapes() -> Vec<ShapeSpec> {
             ("stopped", marker(MarkKind::Stopped, None)),
             ("exited", marker(MarkKind::Exited, None)),
             ("unreachable", marker(MarkKind::Unreachable, None)),
-            // The two words ride flat beside `subtype`. Nested
-            // (`{"refused":{…}}`) is the registry file's shape, which no client
-            // has ever seen, and one of this suite's structural cases is that
-            // shape put on the wire.
+            // The wire flattens command and reason beside `subtype`. Test the
+            // registry's nested representation separately as an invalid wire shape.
             (
                 "refused",
                 marker(
@@ -437,9 +356,8 @@ fn marker_shapes() -> Vec<ShapeSpec> {
                     None,
                 ),
             ),
-            // The only mark that carries an account, and the account is the
-            // table's own sentence: no state word says why a launch that never
-            // connected was disbelieved rather than merely lost.
+            // Use the table's `ConnectionRefused` reason to distinguish an
+            // unverified launch connection from other stopped outcomes.
             ("stopped_with_an_account", marker(accounted, account)),
         ]
         .into_iter()
@@ -448,9 +366,8 @@ fn marker_shapes() -> Vec<ShapeSpec> {
         probe: reads::<MarkerBody>(),
         structural: vec![
             (
-                // The registry file's shape on the wire. Externally tagged,
-                // because that file is a Rust structure two processes read
-                // back; the phone has never seen it and does not read it.
+                // The registry uses external enum tagging for local persistence.
+                // The phone's trace reader does not accept that nested representation.
                 "the_registry_files_nested_refusal",
                 json!({
                     "type": "tunel",
@@ -459,56 +376,44 @@ fn marker_shapes() -> Vec<ShapeSpec> {
                 }),
             ),
             (
-                // `ResidentState::as_wire`'s spelling of the same concept. It
-                // rides the activity map, not the trace, and the two have been
-                // confused before.
+                // Activity states use kebab-case, whereas trace subtypes use snake_case.
                 "a_kebab_case_state_word_as_a_subtype",
                 json!({ "type": "tunel", "subtype": "handed-off", "state_since": WHEN }),
             ),
             (
-                // The imported vocabulary's word in the `tunel` namespace.
+                // Imported boundaries use a separate subtype namespace.
                 "a_subtype_from_the_imported_vocabulary",
                 json!({ "type": "tunel", "subtype": "keyboard_resume", "state_since": WHEN }),
             ),
             (
-                // `type` is the field a reader dispatches on, and it decides
-                // whether the record is this control plane's or the harness's.
+                // The body `type` selects the Tunel or harness record reader.
                 "a_harness_records_kind",
                 json!({ "type": "assistant", "subtype": "stopped", "state_since": WHEN }),
             ),
             (
-                // Measured, and not what anyone would have written down: a
-                // `subtype` that is a *number* selects a variant by its
-                // position in the declaration, so `4` reads back as the fifth
-                // word. Nothing writes one and no reader on the phone would
-                // draw one, but the vectors say what these bytes do rather than
-                // what they ought to — and this is the case that says a
-                // reordering of the variants is a change to what a numeric
-                // subtype means.
+                // Numeric subtypes deserialize by variant ordinal: 4 selects the fifth
+                // variant. The phone does not render that number as a marker. Record
+                // the actual reader behavior, since enum reordering changes its meaning
+                // even though the writer never emits a numeric subtype.
                 "a_subtype_given_as_a_variant_ordinal",
                 json!({ "type": "tunel", "subtype": 4, "state_since": WHEN }),
             ),
             (
-                // A word off `Object.prototype`. Nothing mints one and no type
-                // here can express one, and it is a case because the *lookup*
-                // on the other side is a table indexed by a word that arrived
-                // over the wire: a phone that read this one as a member would
-                // draw a function where a mark belongs. Stated as bytes so that
-                // the rule is part of what the two languages agree on rather
-                // than a convention one of them remembers.
+                // Reject inherited `Object.prototype` names as marker table entries.
+                // Otherwise lookup could select a function instead of a declared marker.
+                // Include explicit bytes to check agreement across both readers.
                 "a_subtype_from_the_prototype_chain",
                 json!({ "type": "tunel", "subtype": "toString", "state_since": WHEN }),
             ),
             (
-                // The same for the field that decides which reader runs at all.
+                // Check prototype-chain rejection in record-type dispatch too.
                 "a_record_type_from_the_prototype_chain",
                 json!({ "type": "toString", "subtype": "stopped", "state_since": WHEN }),
             ),
             (
-                // The two refusal words on a subtype that is not `refused`.
-                // The type cannot express it, so no site can write one; a
-                // reader tolerates the surplus and drops it, and this case is
-                // what states which of those two is true.
+                // The writer cannot attach refusal fields to a stopped variant, but
+                // the reader may tolerate and discard surplus fields. Measure that
+                // difference rather than inferring rejection from the type's fields.
                 "refusal_words_on_a_lifecycle_mark",
                 json!({
                     "type": "tunel",
@@ -522,7 +427,6 @@ fn marker_shapes() -> Vec<ShapeSpec> {
     }]
 }
 
-/// One imported conversational record, as the pick-up path writes it.
 fn imported(role: Role, typed: bool, unanswered: bool) -> Value {
     let word = match role {
         Role::User => "user",
@@ -534,8 +438,8 @@ fn imported(role: Role, typed: bool, unanswered: bool) -> Value {
         role,
         at: WHEN,
         message: json!({ "role": word, "content": [{ "type": "text", "text": "said" }] }),
-        // Written only where a person typed it, which is the same marker
-        // `deliver_chat` puts on the operator's own words.
+        // Use the same operator-origin marker as `deliver_chat` only for
+        // text typed by a person.
         tunel_origin: typed.then_some(Origin::Operator),
         unanswered,
     })
@@ -560,23 +464,18 @@ fn imported_shapes() -> Vec<ShapeSpec> {
                    `\"type\": \"imported\"` is its own kind, not a witnessed kind with a label \
                    added, and the two markers it can carry are omitted rather than written false",
             exemplars: vec![
-                // The plain case: five keys and no more.
                 ("said", imported(Role::Assistant, false, false)),
-                // What a person typed, which is the only thing that carries
-                // the origin marker.
                 ("typed", imported(Role::User, true, false)),
-                // A turn the session was stopped before it could answer. The
-                // reply was never persisted anywhere, so this is not a reply
-                // that failed to arrive.
+                // No assistant reply was persisted before the session stopped.
+                // This differs from a persisted reply lost during delivery.
                 ("dangling", imported(Role::User, true, true)),
             ],
             probe: reads::<ImportedRecord>(),
             structural: vec![
                 (
-                    // The distinction the kind exists for: an agent reading a
-                    // trace tells witnessed from imported by reading a field,
-                    // and a single-variant type is what makes the wrong answer
-                    // unbuildable rather than merely unwritten.
+                    // The imported kind explicitly distinguishes transcript backfill
+                    // from witnessed records. Its single-variant type prevents writing
+                    // a witnessed kind through this constructor.
                     "a_witnessed_kind",
                     json!({
                         "type": "tunel", "source": "terminal", "role": "user",
@@ -584,8 +483,7 @@ fn imported_shapes() -> Vec<ShapeSpec> {
                     }),
                 ),
                 (
-                    // "Imported" says only that the tunnel did not see it
-                    // happen; the source is a closed set all the same.
+                    // Import status does not make source open-ended. Require a declared source.
                     "a_source_nothing_declares",
                     json!({
                         "type": "imported", "source": "phone", "role": "user",
@@ -601,25 +499,22 @@ fn imported_shapes() -> Vec<ShapeSpec> {
                    the other's field",
             exemplars: vec![
                 (
-                    // A transcript read whole. `unreadable_lines` is omitted,
-                    // not written as 0: a zero reads as a claim rather than as
-                    // silence.
+                    // Omit `unreadable_lines` when the whole transcript parsed, instead
+                    // of serializing an explicit zero.
                     "keyboard_resume",
                     boundary(Boundary::KeyboardResume {
                         unreadable_lines: 0,
                     }),
                 ),
                 (
-                    // A transcript read in part, which is a weaker claim and
-                    // says so.
+                    // The line count identifies a partially parsed transcript.
                     "keyboard_resume_partly_read",
                     boundary(Boundary::KeyboardResume {
                         unreadable_lines: 3,
                     }),
                 ),
                 (
-                    // The honest failure: a hole the operator can see beats a
-                    // conversation that silently resumes.
+                    // Mark failed transcript reads so missing conversation text is visible.
                     "unreadable",
                     boundary(Boundary::Unreadable {
                         reason: "the transcript could not be found".into(),
@@ -629,10 +524,8 @@ fn imported_shapes() -> Vec<ShapeSpec> {
             probe: reads::<ImportedBoundary>(),
             structural: vec![
                 (
-                    // A boundary claiming the transcript was and was not read.
-                    // No site can write one — the type has no field for it —
-                    // and this case is what states what a reader does with the
-                    // bytes anyway.
+                    // The typed `KeyboardResume` variant cannot emit a failure reason.
+                    // Measure how its reader treats those surplus bytes anyway.
                     "a_keyboard_resume_claiming_a_failures_reason",
                     json!({
                         "type": "imported", "source": "terminal",
@@ -641,9 +534,8 @@ fn imported_shapes() -> Vec<ShapeSpec> {
                     }),
                 ),
                 (
-                    // The same thing from the other side: a transcript that
-                    // could not be opened, reporting how many of its lines
-                    // would not parse.
+                    // An `Unreadable` boundary cannot emit a count of lines parsed
+                    // from a transcript that could not be opened.
                     "an_unreadable_reporting_lines_it_never_read",
                     json!({
                         "type": "imported", "source": "terminal",
@@ -651,11 +543,8 @@ fn imported_shapes() -> Vec<ShapeSpec> {
                     }),
                 ),
                 (
-                    // A word off `Object.prototype`, for the same reason it is
-                    // a case on a mark: the boundary vocabulary is a table
-                    // indexed by a word off the wire, and a reader that walked
-                    // out of it would draw a function where a hole in the
-                    // conversation belongs.
+                    // Reject prototype-chain names in the boundary subtype lookup,
+                    // which must select a declared boundary rather than an inherited function.
                     "a_subtype_from_the_prototype_chain",
                     json!({
                         "type": "imported", "source": "terminal",
@@ -663,35 +552,31 @@ fn imported_shapes() -> Vec<ShapeSpec> {
                     }),
                 ),
                 (
-                    // The lifecycle vocabulary's word in the imported
-                    // namespace. Deliberately two lists: neither of these
-                    // boundaries is a transition the control plane performed.
+                    // Keep imported boundaries separate from lifecycle transitions
+                    // performed by the control plane.
                     "a_subtype_from_the_lifecycle_vocabulary",
                     json!({
                         "type": "imported", "source": "terminal",
                         "subtype": "picked_up", "at": WHEN,
                     }),
                 ),
-                // A boundary with no `subtype` at all is not declared here: it
-                // is exactly `keyboard_resume` with its tag removed, so the
-                // derivation already produces those bytes and states the same
-                // thing under `keyboard_resume.remove.subtype`.
+                // Do not duplicate the missing-subtype case: field derivation already
+                // produces it as `keyboard_resume.remove.subtype`.
             ],
         },
     ]
 }
 
-/// The card every shape here is built around, in one place: the request shape
-/// carries a copy, and two spellings of it would let the two suites disagree
-/// about what a card is.
+/// The helper shares the permission card value across card and stored-request
+/// exemplars so those suites cannot construct different base cards.
 fn permission_card() -> ApprovalCard {
     ApprovalCard::Permission {
         input: json!({ "command": "echo hi", "description": "Say hi" }),
     }
 }
 
-/// The card alone — the one shape here a phone really receives, and the reason
-/// it is a suite of its own.
+/// The card has its own suite because the phone reads it, unlike the complete
+/// stored approval request.
 fn approval_card_shapes() -> Vec<ShapeSpec> {
     let permission = permission_card();
     vec![ShapeSpec {
@@ -711,9 +596,8 @@ fn approval_card_shapes() -> Vec<ShapeSpec> {
                 "question",
                 card(&ApprovalCard::Question {
                     questions: vec![ApprovalQuestion {
-                        // The card's own flag, not the model's: both harnesses expect the
-                        // client to offer the free-text answer. False here keeps these
-                        // exemplars' bytes exactly as they were.
+                        // The client offers free text for both harnesses. Leave this
+                        // card-owned flag false without copying a model-provided flag.
                         is_other: false,
                         header: "Indentation".into(),
                         question: "Tabs or spaces?".into(),
@@ -735,9 +619,8 @@ fn approval_card_shapes() -> Vec<ShapeSpec> {
     }]
 }
 
-/// The two shapes that stay behind the wire: what a control plane holds while
-/// a card waits, and the answer it is given. Neither reaches a phone in these
-/// bytes — see this file's header.
+/// Stored requests and internal decisions are Rust-only shapes.
+/// The phone receives their projections, not these serialized values.
 fn approval_broker_shapes() -> Vec<ShapeSpec> {
     let permission = permission_card();
     vec![
@@ -756,10 +639,9 @@ fn approval_broker_shapes() -> Vec<ShapeSpec> {
                     description: Some("Say hi".into()),
                     reason: Some("rule".into()),
                     card: permission.clone(),
-                    // Carried out and back untouched: the harness honours an
-                    // offer only when it matches what it itself proposed, so
-                    // anything that reshaped it here would be a rule the
-                    // operator was told was written and was not.
+                    // Preserve the harness's suggestion exactly. It applies only an
+                    // unchanged offered rule, so reshaping it could report an approval
+                    // that never installed the proposed rule.
                     suggestions: vec![json!({ "type": "rule", "rule": "Bash(echo:*)" })],
                     input: json!({ "command": "echo hi", "description": "Say hi" }),
                 })
@@ -789,18 +671,16 @@ fn approval_broker_shapes() -> Vec<ShapeSpec> {
                         note: None,
                     }),
                 ),
-                // Not a decline, and the whole reason it is its own word: a
-                // model told it was declined would reasonably try something
-                // else, and this one is told to stop and wait.
+                // Expiry tells the model to stop and wait, rather than interpreting
+                // the operator's absence as a decline and trying an alternative.
                 ("expired", decision(&Decision::Expired)),
             ],
             probe: reads::<Decision>(),
             structural: vec![
                 (
-                    // The word a device sends on the wire is the *action*
-                    // (`decline`); this enum's word is the state it produces
-                    // (`declined`). The handler maps one to the other, and a
-                    // record filed under the action word is not one this reads.
+                    // The device action is `decline`, but the internal decision is
+                    // `declined`. The handler maps them, and the decision reader must
+                    // not accept the action spelling as a stored outcome.
                     "the_action_word_a_device_sends",
                     json!({ "decision": "decline" }),
                 ),
@@ -821,12 +701,9 @@ fn decision(decision: &Decision) -> Value {
     serde_json::to_value(decision).expect("a decision is plain JSON data")
 }
 
-// ------------------------------------------------------------ the derivation
-
-/// Keeps a case unless an earlier one of the same shape already produced the
-/// same artefact. Two exemplars that differ in one field derive the same mutant
-/// of another — a partly-read boundary with its line count removed *is* the
-/// whole-read one — and one case per artefact is what the file states.
+/// Deduplicate JSON inputs within each shape. Different exemplars can
+/// derive identical values, such as a partial-read boundary with its count
+/// removed and the complete-read boundary.
 fn push(case: Case, seen: &mut BTreeSet<String>, cases: &mut Vec<Case>) {
     if seen.insert(case.input.key()) {
         cases.push(case);
@@ -836,45 +713,30 @@ fn push(case: Case, seen: &mut BTreeSet<String>, cases: &mut Vec<Case>) {
 struct SuiteSpec {
     suite: &'static str,
     surface: &'static str,
-    /// The languages that have a reader for every shape in this suite. A side
-    /// is claimed per file, so a shape the other language does not read at all
-    /// belongs in a suite of its own rather than in this one with an excuse
-    /// beside it.
+    /// A side must have a reader for every shape in its suite. Separate
+    /// shapes absent from that language into another suite.
     sides: Vec<&'static str>,
     shapes: Vec<ShapeSpec>,
 }
 
-// ------------------------------------------------- where the two sides differ
-
-/// One place the phone's reader and this one deliberately disagree.
-///
-/// **This is a claim about the other language, not a measurement of it.** This
-/// process cannot run `trace.ts`, so the `ts` verdict on every case here is
-/// derived from this table — and `pwa/test/vectors.test.ts` runs the app's real
-/// readers over the same files and fails on any row that is wrong, missing or
-/// stale. A row nobody exhibits is a stale declaration and turns that gate red
-/// too. So the table is written here, argued here, and checked there.
-///
-/// One row per (shape, path), because the format's `asymmetries` are keyed that
-/// way and two rows would write the same entry twice; `ops` narrows a row to
-/// the mutations it is actually about, which matters where a field diverges on
-/// one mutation and agrees on the others.
+/// Declare TypeScript differences here because this process cannot execute
+/// `trace.ts`. The PWA vector test runs the real app readers and checks
+/// each declared verdict and asymmetry. Coverage tests also reject rows
+/// that no generated case exercises.
+/// Use one row per shape/path, as required by the asymmetry keys. Narrow
+/// `ops` when readers differ for only some mutations at that path.
 struct Divergence {
     shape: &'static str,
-    /// The pointer this is about, or `None` for a fault about no field — which
-    /// `what` then names. A `None` row is written to the file as `*`, the
-    /// format's word for the whole shape.
+    /// The path is a JSON pointer for field faults. Structural faults use
+    /// `None` and identify `what`, serializing the path as whole-shape `*`.
     path: Option<&'static str>,
-    /// The mutations this row covers; empty means every mutation at that path.
-    /// A field the phone reads through a table that falls back diverges on
-    /// `empty` and agrees on `remove`, and a row that claimed both would be
-    /// declaring a leniency the phone does not have.
+    /// An empty list covers every mutation at this path. Specify only
+    /// divergent operations: a lookup may accept an empty word but reject
+    /// a missing one.
     ops: &'static [&'static str],
-    /// The structural fault this row covers, where `path` is `None`.
     what: Option<&'static str>,
-    /// What the phone does with these bytes: `accept` where it draws the record
-    /// as the shape it claims, `reject` where it falls the record to the raw
-    /// line.
+    /// The verdict is `accept` for structured rendering and `reject` for raw
+    /// rendering.
     ts: &'static str,
     why: &'static str,
 }
@@ -882,9 +744,8 @@ struct Divergence {
 impl Divergence {
     fn covers(&self, mutation: Option<&Mutation>) -> bool {
         let Some(mutation) = mutation else {
-            // An exemplar. Nothing diverges on a body this server really
-            // writes: if it did, the phone could not draw a record this
-            // control plane mints every day.
+            // Exemplars must agree across readers so the phone can render
+            // every record shape the server emits.
             return false;
         };
         match (self.path, self.what) {
@@ -898,17 +759,12 @@ impl Divergence {
     }
 }
 
-/// Every place the two readers of this vocabulary differ, and why.
-///
-/// Each was found by generating these vectors and running the app's readers
-/// over them, never by reasoning from the code. Read them as one statement and
-/// the shape of the disagreement is visible: **this control plane is the writer
-/// and the phone is the reader**, so a field this side requires is often one
-/// the phone does not read at all — and losing it costs a clock reading or an
-/// explanation, never the record. The one place that reverses is `message`,
-/// which rides here as an opaque value and is parsed only there.
+/// Reader differences were identified by running generated vectors
+/// through the app. Rust declares the writer's shape and often requires
+/// metadata the app can omit without losing the record. The app instead
+/// parses message contents that Rust retains as opaque JSON. Numeric
+/// subtype parsing also differs, as recorded in the table.
 const DIVERGES: &[Divergence] = &[
-    // ---- the control plane's own marks
     Divergence {
         shape: "marker",
         path: Some("/state_since"),
@@ -970,7 +826,6 @@ const DIVERGES: &[Divergence] = &[
               here and no word at all on the phone. The phone is the stricter reader in this one \
               direction, which is the direction that keeps an unvetted value off the screen",
     },
-    // ---- what a keyboard said while the tunnel was not watching
     Divergence {
         shape: "imported_record",
         path: Some("/at"),
@@ -1010,9 +865,8 @@ const DIVERGES: &[Divergence] = &[
         why: "read as `=== true` and nothing else, for the same reason: a turn is not claimed to \
               have gone unanswered on the strength of a flag this build cannot read",
     },
-    // The message subtree, where the strictness reverses. Declared per path
-    // rather than as one whole-shape row, because the record's own fields
-    // diverge the other way and a `*` row would take their check down with them.
+    // Declare message differences per path. A whole-shape row would also
+    // change metadata verdicts, where strictness differs in the other direction.
     Divergence {
         shape: "imported_record",
         path: Some("/message"),
@@ -1035,10 +889,8 @@ const DIVERGES: &[Divergence] = &[
     Divergence {
         shape: "imported_record",
         path: Some("/message/content/0"),
-        // Every mutation of the block but the surplus field, which is the one
-        // an object gets and the one both sides tolerate: leniency about fields
-        // nobody asked for is what lets this protocol grow without a version
-        // bump, and it holds inside a message as much as around it.
+        // Both readers tolerate surplus object fields for additive protocol
+        // evolution. Diverge only on removing, retyping or nulling this block.
         ops: &["remove", "retype", "null"],
         what: None,
         ts: REJECT,
@@ -1063,7 +915,6 @@ const DIVERGES: &[Divergence] = &[
         why: "the block's own kind is what decides whether it is words, a tool call or a result, \
               and a block this build cannot place is shown as itself",
     },
-    // ---- the edge of a held period
     Divergence {
         shape: "imported_boundary",
         path: Some("/at"),
@@ -1115,19 +966,15 @@ const DIVERGES: &[Divergence] = &[
     },
 ];
 
-/// The row that decides a case's `ts` verdict, or `None` where the two sides
-/// agree — which is the overwhelming majority, and the reason the file is worth
-/// having.
 fn divergence(shape: &str, mutation: Option<&Mutation>) -> Option<&'static Divergence> {
     DIVERGES
         .iter()
         .find(|d| d.shape == shape && d.covers(mutation))
 }
 
-/// The `asymmetries` table a suite declares: one entry per row of `DIVERGES`
-/// whose shape this suite carries, in the format's own vocabulary. Empty where
-/// no second side asserts — a suite one language reads cannot claim a
-/// disagreement with anybody.
+/// Emit asymmetries only for shapes in this suite and only when it
+/// claims a TypeScript reader. A single-language suite has no reader pair
+/// whose disagreement it could declare.
 fn asymmetries_for(shapes: &[ShapeSpec], sides: &[&'static str]) -> Vec<Value> {
     if !sides.contains(&TS) {
         return vec![];
@@ -1168,13 +1015,9 @@ fn build(spec: SuiteSpec) -> Suite {
         );
         let mut seen: BTreeSet<String> = BTreeSet::new();
 
-        // Every exemplar first, then every mutant. A shape carries exemplars
-        // that are each other with one field removed — a boundary read whole
-        // against one read in part, a record nobody answered against one
-        // nobody typed — so a mutant can land on an exemplar's artefact, and
-        // it is dropped in favour of the exemplar rather than the other way
-        // round. A body this server writes every day must not be filed as a
-        // fault.
+        // Insert all exemplars before mutations. Mutations can equal other
+        // exemplars, and deduplication must retain the exemplar identity rather
+        // than classify a normal writer output as a derived fault.
         for (exemplar, value) in &shape.exemplars {
             push(
                 verdict_case(
@@ -1206,9 +1049,8 @@ fn build(spec: SuiteSpec) -> Suite {
                 if !at.is_null() {
                     derived.push(("null", with(value, pointer, Value::Null)));
                 }
-                // Emptiness is a value rather than a type, and the two are
-                // different faults: a word that exists to be matched against a
-                // table matches nothing when it is empty.
+                // Test empty strings separately from wrong types: table lookup can
+                // reject an empty word even though it is a valid string.
                 if at.as_str().is_some_and(|s| !s.is_empty()) {
                     derived.push(("empty", with(value, pointer, json!(""))));
                 }
@@ -1259,9 +1101,7 @@ fn build(spec: SuiteSpec) -> Suite {
             }
         }
 
-        // Every shape is asked what it does with bytes that are not an object
-        // at all, derived rather than listed: the one fault every parser has to
-        // answer and the one nobody writes down.
+        // Probe a non-object input for every shape in addition to field mutations.
         push(
             verdict_case(
                 format!("{}.structural.not_an_object", shape.name),
@@ -1308,9 +1148,10 @@ fn build(spec: SuiteSpec) -> Suite {
         surface: spec.surface,
         subject: "json",
         signed: false,
-        // Leniency is what lets the protocol grow additively without a version
-        // bump, and a bump is a phone that shows nothing until the operator
-        // force-closes it. Nothing here is signed, so nothing here is closed.
+        // Tolerate surplus fields on these unsigned surfaces so newer servers
+        // can add data without a protocol-version change. A version mismatch
+        // prevents trace delivery until the installed app loads the new build.
+        // The server's refusal instructs the operator to force-close and reopen it.
         unknown_fields: "tolerated",
         sides,
         asymmetries,
@@ -1337,9 +1178,8 @@ fn verdict_case(
     for side in sides {
         let outcome = match *side {
             RUST => measured,
-            // The phone's verdict is declared rather than measured — nothing
-            // here can run its readers — and the declaration is what the
-            // TypeScript half of this gate holds the app to.
+            // Declare the phone's verdict here. The TypeScript test executes
+            // its real reader to verify that declaration.
             _ => divergence(shape.name, mutation.as_ref())
                 .map(|d| d.ts)
                 .unwrap_or(measured),
@@ -1362,8 +1202,6 @@ fn verdict_case(
         verdict,
     }
 }
-
-// --------------------------------------------------------------- the suites
 
 fn suites() -> Vec<(&'static str, Suite)> {
     vec![
@@ -1421,12 +1259,9 @@ fn suites() -> Vec<(&'static str, Suite)> {
     ]
 }
 
-// ------------------------------------------------------------------ the gate
-
 fn vectors_dir() -> PathBuf {
-    // The other generator's directory, reached from this crate's manifest.
-    // Everything on the wire is one protocol and a reader that has to look in
-    // two places will eventually look in one.
+    // Keep generated suites under the shared protocol-vector root so
+    // consumers can discover both generators' files in one location.
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("proto")
@@ -1441,12 +1276,8 @@ fn rendered(suite: &Suite) -> String {
     text
 }
 
-/// The drift gate.
-///
-/// A vector file that is never compared is a third hand-maintained copy of the
-/// protocol, which is the thing this round exists to delete. This is what makes
-/// the checked-in bytes an artefact of the types rather than a document beside
-/// them.
+/// Compare checked-in bytes with generated output so vector files cannot
+/// become independently maintained copies of the protocol.
 #[test]
 fn the_checked_in_vectors_are_what_the_types_generate() {
     let dir = vectors_dir();
@@ -1473,9 +1304,8 @@ fn the_checked_in_vectors_are_what_the_types_generate() {
         }
     }
 
-    // A generator owns its directory completely. A suite that was renamed or
-    // removed leaves a file behind, and a stale file is read by the other
-    // language exactly as if it were current.
+    // Reject stale suite files after removal or rename because the other
+    // language's reader would otherwise continue testing them as current data.
     let expected: BTreeSet<&str> = built.iter().map(|(name, _)| *name).collect();
     match fs::read_dir(&dir) {
         Ok(entries) => {
@@ -1500,10 +1330,8 @@ fn the_checked_in_vectors_are_what_the_types_generate() {
     );
 }
 
-// ---------------------------------------- what the vectors have to say
-
-/// A vector set with nothing to refuse proves nothing. Asserted per shape
-/// rather than in total, because a total stays true while one shape empties.
+/// The test requires both acceptance and rejection per shape. A suite-wide
+/// total could conceal a shape with no negative cases.
 #[test]
 fn every_shape_carries_both_an_accepted_and_a_refused_exemplar() {
     for (name, suite) in suites() {
@@ -1522,15 +1350,10 @@ fn every_shape_carries_both_an_accepted_and_a_refused_exemplar() {
     }
 }
 
-/// Every row of `DIVERGES` reaches cases, in a suite that claims the other
-/// side.
-///
-/// The row is a claim about TypeScript and only that language can say whether
-/// it is true — but a row that lands on *nothing* is a different failure, and
-/// one this side can see: a path that was renamed, or an `ops` list narrowed
-/// past every case it had. It would leave the file with a declaration nobody
-/// exhibits and every verdict computed as though the two sides agreed, which is
-/// exactly the state the table exists to make impossible.
+/// The test requires every declared TypeScript divergence to cover generated
+/// cases. A renamed path or over-narrow `ops` could otherwise declare an
+/// asymmetry while all emitted verdicts implicitly agree. TypeScript checks
+/// correctness of the verdicts themselves.
 #[test]
 fn every_declared_divergence_lands_on_cases_of_a_suite_the_phone_reads() {
     let built = suites();
@@ -1565,12 +1388,8 @@ fn every_declared_divergence_lands_on_cases_of_a_suite_the_phone_reads() {
     }
 }
 
-/// An id names one case.
-///
-/// A reader reports a failure by id and a review argues about one by id, so two
-/// cases under one name is a conversation about the wrong bytes. Deduplication
-/// is by artefact and cannot catch this: two different artefacts can be reached
-/// by two paths that produce the same name.
+/// Case ids identify failures and reviewed inputs. JSON deduplication
+/// cannot detect two distinct inputs that were accidentally assigned one id.
 #[test]
 fn no_two_cases_answer_to_the_same_name() {
     for (name, suite) in suites() {
@@ -1585,16 +1404,10 @@ fn no_two_cases_answer_to_the_same_name() {
     }
 }
 
-/// Every body the writer really builds is a case in its own right.
-///
-/// This vocabulary is full of exemplars that are each other with one field
-/// gone: a boundary read whole is the partly-read one with `unreadable_lines`
-/// removed; a record nobody answered is the typed one with `unanswered`
-/// removed; the plain `stopped` mark is the accounted one without its
-/// sentence. Each of those derives a mutant that lands exactly on another
-/// exemplar's artefact, and only one of the two is kept. If the mutant wins, a
-/// body this server writes every day is filed in the vectors as a fault, and
-/// every other assertion here stays green while it happens.
+/// Mutations can equal another exemplar, such as removing a partial
+/// boundary's count to produce the complete boundary. Deduplication must
+/// retain each writer-produced exemplar as an exemplar, not only as a fault
+/// derived from another case. Other coverage assertions would allow either.
 #[test]
 fn every_exemplar_the_writer_builds_is_a_case_in_its_own_right() {
     for (file, suite) in suites() {
@@ -1625,14 +1438,9 @@ fn every_exemplar_the_writer_builds_is_a_case_in_its_own_right() {
     }
 }
 
-/// Every structural fault this generator declares is a case in its own right.
-///
-/// The same trap as the one above, from the other end. A structural fault is
-/// declared *because* it is about no field of any exemplar — so if one collides
-/// with a derived mutant it is dropped as a duplicate, and the name somebody
-/// chose to argue about it under is gone while the file still looks complete.
-/// Either the declaration was redundant and should go, or the fault is not
-/// structural after all; both are worth being told.
+/// The test requires structural cases to retain their declared identities. If
+/// one duplicates a field mutation it disappears during input deduplication,
+/// indicating either a redundant declaration or a misclassified fault.
 #[test]
 fn every_structural_fault_this_generator_declares_is_a_case_in_its_own_right() {
     for (file, suite) in suites() {
@@ -1651,8 +1459,8 @@ fn every_structural_fault_this_generator_declares_is_a_case_in_its_own_right() {
     }
 }
 
-/// The shapes a suite is built from, by file name — so a test can walk the
-/// writer's own exemplars rather than the file's account of them.
+/// Reconstruct shape specifications to inspect the writer's exemplar set
+/// independently of the generated suite's cases.
 fn shapes_of(file: &str) -> Vec<ShapeSpec> {
     match file {
         "lifecycle-states.json" => lifecycle_state_shapes(),
@@ -1664,12 +1472,8 @@ fn shapes_of(file: &str) -> Vec<ShapeSpec> {
     }
 }
 
-/// One case per field, per mutation, at every path — the rule the format states
-/// as what bounds how far equivalence between two languages reaches.
-///
-/// Asserted by walking the exemplars again and demanding the case exist, rather
-/// than by counting: a count stays true when one field's cases are replaced by
-/// another's.
+/// Verify each path and mutation explicitly. Total case counts could stay
+/// constant if one field's coverage accidentally replaced another's.
 #[test]
 fn every_field_of_every_exemplar_has_a_case_per_mutation() {
     for (name, suite) in suites() {
@@ -1696,10 +1500,8 @@ fn every_field_of_every_exemplar_has_a_case_per_mutation() {
                 }
                 for op in ops {
                     let want = format!("{}.{op}.{}", case.id, label(&pointer));
-                    // A derived case can collide with one an earlier exemplar
-                    // of the same shape already produced, and is dropped as a
-                    // duplicate rather than written twice; the artefact is
-                    // still covered.
+                    // Deduplication may keep this input under an earlier case id.
+                    // Either identity or identical-input coverage satisfies the requirement.
                     let produced = match op {
                         "remove" => without(&value, &pointer),
                         "retype" => with(&value, &pointer, wrong_type(&at)),
@@ -1731,12 +1533,9 @@ fn every_field_of_every_exemplar_has_a_case_per_mutation() {
     }
 }
 
-/// The strictness table, asserted through the cases rather than through the
-/// header that claims it.
-///
-/// None of these surfaces is signed, so a field a later server adds must reach
-/// an older reader without a version bump — and a bump is a phone that shows
-/// nothing until it is force-closed.
+/// Check surplus-field acceptance through actual verdicts, not only the
+/// header policy. These unsigned surfaces permit additive fields without
+/// a protocol-version change that would exclude older apps.
 #[test]
 fn a_field_from_a_later_server_is_tolerated_on_every_body_here() {
     for (name, suite) in suites() {
@@ -1764,13 +1563,9 @@ fn a_field_from_a_later_server_is_tolerated_on_every_body_here() {
     }
 }
 
-/// Every subtype the vocabulary declares has an exemplar of its own, and the
-/// vectors name no word the vocabulary does not.
-///
-/// Walked from `MarkDetail::SUBTYPES`, which is the list the type keeps rather
-/// than one written out here: a ninth variant cannot be added without
-/// `as_subtype` failing to compile, and this is what makes the ninth word
-/// appear in the vectors too.
+/// Compare exemplars with `MarkDetail::SUBTYPES` rather than a duplicate
+/// list. An added enum variant requires `as_subtype` to change and must
+/// also gain an exemplar, without leaving obsolete words in the vectors.
 #[test]
 fn every_subtype_the_vocabulary_declares_is_a_body_the_vectors_carry() {
     let suite = suite_named("trace-marker.json");
@@ -1793,11 +1588,8 @@ fn every_subtype_the_vocabulary_declares_is_a_body_the_vectors_carry() {
     );
 }
 
-/// The two vocabularies on one wire, stated as bytes rather than as prose.
-///
-/// `ResidentState::as_wire` produces kebab-case words for the activity map; the
-/// trace's subtypes are snake_case. Confusing them puts a word in a durable
-/// trace that no reader is looking for, and it has been confused before.
+/// Activity states use kebab-case while trace subtypes use snake_case.
+/// Check actual bytes to prevent a state word entering the wrong namespace.
 #[test]
 fn the_state_words_are_kebab_case_and_the_trace_subtypes_are_snake_case() {
     let states = [
@@ -1825,8 +1617,6 @@ fn the_state_words_are_kebab_case_and_the_trace_subtypes_are_snake_case() {
         );
     }
     assert!(MarkDetail::SUBTYPES.contains(&"handed_off"));
-    // And the reader refuses the kebab spelling outright, which is the case
-    // the file carries.
     assert_eq!(
         case_of(
             "trace-marker.json",
@@ -1838,15 +1628,10 @@ fn the_state_words_are_kebab_case_and_the_trace_subtypes_are_snake_case() {
     );
 }
 
-/// A numeric `subtype` is read as a variant's position, not refused.
-///
-/// Found by generating these vectors rather than by reading the code: the
-/// derivation retypes every string field and this one came back accepted. It is
-/// harmless as things stand — nothing writes a number there and the phone
-/// matches on words — but it is pinned because it makes the *order* of the
-/// variants part of what the bytes mean, and nothing else in this system says
-/// so. A reordering that a reader of `MarkDetail` would call a no-op changes
-/// what `{"subtype": 4}` is.
+/// Numeric subtypes deserialize by variant position in Rust, as the
+/// generated mutation revealed. The writer emits strings and the phone
+/// rejects numbers as structured markers, but reordering variants still
+/// changes Rust's interpretation of stored numeric inputs such as subtype 4.
 #[test]
 fn a_numeric_subtype_selects_a_variant_by_its_position() {
     let case = case_of(
@@ -1863,15 +1648,10 @@ fn a_numeric_subtype_selects_a_variant_by_its_position() {
     );
 }
 
-/// Every word of both refusal vocabularies reaches the checked-in file, which
-/// is the only thing the phone's half of this gate can read.
-///
-/// The twin of the same assertion in `crates/proto/tests/vectors.rs`, over the
-/// other surface the two words ride. `refusal_pairs` zips two lists of
-/// different lengths and the derivation deduplicates by artefact, so "the
-/// lists are complete" and "the file names every word" are two claims and this
-/// is the second. Exemplars only: a mutant carrying a word is bytes nothing
-/// writes.
+/// Check every command and reason word in trace exemplars as well as
+/// in the source lists. Cycling unequal lists and deduplicating inputs
+/// could otherwise omit a word from the files the phone reads. Mutant-only
+/// coverage would not demonstrate a shape the writer actually emits.
 #[test]
 fn the_refused_marks_name_every_word_of_both_vocabularies() {
     let suite = suite_named("trace-marker.json");
@@ -1899,11 +1679,9 @@ fn the_refused_marks_name_every_word_of_both_vocabularies() {
     );
 }
 
-/// A refusal's two words ride flat beside `refused` on the wire, and nested
-/// under it in the registry file — which no client has ever seen.
-///
-/// Both shapes exist and both are correct where they are; putting either in the
-/// other's place is the thing the two types exist to make impossible.
+/// Refusal fields are flat beside `subtype: refused` on the wire and
+/// nested under `refused` in the registry. Keep those two representations
+/// distinct so a local persistence shape cannot replace a trace body.
 #[test]
 fn a_refusal_is_flat_on_the_wire_and_nested_in_the_registry_file() {
     let mark = MarkKind::Refused {
@@ -1927,7 +1705,6 @@ fn a_refusal_is_flat_on_the_wire_and_nested_in_the_registry_file() {
         None,
         "the wire carried the nested shape"
     );
-    // And the nested shape, put on the wire, is not a record this reads.
     assert_eq!(
         case_of(
             "trace-marker.json",
@@ -1939,13 +1716,9 @@ fn a_refusal_is_flat_on_the_wire_and_nested_in_the_registry_file() {
     );
 }
 
-/// An expiry is not a decline.
-///
-/// Two claims, and they fail separately. The words differ, so the trace and the
-/// phone can tell them apart; and what the *model* is told differs, which is
-/// the one that matters — a model that reads an expiry as a decline retries
-/// what it was told not to do, and one that reads a decline as an expiry sits
-/// waiting for a person who already answered.
+/// Expiry and decline remain distinct in both decision words and model
+/// messages. Mislabeling expiry as decline can cause unwanted retries.
+/// Mislabeling decline as expiry can make the model wait after an answer.
 #[test]
 fn an_expiry_is_not_a_decline_in_the_word_or_in_what_the_model_is_told() {
     let declined = case_of("approval.json", "decision.declined");
@@ -1975,21 +1748,17 @@ fn an_expiry_is_not_a_decline_in_the_word_or_in_what_the_model_is_told() {
     );
     assert_eq!(declined_message, DECLINED_MESSAGE);
     assert_eq!(expired_message, EXPIRED_MESSAGE);
-    // The words the constant exists for: silence is not refusal, and the model
-    // is told to stop rather than to try something else.
+    // Tell the model that expiry is no decline and that it must not retry.
     assert!(
         expired_message.contains("has not declined") && expired_message.contains("Do not retry"),
         "the expiry message no longer tells the model it was not declined: {expired_message}",
     );
 }
 
-/// Neither boundary can carry the other's field.
-///
-/// A `keyboard_resume` with a `reason` would be a transcript that was and was
-/// not read; an `unreadable` with a line count would claim to have read part of
-/// a file it could not open. The `subtype`-tagged enum is what makes both
-/// unwritable, and this says what a *reader* does with the bytes anyway — which
-/// is the half prose kept getting wrong.
+/// The typed imported boundary variants separate successful reads from
+/// failures. A keyboard resume cannot emit a failure reason, and an unreadable
+/// transcript cannot emit a parsed-line count. Measure reader tolerance of
+/// those invalid combinations separately from writer expressibility.
 #[test]
 fn neither_boundary_can_carry_the_other_ones_field() {
     for id in [
@@ -2011,10 +1780,9 @@ fn neither_boundary_can_carry_the_other_ones_field() {
         "a transcript that could not be read reported how many of its lines would not parse",
     );
 
-    // A reader hands back neither. The reason on a resume is dropped rather
-    // than refused — the record parses and re-emits without it — while the line
-    // count on an unreadable takes the record's own required field's place and
-    // is refused outright.
+    // A resume's surplus reason parses but is omitted on serialization.
+    // The unreadable case lacks its required reason and is rejected even
+    // though it supplies a line count.
     let claiming_a_reason = case_of(
         "imported.json",
         "imported_boundary.structural.a_keyboard_resume_claiming_a_failures_reason",
@@ -2040,14 +1808,10 @@ fn neither_boundary_can_carry_the_other_ones_field() {
     );
 }
 
-/// Omitted keys stay omitted.
-///
-/// `unanswered`, `tunel_origin` and `unreadable_lines` are read on the phone by
-/// *presence*: a marker written as `null` or `false` would have every imported
-/// record drawn as the operator's, every turn drawn as unanswered, or every
-/// transcript claiming lines it read fine. So a body writing one is a different
-/// record — which the vectors say twice over, once by a mutant's verdict and
-/// once by what a reader hands back.
+/// The test verifies serialization omission rules for optional import markers.
+/// The app checks their values, while Rust may reject null or normalize null,
+/// false and zero to absent fields. It verifies both mutated verdicts and the
+/// serialized result after parsing.
 #[test]
 fn a_key_this_writer_omits_is_a_different_record_when_it_is_written() {
     let plain = case_of("imported.json", "imported_record.said")
@@ -2057,9 +1821,8 @@ fn a_key_this_writer_omits_is_a_different_record_when_it_is_written() {
     assert_eq!(plain.get("tunel_origin"), None);
     assert_eq!(plain.get("unanswered"), None);
 
-    // Present-and-null parses and comes back omitted, so the bytes that went in
-    // are not the bytes that come out.
-    let with_null = with(&plain, "/at", json!(WHEN)); // keeps `plain` a valid base
+    // A null origin parses as absent and is omitted when serialized again.
+    let with_null = with(&plain, "/at", json!(WHEN)); // Keep a valid base for the null-origin case.
     let mut nulled = with_null.as_object().expect("an object").clone();
     nulled.insert("tunel_origin".into(), Value::Null);
     let nulled = Value::Object(nulled);
@@ -2072,15 +1835,13 @@ fn a_key_this_writer_omits_is_a_different_record_when_it_is_written() {
         "a marker written as null came back as one the phone would read",
     );
 
-    // The other marker is a bool, and null is not one: written that way the
-    // record does not parse at all.
+    // A null `unanswered` is not a boolean and fails Rust deserialization.
     assert_eq!(
         case_of("imported.json", "imported_record.dangling.null.unanswered").verdict["rust"]
             .outcome,
         "reject",
     );
-    // And written `false` it parses and comes back omitted, which is the same
-    // statement from the other side.
+    // An explicit false parses and is omitted on serialization.
     let mut explicit = plain.as_object().expect("an object").clone();
     explicit.insert("unanswered".into(), json!(false));
     let parsed: ImportedRecord =
@@ -2090,8 +1851,7 @@ fn a_key_this_writer_omits_is_a_different_record_when_it_is_written() {
         plain,
     );
 
-    // The third one is a count, and a transcript read whole must not claim
-    // lines it could not read.
+    // An explicit zero line count parses and is omitted on serialization.
     let whole = case_of("imported.json", "imported_boundary.keyboard_resume")
         .input
         .json
@@ -2107,11 +1867,8 @@ fn a_key_this_writer_omits_is_a_different_record_when_it_is_written() {
     );
 }
 
-/// An imported record cannot claim to have been witnessed, and a witnessed one
-/// cannot claim to have been imported.
-///
-/// `type` is the one field a reader dispatches on, and it is the whole of what
-/// tells an agent reading a trace which of the two it is holding.
+/// Witnessed Tunel and imported records require distinct `type` values so
+/// readers can identify transcript backfill explicitly.
 #[test]
 fn the_kind_is_what_tells_a_witnessed_record_from_an_imported_one() {
     for case in suite_named("imported.json")
@@ -2161,11 +1918,9 @@ fn the_kind_is_what_tells_a_witnessed_record_from_an_imported_one() {
     );
 }
 
-/// The card the phone draws arrives under one of three words and no other.
-///
-/// The app has a branch per word and nothing for a fourth, and this is the one
-/// screen whose text talks a person into granting authority — a word it has no
-/// branch for renders as nothing there.
+/// The approval card presents the information used to grant authority.
+/// An unsupported discriminator falls back to a raw record without approval
+/// controls. Require the declared permission, plan and question variants.
 #[test]
 fn a_card_arrives_under_one_of_three_words_and_no_other() {
     let suite = suite_named("approval-card.json");
@@ -2197,8 +1952,6 @@ fn a_card_arrives_under_one_of_three_words_and_no_other() {
         "reject",
     );
 }
-
-// ------------------------------------------------------------------ helpers
 
 fn suite_named(file: &str) -> Suite {
     suites()

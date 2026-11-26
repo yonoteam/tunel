@@ -76,8 +76,8 @@ class WorkerSupervisor:
                    cancel: threading.Event) -> Hypothesis:
         with self._lock:
             self._start()
-            # The idle clock starts when work owns the child, not when this
-            # supervisor object happened to be constructed.
+            # Start the idle interval when inference acquires the child. Time since
+            # supervisor construction must not cause a cold inference to be unloaded.
             self._last_used = self.clock()
             connection = self._connection
             try:
@@ -102,8 +102,8 @@ class WorkerSupervisor:
         self._terminate()
 
     def unload_if_idle(self):
-        # Never wait behind or race a live inference. On completion that call
-        # refreshes `_last_used`; a later idle tick may then unload it.
+        # Do not block on or unload an active inference. Its completion refreshes
+        # `_last_used` before a subsequent idle check can unload the child.
         if not self._lock.acquire(blocking=False):
             return False
         try:

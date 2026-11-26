@@ -1,11 +1,7 @@
-//! Residents started the way the control plane starts them: `systemd-run
-//! --user`, the real `tunel-sandbox` from `target/`, the real shim, and a
-//! fixture harness. Each test reads what the harness could and could not do
-//! from inside its view.
-//!
-//! The sandbox runs from `target/`, not from the AppArmor profile's path, so
-//! these tests need a host that lets an unprivileged program create a user
-//! namespace.
+//! Start fixture harnesses through `systemd-run --user`, the built
+//! `target/` sandbox and the real shim. Inspect access from within each
+//! resident's mount namespace. The built sandbox lacks the installed
+//! AppArmor profile, so the host must permit unprivileged user namespaces.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,8 +15,8 @@ use tunel_cp::launcher::{
 
 const RESTRICT: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 
-/// Fails at once, with the reason, on a host where an unprivileged program
-/// cannot create a user namespace: every other failure here would be that.
+/// Fail before launch with the user-namespace prerequisite, rather than
+/// reporting its resulting namespace failure as a resident defect.
 fn require_userns() {
     if let Ok(v) = std::fs::read_to_string(RESTRICT) {
         assert_eq!(
@@ -34,9 +30,8 @@ fn require_userns() {
     }
 }
 
-/// A short scratch directory under the checkout's `tmp/`: never under `/tmp`,
-/// which the unit's private tmp covers, and short because sockets are bound
-/// in it.
+/// The helper creates scratch outside `/tmp`, which private tmp hides. Short
+/// paths leave room for socket names within the Unix socket path limit.
 fn scratch() -> tempfile::TempDir {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/sr");
     std::fs::create_dir_all(&root).unwrap();
@@ -52,8 +47,8 @@ fn executable(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// One machine's worth of control-plane paths, shared by the residents of a
-/// test, and the adapter socket their shims connect to.
+/// The fixture shares control-plane paths and an adapter socket between
+/// residents within one test.
 struct Host {
     dir: tempfile::TempDir,
     adapter: PathBuf,
@@ -67,7 +62,6 @@ impl Host {
         Host::with(&["home/.claude", "home/.codex", "store"])
     }
 
-    /// A host whose scratch holds only `subdirs`.
     fn with(subdirs: &[&str]) -> Host {
         require_userns();
         let dir = scratch();
@@ -78,7 +72,8 @@ impl Host {
         let listener = UnixListener::bind(&adapter).unwrap();
         let connections: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
         let held = connections.clone();
-        // Hold the trace connection; harness read loops keep their I/O alive.
+        // Keep adapter connections and harness input open so residents remain
+        // live during the probes.
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 held.lock().unwrap().push(stream);
@@ -100,8 +95,6 @@ impl Host {
         self.dir.path().join(rel)
     }
 
-    /// A resident named `name`, working in its own project directory, run by
-    /// the harness script `harness`.
     fn spec(&self, name: &str, harness: &str, prompt: Option<&str>) -> LaunchSpec {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -161,7 +154,6 @@ impl Host {
         }
     }
 
-    /// Waits for the `n`th connection to the adapter socket.
     fn connection(&self, n: usize) -> UnixStream {
         wait_past(PROCESS_START, "a shim connected", || {
             Ok(self
@@ -182,15 +174,14 @@ impl Drop for Host {
     }
 }
 
-/// Answers `--version` as a Claude Code the shim gives an MCP relay to, then
-/// stays up on its input.
+/// Advertise a Claude Code version that enables the shim's MCP relay,
+/// then keep stdin open.
 const RELAY_HARNESS: &str = "#!/bin/sh\ncase \"$1\" in --version) echo '1.0.0 (Claude Code)'; exit 0;; esac\nwhile IFS= read -r line; do :; done\n";
 
-/// A relaunch after an interrupt is a new start of the same unit. Each start
-/// gets a tmp of its own, so the new shim never meets the relay socket the
-/// last one bound at the same path — a second bind there would refuse. The
-/// shim that comes up is the unit's main process in the unit's cgroup, so
-/// the peer check accepts it, and the confirmed start drops the old tmp.
+/// Relaunch the same unit with fresh private tmp so its shim can bind the
+/// relay socket without colliding with the previous launch. The sandbox must
+/// exec the shim as the unit's main process for peer verification to succeed.
+/// A confirmed start must also remove the previous launch directory.
 #[test]
 fn a_relaunch_gets_a_fresh_tmp_and_its_shim_passes_the_peer_check() {
     let host = Host::new();
@@ -217,8 +208,8 @@ fn a_relaunch_gets_a_fresh_tmp_and_its_shim_passes_the_peer_check() {
         Ok(relay(&first_launch[0]).exists().then_some(()))
     });
 
-    // The interrupt: a confirmed stop, then the same unit again, with the
-    // first launch's directory still on disk.
+    // Stop through the launcher without cleaning the first launch directory,
+    // so relaunch must replace it itself.
     assert_eq!(
         host.launcher.stop(&spec.unit).unwrap(),
         StopOutcome::Stopped
@@ -236,9 +227,8 @@ fn a_relaunch_gets_a_fresh_tmp_and_its_shim_passes_the_peer_check() {
     });
 }
 
-/// A server whose operator uses only Claude Code has no `~/.codex`. The
-/// other harness's state directory is writable when it exists and skipped
-/// when it does not, so a resident still starts there.
+/// A Claude-only installation lacks `~/.codex`. Skip that optional path
+/// so launch succeeds without inventing it.
 ///
 /// Mutation: make the other harness's directory mandatory again. Run: the
 /// launch is refused with `binds …/home/.codex: ENOENT`.
@@ -258,8 +248,7 @@ fn a_resident_starts_on_a_server_with_only_claude_code_installed() {
     );
 }
 
-/// Records, once released through its `go` fifo, whether it can read each
-/// path listed in `targets`, then stays up.
+/// Release read-access probes through `go`, then keep the harness running.
 const PROBE_HARNESS: &str = "#!/bin/sh
 case \"$1\" in --version) exit 0;; esac
 read _ < \"$PWD/go\"
@@ -274,14 +263,13 @@ echo done >> \"$PWD/out\"
 while IFS= read -r line; do :; done
 ";
 
-/// Releases a probe harness and returns what it recorded.
 fn probe(spec: &LaunchSpec, targets: &[&Path]) -> Vec<String> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let lines: Vec<String> = targets.iter().map(|t| t.display().to_string()).collect();
     std::fs::write(spec.dir.join("targets"), lines.join("\n") + "\n").unwrap();
-    // Open for writing only once the harness holds the read end: ENXIO until
-    // then, which is the signal waited on.
+    // An `O_NONBLOCK` writer gets `ENXIO` until the harness opens the fifo's
+    // read end, providing the readiness signal.
     let mut go =
         wait_past(
             PROCESS_START,
@@ -315,10 +303,8 @@ fn fifo(path: &Path) {
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
 }
 
-/// The operator's opening words reach the one resident they were written to.
-/// Its harness reads them from its own credential directory; a resident
-/// started before it and one started after it, sharing the operator's uid,
-/// cannot read them at that path.
+/// The prompted resident must read its own credential. Residents sharing
+/// its UID must not read that path, whether started before or after it.
 #[test]
 fn a_prompt_is_readable_by_its_own_resident_and_by_no_other() {
     let host = Host::new();

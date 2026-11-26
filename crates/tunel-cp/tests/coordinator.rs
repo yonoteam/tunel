@@ -272,9 +272,9 @@ fn serve_cp_mcp_bridge(
         let mut shim_reader = BufReader::new(shim);
         for _ in 0..requests {
             let (mut relay_stream, _) = listener.accept().unwrap();
-            // Its own bound: the test thread sets timeouts on this same socket
-            // through its clone, and a 100 ms one left by a "nothing arrives"
-            // check would otherwise cut short this wait for the daemon's answer.
+            // Reset the shared socket timeout for this wait. A clone can retain the 100 ms
+            // timeout from a negative assertion and prematurely fail while the daemon prepares
+            // its answer.
             shim_reader.get_ref().set_read_timeout(Some(WAIT)).unwrap();
             let mut relay_reader = BufReader::new(relay_stream.try_clone().unwrap());
             let mut relay_line = String::new();
@@ -324,7 +324,6 @@ fn response_text(response: &serde_json::Value) -> &str {
         .expect("successful MCP tool result has text content")
 }
 
-/// Nothing reaches this shim across a short window.
 #[track_caller]
 fn assert_no_shim_message(stream: &UnixStream) {
     stream
@@ -429,7 +428,8 @@ fn coordinator_routes_to_an_independent_codex_resident_and_persists_before_dispa
     assert!(text.contains(&entry["exchange_id"].as_str().unwrap().to_owned()));
     assert!(text.contains("Check the failing parser test."));
 
-    // Still pending: the coordinator has heard nothing back yet.
+    // The socket write alone must not answer the coordinator before the harness reports its
+    // outcome.
     assert_no_shim_message(&coordinator);
     testing::deliver_registered_shim_message(
         &cp,
@@ -818,8 +818,8 @@ fn forget_holds_lifecycle_claim_before_admission_until_refusal_or_tombstone_comp
                 if point != "hard-stop-gate-acquired" {
                     return;
                 }
-                // Observe the durable boundary at acquisition, before Stop can
-                // change anything and before the test joins the forget thread.
+                // Read durable retirement state at Stop acquisition, before Stop changes it or
+                // the test joins forget.
                 let path = tunel_cp::retirement::RetirementStore::path_under_store(
                     &acquired_cfg.store_dir,
                 );
@@ -869,8 +869,8 @@ fn forget_holds_lifecycle_claim_before_admission_until_refusal_or_tombstone_comp
         release.wait();
         if let Some((at_capacity, finish_capacity)) = capacity_pause {
             at_capacity.wait();
-            // This positive kernel observation makes a release immediately
-            // after the first hook observable even if Stop is descheduled.
+            // Check the kernel lock directly to detect an early release even if the competing
+            // Stop thread is descheduled.
             let path = cfg.store_dir.join("control").join(format!(
                 "lifecycle-{}.lock",
                 hex::encode(Sha256::digest(b"retiring"))
@@ -922,8 +922,8 @@ fn forget_holds_lifecycle_claim_before_admission_until_refusal_or_tombstone_comp
         )
         .unwrap();
         stopping.join().unwrap();
-        // This launcher reports NotFound even when a stopped registry row
-        // remains after refusal; the row assertion distinguishes the cases.
+        // The launcher returns `NotFound` even after refusal leaves the stopped row. Inspect the
+        // registry to distinguish refusal from completed retirement.
         assert_eq!(stopped, "not-found");
         assert_eq!(
             testing::resident_record(&cp, "retiring").unwrap().is_some(),
@@ -974,7 +974,7 @@ fn retirement_capacity_preflight_serializes_harness_and_deadline_outcomes() {
     };
     let journal =
         testing::open_message_journal_with_limits(&cfg.store_dir, message_limits).unwrap();
-    // Capacity must work when the seeded events share one clock tick.
+    // Exercise equal timestamps because seeded events can share one clock tick.
     journal
         .ensure_retirement_capacity("planner", seeded.created_at_ms)
         .expect("retirement fits beside the reserved HarnessAccepted outcome");
@@ -1041,8 +1041,8 @@ fn retirement_capacity_preflight_serializes_harness_and_deadline_outcomes() {
     outcome_started_rx.recv_timeout(WAIT).unwrap();
     reconcile_started_rx.recv_timeout(WAIT).unwrap();
 
-    // Both workers have reached their operation call while forget is paused
-    // after capacity preflight. Neither may mutate the preflighted journal.
+    // Both workers have entered their calls while retirement is paused after capacity
+    // preflight. Neither may change the journal whose capacity was checked.
     let outcome_completed_during_preflight = outcome_done_rx
         .recv_timeout(Duration::from_millis(100))
         .ok();
@@ -1270,8 +1270,8 @@ fn coordinator_directory_and_tool_list_are_narrow_and_authenticated() {
     );
     drop(registry);
 
-    // A positive test-only override stands in for a future compatibility
-    // result; it is never the production default or a live probe claim.
+    // Override only the compatibility gate in this test. This is neither a production default
+    // nor evidence of live harness compatibility.
     testing::set_mcp_launch_resident_enabled_for_test(&cp, true);
     testing::deliver_registered_shim_message(
         &cp,
@@ -1904,7 +1904,7 @@ fn failure_after_exchange_commit_recovers_projections_without_redispatch() {
         dispatch.is_err(),
         "failure before projections must be pre-dispatch"
     );
-    // A crashed worker cannot return an outcome.
+    // The injected worker crash must leave the sender without an outcome.
     assert_no_shim_message(&planner);
     drop(worker);
     drop(planner);
@@ -2258,7 +2258,8 @@ fn retirement_recovers_survivor_unknown_projection_after_control_retirement_cras
     );
 
     assert!(testing::forget_resident(&cp, "worker").is_err());
-    // Waits for the daemon's close, which ends the read at once.
+    // Wait for EOF from the daemon's close rather than inferring nondelivery from a short
+    // timeout.
     worker.set_read_timeout(Some(WAIT)).unwrap();
     let mut line = String::new();
     assert_eq!(
@@ -2389,8 +2390,8 @@ fn forget_waits_for_selected_projector_then_deletes_without_resurrection() {
         testing::forget_resident(&forgetting_cp, "worker")
     });
     started_rx.recv_timeout(WAIT).unwrap();
-    // Kept as a window: the forget blocking behind the paused projection
-    // emits nothing to wait on.
+    // Use an observation window because forget emits no signal while blocked behind
+    // projection.
     window(
         Duration::from_millis(30),
         "the forget reaches the projection",
@@ -2416,7 +2417,8 @@ fn forget_waits_for_selected_projector_then_deletes_without_resurrection() {
         .unwrap()
         .iter()
         .any(|participant| participant == "worker"));
-    // Waits for the daemon's close, which ends the read at once.
+    // Wait for EOF from the daemon's close rather than inferring nondelivery from a short
+    // timeout.
     worker.set_read_timeout(Some(WAIT)).unwrap();
     let mut line = String::new();
     assert_eq!(
@@ -2800,11 +2802,10 @@ fn only_the_bound_recipient_can_reply_and_reply_routes_back_to_the_coordinator()
     assert_eq!(response["response"]["outcome"], "harness-accepted");
 }
 
-/// A Claude harness never confirms it read a message, so its shim reports
-/// `delivered` the moment the text is written. The sender must hear that at
-/// once, worded as exactly what is known, rather than wait out the deadline
-/// and be told the outcome is unknown. Both directions: a send to a Claude
-/// resident, and a reply to a Claude coordinator.
+/// With correlated Claude echo acceptance disabled, the shim reports `Delivered` after writing
+/// text, without claiming the harness read it. Return that outcome promptly for both a send to
+/// a Claude resident and a reply to a Claude coordinator rather than waiting for `Unknown` at
+/// the deadline.
 #[test]
 fn a_claude_recipient_reports_delivered_and_the_sender_hears_it_at_once() {
     const DELIVERED_DETAIL: &str = "delivered to the session; Claude does not confirm it read it";

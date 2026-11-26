@@ -1,15 +1,9 @@
-//! The `launch_models` arm and what a launch and a switch do with the launch
-//! picker's offers: the ask is answered off the link reader, a launch is held
-//! to the last offer its row answered, and the models used are remembered.
+//! Run offer discovery off the link reader so slow harness or Ollama calls cannot delay Stop.
+//! Validate launches against the last answered offer without starting another probe. Record
+//! recents only for successful launches and accepted switches, or the wheel would promote
+//! models the operator never ran. Refuse absent models as `model_not_offered`.
 //!
-//! Each property fails silently if lost. An ask answered on the reader delays
-//! a Stop behind a harness start or an Ollama that is slow. A launch check that
-//! asked a harness would make every launch wait on one. A model recorded on a
-//! refused launch or a failed switch would put on top of the wheel a model the
-//! operator never ran.
-//!
-//! The operator's words, for the refusal: "That model is no longer available.
-//! Pick another." (the phone's sentence for `model_not_offered`).
+//! A refusal for an unavailable model must direct the user to pick another model.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -32,9 +26,6 @@ use tunel_cp::testing::{CollectedLink, CpBuilder, TestCp};
 const ASKED: &str = "phone-a";
 const OTHER: &str = "phone-b";
 
-// ---------------------------------------------------------------- frames
-
-/// A `launch_models` payload naming one row.
 fn launch_models_payload(
     row: &serde_json::Value,
     nonce: &str,
@@ -65,7 +56,6 @@ fn frame_of(kind: &str, model_id: Option<&str>, body: serde_json::Value) -> Fram
     }
 }
 
-/// A signed `launch_models` as the boundary forwards one.
 fn ask_frame(keys: &Keys, row: serde_json::Value, nonce: &str) -> Frame {
     frame_of(
         LAUNCH_MODELS,
@@ -115,8 +105,6 @@ fn inbound(device_id: &str, frame: Frame) -> TunToCp {
     }
 }
 
-// ---------------------------------------------------------------- reading what was sent
-
 fn answers_in(sent: Vec<CpToTun>) -> Vec<(String, LaunchModelsAnswer, Frame)> {
     sent.into_iter()
         .filter_map(|m| match m {
@@ -146,9 +134,7 @@ fn stop_acked(sent: &[CpToTun], nonce: &str) -> bool {
     })
 }
 
-// ---------------------------------------------------------------- doubles
-
-/// Records the `LaunchSpec` it is handed and confirms every kill.
+/// The launcher records launch parameters without starting a process and returns confirmed stops.
 #[derive(Default)]
 struct RecordingLauncher {
     launched: Mutex<Vec<LaunchSpec>>,
@@ -176,8 +162,7 @@ impl ResidentLauncher for RecordingLauncher {
     }
 }
 
-/// A control plane whose launches land under a browsable root holding
-/// `proj/`, recording every launch, with a collecting link attached.
+/// The fixture keeps the browsable root alive beside the recording control plane and collected link.
 struct Launching {
     cp: TestCp,
     launcher: Arc<RecordingLauncher>,
@@ -201,8 +186,8 @@ fn launching() -> Launching {
     }
 }
 
-/// Launches through the wire and returns the ack for `nonce`, once the worker
-/// that carried the launch out — and recorded its model — has finished.
+/// Wait for the launch worker to finish before reading the acknowledgement and recorded recent
+/// model.
 fn launch(t: &Launching, keys: &Keys, fields: serde_json::Value, nonce: &str) -> serde_json::Value {
     t.cp.deliver(inbound(ASKED, launch_frame(keys, fields, nonce)))
         .unwrap();
@@ -220,11 +205,9 @@ fn ask(cp: &TestCp, device: &str, frame: Frame) {
     cp.deliver(inbound(device, frame)).unwrap();
 }
 
-/// How long a held fake waits for its release before giving up on its own.
-/// Above the wait deadline, so a passing test never meets it.
+/// The held fixture's time limit is independent of the test and above the test wait deadline.
 const BOUND_SECS: u64 = 120;
 
-/// One test's directory for fakes.
 struct Fakes {
     dir: tempfile::TempDir,
 }
@@ -240,9 +223,9 @@ impl Fakes {
         self.dir.path().join(name)
     }
 
-    /// A Codex app-server that counts its starts, answers `initialize`, reads
-    /// `initialized` and `model/list`, then waits for a line on its FIFO before
-    /// printing its list, and keeps its stdin open.
+    /// Complete the Codex handshake, then hold model/list on a FIFO so the test can verify
+    /// Stop proceeds before releasing the answer. Count starts and keep stdin open after
+    /// replying.
     fn held_codex(&self) -> String {
         let fifo = self.path("release");
         let c = std::ffi::CString::new(fifo.display().to_string()).unwrap();
@@ -262,8 +245,8 @@ impl Fakes {
                  timeout {bound} sh -c \"IFS= read -r go < '{fifo}'\" || exit 1\n\
                  cat '{reply}'\n\
                  exec cat >/dev/null\n",
-                // Bounded by the fixture itself: a test that fails before it
-                // releases the FIFO must not leave this process behind.
+                // Bound the fixture itself so failure before FIFO release cannot leave it
+                // blocked indefinitely.
                 bound = BOUND_SECS,
                 starts = self.path("starts").display(),
                 fifo = fifo.display(),
@@ -291,9 +274,8 @@ impl Fakes {
     }
 }
 
-/// An Ollama that answers `/api/tags` with one local and one cloud model, only
-/// once the test sends on the returned channel, and says on `asked` that the
-/// request has arrived.
+/// Signal arrival of the tags request and wait for the returned release channel before
+/// answering with local and cloud models.
 fn held_ollama() -> (String, Sender<()>, Receiver<()>) {
     const TAGS: &str = r#"{"models":[
       {"name":"qwen3:0.6b","model":"qwen3:0.6b"},
@@ -342,8 +324,6 @@ fn ollama_at(base: String) -> OllamaSource {
     }
 }
 
-// ---------------------------------------------------------------- the ask
-
 #[test]
 fn a_signed_launch_models_is_answered_direct_to_the_asking_device_and_never_stored() {
     let cp = CpBuilder::new_temp();
@@ -367,7 +347,7 @@ fn a_signed_launch_models_is_answered_direct_to_the_asking_device_and_never_stor
     );
 }
 
-/// A bound control plane, the one that publishes a refusal naming no session.
+/// The fixture uses a bound daemon to publish refusal records without a resident id.
 struct Bound {
     _dir: tempfile::TempDir,
     cp: Arc<tunel_cp::daemon::Cp>,
@@ -408,20 +388,17 @@ fn an_unsigned_a_stale_and_a_replayed_launch_models_are_refused_and_recorded() {
     let t = bound();
     let keys = Keys::generate();
 
-    // Unsigned: the action as the body itself, with no signature around it.
     t.ask(frame_of(
         LAUNCH_MODELS,
         None,
         launch_models_payload(&claude(), "a1", now_ms()),
     ));
-    // Stale: signed, outside the freshness window.
     let long_ago = now_ms() - 2 * proto::freshness::FRESHNESS_WINDOW_MS;
     t.ask(frame_of(
         LAUNCH_MODELS,
         None,
         signed_body(&keys, &launch_models_payload(&claude(), "b2", long_ago)),
     ));
-    // Replayed: the same signed ask twice.
     let once = ask_frame(&keys, claude(), "c3");
     t.ask(once.clone());
     t.ask(once);
@@ -464,9 +441,8 @@ fn an_unsigned_a_stale_and_a_replayed_launch_models_are_refused_and_recorded() {
     );
 }
 
-/// A payload signed for `launch_models` is not a launch or a stop, and a
-/// launch's payload is not a `launch_models`: each is refused under the kind
-/// it arrived as, and nothing is started or answered.
+/// The daemon rejects mismatches between frame kind and signed action without dispatching launch, stop or
+/// model discovery.
 #[test]
 fn a_payload_signed_for_launch_models_cannot_be_rekinded() {
     let t = bound();
@@ -520,23 +496,21 @@ fn a_payload_signed_for_launch_models_cannot_be_rekinded() {
     );
 }
 
-/// Codex is started to be asked, so its ask runs on a thread of its own: a
-/// Stop sent while Codex is still holding its list back is acknowledged first.
-/// Two devices asking while Codex is being asked are each answered under their
-/// own nonce, from that one start.
+/// The test holds model discovery while checking a later Stop is acknowledged. Concurrent device
+/// requests must share one Codex start and retain their individual nonces.
 #[test]
 fn codex_asks_run_off_the_reader_and_concurrent_ones_share_one_harness_start() {
     let f = Fakes::new();
     let cp = CpBuilder::new_temp_with(|b| b.codex_bin(f.held_codex()));
     cp.collect_link();
-    // Never the operator's own `~/.codex`: the Codex argv reads its config.
+    // Use an isolated Codex home because constructing lean argv reads its config.
     let home = f.path("codex-home");
     std::fs::create_dir_all(&home).unwrap();
     tunel_cp::testing::configure_usage_probe(&cp, |cfg| {
         cfg.codex_home = home;
         cfg.dir = f.path("usage-probe");
-        // No cache: the one start has to come from the two asks being answered
-        // from one reading, not from a second ask finding the first's.
+        // Disable the cache so a single start proves concurrent request sharing rather than
+        // reuse of a completed reading.
         cfg.cache_ms = 0;
     });
     tunel_cp::testing::configure_launch_models(&cp, OllamaSource::for_control_plane());
@@ -578,8 +552,8 @@ fn codex_asks_run_off_the_reader_and_concurrent_ones_share_one_harness_start() {
     assert_eq!(f.starts(), 1, "two asks started Codex twice");
 }
 
-/// Ollama is asked over a socket, so its ask is answered on a worker: while
-/// Ollama holds the request open, a Stop sent after it is acknowledged.
+/// The test holds the Ollama response to verify its socket read cannot block a later Stop on the link
+/// reader.
 #[test]
 fn the_ollama_ask_never_runs_on_the_reader() {
     let (base, release, asked) = held_ollama();
@@ -614,9 +588,8 @@ fn the_ollama_ask_never_runs_on_the_reader() {
     assert!(!answer.unreachable);
 }
 
-/// The recent models' file is written after a launch, and that write ends in a
-/// `sync_all`. While one is held, a Stop is still acknowledged and a Claude ask
-/// is still answered — already carrying the model the held write is saving.
+/// The test holds the recents `sync_all` write after launch and verifies Stop still answers. A concurrent
+/// Claude offer should already include the new model from memory.
 #[test]
 fn a_stop_is_acked_and_a_claude_ask_answered_while_a_recents_write_is_held() {
     let t = launching();
@@ -654,8 +627,6 @@ fn a_stop_is_acked_and_a_claude_ask_answered_while_a_recents_write_is_held() {
     );
 }
 
-// ---------------------------------------------------------------- recording
-
 #[test]
 fn a_successful_launch_records_its_model_and_a_refused_one_does_not() {
     let t = launching();
@@ -679,7 +650,6 @@ fn a_successful_launch_records_its_model_and_a_refused_one_does_not() {
     assert_eq!(answer_for(&t.cp, "h3").recent, ["sonnet"]);
 }
 
-/// A `set_harness_model` frame as the boundary forwards one.
 fn switch_frame(keys: &Keys, model_id: &str, harness_model: &str, nonce: &str) -> Frame {
     frame_of(
         "set_harness_model",
@@ -728,8 +698,6 @@ fn an_accepted_switch_records_its_model_and_a_failed_one_does_not() {
     ask(&cp, ASKED, ask_frame(&keys, claude(), "i3"));
     assert_eq!(answer_for(&cp, "i3").recent, ["sonnet"]);
 }
-
-// ---------------------------------------------------------------- the launch check
 
 #[test]
 fn a_launch_outside_the_last_answered_offer_is_refused_model_not_offered() {

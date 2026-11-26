@@ -1,53 +1,50 @@
-//! What may be previewed, and the descriptor a preview is served from.
+//! Decides whether a file may be previewed, and returns the open descriptor
+//! the preview is served from.
 //!
 //! The app's content-security policy refuses every in-app framing, so a PDF
-//! cannot be drawn inside the shell: it has to arrive as its own HTTP
-//! response. This module decides whether a file may become one at all, and
-//! hands back the open descriptor it decided about.
+//! cannot be drawn inside the shell and is served as its own HTTP response.
+//! This module decides whether a file may be served that way, and returns the
+//! open descriptor it checked.
 //!
-//! Three things about it are load bearing.
+//! Three properties are load-bearing.
 //!
-//! **The path boundary does not move.** [`crate::browse::resolve_within`] is
-//! still the single interpreter of a device-supplied path, reached here through
-//! [`crate::read::resolve`], which is how a name relative to a resident's
-//! working directory is turned into an absolute one. Nothing here re-implements
-//! containment; a second implementation is a second thing to get wrong.
+//! **Containment has one implementation.** [`crate::browse::resolve_within`]
+//! is the single interpreter of a device-supplied path, reached here through
+//! [`crate::read::resolve`], which turns a name relative to a resident's
+//! working directory into an absolute path. Nothing here re-implements
+//! containment, because a second implementation could disagree with the
+//! first.
 //!
-//! **The containment question is asked again, of the open file.**
-//! `resolve_within`'s answer is a claim about the filesystem at the moment it
-//! was read, and it says so. Between the resolve and the open, the name it
-//! agreed to can be replaced by a symlink to anything the operator can read —
-//! and the open follows it. So the question is put a second time, to the
-//! descriptor, by canonicalising `/proc/self/fd/<n>`. This is the same shape
-//! the launch path uses when it re-checks containment after creating a
-//! directory.
+//! **Containment is checked again on the open file.** `resolve_within`
+//! describes the filesystem at the moment it read it. Between the resolve and
+//! the open, the name it accepted can be replaced by a symlink to any file the
+//! operator can read, and the open follows it. So the check is repeated on the
+//! descriptor, by canonicalising `/proc/self/fd/<n>`. The launch path likewise
+//! re-checks containment after creating a directory.
 //!
-//! Exactly what that answers is worth stating, because it is narrower than
-//! "the descriptor was checked": `/proc/self/fd/<n>` is the descriptor's
-//! current *name*, resolved by `realpath`, and not the inode's identity. It
-//! closes the symlink swap, which is the window that matters — the resolve
-//! agreed about one name and the open followed another. It does not decide
-//! that the inode is reachable only from inside the root: a **hardlink**
-//! planted in the root to a file outside it passes, and so does a **rename**
-//! into the root between the open and this check. Neither is an escalation.
-//! Both need write access inside the resident's own working directory, which
-//! the resident already has, and a resident can put whatever bytes it likes in
-//! its own directory by simply writing them.
+//! That check is narrower than "the descriptor was checked":
+//! `/proc/self/fd/<n>` is the descriptor's current *name*, resolved by
+//! `realpath`, not the inode's identity. It refuses the symlink swap, where the
+//! resolve accepted one name and the open followed another. It does not prove
+//! that the inode is reachable only from inside the root: a **hardlink** in the
+//! root to a file outside it passes, and so does a **rename** into the root
+//! between the open and the check. Neither grants new access. Both need write
+//! access inside the resident's own working directory, and with that access a
+//! resident can write any bytes there directly.
 //!
 //! **Only a PDF is previewable, and the file's first bytes decide whether it
-//! is one.** An extension is a claim a file makes about itself, and a
-//! resident's directory is full of files a model wrote — `notreally.pdf`
-//! holding a page of HTML is a file the model named, not a PDF, and it is
-//! refused. A page is opened as an app instead, under that feature's own
-//! confinement.
+//! is one.** The extension is only part of the name, and a resident's
+//! directory holds files a model wrote and named: `notreally.pdf` holding a
+//! page of HTML is not a PDF and is refused. A page is opened as an app
+//! instead, under that feature's confinement.
 //!
-//! The three steps are separate public functions and [`open_preview`] composes
-//! them, because a caller cannot otherwise interpose between resolving a path
-//! and opening it — and a race that cannot be expressed in a test is one that
-//! gets a stand-in test that always passes. That seam is also how the window
-//! could be *re-*opened, so what a route consumes is [`VerifiedPreview`], which
-//! only [`verify`] can construct: a caller may still open a path itself, but it
-//! cannot hand the result to anything typed against a verified preview.
+//! The three steps are separate public functions composed by
+//! [`open_preview`], so a test can interpose between resolving a path and
+//! opening it. Without that seam the race could not be tested, and a test
+//! standing in for it would always pass. The same seam would let a caller
+//! skip the check, so a route accepts only [`VerifiedPreview`], which only
+//! [`verify`] constructs: a caller may open a path itself, but cannot pass the
+//! result where a verified preview is required.
 
 use std::fs::File;
 use std::io::Read;
@@ -58,18 +55,17 @@ use std::path::{Path, PathBuf};
 use crate::browse::within_root;
 use crate::read::PREVIEW_MAX_BYTES;
 
-/// What the preview will be served as. A PDF is the only kind there is.
+/// The served type of a preview. A PDF is the only kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewKind {
     Pdf,
 }
 
 impl PreviewKind {
-    /// The word this kind is spelled with on the wire.
+    /// The kind's wire word.
     ///
-    /// It belongs here, beside the code that decides the kind, rather than in
-    /// whichever handler happens to fill the field in: a handler that decided
-    /// correctly and spelled it `PDF` would agree with itself and with its own
+    /// Defined beside the code that decides the kind, not in a handler that
+    /// fills the field: a handler that spelled it `PDF` would pass its own
     /// tests, and both the receiving daemon and the phone would refuse it.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -80,13 +76,12 @@ impl PreviewKind {
 
 /// Why a file will not be previewed.
 ///
-/// Deliberately coarse. As in [`crate::read`], "you may not look here" and
-/// "there is nothing here" are different readings of the operator's filesystem
-/// and a device is told neither: everything that is absent, unreachable,
-/// refused by the filesystem, or outside the root arrives as [`Self::NotFound`],
-/// with the real errno going to the operator's log. The other three are facts
-/// the device already knows — it asked about a name it saw in a listing, and
-/// the size was in that listing too.
+/// Deliberately coarse. As in [`crate::read`], the device is not told whether
+/// a path is forbidden or absent, since either answer describes the operator's
+/// filesystem: a path that is absent, unreachable, refused by the filesystem
+/// or outside the root is [`Self::NotFound`], and the real errno goes to the
+/// operator's log. The device already has the facts the other three report:
+/// it asked about a name from a listing, and the listing carried the size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewRefusal {
     NotFound,
@@ -95,18 +90,17 @@ pub enum PreviewRefusal {
     NotPreviewable,
 }
 
-/// A file that has been opened and then checked, and the only thing a route
-/// may be given.
+/// A file that has been opened and then checked, the only type a route
+/// accepts.
 ///
-/// The fields are private and there is no constructor: [`verify`] is the sole
-/// way to make one, and it takes the [`File`] by value, so a descriptor that
-/// was never checked cannot become a `VerifiedPreview`. This is what keeps the
-/// three-step seam from being a way to re-open the window it exists to test —
-/// `resolve` hands back a path and `open` takes one, but nothing built that way
-/// can be passed to something that wants a verified preview.
+/// The fields are private and there is no constructor: only [`verify`] makes
+/// one, and it takes the [`File`] by value, so an unchecked descriptor cannot
+/// become a `VerifiedPreview`. The three-step seam therefore cannot be used to
+/// bypass the check: `resolve` returns a path and `open` takes one, but
+/// nothing built that way can be passed where a verified preview is required.
 ///
-/// It is deliberately not `Clone` and hands the file out once: a preview is a
-/// descriptor, and two owners of one file offset is not a thing to make easy.
+/// Deliberately not `Clone`, and the file is handed out once: two owners of
+/// one descriptor would share one file offset.
 #[derive(Debug)]
 pub struct VerifiedPreview {
     file: File,
@@ -115,61 +109,55 @@ pub struct VerifiedPreview {
 }
 
 impl VerifiedPreview {
-    /// What it will be served as.
     pub fn kind(&self) -> PreviewKind {
         self.kind
     }
 
-    /// How many bytes were verified — **a bound on the read, not a label on
-    /// it**.
+    /// The number of bytes verified, **a bound on the read and not only a
+    /// label**.
     ///
-    /// This is the number [`crate::read::PREVIEW_MAX_BYTES`] was checked
-    /// against, measured at the moment [`verify`] ran. The file can grow
-    /// afterwards: a resident writing to its own working directory is the
-    /// ordinary case, not an attack. A route that copies the whole descriptor
-    /// and reports this as a `Content-Length` therefore enforces no ceiling at
-    /// all — it sends whatever the file has become, and mislabels it.
+    /// The length compared with [`crate::read::PREVIEW_MAX_BYTES`] when
+    /// [`verify`] ran. The file can grow afterwards, ordinarily because the
+    /// resident is still writing to it. A route that copies the whole
+    /// descriptor and reports this as `Content-Length` enforces no limit: it
+    /// sends the file's current contents under a wrong length.
     ///
-    /// So the read must be bounded by this number, which is what
-    /// [`Self::into_reader`] does; use it rather than reaching for the file and
-    /// remembering to. This accessor is for the header.
+    /// The read must therefore stop at this number, which
+    /// [`Self::into_reader`] does. This accessor is for the header.
     pub fn len(&self) -> u64 {
         self.len
     }
 
-    /// Whether the verified file is empty.
-    ///
-    /// Never true of a preview [`verify`] made, since a file of no bytes does
-    /// not begin with a PDF's signature. Kept beside [`Self::len`] as the
-    /// question about the file that it is.
+    /// The result is never true of a preview [`verify`] made, since an empty
+    /// file does not begin with a PDF's signature. Present beside [`Self::len`]
+    /// because Clippy's `len_without_is_empty` lint, warn by default and an
+    /// error under the gate's `-D warnings`, flags a public `len` without it.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// The bytes to serve: the verified descriptor, stopped at the verified
+    /// The bytes to serve: the verified descriptor, limited to the verified
     /// length.
     ///
-    /// The bound is applied here rather than left to the caller, because the
-    /// ceiling is only a ceiling if something enforces it and a caller that
-    /// forgets produces no error at all — just a larger response than the
-    /// number beside it claims.
+    /// The limit is applied here rather than left to the caller, because a
+    /// caller that omitted it would raise no error and would send a response
+    /// longer than its stated length.
     pub fn into_reader(self) -> std::io::Take<File> {
         self.file.take(self.len)
     }
 }
 
-/// The bytes a PDF begins with. Four is the whole of the signature; the version
-/// that follows it is not part of the question being asked here.
+/// The bytes a PDF begins with. The version number after them is not
+/// checked.
 const PDF_MAGIC: &[u8] = b"%PDF";
 
-/// Turns a device's path — relative to one resident's working directory — into
-/// an absolute one, through the single interpreter of device-supplied paths.
+/// Turns a device's path, relative to one resident's working directory, into
+/// an absolute one through the single interpreter of device-supplied paths.
 ///
-/// The refusal is flattened to [`PreviewRefusal::NotFound`] on purpose: the
-/// resolver distinguishes "outside the root", "cannot be examined" and "names
-/// something other than a plain component", and each of those is a reading of
-/// the operator's filesystem the device has no business getting. The whole of
-/// it goes to the log instead.
+/// Every refusal becomes [`PreviewRefusal::NotFound`] on purpose: the resolver
+/// distinguishes "outside the root", "cannot be examined" and "names something
+/// other than a plain component", and each describes the operator's filesystem
+/// to the device. The full error goes to the log instead.
 pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, PreviewRefusal> {
     crate::read::resolve(root, rel).map_err(|err| {
         tracing::warn!(requested = rel, error = %err, "a device asked to preview a path it may not reach");
@@ -177,20 +165,18 @@ pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, PreviewRefusal> {
     })
 }
 
-/// Opens a resolved path for reading.
-///
-/// Says nothing about what was opened — that is [`verify`]'s job, asked of the
-/// descriptor rather than of the path, so that a swap between here and there
-/// cannot change the answer.
+/// Opens a resolved path for reading, with no check of what was opened.
+/// [`verify`] checks the descriptor rather than the path, so a swap between
+/// the two calls cannot change its result.
 ///
 /// Opened non-blocking because a resolved path may name a FIFO: a blocking
-/// `open` of one with no writer never returns, and a device would be able to
-/// wedge the thread that asked. On a regular file the flag has no effect, and a
-/// FIFO is refused by [`verify`] a moment later anyway.
+/// `open` of a FIFO with no writer never returns, so a device could block the
+/// requesting thread indefinitely. On a regular file the flag has no effect,
+/// and [`verify`] refuses a FIFO.
 ///
-/// Symlinks are followed, as the file explorer follows them when it decides
-/// what to draw: a link to a file inside the root is a file to whoever tapped
-/// its name. Where it points is the question [`verify`] asks.
+/// Symlinks are followed, as the file explorer follows them when it lists a
+/// directory: a link to a file inside the root is listed as that file.
+/// [`verify`] checks where the link points.
 pub fn open(p: &Path) -> Result<File, PreviewRefusal> {
     std::fs::OpenOptions::new()
         .read(true)
@@ -202,21 +188,21 @@ pub fn open(p: &Path) -> Result<File, PreviewRefusal> {
         })
 }
 
-/// Decides what an open descriptor may be previewed as, and how long it is.
+/// Decides what an open descriptor may be previewed as, and records its
+/// length.
 ///
-/// Takes the [`File`] **by value** and gives back a [`VerifiedPreview`]: the
-/// descriptor a route serves is the one this function checked, because there is
-/// no other way to obtain the type a route accepts.
+/// Takes the [`File`] **by value** and returns a [`VerifiedPreview`], so the
+/// descriptor a route serves is the one this function checked: no other code
+/// can construct the type a route accepts.
 ///
-/// Every question is asked of the descriptor: containment by canonicalising
+/// Every check uses the descriptor: containment by canonicalising
 /// `/proc/self/fd/<n>`, the file type and the length by `fstat`, the kind by
-/// the first bytes read positionally. Nothing is read from a path a second
-/// time, so nothing that happens to the path after [`open`] can change what
-/// this answers about the file that will actually be served.
+/// the first bytes read positionally. No path is read a second time, so a
+/// change to the path after [`open`] cannot change the result for the file
+/// that is served.
 ///
-/// The head is read with `read_at`, which does not move the file offset: the
-/// descriptor handed back is still at the beginning of the file for whoever
-/// serves it.
+/// The head is read with `read_at`, which does not move the file offset, so
+/// the returned descriptor is still at the start of the file.
 pub fn verify(f: File, root: &Path) -> Result<VerifiedPreview, PreviewRefusal> {
     let md = verify_contained_file(&f, root)?;
     let len = md.len();
@@ -226,12 +212,12 @@ pub fn verify(f: File, root: &Path) -> Result<VerifiedPreview, PreviewRefusal> {
 
     let head = read_head(&f).map_err(|err| {
         tracing::warn!(error = %err, "the head of a preview could not be read");
-        // A file whose first bytes cannot be read has not said what it is, and
-        // this is the one place a kind is decided.
+        // The kind is decided only here, from the first bytes, so a file
+        // whose first bytes cannot be read has no kind.
         PreviewRefusal::NotPreviewable
     })?;
-    // Anything that does not begin as a PDF is refused, an empty file
-    // included: the name is a claim the file makes about itself.
+    // A file that does not begin with the PDF signature is refused whatever
+    // its name, an empty file included.
     if !head.starts_with(PDF_MAGIC) {
         return Err(PreviewRefusal::NotPreviewable);
     }
@@ -242,28 +228,27 @@ pub fn verify(f: File, root: &Path) -> Result<VerifiedPreview, PreviewRefusal> {
     })
 }
 
-/// Asks an open descriptor whether it is a regular file inside `root`, and
+/// Checks that an open descriptor is a regular file inside `root`, and
 /// returns its `fstat`.
 ///
-/// Containment is decided by canonicalising `/proc/self/fd/<n>`, the name the
-/// kernel gives the open file, not the name that was asked about, so a symlink
-/// swapped in between a resolve and the open is refused here. The type comes
-/// from `fstat` on the same descriptor. Shared with the static app server,
-/// which serves files under the same rule.
+/// Containment is decided by canonicalising `/proc/self/fd/<n>`, the kernel's
+/// name for the open file rather than the requested name, so a symlink swapped
+/// in between a resolve and the open is refused here. The type comes from
+/// `fstat` on the same descriptor. The static app server uses this function
+/// for the files it serves.
 pub fn verify_contained_file(f: &File, root: &Path) -> Result<std::fs::Metadata, PreviewRefusal> {
-    // The name the kernel gives the open file, not the name the device asked
-    // about. A `(deleted)` link — the file unlinked since it was opened —
-    // fails to canonicalise, and is refused here with everything else that
-    // cannot be resolved.
+    // A `(deleted)` link (the file unlinked since it was opened) fails to
+    // canonicalise, and is refused with every other name that cannot be
+    // resolved.
     let actual =
         std::fs::canonicalize(format!("/proc/self/fd/{}", f.as_raw_fd())).map_err(|err| {
             tracing::warn!(error = %err, "an opened file could not be resolved back to a path");
             PreviewRefusal::NotFound
         })?;
     if let Err(err) = within_root(root, &actual) {
-        // The whole of it — the resolved target included — goes to the log,
-        // where an operator sees it; the device hears that there is nothing it
-        // can reach. Reaching this means the name changed under the resolve.
+        // The full error, resolved target included, goes to the operator's
+        // log, and the device receives `NotFound`. This branch runs only when
+        // the name changed between the resolve and the open.
         tracing::warn!(error = %err, "an opened file resolved outside its root");
         return Err(PreviewRefusal::NotFound);
     }
@@ -273,7 +258,7 @@ pub fn verify_contained_file(f: &File, root: &Path) -> Result<std::fs::Metadata,
         PreviewRefusal::NotFound
     })?;
     // A directory, a socket, a FIFO or a device node is not a document, and
-    // reading one is not always even bounded.
+    // a read from some of them never reaches an end.
     if !md.is_file() {
         return Err(PreviewRefusal::NotAFile);
     }
@@ -282,18 +267,19 @@ pub fn verify_contained_file(f: &File, root: &Path) -> Result<std::fs::Metadata,
 
 /// Resolves, opens and verifies, in that order.
 ///
-/// The caller gets the descriptor that was verified — not a path to open again,
-/// which would reopen the question this module exists to settle.
+/// The caller receives the verified descriptor, not a path: opening the path
+/// again would reintroduce the symlink swap that verification excluded.
 pub fn open_preview(root: &Path, rel: &str) -> Result<VerifiedPreview, PreviewRefusal> {
     let path = resolve(root, rel)?;
     let file = open(&path)?;
     verify(file, root)
 }
 
-/// The file's first bytes, positionally, without moving its offset.
+/// The file's first bytes, read positionally without moving its offset.
 ///
-/// A single `read` may return less than it was asked for, and a short read here
-/// would look like a file too small to carry a signature.
+/// A single `read` may return fewer bytes than requested, and a short read here
+/// would look like a file too small to carry a signature, so the loop reads
+/// until the buffer is full or the file ends.
 fn read_head(f: &File) -> std::io::Result<Vec<u8>> {
     let mut buf = [0u8; PDF_MAGIC.len()];
     let mut filled = 0;
@@ -308,53 +294,51 @@ fn read_head(f: &File) -> std::io::Result<Vec<u8>> {
 
 // --------------------------------------------------- handing it to tunneld
 
-/// The header that travels with the descriptor. Defined in `proto` because it
-/// is a wire format between two daemons, and re-exported here so the sending
-/// side reads as one thing.
+/// The header sent with the descriptor. Defined in `proto` because it is a
+/// wire format between two daemons, and re-exported here for the senders in
+/// this module.
 pub use proto::preview::PreviewHeader;
 
 /// Sends one header and one open descriptor in a single `sendmsg`, then
-/// closes.
+/// closes the connection.
 ///
-/// **Test-only, and gated so that it is.** `tunneld` accepts whatever crosses
-/// this socket, bounding its read by the `len` the header names and asking no
-/// question about the path the descriptor came from — every check that decides
-/// whether a file may be previewed at all happens on this side, against the
-/// open descriptor, and is what [`VerifiedPreview`] exists to be the evidence
-/// of. A production caller reaching a raw `PreviewHeader` past that evidence
-/// would be typing the wire against nothing: it could name a length the file
-/// was never measured at, or send a descriptor for a path that was never
-/// resolved. So the only unconditional route to this socket is
-/// [`hand_over`], which takes a [`VerifiedPreview`] and builds the header out
-/// of it; this and [`send_header_and_fd`] are compiled only under the
-/// `testing` feature, which the production `tunel-cp` and `tunel-resident`
-/// binaries do not enable and `tunneld`'s dev-dependency does.
+/// **Compiled only for tests.** `tunneld` accepts whatever arrives on this
+/// socket, bounds its read by the header's `len`, and checks nothing about the
+/// descriptor's path. Every check that decides whether a file may be
+/// previewed runs on this side, against the open descriptor, and a
+/// [`VerifiedPreview`] is the proof that it ran. A production caller building
+/// a raw `PreviewHeader` could name a length the file was never measured at,
+/// or send a descriptor for a path that was never resolved. So the only
+/// unconditional route to this socket is [`hand_over`], which takes a
+/// [`VerifiedPreview`] and builds the header from it. This function and
+/// [`send_header_and_fd`] are compiled only under the `testing` feature, which
+/// the production `tunel-cp` and `tunel-resident` binaries do not enable and
+/// `tunneld`'s dev-dependency does.
 ///
-/// `tunneld` cannot open a resident's file at all — it runs as its own system
-/// user under `ProtectHome=true`, and the operator's home directory, where
-/// every resident's working directory lives, is not in its filesystem view.
-/// So the bytes reach it as the open file itself.
+/// `tunneld` cannot open a resident's file: it runs as its own system user
+/// under `ProtectHome=true`, and the operator's home directory, which holds
+/// every resident's working directory, is hidden from it. So it receives the
+/// open file instead.
 ///
-/// **One `sendmsg`, on a socket of its own.** `SCM_RIGHTS` delivery is pinned
-/// to the single `recvmsg` that consumes the message's bytes, and both ends of
-/// `cp.sock` read it through buffered line readers, which destroys that
-/// pairing. Copying the bytes over `cp.sock` instead is worse: that link is one
-/// ordered stream, so a 32 MiB payload would sit in front of the `stop_ack`
-/// behind it, and the kill path is not made to wait on a preview.
+/// **One `sendmsg`, on a separate socket.** `SCM_RIGHTS` data is delivered
+/// only with the `recvmsg` that consumes the message's bytes, and both ends of
+/// `cp.sock` read it through buffered line readers, which would discard the
+/// descriptor. Copying the bytes over `cp.sock` is also ruled out: that link is
+/// one ordered stream, so a 32 MiB payload would delay any `stop_ack` queued
+/// behind it, and the kill path must not wait on a preview.
 #[cfg(feature = "testing")]
 pub fn send_preview_fd(sock: &Path, header: &PreviewHeader, file: File) -> std::io::Result<()> {
     send_header(sock, header, file)
 }
 
-/// The transport underneath [`hand_over`]: one `sendmsg` carrying `header`
-/// exactly as given, plus `file`.
+/// The transport under [`hand_over`]: one `sendmsg` carrying `header`
+/// unchanged, plus `file`.
 ///
-/// Test-only for the reason [`send_preview_fd`] gives, and more sharply — this
-/// one takes the header as bytes, so it can send anything at all. The
-/// receiving side's tests need exactly that: they drive it with headers a
-/// correct sender would never write. A second `SCM_RIGHTS` send living in a
-/// test would be the one thing this socket exists to get right, written
-/// twice — and the copy in the test would be the one nothing checks.
+/// Test-only for the reason [`send_preview_fd`] gives, and more so, because it
+/// takes the header as raw bytes and can send anything. The receiving side's
+/// tests need that: they send headers a correct sender never writes. A
+/// separate `SCM_RIGHTS` sender written in a test would duplicate the
+/// socket's most delicate code, and that copy would be untested.
 #[cfg(feature = "testing")]
 pub fn send_header_and_fd(sock: &Path, header: &[u8], file: File) -> std::io::Result<()> {
     send_bytes_and_fd(sock, header, file)
@@ -362,31 +346,31 @@ pub fn send_header_and_fd(sock: &Path, header: &[u8], file: File) -> std::io::Re
 
 /// One JSON line for `header`, sent with `file`.
 ///
-/// The line ending is not decoration: the receiver deserializes the bytes one
-/// `recvmsg` returned, and a sender that wrote none would still be understood,
-/// but every reader of this socket then has to know that. It is written here,
-/// once, on the honest path.
+/// The receiver deserializes the bytes of one `recvmsg` and would accept a
+/// header without the trailing newline. The newline is written anyway, in
+/// this one function on the production path, so the message keeps the
+/// line-delimited JSON form readers of this socket expect.
 fn send_header(sock: &Path, header: &PreviewHeader, file: File) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(header)?;
     line.push(b'\n');
     send_bytes_and_fd(sock, &line, file)
 }
 
-/// The `sendmsg` itself.
+/// Performs the `sendmsg`.
 ///
 /// The header and the descriptor go in the same call because ancillary data is
-/// delivered with the first byte of the message it rides. Taking `file` by
-/// value closes this side's copy on return: the receiver's descriptor refers to
-/// the same open file, and nothing here needs a second owner of that offset.
+/// delivered with the first byte of the message that carries it. Taking `file`
+/// by value closes this side's copy on return: the receiver's descriptor
+/// refers to the same open file, and a second owner here would share its
+/// offset.
 ///
-/// A partial write is reported rather than left to the receiver to parse. The
-/// header is a few dozen bytes into an empty socket buffer, so it does not
-/// happen; if it ever did, the descriptor would arrive beside a truncated JSON
-/// line, and a receiver reading that as a header would be reading whatever the
-/// truncation happened to leave valid. `EINTR` is retried rather than reported:
-/// on a stream socket it means a signal arrived before anything was sent, so
-/// nothing has been half-delivered and the alternative is losing a handoff to
-/// a signal that had nothing to do with it.
+/// A partial write is returned as an error rather than left to the receiver.
+/// The header is a few dozen bytes written into an empty socket buffer, so a
+/// partial write is not expected. If one occurred, the descriptor would arrive
+/// beside a truncated JSON line that the receiver might parse as a different
+/// valid header. `EINTR` is retried rather than returned: on a stream socket it
+/// means a signal arrived before anything was sent, so nothing was partly
+/// delivered, and returning it would fail a handoff over an unrelated signal.
 fn send_bytes_and_fd(sock: &Path, header: &[u8], file: File) -> std::io::Result<()> {
     use std::os::unix::net::UnixStream;
 
@@ -400,20 +384,20 @@ fn send_bytes_and_fd(sock: &Path, header: &[u8], file: File) -> std::io::Result<
         iov_base: header.as_ptr() as *mut libc::c_void,
         iov_len: header.len(),
     };
-    // SAFETY: `msghdr` is a plain C struct with padding the kernel reads;
-    // zeroing it is how it is initialised, and every field this call depends
-    // on is assigned immediately below.
+    // SAFETY: `msghdr` is a plain C struct with padding the kernel reads.
+    // Zeroing it is the standard initialisation, and every field this call
+    // uses is assigned immediately below.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cmsg.0.as_mut_ptr().cast::<libc::c_void>();
     msg.msg_controllen = control_len as _;
 
-    // SAFETY: `msg.msg_control` points at `cmsg`, which is alive for the whole
-    // of this function and is aligned for `cmsghdr`; `one_fd_cmsg_space` has
-    // established that one descriptor's control message fits in it, so
-    // `CMSG_FIRSTHDR` addresses memory inside the buffer and `CMSG_DATA` a
-    // descriptor's worth after its header.
+    // SAFETY: `msg.msg_control` points at `cmsg`, which lives for the whole
+    // function and is aligned for `cmsghdr`. `one_fd_cmsg_space` checked that
+    // one descriptor's control message fits in it, so `CMSG_FIRSTHDR`
+    // addresses memory inside the buffer and `CMSG_DATA` has room for one
+    // descriptor after the header.
     unsafe {
         let hdr = libc::CMSG_FIRSTHDR(&msg);
         if hdr.is_null() {
@@ -432,9 +416,9 @@ fn send_bytes_and_fd(sock: &Path, header: &[u8], file: File) -> std::io::Result<
     }
 
     let sent = loop {
-        // SAFETY: `stream` owns the socket for the whole of this call, and
-        // `msg` points at an iovec, a header slice and a control buffer that
-        // all outlive it.
+        // SAFETY: `stream` owns the socket for the whole call, and `msg`
+        // points at an iovec, a header slice and a control buffer that all
+        // outlive it.
         let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
         if n >= 0 {
             break n as usize;
@@ -445,10 +429,9 @@ fn send_bytes_and_fd(sock: &Path, header: &[u8], file: File) -> std::io::Result<
         }
         return Err(err);
     };
-    // `fd` was read out of `file` and handed to the kernel by number; the file
-    // has to still be open at the moment `sendmsg` runs, so it is dropped
-    // deliberately here rather than left to the end of a scope somebody may
-    // later shorten.
+    // `fd` was passed to the kernel by number, so `file` must stay open until
+    // `sendmsg` returns. It is dropped explicitly here so that a later edit
+    // shortening a scope cannot close it earlier.
     drop(file);
 
     if sent != header.len() {
@@ -460,32 +443,30 @@ fn send_bytes_and_fd(sock: &Path, header: &[u8], file: File) -> std::io::Result<
     Ok(())
 }
 
-/// The size of one file descriptor as the kernel passes it in an `SCM_RIGHTS`
-/// payload.
+/// The size of one file descriptor in an `SCM_RIGHTS` payload.
 const SIZE_OF_FD: usize = std::mem::size_of::<libc::c_int>();
 
 /// The fixed ancillary buffer's size. `CMSG_SPACE(sizeof(int))` is 24 on
-/// 64-bit Linux, so this is comfortably above it; [`one_fd_cmsg_space`]
-/// refuses rather than overflowing if that ever stops being true.
+/// 64-bit Linux, well below this. [`one_fd_cmsg_space`] returns an error
+/// rather than overflowing if a platform needs more.
 const ONE_FD_CMSG_BYTES: usize = 64;
 
 /// Ancillary space for exactly one descriptor, aligned for `struct cmsghdr`.
 ///
-/// A bare `[u8; N]` is aligned to one byte, and `CMSG_FIRSTHDR` hands back a
-/// pointer into it that is then written through as a `cmsghdr` — on a
-/// misaligned buffer that is undefined behaviour rather than a wrong answer,
-/// which is why the alignment is stated here rather than hoped for.
+/// A bare `[u8; N]` is aligned to one byte, and `CMSG_FIRSTHDR` returns a
+/// pointer into it that is written through as a `cmsghdr`. On a misaligned
+/// buffer that write is undefined behaviour, so the alignment is declared
+/// explicitly and checked by the assertion below.
 #[repr(C, align(8))]
 struct OneFdCmsg([u8; ONE_FD_CMSG_BYTES]);
 
 const _: () = assert!(std::mem::align_of::<libc::cmsghdr>() <= 8);
 
-/// `CMSG_SPACE(sizeof(int))`, refused rather than truncated if it does not fit
-/// the fixed buffer.
+/// `CMSG_SPACE(sizeof(int))`, or an error if it exceeds the fixed buffer.
 fn one_fd_cmsg_space() -> std::io::Result<usize> {
-    // SAFETY: `CMSG_SPACE` is const arithmetic over its argument — it reads no
-    // memory and dereferences nothing. It is `unsafe` only because libc emits
-    // the whole `CMSG_*` family that way, most of which does take pointers.
+    // SAFETY: `CMSG_SPACE` is arithmetic over its argument. It reads no memory
+    // and dereferences nothing. It is `unsafe` only because libc declares the
+    // whole `CMSG_*` family that way, and most of that family takes pointers.
     let space = unsafe { libc::CMSG_SPACE(SIZE_OF_FD as libc::c_uint) } as usize;
     if space > ONE_FD_CMSG_BYTES {
         return Err(std::io::Error::other(
@@ -498,27 +479,26 @@ fn one_fd_cmsg_space() -> std::io::Result<usize> {
 /// Hands a verified preview to `tunneld`, to be redeemed under `token` by the
 /// device `session` names.
 ///
-/// **The only route to that socket a production build has.** It is in this
+/// **The only route to that socket in a production build.** It is in this
 /// module because it reads the private file out of a [`VerifiedPreview`], and
 /// there is deliberately **no public accessor for the raw descriptor**: the
-/// ceiling a verified preview carries is only a ceiling if nothing can take the
-/// file out from under it, and `into_reader` — which applies the bound — is
-/// otherwise the only way to the bytes. The raw senders beside it are compiled
-/// only under the `testing` feature, so nothing outside a test can put a header
-/// on this wire that no verification stands behind.
+/// verified length bounds the served bytes only if no caller can take the file
+/// out, and otherwise `into_reader`, which applies the bound, is the only way
+/// to the bytes. The raw senders beside it are compiled only under the
+/// `testing` feature, so outside a test every header on this socket comes
+/// from a verified preview.
 ///
-/// What crosses the socket is the verified descriptor and the verified length,
-/// never the path: reopening the name would reopen the symlink window that
-/// checking the descriptor closed. The length in the header is the one measured
-/// at verification, not a fresh `fstat`, and the receiver bounds its read by
-/// it — the file may grow afterwards, and a resident writing to its own working
-/// directory is the ordinary case.
+/// The socket carries the verified descriptor and the verified length, never
+/// the path: reopening the name would reintroduce the symlink swap that the
+/// descriptor check excluded. The header's length is the one measured at
+/// verification, not a fresh `fstat`, and the receiver bounds its read by it,
+/// because the file may grow afterwards while the resident writes to it.
 ///
 /// `session` is the device the tunnel authenticated, taken from the inbound
-/// message and never from the frame body. It is what makes the receiver's "one
-/// live token per session" rule mean the phone that asked, and it rides this
-/// socket rather than the announcement because the two have no ordering
-/// between them.
+/// message and never from the frame body. It makes the receiver's "one live
+/// token per session" rule apply to the requesting device. It is sent on this
+/// socket rather than in the announcement because the two messages are not
+/// ordered relative to each other.
 pub fn hand_over(
     sock: &Path,
     session: &str,

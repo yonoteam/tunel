@@ -1,9 +1,9 @@
-//! Claude Code, behind the harness seam.
+//! The Claude Code harness adapter.
 //!
-//! Everything in this file is knowledge about one harness: the argv it takes,
-//! the `stream-json` records it writes, the shape of a line it will read on
-//! its stdin, and the control channel it blocks on. Nothing above it knows any
-//! of that.
+//! This file holds everything specific to Claude Code: the argv it takes, the
+//! `stream-json` records it writes, the shape of a line it reads on stdin, and
+//! the control channel it blocks on. Code outside this module depends on none
+//! of it.
 //!
 //! `--verbose` is not optional: under `--print`, the harness refuses
 //! `--output-format stream-json` without it.
@@ -24,56 +24,55 @@ use super::{HarnessSink, HarnessSource, StartArgs, StartFailure, Started, HARNES
 const PERMISSION_PROMPT_FLAG: &str = "--permission-prompt-tool";
 const MAX_PENDING_RESIDENT_MESSAGES: usize = 64;
 
-/// The models this shim offers are the launch wheel's: one list, one place
-/// (`launch_models::HARNESS_MODELS`, whose doc says why it is a constant).
+/// The models this shim offers are the launch wheel's list,
+/// `launch_models::HARNESS_MODELS`, whose doc says why it is a constant.
 use tunel_cp::launch_models::HARNESS_MODELS;
 
-/// The one answer that positively reads as a model having been set.
+/// The only harness answer read as a successful model switch.
 ///
 /// Measured on this machine, 31 August 2026: `/model sonnet` written to stdin
 /// as an ordinary message came back as an assistant message and a `result`
 /// whose text is ``Set model to `Sonnet 5` for this session only``
 /// (`out-2-switch.txt`, same evidence directory).
 ///
-/// What the harness answers for a name it does not know was never captured, so
-/// there is no refusal shape to recognise and none is invented here: anything
-/// that is not this is reported as a failure carrying the harness's own
-/// sentence. A harness that rewords this line therefore starts calling
-/// switches that worked failures — which costs the operator a retry, where
-/// guessing the other way would cost them a wrong belief about which model
-/// they are paying for.
+/// The harness's answer for an unknown name was never captured, so no refusal
+/// shape is recognised. Any other answer is reported as a failure carrying the
+/// harness's own sentence. If the harness rewords this line, switches that
+/// worked are reported as failures, which costs the operator a retry. Treating
+/// unrecognised answers as success would instead leave the operator wrong
+/// about which model they are paying for.
 const MODEL_SET_PREFIX: &str = "Set model to ";
 
-/// Whether a harness refused the approval flag because it does not know it.
+/// Whether a harness rejected the approval flag as an unknown option.
 ///
-/// The flag is undocumented in the harness's own `--help`, so a future version
-/// dropping it is a real possibility. Distinguished by the message rather than
-/// the exit status because every startup failure shares the status.
+/// The flag is not listed in the harness's `--help`, so a future version may
+/// drop it. The check reads the message rather than the exit status, because
+/// every startup failure has the same status.
 fn flag_is_unknown(stderr: &str) -> bool {
     stderr.contains("unknown option") && stderr.contains(PERMISSION_PROMPT_FLAG)
 }
 
 /// How long the probe waits for the harness to reject its arguments.
 ///
-/// Generous, because the answer costs an interpreter start-up and this runs
-/// once per resident; bounded, because a harness that ignores the incomplete
-/// argument list and simply runs would otherwise hold the launch open for as
-/// long as it lives, and a resident that never starts is invisible — no
-/// records, no exit, nothing to read.
+/// It is long because the answer costs an interpreter start-up, and the probe
+/// runs once per resident. It is bounded because a harness that ignored the
+/// incomplete argument list and ran would otherwise hold the launch open for
+/// its whole life, and a resident that never starts writes no records and no
+/// exit.
 const PROBE_DEADLINE: Duration = Duration::from_secs(15);
 const PROBE_POLL: Duration = Duration::from_millis(20);
 
-/// Asks the harness, offline and without an API call, whether it still knows
+/// Asks the harness, offline and without an API call, whether it still accepts
 /// the approval flag.
 ///
 /// `--print` with `--output-format stream-json` and no `--verbose`, over an
-/// empty stdin, is rejected before any work is done, so the process exits
-/// whatever the answer; only the message differs.
+/// empty stdin, is rejected before any work is done, so the process exits in
+/// both cases and only the message differs.
 fn harness_knows_permission_prompt(claude_bin: &str) -> bool {
     probe_permission_prompt(claude_bin, PROBE_DEADLINE)
 }
 
-/// The probe with its wait spelled out, so a test can bound it.
+/// The probe with an explicit deadline, so a test can bound it.
 fn probe_permission_prompt(claude_bin: &str, deadline: Duration) -> bool {
     let spawned = std::process::Command::new(claude_bin)
         .args([
@@ -84,23 +83,23 @@ fn probe_permission_prompt(claude_bin: &str, deadline: Duration) -> bool {
             "stream-json",
         ])
         .stdin(std::process::Stdio::null())
-        // Discarded rather than piped: nothing here reads it, and a harness
-        // that filled the pipe would block on a reader that never comes.
+        // Discarded rather than piped: nothing reads it, and a harness that
+        // filled the pipe would block indefinitely.
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn();
-    // A harness that cannot be probed is a harness that cannot be run; the
-    // spawn below reports that properly. Assume the flag is there.
+    // A harness that cannot be probed cannot be run either, and the spawn in
+    // `start` reports that failure. Assume the flag is accepted.
     let Ok(mut child) = spawned else { return true };
     let until = Instant::now() + deadline;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if Instant::now() >= until => {
-                // Silence answers nothing about the flag, so this falls back to
-                // the same assumption an unrunnable harness does. Killed and
-                // reaped rather than left: this process goes on to be the
-                // unit's main process for the resident's whole life.
+                // No answer says nothing about the flag, so this falls back to
+                // the same assumption as an unrunnable harness. The probe is
+                // killed and reaped, because this process remains the unit's
+                // main process for the resident's whole life.
                 let _ = child.kill();
                 let _ = child.wait();
                 return true;
@@ -117,47 +116,44 @@ fn probe_permission_prompt(claude_bin: &str, deadline: Duration) -> bool {
     !flag_is_unknown(&stderr)
 }
 
-/// What one line of harness stdout means to this shim.
+/// The classification of one line of harness stdout.
 #[derive(Debug)]
 enum Classified {
-    /// Hand it to the control plane and read the next line.
+    /// Send to the control plane and read the next line.
     Send(ShimToCp),
-    /// A control request this shim cannot project. The harness is blocked on
-    /// stdin until something answers it, and nothing downstream can: no pending
-    /// entry exists, so the fifteen-minute expiry has nothing to expire. The
-    /// error response is written here, and the note goes to the control plane so
-    /// the failure is legible in the transcript instead of being a raw blob.
+    /// A control request this shim cannot project. The harness blocks on stdin
+    /// until it is answered, and nothing downstream can answer: no pending
+    /// entry exists, so the approval expiry never applies. The shim writes the
+    /// error response, and the note goes to the control plane so the
+    /// transcript explains the failure instead of showing raw JSON.
     Unanswerable {
         response: serde_json::Value,
         note: ShimToCp,
     },
-    /// A `control_response` answering this shim's own context poll. Never
-    /// traced: the answer is tens of kilobytes of `/context` breakdown, and
-    /// putting that in the trace store would broadcast it to every device on
-    /// every reading.
+    /// A `control_response` answering this shim's own context poll. It is
+    /// never traced: the answer is tens of kilobytes of `/context` breakdown,
+    /// and the trace store would send it to every device on every reading.
     ///
-    /// `harness_model` is the `model` the same answer named, when it named
-    /// one. It is carried separately because it is a different report: the
-    /// usage goes to the gauge and the name goes to the row. At spawn this is
-    /// the only place the name can come from — `init`, which also names it,
-    /// is a turn away.
+    /// `harness_model` is the `model` the same answer named, if any. It is
+    /// separate because the usage goes to the gauge and the name goes to the
+    /// row. At spawn this answer is the only source of the name, because
+    /// `init`, which also names it, arrives only with the first turn.
     ContextRead {
         usage: ShimToCp,
         harness_model: Option<String>,
     },
 }
 
-/// The control channel's failure shape, which is the one the harness reads as
-/// "this client cannot do that": it rejects the pending request and the turn
-/// carries on. A success response is not an option — this shim does not know
-/// what the successful shape for an unknown subtype would be, and inventing one
-/// is how a harness comes to act on a decision nobody made.
+/// The control channel's error response, which the harness reads as "this
+/// client cannot do that": it rejects the pending request and the turn
+/// continues. A success response is not used, because the success shape for
+/// an unknown subtype is unknown, and an invented one could make the harness
+/// act on a decision nobody made.
 ///
-/// It does not cover every subtype. A `request_user_dialog` is deliberately
-/// left parked by the harness on an error-shaped response, on the grounds that
-/// an error is not a human's choice; the harness only sends that subtype to a
-/// client that declared it could handle it during `initialize`, which this shim
-/// never does.
+/// It does not unblock every subtype. The harness keeps a
+/// `request_user_dialog` pending after an error response, because an error is
+/// not a person's choice. The harness sends that subtype only to a client that
+/// declared support for it during `initialize`, which this shim never does.
 fn error_control_response(request_id: &str, error: &str) -> serde_json::Value {
     serde_json::json!({
         "type": "control_response",
@@ -167,17 +163,16 @@ fn error_control_response(request_id: &str, error: &str) -> serde_json::Value {
 
 /// Whether a turn is running, shared between `Sink` and `Source`.
 ///
-/// Set when a `UserMessage` or a `Compact` is delivered — both are the
-/// operator setting the harness to work — and cleared only on a `result`
-/// record, never on an `assistant` message. An assistant message is routinely
-/// followed by a tool call in the same turn, so clearing there would let a
-/// compact land mid-turn; `result` is measured (Claude Code 2.1.251, 30 August 2026) to follow every turn,
-/// including a compaction's own.
+/// Set when a message that starts a turn is delivered (a `UserMessage`, a
+/// `Compact`, and the other inputs written as user messages), and cleared only
+/// on a `result` record, never on an `assistant` message. An assistant message
+/// is often followed by a tool call in the same turn, so clearing there would
+/// let a compact start mid-turn. `result` was measured (Claude Code 2.1.251,
+/// 30 August 2026) to follow every turn, including a compaction's.
 ///
-/// A plain `Arc<AtomicBool>` would do the same job, but this type exists so
-/// the two operations this shim ever performs on it — starting a turn, and
-/// recognising the one record that ends it — have names instead of being an
-/// ordering argument repeated at every call site.
+/// The type wraps an `Arc<AtomicBool>` so the two operations performed on it,
+/// starting a turn and reading the record that ends one, have names instead
+/// of repeating the ordering argument at every call site.
 #[derive(Clone, Default)]
 struct TurnState(Arc<AtomicBool>);
 
@@ -190,8 +185,8 @@ impl TurnState {
         self.0.load(Ordering::SeqCst)
     }
 
-    /// Clears the flag on the one record that ends a turn. See the type's own
-    /// doc comment for why that is `result` and not `assistant`.
+    /// Clears the flag on the record that ends a turn. The type's doc comment
+    /// explains why that is `result` and not `assistant`.
     fn saw(&self, record: &serde_json::Value) {
         if record["type"] == "result" {
             self.0.store(false, Ordering::SeqCst);
@@ -199,13 +194,12 @@ impl TurnState {
     }
 }
 
-/// Mints the request ids for this shim's own `get_context_usage` polls, and
-/// remembers the one outstanding so its answer can be told apart from
-/// everything else arriving on the same `control_response` channel.
+/// Creates the request ids for this shim's own `get_context_usage` polls, and
+/// stores the outstanding one so its answer can be distinguished from other
+/// `control_response` records.
 ///
-/// Prefixed `tunel-ctx-` under a prefix nothing else in this shim uses, so a
-/// collision with a request id the harness itself mints is not a concern this
-/// needs to reason about.
+/// The ids use the prefix `tunel-ctx-`, which nothing else in this shim uses,
+/// so they do not collide with request ids the harness creates.
 struct ContextPoller {
     next_id: u64,
     outstanding: Option<String>,
@@ -226,9 +220,9 @@ impl ContextPoller {
         id
     }
 
-    /// The line to write to the harness's stdin: the same shape the
-    /// `Unanswerable` branch already writes through `Sink::write_line`, so
-    /// this reuses a path already proven to reach the harness.
+    /// The line to write to the harness's stdin. It goes through
+    /// `Sink::write_line`, the path that writes the `Unanswerable` refusal,
+    /// which is already shown to reach the harness.
     fn poll_line(&mut self) -> String {
         let id = self.next_request_id();
         serde_json::json!({
@@ -239,10 +233,9 @@ impl ContextPoller {
         .to_string()
     }
 
-    /// Whether `request_id` answers the poll this instance is waiting on. The
-    /// outstanding id is cleared either way a match is found, so a second
-    /// response quoting the same id (which should not happen) is not
-    /// mistaken for a second answer to a second poll.
+    /// Whether `request_id` answers the outstanding poll. The outstanding id
+    /// is cleared on a match, so a second response quoting the same id (which
+    /// should not happen) is not taken as the answer to a later poll.
     fn consumes(&mut self, request_id: &str) -> bool {
         if self.outstanding.as_deref() == Some(request_id) {
             self.outstanding = None;
@@ -256,13 +249,11 @@ impl ContextPoller {
 /// Projects a `get_context_usage` response's `response.response` body onto
 /// the four numbers the adapter contract carries.
 ///
-/// `used` is the one required field; a response missing `totalTokens` cannot
-/// become a `ContextUsage` at all, since that field has no optional slot to
-/// fall back to. Everything else is `None` on its own where absent, never a
-/// guess: `threshold_pct` in particular is `None` whenever
-/// `isAutoCompactEnabled` is not `true`, because the threshold means nothing
-/// when auto-compaction is off and a sheet reporting one would be reporting a
-/// number that does not describe this session.
+/// `used` is the only required field. A response without `totalTokens`
+/// yields no `ContextUsage`, because that field is not optional. Every other
+/// field is `None` when absent, never estimated. `threshold_pct` is `None`
+/// whenever `isAutoCompactEnabled` is not `true`, because with auto-compaction
+/// off the threshold does not apply to this session.
 fn project_context_usage(model_id: &str, response: &serde_json::Value) -> Option<ShimToCp> {
     let used = response.get("totalTokens")?.as_u64()?;
     let window = response.get("rawMaxTokens").and_then(|v| v.as_u64());
@@ -298,25 +289,23 @@ fn project_context_usage(model_id: &str, response: &serde_json::Value) -> Option
     })
 }
 
-/// One line of harness stdout, as the control plane should hear about it.
+/// Classifies one line of harness stdout for the control plane.
 ///
-/// A control request the shim understands is diverted rather than traced: the
-/// control plane writes the trace record for it, so it appears in the
-/// transcript exactly once. One it does not understand is *answered*, here and
-/// now. The permission flag is undocumented in the harness's own help, so a
-/// version that renames `can_use_tool` or adds a subtype of its own is a real
-/// possibility — and every one of those would otherwise park the resident
-/// forever, with a raw JSON blob in the trace as the only symptom.
+/// A control request the shim understands is sent as an approval instead of a
+/// trace record. The control plane writes its trace record, so it appears in
+/// the transcript exactly once. A control request the shim does not
+/// understand is *answered* immediately. The permission flag is not in the
+/// harness's `--help`, so a version may rename `can_use_tool` or add a
+/// subtype, and each such request would otherwise block the resident
+/// indefinitely, with raw JSON in the trace as the only symptom.
 #[cfg(test)]
 fn classify_line(record: &serde_json::Value, model_id: &str) -> Classified {
     classify_line_with(record, model_id, &mut ContextPoller::new())
 }
 
-/// [`classify_line`], narrowed by a poller that knows which `control_response`
-/// (if any) is this shim's own. A response quoting an id the poller never
-/// minted is a harness talking about something else entirely — most likely a
-/// human's own control request answered by something upstream — and is traced
-/// exactly as before.
+/// [`classify_line`] with a poller that holds the id of this shim's own
+/// outstanding poll, if any. A `control_response` quoting an id the poller did
+/// not create answers some other request and is traced unchanged.
 fn classify_line_with(
     record: &serde_json::Value,
     model_id: &str,
@@ -348,10 +337,9 @@ fn classify_line_with(
                             .and_then(|m| m.as_str())
                             .map(str::to_string),
                     },
-                    // The harness answered our own poll but not with the
-                    // shape expected. Noted without carrying the body: the
-                    // whole reason this branch exists is to keep that body
-                    // out of the trace.
+                    // The harness answered this shim's poll in an unexpected
+                    // shape. The note omits the body, because this branch
+                    // exists to keep that body out of the trace.
                     None => Classified::Send(ShimToCp::Trace {
                         model_id: model_id.to_string(),
                         record: serde_json::json!({
@@ -365,9 +353,9 @@ fn classify_line_with(
             }
         }
     }
-    // Only a request blocks. A `control_response` or a `control_cancel_request`
-    // on this stream is the harness talking about something already settled,
-    // and answering it would be inventing a conversation.
+    // Only a request blocks the harness. A `control_response` or a
+    // `control_cancel_request` on this stream refers to something already
+    // resolved, and needs no answer.
     if record.get("type").and_then(|t| t.as_str()) == Some("control_request") {
         if let Some(request_id) = record.get("request_id").and_then(|r| r.as_str()) {
             let subtype = record
@@ -409,16 +397,17 @@ fn spawn_harness(args: &StartArgs, approval_channel: bool) -> std::io::Result<Ch
         .args(["--input-format", "stream-json"])
         .args(["--output-format", "stream-json"])
         .arg("--verbose")
-        // Each line a sub-agent writes, marked with its `agent_id`, so the
-        // child's own conversation can be shown. Without it only a child's
+        // Forwards each line a sub-agent writes, marked with its `agent_id`,
+        // so the child's conversation can be shown. Without it only a child's
         // final reply arrives (measured on 2.1.296 and 2.1.304).
         .arg("--forward-subagent-text")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
     if args.claude_correlated_echo_acceptance_enabled {
-        // Exact-version gated from a live correlated UUID+payload capture.
-        // Without this flag Claude accepts stream-json input but emits no
-        // acknowledgment the shim can correlate to a coordinator message.
+        // Enabled only for Claude versions where a live capture showed the
+        // echo carrying the correlated UUID and payload. Without this flag
+        // Claude accepts stream-json input but emits no acknowledgment the
+        // shim can match to a coordinator message.
         cmd.arg("--replay-user-messages");
     }
     if approval_channel {
@@ -431,15 +420,14 @@ fn spawn_harness(args: &StartArgs, approval_channel: bool) -> std::io::Result<Ch
         cmd.args(["--allowed-tools", tools]);
     }
     if let Some(harness_model) = &args.harness_model {
-        // Only where the operator has chosen one. Absent, the harness's own
-        // configuration decides, which is a decision of theirs made somewhere
-        // this process cannot see — a name supplied here would override it.
+        // Passed only when the operator chose a model. Otherwise the harness's
+        // own configuration decides, and a name passed here would override it.
         //
-        // Measured to be honoured on a resume, on the same session id, with
-        // the turn really running on the named model (`out-3-resume.txt`, the
-        // evidence directory `HARNESS_MODELS` points at). That is what makes a
-        // stored choice re-appliable through argv, rather than through a
-        // `/model` line injected into the transcript on every pick-up.
+        // Measured to apply on a resume of the same session id, with the turn
+        // running on the named model (`out-3-resume.txt`, in the evidence
+        // directory `HARNESS_MODELS` cites). So a stored choice is reapplied
+        // through argv rather than through a `/model` line written into the
+        // transcript on every pick-up.
         cmd.args(["--model", harness_model]);
     }
     if args.mcp_enabled && tunel_cp::mcp::CLAUDE_MCP_ADOPTION_ENABLED {
@@ -449,42 +437,41 @@ fn spawn_harness(args: &StartArgs, approval_channel: bool) -> std::io::Result<Ch
     cmd.process_group(0).spawn()
 }
 
-/// Claude's stdin, and the only place a message from the operator is turned
+/// Claude's stdin, and the only code that encodes a message from the operator
 /// into bytes this harness reads.
 pub struct Sink {
-    /// Behind a mutex because two threads write here: every connection's
-    /// reader thread, for as long as its connection lasts, and the stdout loop
-    /// answering a control request the shim cannot project.
+    /// Behind a mutex because two threads write here: each connection's reader
+    /// thread, while its connection lasts, and the stdout loop answering a
+    /// control request the shim cannot project.
     stdin: Mutex<super::input::Input>,
     model_id: String,
-    /// This transcript echo is a separate versioned contract from MCP
-    /// transport; keep it off unless its own evidence gate explicitly allows it.
+    /// Whether a `type:user` echo settles a coordinator message. This echo is a
+    /// versioned contract separate from the MCP transport, and stays off
+    /// unless its own compatibility check enables it.
     claude_correlated_echo_acceptance_enabled: bool,
     /// Shared with `Source`: set here (the control-plane reader thread, inside
     /// `deliver`), cleared on the stdout loop. See [`TurnState`].
     turn: TurnState,
-    /// A message this shim decided on its own, with nothing from the harness
-    /// to wait for. `deliver` runs on a connection's reader thread, and the
-    /// only route from here to the link is the main loop pulling
-    /// `Source::next_message` — which is ordinarily blocked reading the
-    /// harness's stdout. A `busy` compact answer has to reach the wire without
-    /// the harness printing anything, so it is queued here and
-    /// `Source::next_message` drains this before it blocks again.
+    /// Messages this shim produces without harness output. `deliver` runs on a
+    /// connection's reader thread, and the only route from there to the link
+    /// is the main loop calling `Source::next_message`, which is usually
+    /// blocked reading the harness's stdout. A `busy` compact answer must be
+    /// sent without the harness writing anything, so it is queued here, and
+    /// `Source::next_message` drains this queue before it blocks again.
     outbound: Arc<Mutex<VecDeque<ShimToCp>>>,
-    /// The nonce of a compact actually sent to the harness, if one is
-    /// outstanding. Set once the `/compact` line is written, read and cleared
-    /// by the stdout loop when it recognises the harness's own account of the
-    /// outcome. A compact answered `busy` never touches this: nothing was
-    /// sent, so there is nothing to attribute an outcome to.
+    /// The nonce of a compact sent to the harness and not yet answered. Set
+    /// once the `/compact` line is written, and taken by the stdout loop when
+    /// it reads the harness's outcome record. A compact answered `busy` never
+    /// sets it, because nothing was sent.
     pending_compact: Mutex<Option<String>>,
-    /// The nonce of a model switch actually written to the harness, if one is
-    /// outstanding. The same slot as `pending_compact`, for the same reason:
-    /// nothing in the harness's answer names the request that provoked it, so
-    /// the nonce the control plane is waiting on has to be remembered on this
-    /// side. A switch answered `busy` never touches it — nothing was sent.
+    /// The nonce of a model switch written to the harness and not yet
+    /// answered. Like `pending_compact`, it exists because the harness's
+    /// answer does not name the request it answers, so the shim must store
+    /// the nonce the control plane is waiting on. A switch answered `busy`
+    /// never sets it, because nothing was sent.
     pending_harness_model: Mutex<Option<String>>,
-    /// The exact coordinator messages whose marked stream-json user records
-    /// have not yet come back from Claude.
+    /// Coordinator messages whose stream-json user records Claude has not yet
+    /// echoed back, keyed by message id.
     pending_resident_messages: Mutex<HashMap<String, PendingResidentMessage>>,
 }
 
@@ -521,7 +508,7 @@ impl Sink {
         }
     }
 
-    /// One already-encoded line onto the harness's stdin.
+    /// Writes one already-encoded line to the harness's stdin.
     fn write_line(&self, line: &str) -> anyhow::Result<()> {
         self.write_completed(line, None)
     }
@@ -541,16 +528,16 @@ impl Sink {
         &self.turn
     }
 
-    /// One message `deliver` decided on its own, oldest first, or `None` if
-    /// there is nothing waiting. What `Source::next_message` drains before it
-    /// blocks on the harness's stdout.
+    /// The oldest message `deliver` queued without harness output, or `None`.
+    /// `Source::next_message` drains these before it blocks on the harness's
+    /// stdout.
     fn pop_outbound(&self) -> Option<ShimToCp> {
         self.outbound.lock().expect("outbound").pop_front()
     }
 
-    /// An exact `type:user` echo may settle a coordinator message only when its
-    /// separate versioned compatibility decision is enabled. No assistant
-    /// output or unrelated trace line can settle it.
+    /// Settles a coordinator message on a `type:user` echo whose text equals
+    /// the message exactly, and only when the echo contract is enabled. No
+    /// assistant output or unrelated trace line can settle it.
     fn resident_message_outcome(&self, record: &serde_json::Value) -> Option<ShimToCp> {
         if !self.claude_correlated_echo_acceptance_enabled {
             return None;
@@ -581,20 +568,18 @@ impl Sink {
         })
     }
 
-    /// Everything queued for the link that nothing has taken yet, for a test
-    /// to inspect what a `deliver` decided on its own.
+    /// Drains the outbound queue, so a test can inspect what `deliver` queued
+    /// without harness output.
     #[cfg(test)]
     fn take_outbound(&self) -> Vec<ShimToCp> {
         self.outbound.lock().expect("outbound").drain(..).collect()
     }
 
-    /// `CpToShim::Compact`'s real behaviour.
+    /// Handles `CpToShim::Compact`.
     ///
-    /// Busy, without touching the harness, if a turn is already running — the
-    /// harness is the only thing that knows a compact would land mid-turn, but
-    /// the flag it set is enough to answer without asking it. Otherwise a
-    /// `/compact` message, exactly the shape an ordinary user message takes,
-    /// and the same turn-start bookkeeping.
+    /// Answers `busy` without writing to the harness if a turn is running,
+    /// which the turn flag records. Otherwise writes `/compact` as an ordinary
+    /// user message and marks a turn as started.
     fn deliver_compact(&self, nonce: &str) -> anyhow::Result<()> {
         if self.turn.is_running() {
             self.outbound
@@ -619,22 +604,19 @@ impl Sink {
         }
     }
 
-    /// `CpToShim::SetHarnessModel`'s real behaviour.
+    /// Handles `CpToShim::SetHarnessModel`.
     ///
-    /// The name is not checked here and must not be. The control plane refuses
-    /// anything that was not on the list this shim reported, so a name arriving
-    /// on this message is one this shim itself offered; checking it again here
-    /// would be a second list to keep in step with the first, and a name this
-    /// side did not recognise would be a control-plane fault reported as a
-    /// harness one.
+    /// The name is not checked here, deliberately. The control plane refuses
+    /// any name not on the list this shim reported, so every name arriving
+    /// here is one this shim offered. A second check would be a second list to
+    /// keep in step, and would report a control-plane fault as a harness one.
     ///
-    /// Busy while a turn is running, the way `deliver_compact` is. That is not
-    /// symmetry for its own sake — the reason transfers. This is a line on the
-    /// same stdin a running turn is already reading, so it lands mid-turn with
-    /// semantics nothing here has measured, and a message sent in the window
-    /// where a compaction turn has started but has not yet declared itself is
-    /// steered into the summarization. A `/model sonnet` string absorbed into
-    /// a summary is worse than a tap the operator can simply repeat.
+    /// Answers `busy` while a turn is running, as `deliver_compact` does, for
+    /// a reason that applies here too. The line goes to the stdin a running
+    /// turn is reading, so it would arrive mid-turn with unmeasured effects,
+    /// and a message sent after a compaction turn starts but before it
+    /// identifies itself is folded into the summary. A `/model sonnet` line
+    /// folded into a summary is worse than a tap the operator can repeat.
     fn deliver_harness_model(&self, harness_model: &str, nonce: &str) -> anyhow::Result<()> {
         if self.turn.is_running() {
             self.outbound
@@ -689,7 +671,7 @@ impl HarnessSink for Sink {
                     &tunel_cp::approval::control_response(request_id, decision, input).to_string(),
                 )
                 // The harness is blocked on this answer and nothing else will
-                // arrive to unblock it; the control plane's expiry is what
+                // unblock it. If the write fails, the control plane's expiry
                 // eventually resolves the record on its side.
                 .map_err(|err| {
                     err.context(format!(
@@ -782,8 +764,8 @@ impl HarnessSink for Sink {
                         error.context(format!("coordinator message {message_id} was not written"))
                     );
                 }
-                // Delivered is queued by the writer only after the complete
-                // record reached stdin, never merely after enqueue.
+                // The writer queues `Delivered` only after the complete record
+                // has reached stdin, never when it is only enqueued.
                 Ok(())
             }
         }
@@ -797,21 +779,23 @@ pub struct Source {
     authority_revision: Option<String>,
     lines: Lines,
     child: Child,
-    /// The same stdin the link's readers write to. The stdout loop needs it to
-    /// refuse a control request nobody downstream can answer, and that refusal
-    /// must not wait on the control plane: the harness is blocked on it.
+    /// The same stdin the link's readers write to. The stdout loop uses it to
+    /// refuse a control request nothing downstream can answer, and that
+    /// refusal must not wait on the control plane, because the harness is
+    /// blocked on it.
     sink: Arc<Sink>,
-    /// What one line produced and the caller has not taken yet. An `init` line
-    /// is two messages — the session id the registry needs, and the record the
-    /// transcript wants verbatim — so a line and a message are not one to one.
+    /// Messages produced from lines and not yet returned. An `init` line yields
+    /// several messages (the session id the registry needs, and the record the
+    /// transcript keeps verbatim), so lines and messages are not one to one.
     queue: VecDeque<ShimToCp>,
-    /// This shim's own `get_context_usage` polls. Lives on `Source` because
-    /// only the stdout loop ever mints one or recognises its answer.
+    /// This shim's own `get_context_usage` polls. It lives on `Source` because
+    /// only the stdout loop creates a poll or reads its answer.
     poller: ContextPoller,
-    /// The harness's sub-agents, keyed from its own records.
+    /// The harness's sub-agents, identified from its own records.
     children: children::Children,
-    /// Whether the private tunel MCP server was configured for this harness,
-    /// whose own launch tool is allowed without a card.
+    /// Whether the private tunel MCP server was configured for this harness.
+    /// When it is, the server's `launch_resident` tool is allowed without a
+    /// card.
     mcp: bool,
 }
 
@@ -821,16 +805,16 @@ impl HarnessSource for Source {
             if let Some(msg) = self.queue.pop_front() {
                 return Some(msg);
             }
-            // Drained before blocking: a message `Sink::deliver` decided on
-            // its own (a busy compact answer, so far) has no other route to
-            // the wire. See `Sink::outbound`.
+            // Drained before blocking, because a message `Sink::deliver` queued
+            // without harness output has no other route to the link. See
+            // `Sink::outbound`.
             if let Some(msg) = self.sink.pop_outbound() {
                 return Some(msg);
             }
             let line = match self.lines.recv_timeout(Duration::from_millis(250)) {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    // Finish/cancel the input worker before the final drain:
-                    // accepted coordinator writes can still owe an outcome.
+                    // Join the input worker before the final drain, because an
+                    // accepted coordinator write may still queue its outcome.
                     self.lines.join();
                     return self.sink.pop_outbound();
                 }
@@ -874,18 +858,17 @@ impl Drop for Source {
 }
 
 impl Source {
-    /// Turns one line of harness stdout into whatever the control plane should
-    /// hear about it, queued in the order it should hear it.
+    /// Converts one line of harness stdout into messages for the control
+    /// plane, queued in the order they must be sent.
     ///
-    /// Every record the harness emits reaches the control plane, but not all of
-    /// them as trace: a control request is diverted to `ApprovalRequested`
-    /// instead, because the control plane writes the trace record for it, and
-    /// forwarding it as trace too would put it in the transcript twice.
-    /// Everything else is traced verbatim — a line that isn't valid JSON is
-    /// still forwarded, wrapped so its raw text is preserved, rather than
-    /// dropped outright. The init record additionally yields a `SessionStarted`
-    /// event because the registry needs the session id up front, to resume the
-    /// session later.
+    /// Every record the harness writes reaches the control plane, but not all
+    /// as trace. A control request becomes `ApprovalRequested` instead, because
+    /// the control plane writes its trace record, and forwarding it as trace
+    /// too would put it in the transcript twice. A sub-agent's record goes to
+    /// its native channel. Everything else is traced verbatim, and a line that
+    /// is not valid JSON is forwarded wrapped with its raw text rather than
+    /// dropped. The init record also yields `SessionStarted`, because the
+    /// registry needs the session id to resume the session later.
     fn classify(&mut self, line: &str) {
         let mut record = serde_json::from_str::<serde_json::Value>(line).unwrap_or_else(|err| {
             tracing::warn!("harness emitted a line that is not valid JSON: {err}: {line:?}");
@@ -896,7 +879,7 @@ impl Source {
                 self.children.session = sid.into();
             }
         }
-        // A sub-agent's records, and the harness's bookkeeping about them,
+        // A sub-agent's records, and the harness's task records about them,
         // never reach the owner's conversation.
         if let Some(routed) = self.children.route(&self.model_id, &record) {
             self.queue.extend(routed);
@@ -913,9 +896,10 @@ impl Source {
                     && tunel_cp::mcp::decode_tool_call("launch_resident", request.input.clone())
                         .is_ok()
                 {
-                    // This only permits reaching the private authenticated CP
-                    // tool. Its same-or-narrower authority checks still decide
-                    // whether any resident may actually launch.
+                    // This only allows the call to reach the control plane's
+                    // private authenticated tool. The control plane's
+                    // same-or-narrower authority checks still decide whether a
+                    // resident may launch.
                     let response = tunel_cp::approval::control_response(
                         &request.request_id,
                         &tunel_cp::approval::Decision::Allow { suggestion: None },
@@ -938,12 +922,13 @@ impl Source {
         {
             return;
         }
-        // Cleared here, on the stdout loop, never on `Sink::deliver`'s thread:
-        // see `TurnState`.
+        // Cleared here, on the stdout loop, never on `Sink::deliver`'s thread.
+        // See `TurnState`.
         self.sink.turn.saw(&record);
         if let Some(outcome) = self.sink.resident_message_outcome(&record) {
-            // The typed coordinator projection is already in the trace. Drop
-            // only this exact echoed input; operator chat remains unchanged.
+            // The coordinator message is already in the trace as a typed
+            // record. Only this exact echo is dropped, and operator messages
+            // are traced as usual.
             self.queue.push_back(outcome);
             return;
         }
@@ -957,35 +942,33 @@ impl Source {
                     resolved_sandbox: Some(tunel_cp::grant::ResolvedSandbox::Unrestricted),
                 });
             }
-            // The same record, read a second way. `model` is the only place
-            // this harness ever states which model it is running, and it
-            // restates it on every turn — so a switch confirms itself here,
-            // one turn later, out of the harness's own account rather than
-            // out of what the phone hoped its tap did. Reported outside the
-            // session-id branch above because an init naming no session still
-            // names a model.
+            // `model` in `init` is the only place this harness states which
+            // model it is running, and `init` is repeated on every turn. So a
+            // switch is confirmed here one turn later, from the harness's own
+            // record rather than from the phone's request. It is reported
+            // outside the session-id branch because an init without a session
+            // id still names a model.
             //
-            // `None` where the field is absent: that is "the harness has not
-            // said", which is a different fact from any name, and the list is
-            // worth reporting either way.
+            // `None` when the field is absent means the harness has not named
+            // its model, which differs from any name. The list is reported in
+            // both cases.
             self.queue.push_back(ShimToCp::HarnessModelState {
                 model_id: self.model_id.clone(),
                 harness_model: record["model"].as_str().map(str::to_string),
                 available: HARNESS_MODELS.iter().map(|m| m.to_string()).collect(),
             });
-            // A turn boundary, so a poll point. Whether the harness answers
-            // a poll mid-turn was measured (2.1.251: yes, 250 ms after a user
-            // message, before that turn's `result`) but the poll still only
-            // happens at boundaries — that is where the number actually
-            // changes, and it is far less traffic. The very first poll is
-            // earlier than this one: `session_over` writes it at spawn,
-            // because this record does not exist until the first turn.
+            // A turn boundary, so the shim polls here. The harness was measured
+            // answering a poll mid-turn (2.1.251: 250 ms after a user message,
+            // before that turn's `result`), but polling only at boundaries is
+            // where the number changes and costs far less traffic. The first
+            // poll comes earlier: `session_over` writes it at spawn, because
+            // `init` does not arrive until the first turn.
             self.poll_context();
         }
         if record["type"] == "result" {
-            // A compaction emits its own `result` too (measured, 2.1.251), so
-            // this is also what refreshes the gauge the moment one ends,
-            // without waiting for the operator's next turn.
+            // A compaction also ends with a `result` (measured on 2.1.251), so
+            // this refreshes the gauge as soon as a compaction ends, without
+            // waiting for the operator's next turn.
             self.poll_context();
         }
         if let Some(outcome) = self.compact_outcome_from(&record) {
@@ -1000,12 +983,12 @@ impl Source {
                 usage,
                 harness_model,
             } => {
-                // Only when the answer named one. `None` here would be "the
-                // answer did not say", which the control plane cannot tell
-                // from "the harness has no model" and would write over a name
-                // it already holds. The `init` branch above does report
-                // `None`, and that is a different fact: the harness restating
-                // its own state with the field missing.
+                // Reported only when the answer named a model. `None` here
+                // would mean "the answer did not say", which the control plane
+                // cannot distinguish from "the harness has no model", and it
+                // would overwrite a name already held. The `init` branch does
+                // report `None`, because there the harness restates its state
+                // and the field is missing.
                 if let Some(harness_model) = harness_model {
                     self.queue.push_back(ShimToCp::HarnessModelState {
                         model_id: self.model_id.clone(),
@@ -1016,9 +999,9 @@ impl Source {
                 self.queue.push_back(usage);
             }
             Classified::Unanswerable { response, note } => {
-                // Answered before the note is handed over, and without waiting
-                // on the control plane: the harness is blocked on this line and
-                // the note only has to reach a transcript.
+                // Answered before the note is queued, without waiting on the
+                // control plane, because the harness is blocked on this line
+                // and the note only goes to the transcript.
                 if let Err(err) = self.sink.write_line(&response.to_string()) {
                     tracing::warn!(
                         "failed to refuse an unrecognised control request on harness stdin: {err}"
@@ -1030,8 +1013,8 @@ impl Source {
     }
 
     /// Writes this shim's own `get_context_usage` request to the harness's
-    /// stdin. Fire-and-forget in the same way the `Unanswerable` refusal is:
-    /// the answer, if one comes, arrives later as an ordinary stdout line.
+    /// stdin without waiting. The answer, if any, arrives later as an ordinary
+    /// stdout line.
     fn poll_context(&mut self) {
         let line = self.poller.poll_line();
         if let Err(err) = self.sink.write_line(&line) {
@@ -1040,14 +1023,13 @@ impl Source {
     }
 
     /// Recognises the two `system`/`status` shapes measured on Claude Code
-    /// 2.1.251 for the end of a compaction — `compact_result: "success"`, or
-    /// `"failed"` with a `compact_error` sentence — and turns one into the
-    /// outcome for whichever compact this shim actually sent to the harness.
+    /// 2.1.251 for the end of a compaction (`compact_result: "success"`, or
+    /// `"failed"` with a `compact_error` sentence), and converts one into the
+    /// outcome of the compact this shim sent to the harness.
     ///
-    /// `None` both when the record is not one of those two shapes, and when it
-    /// is but no compact is outstanding: the harness compacts on its own
-    /// (`trigger` other than `"manual"`) and that is not an outcome anybody on
-    /// the phone is waiting to hear about.
+    /// `None` when the record is not one of those shapes, and when no compact
+    /// is outstanding: the harness also compacts on its own (`trigger` other
+    /// than `"manual"`), and no phone is waiting for that outcome.
     fn compact_outcome_from(&self, record: &serde_json::Value) -> Option<ShimToCp> {
         if record["type"] != "system" || record["subtype"] != "status" {
             return None;
@@ -1075,27 +1057,23 @@ impl Source {
         })
     }
 
-    /// Recognises the harness's own account of a model switch *this shim
-    /// asked for*: the `result` record ending the turn the `/model` line
-    /// started, whose text is the sentence the operator is shown.
+    /// Recognises the outcome of a model switch *this shim requested*: the
+    /// `result` record ending the turn the `/model` line started, whose text
+    /// is the sentence the operator is shown.
     ///
-    /// `None` when nothing is outstanding, which is every ordinary turn —
-    /// every turn ends in a `result` and none of them is an answer to
-    /// anything the phone is waiting on.
+    /// `None` when no switch is outstanding, which covers every ordinary turn,
+    /// since every turn ends in a `result`.
     ///
-    /// Only the measured sentence is read as success; see `MODEL_SET_PREFIX`
-    /// for what was and was not captured. Everything else becomes a failure
-    /// carrying whatever the harness said — an errored result, a result whose
-    /// text is missing or is not a string, a sentence this side has never seen.
-    /// That asymmetry is the whole point: the refusal shape was never
-    /// captured, so a parser generous enough to call an unrecognised answer a
-    /// success would be reporting a switch on nothing but the absence of a
-    /// word it was never taught.
+    /// Only the measured sentence counts as success (see `MODEL_SET_PREFIX`
+    /// for what was and was not captured). Everything else is a failure
+    /// carrying whatever the harness said: an errored result, a result whose
+    /// text is missing or not a string, or an unknown sentence. The refusal
+    /// shape was never captured, so reading an unrecognised answer as success
+    /// would report a switch on no evidence.
     ///
-    /// `detail` carries the sentence verbatim on both outcomes, because on the
-    /// failing one it is the only account of what happened that exists
-    /// anywhere, and on the succeeding one it is the harness naming the model
-    /// it moved to.
+    /// `detail` carries the sentence verbatim in both cases. On failure it is
+    /// the only record of what happened, and on success it names the model
+    /// the harness switched to.
     fn harness_model_outcome_from(&self, record: &serde_json::Value) -> Option<ShimToCp> {
         if record["type"] != "result" {
             return None;
@@ -1121,16 +1099,15 @@ impl Source {
     }
 }
 
-/// The two halves of a harness process that is already running — and the
-/// first thing asked of it.
+/// Splits a running harness process into its `Sink` and `Source`, and sends
+/// the first context poll.
 ///
-/// The context poll goes out here, before the harness has said anything,
-/// because this harness says nothing at all until its first turn: no `init`,
-/// which is where the model name and the first poll used to come from. So a
-/// resident showed a dash and no name until the operator sent a message, and
-/// they took to sending one just to see the numbers. A freshly spawned harness
-/// answers the poll with no turn started — measured on 2.1.263, 1.3 s after
-/// spawn, naming the model — and that answer is what puts both on the row.
+/// The poll is sent here, before the harness writes anything, because Claude
+/// writes nothing, not even `init`, until its first turn. Without this poll a
+/// resident's row would show a dash and no model name until the operator sent
+/// a message. A freshly spawned harness answers the poll with no turn started
+/// (measured on 2.1.263, 1.3 s after spawn, naming the model), and that answer
+/// fills in both.
 #[cfg(test)]
 fn session_over(child: Child, model_id: &str) -> (Arc<Sink>, Source) {
     session_over_with_echo_gate(child, model_id, false)
@@ -1174,8 +1151,9 @@ fn session_over_for_launch(child: Child, args: &StartArgs) -> (Arc<Sink>, Source
     source.mcp = args.mcp_enabled && tunel_cp::mcp::claude_mcp_supported(&args.harness_bin);
     source.children.session = args.resume.clone().unwrap_or_default();
     if args.mcp_enabled {
-        // With closed/uninitialized stdin the old probe observed only process
-        // creation, not MCP initialization. Keep this protocol-only, no turn.
+        // Writes `initialize` at spawn. Before this request, only the process
+        // start was observable, not MCP initialization. The request starts no
+        // turn.
         let _ = sink.write_line(r#"{"type":"control_request","request_id":"tunel-mcp-initialize","request":{"subtype":"initialize"}}"#);
     }
     (sink, source)
@@ -1185,12 +1163,11 @@ fn stdout_lines(stdout: ChildStdout, pid: u32) -> Lines {
     child_group::stdout_lines(stdout, pid, |_| None)
 }
 
-/// Start Claude Code, or explain in the resident's own trace why it could not.
+/// Starts Claude Code, or records in the resident's trace why it could not.
 pub fn start(args: &StartArgs) -> Result<Started, StartFailure> {
-    // Probed once, offline, before anything is spawned: the probe itself
-    // execs the harness, and doing that per resident rather than once per
-    // shim process would multiply a cost that only ever has one answer for a
-    // given harness binary.
+    // Probed once, offline, before the harness is spawned. The answer depends
+    // only on the harness binary, so probing more often would only multiply
+    // the cost of running it.
     let approval_channel = harness_knows_permission_prompt(&args.harness_bin);
 
     let child = match spawn_harness(args, approval_channel) {
@@ -1221,13 +1198,13 @@ pub fn start(args: &StartArgs) -> Result<Started, StartFailure> {
     let (sink, mut source) = session_over_for_launch(child, args);
 
     if let Some(prompt) = &args.prompt {
-        // The same encoding a later message takes, because it is the same
-        // thing: the operator's first words.
+        // Encoded as a later message is, because it is the operator's first
+        // message.
         if let Err(error) = sink.deliver(&CpToShim::UserMessage {
             text: prompt.clone(),
         }) {
-            // The harness is up and will report its own end; there is nothing
-            // to tell the trace that the trace will not learn anyway.
+            // The harness is running and its exit will be recorded, so no trace
+            // record is added here.
             return Err(StartFailure {
                 records: Vec::new(),
                 error,
@@ -1236,11 +1213,10 @@ pub fn start(args: &StartArgs) -> Result<Started, StartFailure> {
     }
 
     if !approval_channel {
-        // Without the flag, a gated tool call is auto-denied by the harness
-        // itself before anything reaches this shim, so the phone would
-        // otherwise see only a mysterious string of refusals. This is what
-        // makes the absence visible instead. Queued ahead of the harness's own
-        // first record, so it is the first thing the transcript says.
+        // Without the flag, the harness denies a gated tool call itself before
+        // anything reaches this shim, so the phone would show only refusals
+        // with no explanation. This record explains them. It is queued ahead
+        // of the harness's first record, so it opens the transcript.
         source.queue.push_back(ShimToCp::Trace {
             model_id: args.model_id.clone(),
             record: serde_json::json!({

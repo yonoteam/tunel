@@ -1,22 +1,14 @@
 // @vitest-environment jsdom
 //
-// Taking one phone's access away, from another phone, end to end.
+// These stories revoke a phone through the app, real `tunneld` and a fake helper, then
+// check identity removal and socket closure. Isolated `revoke::run` and slider-view tests
+// cannot verify those components together. The revoked phone must receive no explanation
+// beyond ordinary link loss.
 //
-// The Rust side has its own tests for `revoke::run` against a fake helper, and
-// `views.test.ts` drives the slider with hand-made rows. Neither can say what
-// this file says: that a slide on a real screen reaches a real `tunneld`,
-// which asks a helper about a real address, removes an identity, and hangs up
-// on the phone it named — and that the phone it named is told nothing.
-//
-// **This is the first file that can reach the slider at all.** Every socket in
-// the walkthrough arrives from loopback and `Registry::note_seen` refuses to
-// record it, so without `fakeTunnelAddresses` no record carries a tunnel
-// address, no row is revocable, and every story here would be a story about
-// the desk-instruction branch. That knob and the fake helper beside it are
-// what these stories are written on.
-//
-// Its own file rather than more of `stories.test.ts`, because vitest runs
-// files in parallel.
+// Walkthrough sockets arrive from loopback, which `Registry::note_seen` refuses to
+// record. Enable `fakeTunnelAddresses` so rows have addresses and expose revoke sliders
+// instead of only desk instructions. The fake helper responds to those addresses.
+// Separate files let vitest run stories in parallel.
 import { test, expect } from 'vitest';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -30,16 +22,13 @@ import { walkthroughCanRun } from './prerequisites.js';
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
 
-/** Every stack here invents tunnel addresses and runs a helper that answers
- *  about them. Stories that seed a record add their own hook. */
+/** These stack options use synthetic tunnel addresses and the matching fake helper.
+ * Seeded-record stories add their own registry hook. */
 const revocable: StackOptions = { fakeTunnelAddresses: true };
 
-/** A registry record no stack could produce by pairing a phone.
- *
- *  `device_id` and `sign_pub` are the same 64 hex characters because the
- *  daemon makes them so (`Registry::enroll`), and the phone shows the first
- *  sixteen of them as the fingerprint the desk command names. Nothing here
- *  ever connects or signs, so the keys need to be well-shaped and no more. */
+/** Seed records unavailable through pairing. Match `Registry::enroll` by using the same 64
+ * hex characters for `device_id` and `sign_pub`. The phone displays the first sixteen as
+ * the desk fingerprint. These records never connect or sign, so key shape is sufficient. */
 function seedDevice(
   registryPath: string, name: string, id: string, lastIp: string | null,
 ): void {
@@ -57,8 +46,6 @@ function seedDevice(
   }, null, 2));
 }
 
-/** The id of the one row that is not the phone doing the looking, given the
- *  name the seeded row carries — or, with no name, the only other row. */
 function otherDeviceId(phone: Phone, name?: string): string {
   const rows = phone.all('[data-device]')
     .filter((row) => row.querySelector('[data-this-one]') === null)
@@ -69,15 +56,9 @@ function otherDeviceId(phone: Phone, name?: string): string {
   return rows[0]!.getAttribute('data-device')!;
 }
 
-/** What is on a screen, as elements rather than as words.
- *
- *  A signature per element: its tag, its classes, and the names of its `data-`
- *  markers. Not its text, which carries clocks and relative times that differ
- *  between two readings of the same screen — and not node identity, since this
- *  app rebuilds its header on every render by design.
- *
- *  Used to say that a screen gained nothing, which is the whole of what a
- *  revoked phone is owed. */
+/** Compare element tags, classes and `data-` names to detect UI added by revocation.
+ * Exclude text because clocks and relative times vary, and node identity because the
+ * header is rebuilt on render. A revoked phone must gain no UI beyond ordinary link loss. */
 function elementSignatures(phone: Phone): Set<string> {
   const seen = new Set<string>();
   for (const node of phone.all('*')) {
@@ -87,10 +68,8 @@ function elementSignatures(phone: Phone): Set<string> {
   return seen;
 }
 
-/** Waits for a phone to be showing the link as lost, and then for it to be
- *  showing it as up again. A linked state is a dot named only by its
- *  `aria-label`; a lost one is words. Read off the label, because the dot has
- *  no text and a text comparison would read every state as lost. */
+/** Read link state from `aria-label`: a linked indicator is a textless dot, so a text
+ * comparison would classify every state as lost. */
 async function linkLost(phone: Phone): Promise<void> {
   await phone.until('the link reads as lost',
     () => {
@@ -103,11 +82,9 @@ async function linkBack(phone: Phone): Promise<void> {
     () => phone.$('[data-link-state]')?.getAttribute('aria-label') === 'Linked', 15000);
 }
 
-// The whole act, in the order it happens on the server: the peer, then the
-// identity, then the socket. Each of the three is asserted by the only thing
-// that can see it — the helper's journal, the row leaving the list, and the
-// other phone's own sockets — because a revoke that did two of the three
-// leaves a state the operator cannot tell from a revoke that did all three.
+// Revocation removes the peer, identity and socket in that order. Check the helper
+// journal, devices list and target phone's sockets separately, since any partial result
+// can look complete on the revoking phone.
 runIf('a phone revokes another phone, and what goes is the peer, the identity and the socket', async () => {
   await story('revoke-full', async (stack) => {
     const modelId = await stack.startResident('alpha');
@@ -123,12 +100,8 @@ runIf('a phone revokes another phone, and what goes is the peer, the identity an
       () => a.all('[data-device]').length === 2, 10000);
     const bId = otherDeviceId(a);
 
-    // What an ordinary outage looks like on the phone that is about to be
-    // revoked — taken now, from a drop this story causes itself, so the
-    // comparison at the end is against this app's own reconnecting screen
-    // rather than against a list of sentences somebody wrote down. The
-    // operator's decision is that a revoked phone sees exactly this and
-    // nothing more.
+    // Capture this app's ordinary reconnecting screen for comparison. The revoked phone
+    // must show no additional explanation or behavior.
     b.dropLink();
     await linkLost(b);
     const ordinaryOutage = elementSignatures(b);
@@ -138,54 +111,42 @@ runIf('a phone revokes another phone, and what goes is the peer, the identity an
     await a.until('the row for B is gone from the devices list',
       () => a.$(`[data-device="${bId}"]`) === null, 15000);
 
-    // The peer. One ask, about that device, at the address this stack invented
-    // for it — the step no screen can show, and the one that must not be
-    // skipped, since an identity removed while a tunnel stays up is the
-    // partial removal the whole ordering exists to prevent.
+    // Verify the helper received the device's synthetic address. Removing identity
+    // without first removing the peer leaves the tunnel active and violates the required
+    // order.
     const asked = stack.helperRequests();
     expect(asked.length, `the helper was asked ${asked.length} times`).toBe(1);
     expect(asked[0]!.action).toBe('revoke_device');
     expect(asked[0]!.device_id).toBe(bId);
     expect(String(asked[0]!.ip).startsWith(TEST_TUNNEL_ADDRESS_BASE)).toBe(true);
 
-    // The socket. Every connection watches for its own id, so this is the
-    // revoked phone's own socket going away rather than an entry being removed
-    // from a map somewhere.
+    // Each connection watches its own id. Check the target phone's socket closure rather
+    // than only an entry removed from a server map.
     await b.until('the revoked phone holds no open socket', () => b.openSocketCount() === 0, 5000);
 
-    // And it stays away: the app reconnects on its own backoff, and every
-    // attempt is refused at the handshake because the identity it presents is
-    // no longer in the registry. The server's own log is where that refusal is
-    // visible — it is deliberately never said on the wire.
+    // Reconnect attempts must fail the handshake because the device key is absent from
+    // the registry. Only the server log reports that reason, never a wire response.
     await b.until('the server refuses the revoked phone\'s resume', () => readFileSync(
       path.join(stack.dir, 'server.log'), 'utf8',
     ).includes('unknown device key; refusing resume'), 15000);
     await linkLost(b);
 
-    // The operator's decision, and the reason this story took a snapshot of an
-    // ordinary outage: a revoked phone is told nothing. No sentence, no
-    // stop-retrying, no element that an ordinary dropped link does not also
-    // produce.
+    // Revocation must add no sentence, stop-retrying control or other element beyond the
+    // ordinary outage screen.
     const afterRevoke = elementSignatures(b);
     const gained = [...afterRevoke].filter((sig) => !ordinaryOutage.has(sig));
     expect(gained, 'the revoked phone gained something an ordinary outage does not show').toEqual([]);
-    // Elements rather than words, and the word list that was here first is why:
-    // this screen shows a resident's working directory, so the story's own
-    // stack directory (`revoke-full`) matched a search for "revok" and failed
-    // an assertion about a sentence nobody had written. A list of forbidden
-    // words is a guess at what a future sentence would say; "no element an
-    // ordinary outage does not also produce" is the property itself.
+    // Compare elements rather than forbidden words: displayed working-directory names
+    // such as `revoke-full` can match a word search without being a revocation message.
 
-    // The phone that did the revoking is untouched by any of it.
+    // Revoking another phone must preserve this phone's connection.
     expect(a.$('[data-link-lost]')).toBeNull();
     expect(a.all('[data-device]').length).toBe(1);
   }, revocable);
 }, 120000);
 
-// Absent, not disabled — on the one row where a working control would take
-// this phone's own access away. Asserted on a stack where every other row
-// *does* carry one, so it cannot pass by a screen that draws no sliders at
-// all, which is what the same assertion proves on a stack with no addresses.
+// Omit the self-revoke slider entirely. Also require a slider on the other row, so a view
+// omitting every slider cannot pass.
 runIf('the phone in your hand carries no slider, on a screen where the other rows do', async () => {
   await story('revoke-not-yourself', async (stack) => {
     const a = new Phone(stack);
@@ -205,11 +166,10 @@ runIf('the phone in your hand carries no slider, on a screen where the other row
   }, revocable);
 }, 120000);
 
-// A record from before the address was ever recorded. Nothing has positively
-// removed its peer, so the phone offers no slider at all. The desk note the
-// server still sends is not drawn, by the operator's ruling: every device
-// paired from now on has an address, and the one old record is removed at the
-// desk by a command given to the operator directly.
+// Without a stored tunnel address, peer removal cannot be confirmed and no slider is
+// offered.
+// Deliberate choice: hide the desk note and remove addressless records with a separate desk command.
+// The synthetic addresses here make the other paired rows revocable.
 runIf('a record with no tunnel address shows no slider and no desk note', async () => {
   await story('revoke-desk-only', async (stack) => {
     const a = new Phone(stack);
@@ -222,11 +182,9 @@ runIf('a record with no tunnel address shows no slider and no desk note', async 
     const row = a.$(`[data-device="${oldId}"]`)!;
     expect(row.querySelector('[data-revoke]')).toBeNull();
     expect(row.textContent).not.toContain('tunneld revoke');
-    // Its fingerprint is still on the row, on the quieter second line.
     expect(row.querySelector('[data-enrolled]')?.textContent).toContain(oldId.slice(0, 16));
     expect(row.querySelector('[data-last-connected]')?.textContent).toBe('Last connection unknown');
-    // Nothing was asked of the helper: this row never offered the tap that
-    // would ask.
+    // An unavailable action must send no helper request.
     expect(stack.helperRequests()).toEqual([]);
   }, {
     ...revocable,
@@ -234,14 +192,9 @@ runIf('a record with no tunnel address shows no slider and no desk note', async 
   });
 }, 120000);
 
-// The operator's decision of 5 September, and the only end-to-end cover for
-// it. A record whose address the live interface no longer holds — the helper
-// removed that peer already, or a desk `wg-revoke` did — is *finished* by a
-// phone revoke. `unknown-address` means the tunnel half is already true, so
-// the identity removal and the socket close run exactly as they would after a
-// successful peer removal, and the row clears. Refusing there would leave a
-// row no phone could ever clear, which is the partial removal that was ruled
-// out.
+// Treat `unknown-address` as an already removed peer, including after desk `wg-revoke`.
+// Continue identity removal and socket closure. Refusing would leave a device row that no
+// phone could remove. This is the only end-to-end story for removal of an absent peer.
 runIf('a peer the interface no longer holds is still a full removal', async () => {
   await story('revoke-peer-already-gone', async (stack) => {
     const a = new Phone(stack);
@@ -251,24 +204,21 @@ runIf('a peer the interface no longer holds is still a full removal', async () =
       () => a.all('[data-device]').length === 2, 10000);
 
     const goneId = otherDeviceId(a, 'A retired phone');
-    // The row is offered a slider: the record carries an address, and that is
-    // the whole of what makes a removal from the phone complete.
+    // A stored address permits requesting peer removal from the phone.
     a.slide(`[data-revoke="${goneId}"]`);
     await a.until('the retired phone\'s row is gone',
       () => a.$(`[data-device="${goneId}"]`) === null, 15000);
 
-    // The ask was made and answered `unknown-address`; the run continued. A
-    // build that treated that word as a refusal would leave the row exactly
-    // where it was, with the same one journal entry behind it.
+    // The helper returns `unknown-address`. The row must still disappear, rather than
+    // remaining after a refusal with an otherwise identical journal entry.
     const asked = stack.helperRequests();
     expect(asked.length).toBe(1);
     expect(asked[0]!.device_id).toBe(goneId);
     expect(asked[0]!.ip).toBe('10.7.0.9');
   }, {
     ...revocable,
-    // Deliberately outside the base this stack's helper answers for, which is
-    // what makes the helper say `unknown-address` — its own word for "no peer
-    // here at that address", not a fixture failing to recognise something.
+    // Use an address outside the fake helper's base so it returns `unknown-address`,
+    // meaning the interface has no peer at that address.
     seedRegistry: (registryPath) => seedDevice(registryPath, 'A retired phone', 'c', '10.7.0.9'),
   });
 }, 120000);

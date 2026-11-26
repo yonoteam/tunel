@@ -1,11 +1,8 @@
-//! The deploy watchdog (`crates/tunel-updated/src/watchdog.rs`), driven
-//! through its own API over a real `Store` in a temporary tree, with an
-//! injected clock and a fake restarter. Nothing here touches a real unit,
-//! `/etc/tunel` or `/usr/local/bin`.
+//! Watchdog tests use an on-disk `Store`, an injected clock, and a fake
+//! restarter. They do not restart host units or write to live install paths.
 //!
-//! A "restart of the updater" is a second `Watchdog` built over the same
-//! directories after the first is dropped, which is what a new process
-//! finds: the store on disk and nothing else.
+//! Updater restarts are simulated by dropping the old `Watchdog` and
+//! reopening its store, preserving only disk state.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,9 +29,7 @@ const T0: u64 = 1_000_000;
 const LIVE_BUILD: &str = "tunel-shell-111111111111";
 const CANDIDATE_BUILD: &str = "tunel-shell-222222222222";
 
-// --------------------------------------------------------------- fakes
-
-/// Wall-clock milliseconds a test sets; `pause` advances it instantly.
+/// The injected clock advances immediately when `pause` is called.
 struct FakeClock(AtomicU64);
 
 impl FakeClock {
@@ -52,18 +47,18 @@ impl Clock for FakeClock {
     }
 }
 
-/// Records every restart (by label) and every ask of the user manager
-/// (`"manager?"`), in order. Fails the labels in `fail`, each once. The
-/// user manager answers from the `manager_answers_on`-th ask on (`None`:
-/// never). `block_on`, when set, makes that label's next restart announce
-/// itself on `entered` and wait for `release`.
-/// A label to block on, where to announce it, and what releases it.
+/// The tuple names the restart to block, a notification sender, and the
+/// receiver that releases it.
 type Blocker = (String, mpsc::Sender<()>, mpsc::Receiver<()>);
 
+// The fake restarter records restart labels, argv, and user-manager probes
+// (`"manager?"`) in order. Each configured failure applies once. The manager
+// starts answering on the configured probe, or never when it is `None`. For
+// the label in `block_on`, the restart sends on `entered` and then waits to
+// receive on `release`.
 #[derive(Default)]
 struct FakeRestarter {
     calls: Mutex<Vec<String>>,
-    /// Every restart's `(label, argv)`, in order.
     commands: Mutex<Vec<(String, Vec<String>)>>,
     fail: Mutex<Vec<String>>,
     manager_answers_on: Mutex<Option<usize>>,
@@ -127,9 +122,6 @@ impl Restarter for FakeRestarter {
     }
 }
 
-// ------------------------------------------------------------- harness
-
-/// A temporary machine: a store, a live `bin/` and `pwa/`, and the fakes.
 struct Machine {
     _root: tempfile::TempDir,
     store_dir: PathBuf,
@@ -142,8 +134,6 @@ struct Machine {
 }
 
 impl Machine {
-    /// A live build: three binaries, a PWA with a nested file, a served
-    /// `sw.js` carrying [`LIVE_BUILD`], and a provisioned `vapid-pub.txt`.
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let store_dir = root.path().join("store");
@@ -183,11 +173,11 @@ impl Machine {
         )
     }
 
-    /// What a restarted updater sees: the same directories, a fresh store
-    /// handle, and a fresh restarter record.
+    /// Reopen the same directories with no in-memory store or restarter state
+    /// retained.
     fn restart_updater(&mut self) {
-        // The old handle must be dropped before reopening: a second open in
-        // this process would wait on the first one's lock.
+        // Drop the old handle before reopening to avoid waiting on its store
+        // lock within the same process.
         let placeholder = Arc::new(Store::open(&self._root.path().join("placeholder")).unwrap());
         let old = std::mem::replace(&mut self.store, placeholder);
         drop(old);
@@ -215,7 +205,8 @@ impl Machine {
     }
 }
 
-/// A bundle and the `VerifiedDeploy` for it, staged and consumed for real.
+/// Create the retained bundle through real staging and consumption, rather
+/// than constructing its private retained-path state.
 struct Candidate {
     verified: VerifiedDeploy,
     retained: tunel_updated::store::RetainedBundle,
@@ -300,7 +291,7 @@ fn candidate(store: &Store, seed: &str, with_pwa: bool) -> Candidate {
     }
 }
 
-/// Installs `c` the way `card::run_response` does: holding the gate.
+/// The helper holds the install gate as `card::run_response` does in production.
 fn install(m: &Machine, c: Candidate) -> (String, Vec<DeployResult>) {
     let wd = m.watchdog();
     let request_id = c.verified.request_id.clone();
@@ -323,7 +314,6 @@ fn install_to_awaiting(m: &Machine, seed: &str) -> String {
     request_id
 }
 
-/// The argv of every `tunel-cp` restart the fake recorded.
 fn tunel_cp_commands(r: &FakeRestarter) -> Vec<Vec<String>> {
     r.commands
         .lock()
@@ -349,23 +339,17 @@ fn deadline_ms() -> u64 {
     T0 + COMMIT_WINDOW.as_millis() as u64
 }
 
-// ------------------------------------------------- snapshot and restore
-
-/// Property: the copy taken aside holds the live build as it was *before*
-/// the install — every binary and the whole managed PWA directory, nested
-/// files included, less the preserved key — and when the install's first
-/// file write fails, that copy is what the rollback puts back.
-///
-/// Mutation: in `install_holding_gate`, skip `self.snapshot()` (treat it as
-/// done). Run: no `previous/` exists, and reading the copied `tunneld`
-/// fails. Taking the copy any later than the first write is the same
-/// failure: by then there is nothing for the rollback to put back.
+/// Snapshot before the first managed write so rollback can restore the
+/// original binaries and nested PWA files after a partial install. The
+/// preserved VAPID key stays in place rather than entering the snapshot.
+/// Observed mutation: skipping `self.snapshot()` in `install_holding_gate`
+/// left no `previous/` directory, so reading the saved `tunneld` failed.
 #[test]
 fn the_copy_is_the_live_build_from_before_the_first_write() {
     let m = Machine::new();
     let c = candidate(&m.store, "first", true);
-    // A directory where the candidate's tunel-cp goes: tunneld is written
-    // first, then tunel-cp's rename fails.
+    // A destination directory makes the `tunel-cp` rename fail after the
+    // install has already replaced `tunneld`.
     fs::remove_file(m.bin.join("tunel-cp")).unwrap();
     fs::create_dir(m.bin.join("tunel-cp")).unwrap();
     let (_id, published) = install(&m, c);
@@ -393,15 +377,11 @@ fn the_copy_is_the_live_build_from_before_the_first_write() {
     );
 }
 
-/// Property: a restore *replaces* the PWA directory — a file and a
-/// directory the candidate added are gone, a file it changed is back, a
-/// file it never touched is back — while `vapid-pub.txt` is left exactly as
-/// it is on disk, even though it changed after the copy was taken.
-///
-/// Mutation: in `install::replace_pwa_dir`, drop the `prune_absent` call
-/// (leaving a plain `sync_pwa_dir`). Run: `added.js` survives and the
-/// assertion fails. Second mutation: remove the preserve check from
-/// `prune_absent`. Run: `vapid-pub.txt` is removed.
+/// Restore must remove candidate-added files and directories as well as
+/// replace changed files. Preserve the current `vapid-pub.txt`, including key
+/// rotation after the snapshot. Observed mutations: dropping `prune_absent`
+/// in `install::replace_pwa_dir` left `added.js`, failing its absence
+/// assertion. Dropping the preserve check in `prune_absent` deleted the key.
 #[test]
 fn a_restore_replaces_the_pwa_directory_and_keeps_preserved_files() {
     let m = Machine::new();
@@ -431,15 +411,12 @@ fn a_restore_replaces_the_pwa_directory_and_keeps_preserved_files() {
     assert_eq!(m.read(&m.bin.join("tunneld")), "tunneld-live");
 }
 
-// ------------------------------------------------------- the state file
-
-/// Property: `watchdog.json` is on disk, `installing`, by the time the
-/// daemons restart; so an updater killed during a restart — after every
-/// file was replaced — finds it at startup and rolls back.
-///
-/// Mutation: in `install_holding_gate`, skip `write_watchdog_state` for the
-/// `installing` phase. Run: the restarted updater finds nothing to recover,
-/// the candidate's bytes stay live, and the restore assertion fails.
+/// Persist `WatchdogPhase::Installing` before daemon restarts so startup
+/// recovery can roll back even if the updater dies after replacing every
+/// file.
+/// Observed mutation: skipping the `Installing` call to
+/// `write_watchdog_state` in `install_holding_gate` left no state to recover
+/// at startup. Candidate bytes stayed live, failing the restore assertion.
 #[test]
 fn an_updater_killed_mid_install_rolls_back_at_startup() {
     let mut m = Machine::new();
@@ -468,14 +445,13 @@ fn an_updater_killed_mid_install_rolls_back_at_startup() {
     assert_eq!(r.reason.as_deref(), Some(INSTALL_FAILED));
 }
 
-/// Property: after both restarts the state is `awaiting`, with a deadline
-/// `COMMIT_WINDOW` from then, and `awaiting_commit` is published carrying
-/// the bundle's own build id. `Installed` is not in the log.
-///
-/// Mutation: in `candidate_build`, never read the bundle's `sw.js`. Run:
-/// the state carries `LIVE_BUILD` and the assertion fails. Second mutation:
-/// append `Installed` just before the phase moves to `awaiting`. Run: the
-/// `Installed` count assertion fails.
+/// Only after both restarts should the watchdog publish
+/// `DeployOutcome::AwaitingCommit`, with a fresh `COMMIT_WINDOW` deadline and
+/// the bundle's build id. The log must not contain `LogEvent::Installed` yet.
+/// Observed mutations: making `candidate_build` ignore the bundle's `sw.js`
+/// put `LIVE_BUILD` in the state, failing the build assertion. Appending
+/// `Installed` before changing phase to `Awaiting` failed the log-count
+/// assertion.
 #[test]
 fn after_both_restarts_the_install_awaits_with_the_bundles_build() {
     let m = Machine::new();
@@ -495,13 +471,12 @@ fn after_both_restarts_the_install_awaits_with_the_bundles_build() {
     assert_eq!(m.count(LogEvent::Installing), 1);
 }
 
-/// Property: once the wait is past its deadline, a fresh connection is not
-/// told "checking" — the rollback is due or under way, and a device that
-/// reconnects during it must not be sent to the build being taken away.
-/// Before the deadline it still is.
-///
-/// Mutation: drop the past-deadline arm in `current_publishable_state`.
-/// Run: the state at the deadline still publishes `awaiting_commit`.
+/// Suppress an expired `Awaiting` state on reconnect. Publishing
+/// `AwaitingCommit` at the deadline could direct a device to the candidate
+/// build while rollback is due or already running.
+/// Observed mutation: dropping the expired-state arm in
+/// `current_publishable_state` still published `AwaitingCommit` at the
+/// deadline, failing the expected `None`.
 #[test]
 fn an_awaiting_install_past_its_deadline_is_not_announced() {
     let m = Machine::new();
@@ -517,11 +492,10 @@ fn an_awaiting_install_past_its_deadline_is_not_announced() {
     assert!(m.store.watchdog_state().unwrap().is_some());
 }
 
-/// Property: a bundle carrying no `pwa/` leaves the live app served, so its
-/// candidate build is the live `sw.js`'s id.
-///
-/// Mutation: make `candidate_build` open a file other than the live
-/// `sw.js`. Run: the result carries no build and the assertion fails.
+/// Without PWA assets in the bundle, the live `sw.js` still identifies the
+/// app that must confirm the deploy.
+/// Observed mutation: making `candidate_build` open a file other than live
+/// `sw.js` returned no build id, failing the build assertion.
 #[test]
 fn a_bundle_without_pwa_awaits_with_the_live_build() {
     let m = Machine::new();
@@ -530,14 +504,11 @@ fn a_bundle_without_pwa_awaits_with_the_live_build() {
     assert_eq!(published[0].candidate_build.as_deref(), Some(LIVE_BUILD));
 }
 
-// ------------------------------------------------------------- commits
-
-/// Property: a matching commit in `awaiting` before the deadline appends
-/// `Installed`, removes the state and the failure flag, and answers
-/// `installed`. A repeat changes nothing.
-///
-/// Mutation: in `Watchdog::commit`, skip `remove_rollback_failed_flag`.
-/// Run: the flag survives and `outstanding_rollback_failure` is true.
+/// Only an accepted commit clears a previous rollback-failure flag. Repeated
+/// commits, including from another device, must not append another
+/// `LogEvent::Installed`.
+/// Observed mutation: skipping `remove_rollback_failed_flag` in
+/// `Watchdog::commit` retained the flag and reported an outstanding failure.
 #[test]
 fn a_matching_commit_confirms_and_a_repeat_is_idempotent() {
     let m = Machine::new();
@@ -568,12 +539,10 @@ fn a_matching_commit_confirms_and_a_repeat_is_idempotent() {
     assert_eq!(m.count(LogEvent::Installed), 1, "a repeat appends nothing");
 }
 
-/// Property: a commit for another request, one while the install is still
-/// `installing`, and one at or past the deadline are each ignored, leaving
-/// the state as it was and appending nothing.
-///
-/// Mutation: in `Watchdog::commit`, drop the deadline check. Run: the late
-/// commit is accepted and `Installed` appears.
+/// Ignored commits must leave both the state file and log unchanged,
+/// including at the exact deadline.
+/// Observed mutation: dropping `Watchdog::commit`'s deadline check accepted
+/// the late commit and appended `Installed`, failing the ignored assertion.
 #[test]
 fn a_wrong_early_or_late_commit_is_ignored() {
     let m = Machine::new();
@@ -596,14 +565,11 @@ fn a_wrong_early_or_late_commit_is_ignored() {
     assert_eq!(m.store.watchdog_state().unwrap(), Some(awaiting));
 }
 
-/// Property: a commit that arrives while a restore holds the install gate
-/// cannot report `installed`. The commit is sent with the clock *before*
-/// the deadline, so only the gate stands between it and an acceptance: it
-/// waits for the restore, then finds the state file gone.
-///
-/// Mutation: in `Watchdog::commit`, remove `let _gate = self.lock_gate();`.
-/// Run: the commit reads the still-present `awaiting` state mid-restore,
-/// is accepted, and the `Ignored` assertion fails.
+/// Move the clock back before the deadline during restore to isolate gate
+/// serialization from expiry checks. A commit must wait for restore to remove
+/// the state, then return `CommitOutcome::Ignored`. Observed mutation:
+/// removing `self.lock_gate()` in `Watchdog::commit` accepted the
+/// still-present `Awaiting` state during restore, failing the ignored result.
 #[test]
 fn a_commit_during_a_restore_cannot_report_installed() {
     let m = Machine::new();
@@ -618,9 +584,9 @@ fn a_commit_during_a_restore_cannot_report_installed() {
         let wd = Arc::clone(&wd);
         std::thread::spawn(move || wd.tick())
     };
-    entered_rx.recv().unwrap(); // the restore is under way, holding the gate
+    entered_rx.recv().unwrap(); // The restore holds the gate.
 
-    m.clock.set(deadline_ms() - 1); // the commit is "in time" by the clock
+    m.clock.set(deadline_ms() - 1);
     let committing = {
         let wd = Arc::clone(&wd);
         let id = request_id.clone();
@@ -642,14 +608,10 @@ fn a_commit_during_a_restore_cannot_report_installed() {
     assert_eq!(m.published().outcome, DeployOutcome::RolledBack);
 }
 
-// --------------------------------------------------------------- timing
-
-/// Property: with no card connection at all, the supervisor's deadline loop
-/// alone rolls an unconfirmed install back once the deadline passes, with reason
-/// `no_device_reached`.
-///
-/// Mutation: make `Watchdog::tick` return at once. Run: the wait for the
-/// state file to go expires.
+/// The supervisor must roll back at the deadline without any card connection
+/// to trigger it, using the `NO_DEVICE_REACHED` reason.
+/// Observed mutation: making `Watchdog::tick` return immediately caused the
+/// wait for state-file removal to expire.
 #[test]
 fn with_no_connection_the_deadline_rolls_back() {
     let m = Machine::new();
@@ -676,13 +638,12 @@ fn with_no_connection_the_deadline_rolls_back() {
     assert_eq!(m.read(&m.bin.join("tunneld")), "tunneld-live");
 }
 
-/// Property: an updater restart keeps the deadline written at the time:
-/// a restart just before it still waits, and the original deadline — not a
-/// fresh five minutes from the restart — is when it rolls back.
-///
-/// Mutation: in `recover_at_startup`'s `Awaiting` arm, rewrite the state
-/// with a deadline of now + `COMMIT_WINDOW`. Run: the tick at the original
-/// deadline finds it not yet due, and the rollback assertion fails.
+/// Startup recovery must retain the persisted deadline rather than granting
+/// another `COMMIT_WINDOW`. A running tick does not perform the boot wait
+/// before restarting daemons.
+/// Observed mutation: rewriting the `Awaiting` deadline to now plus
+/// `COMMIT_WINDOW` in `recover_at_startup` delayed rollback past the original
+/// deadline, failing the state-removal assertion.
 #[test]
 fn an_updater_restart_keeps_the_original_deadline() {
     let mut m = Machine::new();
@@ -709,11 +670,11 @@ fn an_updater_restart_keeps_the_original_deadline() {
     );
 }
 
-/// Property: at startup an `awaiting` install past its deadline rolls back
-/// (reason `no_device_reached`), after asking for the user manager.
-///
-/// Mutation: drop the `Awaiting if self.past_deadline(..)` arm of
-/// `recover_at_startup`. Run: the state survives and the assertion fails.
+/// Startup recovery checks for the user manager before rolling back an
+/// expired `Awaiting` state with reason `NO_DEVICE_REACHED`.
+/// Observed mutation: dropping `recover_at_startup`'s
+/// `Awaiting if self.past_deadline(..)` arm left the state file in place,
+/// failing the removal assertion.
 #[test]
 fn startup_rolls_back_an_awaiting_install_past_its_deadline() {
     let mut m = Machine::new();
@@ -733,13 +694,11 @@ fn startup_rolls_back_an_awaiting_install_past_its_deadline() {
     assert_eq!(m.restarter.calls(), vec!["manager?", "tunel-cp", "tunneld"]);
 }
 
-/// Property: a state file whose final log line is already there — the
-/// updater died between appending it and removing the file — is only
-/// removed: no restore, no restart, the confirmed build stays live.
-///
-/// Mutation: make `finished` false in `settle_if_decided`. Run: the
-/// `awaiting` state past its deadline is rolled back, restarts are
-/// recorded, and the assertions fail.
+/// An interrupted commit may leave the state file after appending
+/// `LogEvent::Installed`. Recovery must remove that state without restoring
+/// or restarting, even past the deadline, to keep the confirmed build live.
+/// Observed mutation: forcing `finished` false in `settle_if_decided` rolled
+/// back the expired `Awaiting` state and recorded restarts, failing assertions.
 #[test]
 fn startup_only_removes_a_state_file_whose_final_line_exists() {
     let mut m = Machine::new();
@@ -765,16 +724,12 @@ fn startup_only_removes_a_state_file_whose_final_line_exists() {
     assert_eq!(m.published().outcome, DeployOutcome::Installed);
 }
 
-/// Property: recovery at startup waits for the user manager before the
-/// rollback restarts `tunel-cp`, and the wait is bounded: a manager that
-/// never answers is asked about `BOOT_WAIT / BOOT_POLL` times, then the
-/// restart is tried anyway.
-///
-/// Mutation: in `Watchdog::restore`, drop the `wait_for_user_manager` call.
-/// Run: the first case's calls start with `tunel-cp`. Second mutation: wait
-/// ten times `BOOT_WAIT`. Run: the ask count assertion fails. (Removing the
-/// bound outright was not run: against a manager that never answers it
-/// loops for ever, growing the fake's call record without limit.)
+/// At startup, wait at most `BOOT_WAIT` for the user manager before
+/// attempting rollback restarts anyway. Observed mutations: skipping
+/// `wait_for_user_manager` in `Watchdog::restore` made the calls start with
+/// `tunel-cp`. Waiting ten times `BOOT_WAIT` failed the probe-count assertion.
+/// Removing the bound entirely was not run: a manager that never answers
+/// would cause an infinite loop and grow the fake's call record without limit.
 #[test]
 fn boot_recovery_waits_a_bounded_time_for_the_user_manager() {
     let mut m = Machine::new();
@@ -807,16 +762,11 @@ fn boot_recovery_waits_a_bounded_time_for_the_user_manager() {
     assert_eq!(m.published().outcome, DeployOutcome::RolledBack);
 }
 
-// ------------------------------------------------------------- restarts
-
-/// Property: a `tunel-cp` restart that overruns its limit leads straight to
-/// the rollback, whose own restarts follow at once (in production, the
-/// rollback's `systemctl restart` is what replaces the hung start). The
-/// `tunneld` restart of the failed install is never attempted.
-///
-/// Mutation: in `install_holding_gate`, ignore a restart's result. Run: the
-/// calls include the install's `tunneld` restart and the outcome is
-/// `awaiting_commit`.
+/// After a `tunel-cp` restart timeout, restore immediately without trying the
+/// candidate's `tunneld` restart. In production the rollback's `systemctl
+/// restart` replaces the hung start.
+/// Observed mutation: ignoring the restart result in `install_holding_gate`
+/// attempted the candidate's `tunneld` restart and published `AwaitingCommit`.
 #[test]
 fn a_restart_that_overruns_leads_to_a_rollback() {
     let m = Machine::new();
@@ -840,10 +790,6 @@ fn a_restart_that_overruns_leads_to_a_rollback() {
     assert_eq!(m.read(&m.bin.join("tunel-cp")), "tunel-cp-live");
 }
 
-// ------------------------------------------------------ a failed restore
-
-/// Starts from an install whose rollback fails (its `tunneld` restart),
-/// returning the failed deploy's request id.
 fn failed_rollback(m: &Machine) -> String {
     let request_id = install_to_awaiting(m, "doomed");
     m.restarter.fail_next(&["tunneld"]);
@@ -852,14 +798,12 @@ fn failed_rollback(m: &Machine) -> String {
     request_id
 }
 
-/// Property: a failed restore writes `rollback-failed.json` naming the
-/// deploy, appends `RollbackFailed`, removes the state, publishes
-/// `rollback_failed`, and is never retried — not by the next tick, not by
-/// an updater restart.
-///
-/// Mutation: in `roll_back`'s failure arm, delete the
-/// `write_rollback_failed_flag` call. Run: the flag assertion fails. (The order of the three writes is pinned
-/// by `every_interruption_of_a_failed_rollback_keeps_the_warning_and_never_restores`.)
+/// Persist a failed rollback and stop automatic retries, including after
+/// updater restart. The failure flag must be written before the log entry and
+/// state removal so interrupted bookkeeping cannot cause another restore.
+/// Observed mutation: skipping `write_rollback_failed_flag` in `roll_back`'s
+/// failure arm failed the flag assertion. The interruption test checks the
+/// ordering of all three bookkeeping writes.
 #[test]
 fn a_failed_restore_is_flagged_logged_and_not_retried() {
     let mut m = Machine::new();
@@ -893,11 +837,10 @@ fn a_failed_restore_is_flagged_logged_and_not_retried() {
     assert_eq!(m.count(LogEvent::RollbackFailed), 1);
 }
 
-/// Property: a restore whose files cannot be put back is a failed rollback
-/// too, and no daemon is restarted onto a half-restored set.
-///
-/// Mutation: in `Watchdog::restore`, ignore `restore_files`'s error. Run:
-/// the restarts run and the outcome reads `rolled_back`.
+/// The watchdog does not restart daemons onto partially restored files if file
+/// restoration fails. It publishes `DeployOutcome::RollbackFailed` instead.
+/// Observed mutation: ignoring `restore_files`' error in `Watchdog::restore`
+/// ran the restarts and published `RolledBack`, failing assertions.
 #[test]
 fn a_restore_that_cannot_put_files_back_fails_without_restarting() {
     let m = Machine::new();
@@ -910,9 +853,9 @@ fn a_restore_that_cannot_put_files_back_fails_without_restarting() {
     assert_eq!(m.published().outcome, DeployOutcome::RollbackFailed);
 }
 
-/// Hand-builds the on-disk state a crash leaves after `step` of the three
-/// writes a failed rollback makes (1: flag, 2: + log line, 3: + state
-/// removed), over a real install left `awaiting`.
+/// Construct crash state after each failed-rollback write: first the flag,
+/// then the log entry, then state removal. Start from a real install in
+/// `WatchdogPhase::Awaiting`.
 fn interrupted_failure(m: &Machine, step: u8) -> (String, WatchdogState) {
     let request_id = install_to_awaiting(m, "interrupted");
     let state = m.store.watchdog_state().unwrap().unwrap();
@@ -943,18 +886,14 @@ fn interrupted_failure(m: &Machine, step: u8) -> (String, WatchdogState) {
     (request_id, state)
 }
 
-/// Property: a crash after each of a failed rollback's three writes leaves,
-/// after a restart, the warning present, exactly one `RollbackFailed`, no
-/// state file, and **no second restore**; and a later deploy's watchdog
-/// still arms and recovers normally, the warning staying through that
-/// clean rollback and through another restart.
-///
-/// Mutation: in `settle_if_decided` (called from `recover_at_startup`),
-/// disable the branch for a flag naming the state's deploy. Run: at step 1 the state is `awaiting` past its
-/// deadline, so it is restored again and the "no second restore" assertion
-/// fails. Second mutation: in `reconcile_flag`, remove a flag that has no
-/// log line yet. Run: the same assertion fails at step 1, because the
-/// state then reads as an ordinary unconfirmed install.
+/// After interruption at each bookkeeping write, recovery must preserve the
+/// warning, append exactly one `LogEvent::RollbackFailed`, remove the state,
+/// and never restore again. A later deploy must still install and roll back
+/// normally, retaining the warning across its clean rollback and another
+/// restart. Observed mutations: disabling `settle_if_decided`'s branch for a
+/// flag naming the state's deploy repeated restore at step 1, failing the
+/// no-restart assertion. Removing a flag with no log entry in `reconcile_flag`
+/// repeated restore at step 1 too.
 #[test]
 fn every_interruption_of_a_failed_rollback_keeps_the_warning_and_never_restores() {
     for step in 1..=3u8 {
@@ -987,7 +926,6 @@ fn every_interruption_of_a_failed_rollback_keeps_the_warning_and_never_restores(
         assert_eq!(r.outcome, DeployOutcome::RollbackFailed, "step {step}");
         assert!(r.outstanding_rollback_failure, "step {step}");
 
-        // A later deploy still arms, and rolls back cleanly at its deadline.
         m.clock.set(T0);
         install_to_awaiting(&m, "later");
         assert!(m.published().outstanding_rollback_failure);
@@ -1010,12 +948,11 @@ fn every_interruption_of_a_failed_rollback_keeps_the_warning_and_never_restores(
     }
 }
 
-/// Property: the flag is reconciled from the log at startup, before any
-/// state handling: a terminal `RollbackFailed` with no later `Installed`
-/// brings a lost flag back, and an `Installed` after it clears a stale one.
-///
-/// Mutation: make `reconcile_flag` return at once. Run: the lost flag is
-/// not restored and the first assertion fails.
+/// Reconcile failure flags from the log before processing watchdog state.
+/// Restore a missing flag after `LogEvent::RollbackFailed`, and clear it if a
+/// subsequent `LogEvent::Installed` confirms a deploy.
+/// Observed mutation: making `reconcile_flag` return immediately failed to
+/// restore the missing flag, failing the first assertion.
 #[test]
 fn startup_reconciles_the_flag_from_the_log() {
     let mut m = Machine::new();
@@ -1031,7 +968,8 @@ fn startup_reconciles_the_flag_from_the_log() {
         Some(request_id.clone())
     );
 
-    // A confirmed install recorded after it, its flag removal lost.
+    // Simulate an interrupted commit that appended `Installed` but did not
+    // remove the earlier failure flag.
     let flag = m.store.rollback_failed_flag().unwrap().unwrap();
     m.store
         .append_log(LogEntry {
@@ -1049,12 +987,11 @@ fn startup_reconciles_the_flag_from_the_log() {
     assert!(m.store.rollback_failed_flag().unwrap().is_none());
 }
 
-/// Property: a commit interrupted after `Installed` was appended — flag and
-/// state not yet removed — finishes at startup without a restore: the flag
-/// clears and the state goes.
-///
-/// Mutation: drop the `Installed` case from `reconcile_flag`'s clearing
-/// rule. Run: the flag survives the restart and the assertion fails.
+/// A commit interrupted after `LogEvent::Installed` must finish removing the
+/// flag and state at startup without restoring the confirmed build.
+/// Observed mutation: dropping the `Installed` clearing case from
+/// `reconcile_flag` retained the flag after restart, failing its absence
+/// assertion.
 #[test]
 fn an_interrupted_commit_finishes_at_startup() {
     let mut m = Machine::new();
@@ -1081,11 +1018,10 @@ fn an_interrupted_commit_finishes_at_startup() {
     assert_eq!(m.read(&m.bin.join("tunneld")), "tunneld-fix");
 }
 
-/// Property: a flag naming an older deploy does not stop a newer
-/// `installing` state from recovering normally — it is restored.
-///
-/// Mutation: in `recover_at_startup`, return whenever any flag exists.
-/// Run: the newer install is not rolled back and no restart is recorded.
+/// A failure flag suppresses repeat restore only for its own deploy. It must
+/// not prevent recovery of a newer `WatchdogPhase::Installing` state.
+/// Observed mutation: returning from `recover_at_startup` whenever any flag
+/// existed left the newer install in place and recorded no rollback restarts.
 #[test]
 fn an_older_flag_does_not_stop_a_newer_install_recovering() {
     let mut m = Machine::new();
@@ -1106,11 +1042,10 @@ fn an_older_flag_does_not_stop_a_newer_install_recovering() {
     assert!(r.outstanding_rollback_failure);
 }
 
-/// Property: only a confirmed install clears the warning. A clean
-/// rollback does not (above); a commit does.
-///
-/// Mutation: also clear the flag in `roll_back`'s success arm. Run: the
-/// first assertion fails.
+/// A clean rollback retains the failure warning. Only a confirmed install
+/// clears it.
+/// Observed mutation: clearing the flag in `roll_back`'s success arm failed
+/// the first assertion, which requires the earlier failure flag to remain.
 #[test]
 fn only_a_confirmed_install_clears_the_warning() {
     let m = Machine::new();
@@ -1131,26 +1066,21 @@ fn only_a_confirmed_install_clears_the_warning() {
     assert!(!m.published().outstanding_rollback_failure);
 }
 
-// ------------------------------------------------------ review follow-ups
-
 fn running_as_root() -> bool {
     // SAFETY: `geteuid` takes nothing and touches no memory.
     unsafe { libc::geteuid() == 0 }
 }
 
-/// Sets `path`'s mode.
 fn chmod(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// Property: a rollback whose state file cannot be removed is not restored
-/// again by the next tick, even from a fresh `Watchdog` (no memory of the
-/// first): the `RolledBack` line already in the log settles it, and the
-/// tick only tries the removal again. One restart pair, not one per tick.
-///
-/// Mutation: in `Watchdog::tick`, skip `settle_if_decided`. Run: the second
-/// tick restores and restarts again, and the restart count assertion fails.
+/// If unlinking the state fails, a fresh `Watchdog` must use the logged
+/// `RolledBack` result to avoid restoring again. Later ticks may retry
+/// unlinking without repeating the daemon restarts.
+/// Observed mutation: skipping `settle_if_decided` in `Watchdog::tick`
+/// restored and restarted again on the second tick, failing the restart count.
 #[test]
 fn a_state_file_that_cannot_be_removed_is_restored_only_once() {
     if running_as_root() {
@@ -1160,8 +1090,9 @@ fn a_state_file_that_cannot_be_removed_is_restored_only_once() {
     let m = Machine::new();
     install_to_awaiting(&m, "stuck");
     m.clock.set(deadline_ms());
-    // The store directory read-only: the state file reads, the log appends
-    // (the file exists), but the unlink fails.
+    // Make the directory read-only while the existing log remains writable.
+    // The state can be read and the log appended, but state unlinking must
+    // fail.
     chmod(&m.store_dir, 0o500);
     m.watchdog().tick();
     m.watchdog().tick();
@@ -1186,12 +1117,10 @@ fn a_state_file_that_cannot_be_removed_is_restored_only_once() {
     assert_eq!(m.restarter.restarts().len(), 4);
 }
 
-/// Property: when neither the state file can be removed nor the final line
-/// appended, the same process still restores only once: the supervisor
-/// remembers what it rolled back.
-///
-/// Mutation: drop the `already` term from `settle_if_decided`. Run: every
-/// tick restores again and the count assertion fails.
+/// If both log append and state unlink fail, the same `Watchdog` must retain
+/// the completed rollback in memory to avoid repeating restore.
+/// Observed mutation: dropping `settle_if_decided`'s `already` term repeated
+/// restore on every tick, failing the restart count.
 #[test]
 fn a_rollback_whose_bookkeeping_fails_is_not_repeated_by_the_same_process() {
     if running_as_root() {
@@ -1219,13 +1148,11 @@ fn a_rollback_whose_bookkeeping_fails_is_not_repeated_by_the_same_process() {
     assert_eq!(m.count(LogEvent::RolledBack), 0, "the append did fail");
 }
 
-/// Property: `tick` never restores a deploy the failure flag names, even
-/// with its state file still `awaiting` past the deadline (a crash between
-/// the flag and the state removal): it appends the missing line and
-/// removes the state.
-///
-/// Mutation: in `settle_if_decided`, never match the flag. Run: the tick
-/// restores (restarts are recorded) and the assertion fails.
+/// A flag for the pending deploy prevents another restore even when its
+/// `Awaiting` state is past deadline. The tick must append the missing
+/// `LogEvent::RollbackFailed` and remove the state instead.
+/// Observed mutation: preventing the flag match in `settle_if_decided` ran
+/// restore again, failing the no-restart assertion.
 #[test]
 fn a_tick_never_restores_a_deploy_whose_rollback_already_failed() {
     let m = Machine::new();
@@ -1239,20 +1166,19 @@ fn a_tick_never_restores_a_deploy_whose_rollback_already_failed() {
     assert_eq!(m.read(&m.bin.join("tunneld")), "tunneld-interrupted");
 }
 
-/// Property: at startup, a state file the flag names is removed even when
-/// the missing `RollbackFailed` line cannot be appended; the flag still
-/// carries the failure, and nothing is restored.
-///
-/// Mutation: in `settle_if_decided`, `return Settled::Decided` right after
-/// a failed append (the old early return, without the removal). Run: the
-/// state file survives and the assertion fails.
+/// Remove a decided state even if appending its missing
+/// `LogEvent::RollbackFailed` fails. The flag still records the failure and
+/// must prevent another restore.
+/// Observed mutation: returning `Settled::Decided` immediately after the
+/// append error in `settle_if_decided` left the state file in place, failing
+/// its removal assertion.
 #[test]
 fn startup_removes_a_decided_state_even_when_the_log_cannot_be_written() {
     let mut m = Machine::new();
     interrupted_failure(&m, 1);
     let log = m.store_dir.join("log.jsonl");
     fs::rename(&log, m.store_dir.join("log.jsonl.aside")).unwrap();
-    fs::create_dir(&log).unwrap(); // appends and reads now fail
+    fs::create_dir(&log).unwrap(); // Reading and appending the log must fail.
     m.clock.set(deadline_ms() + 1);
     m.restart_updater();
     m.watchdog().recover_at_startup();
@@ -1261,15 +1187,12 @@ fn startup_removes_a_decided_state_even_when_the_log_cannot_be_written() {
     assert!(m.store.rollback_failed_flag().unwrap().is_some());
 }
 
-/// Property: `watchdog.json` is written before the first managed write.
-/// Its directory entry is made a directory, so the atomic rename fails:
-/// the install answers one `refused`, and every live file is untouched,
-/// and nothing restarts.
-///
-/// Mutation: move the `installing` write after the file steps (ignore its
-/// first write's error and write it just before the restarts). Run: the
-/// files are replaced before anything fails, the install ends in a
-/// rollback instead of one `refused`, and the outcome assertion fails.
+/// The test makes `watchdog.json` a directory to fail its atomic replacement.
+/// Failure to persist `WatchdogPhase::Installing` must refuse before any live file
+/// changes or daemon restarts.
+/// Observed mutation: ignoring the first `Installing` state-write error and
+/// writing state after the file steps replaced live files before failing.
+/// The outcome was `RolledBack` instead of `Refused`, failing the assertion.
 #[test]
 fn the_state_file_is_written_before_the_first_managed_write() {
     let m = Machine::new();
@@ -1292,15 +1215,13 @@ fn the_state_file_is_written_before_the_first_managed_write() {
     assert_eq!(m.count(LogEvent::Installing), 0);
 }
 
-/// Property: an unreadable `watchdog.json` at startup is treated as a
-/// failed rollback of an unknown deploy: set aside inside the store (its
-/// bytes kept), the flag written, `RollbackFailed` logged, nothing
-/// restored; and the next deploy stages, arms and is confirmed normally,
-/// which clears the warning.
-///
-/// Mutation: in `recover_at_startup`, log and return on an unreadable state
-/// instead of setting it aside. Run: the file stays, and the "no longer
-/// there" assertion fails (the next stage would be refused too).
+/// An unreadable watchdog state cannot identify a safe restore. Startup must
+/// retain its bytes separately, flag and log an unknown failed rollback, and
+/// free the state path for a later deploy. Confirming that later deploy must
+/// clear the warning.
+/// Observed mutation: logging and returning on an unreadable state in
+/// `recover_at_startup` instead of setting it aside left `watchdog.json` in
+/// place, failing its absence assertion and blocking a later stage.
 #[test]
 fn an_unreadable_state_file_at_startup_is_set_aside_as_a_failed_rollback() {
     let mut m = Machine::new();
@@ -1349,12 +1270,11 @@ fn an_unreadable_state_file_at_startup_is_set_aside_as_a_failed_rollback() {
     assert!(m.store.rollback_failed_flag().unwrap().is_none());
 }
 
-/// Property: a running tick that finds `installing` — the installer is gone
-/// while the gate is free — rolls it back as startup would, without the
-/// boot wait.
-///
-/// Mutation: make `tick`'s `Installing` arm do nothing. Run: the state
-/// survives and the assertion fails.
+/// A free install gate with `WatchdogPhase::Installing` means no installer
+/// remains active. A running tick must roll back that install as startup
+/// recovery would, without waiting for the user manager.
+/// Observed mutation: making `tick`'s `Installing` arm do nothing retained the
+/// state file, failing the removal assertion.
 #[test]
 fn a_tick_rolls_back_an_install_whose_installer_is_gone() {
     let m = Machine::new();
@@ -1375,13 +1295,11 @@ fn a_tick_rolls_back_an_install_whose_installer_is_gone() {
     );
 }
 
-/// Property: a failure at extraction — before any managed write — answers
-/// `refused`, restores and restarts nothing, and clears the state so the
-/// next deploy can stage.
-///
-/// Mutation: drop the "no managed write attempted" branch in
-/// `install_holding_gate`. Run: it rolls back, restarts are recorded, and
-/// the outcome is `rolled_back`.
+/// Extraction failure precedes managed writes, so refuse without restoring or
+/// restarting. Clear the state to permit a later stage.
+/// Observed mutation: dropping the no-managed-write branch in
+/// `install_holding_gate` ran rollback restarts and published `RolledBack`
+/// instead of `Refused`.
 #[test]
 fn a_bundle_that_cannot_be_extracted_is_refused_without_a_rollback() {
     let m = Machine::new();
@@ -1399,12 +1317,11 @@ fn a_bundle_that_cannot_be_extracted_is_refused_without_a_rollback() {
     install_to_awaiting(&m, "next");
 }
 
-/// Property: the install's own `tunel-cp` restart, a timeout rollback's, and
-/// a startup recovery's all run `systemctl --user -M alice@`, the account the
-/// updater was configured with.
-///
-/// Mutation: make the rollback's restart ignore `self.operator`. Run: the
-/// rollback assertion fails on the recorded argv.
+/// The updater uses the configured operator for `tunel-cp` restarts during
+/// install, timeout rollback, and startup recovery. Each must target `alice@`
+/// through `systemctl --user -M`.
+/// Observed mutation: making the rollback restart ignore `self.operator`
+/// failed the assertion on the recorded argv.
 #[test]
 fn install_rollback_and_recovery_name_the_configured_operator() {
     let mut m = Machine::new();

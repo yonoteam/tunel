@@ -4,11 +4,10 @@
 //! directory. That path is interpreted by [`crate::read::resolve`], the one
 //! function that reads device-supplied paths, and nowhere else here.
 //!
-//! Residual race, accepted because every resident on the host is inside the
-//! trust boundary: a `writes` entry is checked for
-//! containment when the manifest is read. A resident that later replaces an
-//! entry (or creates one that did not exist) with a symlink leading outside the
-//! folder is not caught by this check.
+//! A `writes` entry is checked for containment only when the manifest is read.
+//! A resident that later replaces an entry, or creates a missing one, as a
+//! symlink leading outside the folder is not caught. The race is accepted
+//! because every resident on the host is inside the trust boundary.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -41,7 +40,7 @@ pub struct AppSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestError {
     NotAnApp,
-    /// What is wrong, naming the field.
+    /// The error, naming the manifest field.
     Bad(String),
 }
 
@@ -140,7 +139,8 @@ fn bad(detail: &str) -> ManifestError {
     ManifestError::Bad(detail.to_string())
 }
 
-/// Plain names only, so the entry cannot leave the folder by its own text.
+/// Accepts only normal components and `.`, so the entry's text cannot name a
+/// path outside the folder.
 fn plain_components(entry: &str) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for c in Path::new(entry).components() {
@@ -186,8 +186,9 @@ fn serve_kind(folder: &Path, serve: RawServe) -> Result<AppKind, ManifestError> 
             }
             writes.push(canonical);
         } else {
-            // Not there yet: the deepest ancestor that exists must still sit
-            // inside the folder, or a symlinked parent leads the new entry out.
+            // The entry does not exist yet. Its deepest existing ancestor must
+            // canonicalise inside the folder, or a symlinked parent would place
+            // the new entry outside it.
             let ancestor = joined
                 .ancestors()
                 .find(|a| std::fs::symlink_metadata(a).is_ok())

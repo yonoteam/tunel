@@ -742,7 +742,8 @@ fn sequential_effective_grants_extend_only_the_current_durable_head_after_reload
     );
     register_effective(&mut store, &second_id, "generation-3");
 
-    // An exact retry remains idempotent even though the owner's head moved on.
+    // An exact retry stays idempotent after later operations change the current authority
+    // generation.
     assert_eq!(
         store.request(first).unwrap(),
         GrantRequestResult::Existing(first_id)
@@ -811,7 +812,7 @@ fn stale_generation_revision_and_effective_policy_cannot_match_a_historical_head
         .clone()
         .unwrap();
 
-    // Isolate generation: current revision and exact current policy, stale generation.
+    // Vary only the generation to isolate that identity check.
     let stale_generation = GrantOperation::new(
         "owner-1".into(),
         "generation-2".into(),
@@ -825,8 +826,7 @@ fn stale_generation_revision_and_effective_policy_cannot_match_a_historical_head
     .unwrap();
     assert!(store.request(stale_generation).is_err());
 
-    // Isolate the revision field: retain the exact current policy and generation,
-    // but replace only the bound revision with the historical value.
+    // Vary only the bound revision to isolate that identity check.
     let mut stale_revision = GrantOperation::new(
         "owner-1".into(),
         "generation-3".into(),
@@ -841,7 +841,7 @@ fn stale_generation_revision_and_effective_policy_cannot_match_a_historical_head
     stale_revision.effective_revision = first_policy.revision.clone();
     assert!(store.request(stale_revision).is_err());
 
-    // Isolate policy equality: revision and generation match, but sandbox mode differs.
+    // Vary only the sandbox mode to isolate policy equality.
     let mut alternate_policy = current.clone();
     alternate_policy.sandbox = ResolvedSandbox::Restricted {
         writable_roots: alternate_policy.effective_roots().unwrap(),
@@ -913,7 +913,7 @@ fn rollback_registration_becomes_current_head_and_supersedes_original_input() {
     drop(store);
 
     let mut store = GrantStore::open(&store_dir).unwrap();
-    // Same old revision/policy but the superseded pre-rollback generation is stale.
+    // Rollback supersedes the old generation even when revision and policy remain equal.
     let stale = GrantOperation::new(
         "owner-1".into(),
         "generation-1".into(),

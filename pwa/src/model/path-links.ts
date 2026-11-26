@@ -6,16 +6,12 @@ export const MAX_RESOLVE_CANDIDATES = 32;
 export const MAX_RESOLVE_CANDIDATE_BYTES = 289;
 export const MAX_RESOLVE_NONCE_BYTES = 128;
 
-// Path links have two jobs, held in two places.
+// Request state belongs to `AppState.pathLinks`. Pure transitions remove
+// requests on an answer, deadline, or send failure.
 //
-// The requests in flight are model state (`AppState.pathLinks`): recorded by
-// `path-request`, retired by their answer, their deadline or a send that never
-// left, each through a pure transition below.
-//
-// The messages drawn so far, and what each has learned, are a cache the views
-// write while they draw (`noteMessage`), because a render cannot dispatch into
-// the model. It holds no request. The model changes it only through the two
-// effects its transitions return, which `performPathEffect` carries out.
+// Views update the message cache through `noteMessage` during rendering, when
+// dispatching model events is forbidden. The cache holds no requests. Model
+// transitions change it through effects executed by `performPathEffect`.
 
 interface Message {
   readonly candidates: readonly string[];
@@ -25,20 +21,35 @@ interface Message {
 }
 
 export interface PathRequest {
+  readonly kind?: 'chat';
   readonly modelId: string;
   readonly candidates: readonly string[];
   readonly messages: ReadonlyMap<number, readonly string[]>;
 }
 
-/** The path-link requests in flight, by nonce. */
+/** A batch asked for the file open in the editor, rather than for drawn
+ * chat messages. It shares the resident's one outstanding request. */
+export interface FilePathRequest {
+  readonly kind: 'file';
+  readonly modelId: string;
+  readonly path: string;
+  readonly candidates: readonly string[];
+}
+
+/** Pending requests keyed by nonce. `fileQueue` holds the open file's
+ * batches waiting for the resident's request slot, oldest first.
+ * `fileAsked` holds, per file, every candidate queued, pending or answered,
+ * so a screen drawn again does not ask twice. */
 export interface PathLinksState {
-  readonly pending: ReadonlyMap<string, PathRequest>;
+  readonly pending: ReadonlyMap<string, PathRequest | FilePathRequest>;
+  readonly fileQueue?: readonly FilePathRequest[];
+  readonly fileAsked?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 export const initialPathLinks: PathLinksState = { pending: new Map() };
 
-/** The drawn messages, by resident and trace sequence. Written by the views
- *  while they draw and by the shell performing a path effect. */
+/** Messages keyed by resident and trace sequence. Views write during rendering,
+ * and the shell applies path effects. */
 export class PathMessageCache {
   readonly messages = new Map<string, Map<number, Message>>();
 }
@@ -51,9 +62,8 @@ export function noteMessage(c: PathMessageCache, modelId: string, seq: number, c
   let message = messages.get(seq);
   if (!message) {
     message = {
-      // An over-bound source spelling cannot be carried on this protocol. It
-      // must not invalidate the other candidates or be truncated into another
-      // filename. Keep the original spelling as the map key for valid ones.
+      // Drop oversized candidates independently. Truncation could name another
+      // file, so valid candidates retain their original spelling as map keys.
       candidates: [...new Set(candidates.filter((x) => bytes(x) <= MAX_RESOLVE_CANDIDATE_BYTES))],
       checked: new Set(), resolved: new Map(), queued: false,
     };
@@ -62,9 +72,8 @@ export function noteMessage(c: PathMessageCache, modelId: string, seq: number, c
   message.queued = true;
 }
 
-/** The next batch to ask about for `modelId`: every queued message's
- *  unchecked candidates, up to the wire's bound. Says nothing about whether a
- *  request may be sent now; that is `pathRequestAllowed`. */
+/** Collect queued, unchecked candidates within the wire bound. Call
+ * `pathRequestAllowed` separately to check whether sending is allowed. */
 export function nextCandidates(c: PathMessageCache, modelId: string): {
   candidates: string[]; messages: Map<number, string[]>;
 } | null {
@@ -89,17 +98,15 @@ export function resolvedFor(c: PathMessageCache, modelId: string, seq: number): 
   return c.messages.get(modelId)?.get(seq)?.resolved ?? new Map();
 }
 
-/** One request per resident at a time, under a nonce the wire can carry and
- *  that names no other request. */
+/** The guard allows one request per resident with a unique, wire-bounded nonce. */
 export function pathRequestAllowed(s: PathLinksState, modelId: string, nonce: string): boolean {
   if (nonce === '' || bytes(nonce) > MAX_RESOLVE_NONCE_BYTES || s.pending.has(nonce)) return false;
   for (const p of s.pending.values()) if (p.modelId === modelId) return false;
   return true;
 }
 
-/** Records a request about to be sent. Copies what it is given, so a caller
- *  changing its arrays afterwards cannot change the order the answer is read
- *  in. A request the guard refuses is not recorded. */
+/** Copy request arrays so caller mutations cannot change the candidate order
+ * used to interpret the answer. Do not record requests rejected by the guard. */
 export function pathRequested(
   s: PathLinksState, modelId: string, nonce: string,
   candidates: readonly string[], messages: ReadonlyMap<number, readonly string[]>,
@@ -110,40 +117,108 @@ export function pathRequested(
     modelId, candidates: [...candidates],
     messages: new Map([...messages].map(([seq, list]) => [seq, [...list]])),
   });
-  return { pending };
+  return { ...s, pending };
 }
 
-/** An answer settles its own request only. A busy answer, or one whose
- *  results do not line up with the candidates asked, decides nothing and
- *  releases the request as a silence would. */
+/* The open file's candidates go through the same scheduler as the chat's:
+ * one request outstanding per resident, at most `MAX_RESOLVE_CANDIDATES`
+ * in it. The shell asks `nextFileBatch` before the chat's cache, so the
+ * file on screen is answered first. */
+
+const fileKey = (modelId: string, path: string): string => `${modelId}\u0000${path}`;
+
+/** Whether a pending request was asked for a file, so its answer goes to
+ * `fileResolved` rather than to the chat's messages. */
+export function isFileRequest(s: PathLinksState, nonce: string): boolean {
+  return s.pending.get(nonce)?.kind === 'file';
+}
+
+/** Queue the open file's candidates not asked before, in batches the wire
+ * takes. Oversized candidates are dropped, as the chat drops them. */
+export function fileResolveWanted(
+  s: PathLinksState, modelId: string, path: string, candidates: readonly string[],
+): PathLinksState {
+  const key = fileKey(modelId, path);
+  const asked = s.fileAsked?.get(key) ?? new Set<string>();
+  const fresh = [...new Set(candidates)].filter((c) => !asked.has(c) && bytes(c) <= MAX_RESOLVE_CANDIDATE_BYTES);
+  if (fresh.length === 0) return s;
+  const batches: FilePathRequest[] = [];
+  for (let i = 0; i < fresh.length; i += MAX_RESOLVE_CANDIDATES) {
+    batches.push({ kind: 'file', modelId, path, candidates: fresh.slice(i, i + MAX_RESOLVE_CANDIDATES) });
+  }
+  const fileAsked = new Map(s.fileAsked);
+  fileAsked.set(key, new Set([...asked, ...fresh]));
+  return { ...s, fileQueue: [...(s.fileQueue ?? []), ...batches], fileAsked };
+}
+
+/** The resident's oldest queued file batch, or null. */
+export function nextFileBatch(s: PathLinksState, modelId: string): FilePathRequest | null {
+  return s.fileQueue?.find((b) => b.modelId === modelId) ?? null;
+}
+
+/** The shell is sending the resident's oldest file batch under `nonce`. */
+export function fileResolveAsked(s: PathLinksState, modelId: string, nonce: string): PathLinksState {
+  const batch = nextFileBatch(s, modelId);
+  if (!batch || !pathRequestAllowed(s, modelId, nonce)) return s;
+  const pending = new Map(s.pending);
+  pending.set(nonce, batch);
+  return { ...s, pending, fileQueue: (s.fileQueue ?? []).filter((b) => b !== batch) };
+}
+
+/** The answer to a file batch. A busy answer, or one of the wrong length,
+ * puts the batch back at the head of the queue to be asked again. */
+export function fileResolved(s: PathLinksState, nonce: string, answer: ResolvePathsAnswer): {
+  state: PathLinksState;
+  answered: { modelId: string; path: string; results: ReadonlyMap<string, string | null> } | null;
+} {
+  const p = s.pending.get(nonce);
+  if (!p || p.kind !== 'file' || answer.nonce !== nonce) return { state: s, answered: null };
+  if ('busy' in answer || answer.results.length !== p.candidates.length) {
+    return { state: fileUnsent(s, nonce), answered: null };
+  }
+  const pending = new Map(s.pending);
+  pending.delete(nonce);
+  const results = new Map(p.candidates.map((c, i) => [c, answer.results[i]?.path ?? null]));
+  return { state: { ...s, pending }, answered: { modelId: p.modelId, path: p.path, results } };
+}
+
+/** A file batch that got no answer, or could not be sent, is asked again. */
+export function fileUnsent(s: PathLinksState, nonce: string): PathLinksState {
+  const p = s.pending.get(nonce);
+  if (!p || p.kind !== 'file') return s;
+  const pending = new Map(s.pending);
+  pending.delete(nonce);
+  return { ...s, pending, fileQueue: [p, ...(s.fileQueue ?? [])] };
+}
+
+/** The transition matches the pending nonce. Busy or mismatched-length answers release the
+ * request without marking candidates checked, as a deadline would. */
 export function pathAnswered(s: PathLinksState, nonce: string, answer: ResolvePathsAnswer): Transition<PathLinksState> {
   const p = s.pending.get(nonce);
-  if (!p || answer.nonce !== nonce) return { state: s, effects: [] };
+  if (!p || p.kind === 'file' || answer.nonce !== nonce) return { state: s, effects: [] };
   if ('busy' in answer || answer.results.length !== p.candidates.length) return pathUnsent(s, nonce);
   const pending = new Map(s.pending);
   pending.delete(nonce);
   const results = new Map(p.candidates.map((c, i) => [c, answer.results[i]?.path ?? null]));
   return {
-    state: { pending },
+    state: { ...s, pending },
     effects: [{ kind: 'apply-path-results', modelId: p.modelId, messages: p.messages, results }],
   };
 }
 
-/** A silence, a busy answer or a send that never left retires the request
- *  without deciding any candidate. Its messages are eligible again only when
- *  they are next drawn and noted. */
+/** Release unanswered, busy, or unsent requests without marking candidates
+ * checked. Messages become eligible when the views next render and note them. */
 export function pathUnsent(s: PathLinksState, nonce: string): Transition<PathLinksState> {
   const p = s.pending.get(nonce);
-  if (!p) return { state: s, effects: [] };
+  if (!p || p.kind === 'file') return { state: s, effects: [] };
   const pending = new Map(s.pending);
   pending.delete(nonce);
   return {
-    state: { pending },
+    state: { ...s, pending },
     effects: [{ kind: 'release-path-messages', modelId: p.modelId, seqs: [...p.messages.keys()] }],
   };
 }
 
-/** Carries out a path effect on the cache. */
 export function performPathEffect(
   c: PathMessageCache,
   effect: Extract<Effect, { kind: 'apply-path-results' | 'release-path-messages' }>,
@@ -165,4 +240,24 @@ export function performPathEffect(
       if (path !== undefined && path !== null) message.resolved.set(candidate, path);
     }
   }
+}
+
+/** A file is being opened afresh: ask its candidates again, since files
+ * may have appeared, and drop the resident's queued batches for any other
+ * file, whose answers would have nowhere to go. */
+export function fileResolveForget(s: PathLinksState, modelId: string, path: string): PathLinksState {
+  const key = fileKey(modelId, path);
+  const queue = s.fileQueue ?? [];
+  const fileQueue = queue.filter((b) => b.modelId !== modelId || b.path === path);
+  if (!s.fileAsked?.has(key) && fileQueue.length === queue.length) return s;
+  const fileAsked = new Map(s.fileAsked);
+  fileAsked.delete(key);
+  return { ...s, fileQueue, fileAsked };
+}
+
+/** The open file closed: its queued batches have nowhere to answer to, and
+ * reopening it asks again. A batch already sent is answered and ignored. */
+export function fileResolveClosed(s: PathLinksState, modelId: string, path: string): PathLinksState {
+  return fileResolveForget({ ...s, fileQueue: (s.fileQueue ?? []).filter((b) => b.modelId !== modelId || b.path !== path) },
+    modelId, path);
 }

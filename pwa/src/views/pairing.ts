@@ -1,26 +1,19 @@
-// The app's first screen on a device that has never paired.
+// Pair by entering the phone's code at `sudo tunneld add-device`. Desk approval
+// completes the request already sent by the phone. Fall back to pasting
+// `tunneld pair` output when requested or when `/server-key` is unavailable on
+// an older server.
 //
-// Two screens, and the first is the ordinary one. "Pair this device" shows a
-// six-digit code, and the operator types it into `sudo tunneld add-device` at
-// the computer. The phone has already sent its request, so the computer's
-// approval is what pairs it. The second screen, reached by "Paste from the
-// computer instead" (or straight away from a server too old to answer
-// `/server-key`), takes the text `tunneld pair` printed and a name.
-//
-// The code screen runs only in the app opened from the Home Screen. In a
-// Safari tab it would pair the tab, which is not the app the operator keeps,
-// so a tab shows one line saying where to open it instead and asks nothing.
-// The paste route stays reachable from there.
-//
-// Every network step is a dependency, so the screen can be driven without a
-// server and the retry rules read in one place.
+// Code pairing requires the Home Screen app: pairing a Safari tab would not
+// pair the installed app. Tabs show instructions without requesting pairing,
+// but still offer the paste route. Inject network steps to test retry behavior
+// without a server.
 
 import { codeBox, el } from './parts.js';
 import { DEVICE_NAME_MAX } from '../wire.js';
 import type { PairedState } from '../store.js';
 import { PairRefusedError } from '../conn.js';
 
-/** What the screen asks of the world. `app.ts` supplies the real ones. */
+/** The app supplies network and persistence dependencies. */
 export interface PairingDeps {
   /** The server's Noise key from `/server-key`, or `'old-server'` when the
    *  route does not exist. Throws when the server could not be asked. */
@@ -29,7 +22,6 @@ export interface PairingDeps {
    *  approves, rejects on a refusal (`PairRefusedError`) or a lost socket.
    *  `onSent` is called once the request itself has gone to the server. */
   pairByCode(serverPubHex: string, code: string, onSent?: () => void): Promise<PairedState>;
-  /** The paste flow: the computer's printed text and the typed name. */
   pairByPaste(input: string, name: string): Promise<PairedState>;
   /** Stores the pairing and enters the app. */
   onPaired(state: PairedState): Promise<void>;
@@ -37,24 +29,21 @@ export interface PairingDeps {
   newCode?: () => string;
   /** Waits before the next try. Defaults to a timer. */
   pause?: (ms: number) => Promise<void>;
-  /** Hangs up the code request in flight, so the computer stops holding it.
-   *  Called when the operator leaves for the fallback or the screen stops. */
+  /** Close the pending code request when switching to fallback or stopping,
+   *  so the computer no longer retains it for approval. */
   abandon?: () => void;
   /** Whether this page runs as the app opened from the Home Screen. Defaults
    *  to `isStandalone`. */
   standalone?: () => boolean;
 }
 
-/** The app opened from the Home Screen, not a browser tab: the
- *  `display-mode: standalone` media query, or iOS's own `navigator.standalone`
- *  for engines that do not answer the query. */
+/** Support iOS's `navigator.standalone` as well as the display-mode query. */
 export function isStandalone(): boolean {
   if ((navigator as Navigator & { standalone?: boolean }).standalone === true) return true;
   return typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches;
 }
 
-/** P3, the status line on both pairing screens. What went wrong in detail
- *  goes to the console, never to the screen. */
+/** The pairing screen keeps detailed errors in the console rather than on either screen. */
 const PAIRING = 'Pairing…';
 const PAIRING_FAILED = 'Pairing failed. Try again.';
 
@@ -66,9 +55,8 @@ export interface PairingHandle {
   readonly settled: Promise<void>;
 }
 
-/** Six decimal digits from `crypto.getRandomValues`, uniform over 000000 to
- *  999999. A 32-bit draw at or above the largest multiple of a million is
- *  drawn again, so no code is likelier than another. */
+/** The random-code generator rejects draws above the largest multiple of a million within the 32-bit
+ *  range to produce uniform six-digit codes, including leading zeros. */
 export function randomCode(fill: (a: Uint32Array) => Uint32Array = (a) => crypto.getRandomValues(a)): string {
   const limit = Math.floor(0x1_0000_0000 / 1_000_000) * 1_000_000;
   const buf = new Uint32Array(1);
@@ -78,32 +66,27 @@ export function randomCode(fill: (a: Uint32Array) => Uint32Array = (a) => crypto
   }
 }
 
-/** "482913" drawn as "482 913", so it reads in two halves. */
 export function formatCode(code: string): string {
   return `${code.slice(0, 3)} ${code.slice(3)}`;
 }
 
-/** The first wait after a failed try, and the longest. Doubling between
- *  them keeps a phone that opened before the computer reached its pairing
- *  step from asking many times a second, and the ceiling bounds how long the
- *  computer waits for the request once it gets there. */
+/** Back off while the computer is not ready for pairing. The maximum bounds
+ *  the retry delay once the computer reaches its pairing step. Double the
+ *  delay between the first and maximum values. Units are ms. */
 export const PAIR_RETRY_FIRST_MS = 1_000;
 export const PAIR_RETRY_MAX_MS = 10_000;
 
-/** The wait before try `n + 1`, after `n` failures in a row. */
 export function retryDelay(failures: number): number {
   return Math.min(PAIR_RETRY_MAX_MS, PAIR_RETRY_FIRST_MS * 2 ** Math.max(0, failures - 1));
 }
 
-/** The refusals the server gives as a request arrives, before it waits. */
+/** Expiry follows an approval wait. Other refusals occur on arrival. */
 function refusedOnArrival(e: unknown): boolean {
   return e instanceof PairRefusedError && e.reason !== 'expired';
 }
 
-/** Draws the pairing screen into `root` and starts asking.
- *
- *  `fragment` is a `#pair=` link. It pairs at once by the paste route, on the
- *  fallback screen, because the link carries the computer's text already. */
+/** A `#pair=` fragment already contains desk output, so submit it immediately
+ *  through the paste fallback. */
 export function renderPairing(root: HTMLElement, deps: PairingDeps, opts: { fragment?: string } = {}): PairingHandle {
   const newCode = deps.newCode ?? randomCode;
   const pause = deps.pause ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -123,7 +106,7 @@ export function renderPairing(root: HTMLElement, deps: PairingDeps, opts: { frag
     return { stop() {}, settled };
   }
 
-  // P0: a browser tab sends no pairing request at all.
+  // Do not pair a browser tab instead of the installed app.
   if (!(deps.standalone ?? isStandalone)()) {
     stopped = true;
     const other = el('button', { className: 'btn btn--sm pair-other' }, 'Paste from the computer instead') as HTMLButtonElement;
@@ -138,10 +121,9 @@ export function renderPairing(root: HTMLElement, deps: PairingDeps, opts: { frag
     return { stop() {}, settled };
   }
 
-  // One code for the life of this screen. Every retry submits it again: the
-  // server replaces a resubmitted request with the same keys and code, while
-  // a new code would spend the session's submissions and the operator's
-  // tries. Only a reload draws another.
+  // Reuse the code across retries. The server replaces matching requests,
+  // while new codes consume submission limits and operator attempts.
+  // Only a reload generates another code.
   const code = newCode();
   const shown = codeBox(formatCode(code));
   shown.dataset['pairCode'] = code;
@@ -182,9 +164,8 @@ export function renderPairing(root: HTMLElement, deps: PairingDeps, opts: { frag
         state = await deps.pairByCode(key, code, () => { sent = true; });
       } catch (e) {
         if (stopped) break;
-        // A request the server held, rather than turned away as it arrived,
-        // was waiting for the operator: the computer was at its pairing
-        // step, so the next try goes at once and the wait starts again.
+        // A sent request without an arrival refusal was waiting for approval.
+        // Reset backoff to the first retry delay because the computer was ready.
         if (sent && !refusedOnArrival(e)) failures = 0;
         failures++;
         await pause(retryDelay(failures));
@@ -197,8 +178,8 @@ export function renderPairing(root: HTMLElement, deps: PairingDeps, opts: { frag
         stopped = true;
         break;
       } catch (err) {
-        // Paired, but storing it or opening the app failed. The same code
-        // asked again is answered `paired` by the server, so try again.
+        // Persistence or app entry failed after pairing. Reusing the code
+        // lets the server answer `paired` again.
         console.warn('pairing failed', err);
         status.textContent = PAIRING_FAILED;
         failures++;
@@ -211,7 +192,6 @@ export function renderPairing(root: HTMLElement, deps: PairingDeps, opts: { frag
   return { stop() { stopped = true; deps.abandon?.(); }, settled };
 }
 
-/** The fallback: a name, then the computer's printed text, then Pair. */
 function drawFallback(root: HTMLElement, deps: PairingDeps, fragment?: string): void {
   const nameInput = el('input') as HTMLInputElement;
   nameInput.type = 'text';
@@ -254,10 +234,9 @@ function drawFallback(root: HTMLElement, deps: PairingDeps, fragment?: string): 
     if (!name) { status.textContent = 'Enter a name.'; return; }
     void submit(text.value, name);
   });
-  // A `#pair=` link has the computer's text already, and no name of its own.
+  // Pair links supply desk output but no device name.
   if (fragment !== undefined) void submit(fragment, PAIR_LINK_NAME);
 }
 
-/** The name a `#pair=` link pairs under. The link carries the computer's
- *  text and nothing typed, and the device opens it without a tap. */
+/** Pair links submit automatically without a typed device name. */
 export const PAIR_LINK_NAME = 'Device';

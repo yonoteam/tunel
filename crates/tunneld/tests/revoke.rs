@@ -1,15 +1,7 @@
-//! Taking a device's access away, against a fake root helper.
-//!
-//! The helper here is a real unix socket speaking the real protocol — one JSON
-//! line in, one JSON line out — and every reply it gives is built from the
-//! helper crate's own `Reply` type rather than from a string literal that
-//! agrees with it by inspection. A test that hand-wrote those replies would go
-//! on passing after the helper changed what it says.
-//!
-//! **The registry fixture always holds more than one device.** A list with one
-//! entry cannot tell "found the target" from "took whatever was there", and
-//! the whole act turns on the requester and the target being different
-//! devices.
+//! These tests exercise revocation with a fake root helper over the real one-line Unix
+//! socket protocol. Build replies with the helper crate’s `Reply` type so changes
+//! cannot bypass an independently copied fixture. Use distinct requester and target
+//! enrolments to detect selecting or removing the wrong device.
 
 use proto::identity::Keys;
 use std::io::{BufRead, BufReader, Write};
@@ -19,8 +11,6 @@ use std::sync::{Arc, Mutex};
 use tunneld::registry::Registry;
 use tunneld::revoke::{self, RevokeOutcome};
 
-/// A helper that answers every connection with the same reply and keeps the
-/// request lines it was sent.
 struct FakeHelper {
     path: PathBuf,
     seen: Arc<Mutex<Vec<String>>>,
@@ -28,8 +18,8 @@ struct FakeHelper {
 
 impl FakeHelper {
     fn start(dir: &Path, reply: tunel_wg_helper::Reply) -> Self {
-        // Short, because a unix socket path is capped near 108 bytes and a
-        // temp directory has already spent some of that.
+        // Keep the name short enough for the Unix socket pathname limit, including the
+        // temporary-directory prefix.
         let path = dir.join("wg.sock");
         let listener = UnixListener::bind(&path).expect("the fake helper binds");
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -57,8 +47,6 @@ impl FakeHelper {
     }
 }
 
-/// A daemon state with a real registry file, a helper socket path, and the
-/// revoked-id broadcast a connection would be watching.
 fn app_for(dir: &Path, wg_helper_socket: PathBuf) -> tunneld::App {
     let (cp_tx, _cp_rx) = tokio::sync::mpsc::channel(16);
     let (updater_tx, _updater_rx) = tokio::sync::mpsc::channel(16);
@@ -101,8 +89,8 @@ fn app_for(dir: &Path, wg_helper_socket: PathBuf) -> tunneld::App {
     }
 }
 
-/// Enrols a device and, when `ip` is given, records it as having connected
-/// from that tunnel address — which is what makes it revocable at all.
+/// The helper records a tunnel address when supplied because phone revocation requires
+/// a known peer address.
 fn enrol(app: &tunneld::App, keys: &Keys, name: &str, ip: Option<&str>) -> String {
     let mut registry = Registry::load_or_create(&app.registry_path).unwrap();
     let device = registry
@@ -121,8 +109,8 @@ fn enrol(app: &tunneld::App, keys: &Keys, name: &str, ip: Option<&str>) -> Strin
     device.device_id
 }
 
-/// The exact bytes a phone signs to revoke `target`, and the signature over
-/// them — the two values `session.rs` hands to `revoke::run` verbatim.
+/// The helper preserves payload bytes and signature exactly as `session.rs` passes them
+/// to `revoke::run`.
 fn signed_revoke(requester: &Keys, target: &str) -> (String, String) {
     let payload = serde_json::json!({
         "action": "revoke_device",
@@ -143,18 +131,11 @@ fn still_enrolled(app: &tunneld::App, device_id: &str) -> bool {
         .is_some()
 }
 
-/// **The operator's decision, and the one refusal that is not one.**
-///
-/// `unknown-address` means the live interface holds no peer for this record's
-/// address: the helper removed it on an earlier attempt, or a desk
-/// `wg-revoke` did. The peer step is therefore positively done, so the run
-/// carries on to the identity removal and the socket close and answers with no
-/// peer key. Refusing there would leave a row the operator could never clear
-/// from their phone — the partial removal that was ruled out.
-///
-/// Mutation: in `revoke.rs`, delete the `unknown-address` branch so that word
-/// returns `HelperSaid` like every other. Run by hand: this test fails on the
-/// outcome, and nothing else in the suite notices.
+/// The helper’s `unknown-address` confirms no live peer holds the recorded address,
+/// including after an earlier removal. Continue with identity removal and connection
+/// closure, returning no peer key, or the phone could never clear the row. Deleting this
+/// exception was measured to return `HelperSaid` and fail this test while the other tests
+/// passed.
 #[tokio::test]
 async fn a_peer_already_gone_is_a_job_done_and_the_removal_finishes() {
     let dir = tempfile::tempdir().unwrap();
@@ -192,8 +173,6 @@ async fn a_peer_already_gone_is_a_job_done_and_the_removal_finishes() {
     );
 }
 
-/// The whole act, end to end: the helper removes a peer and names it, the
-/// identity goes, and the sockets are told.
 #[tokio::test]
 async fn a_revoke_removes_the_peer_then_the_identity_then_closes_the_sockets() {
     let dir = tempfile::tempdir().unwrap();
@@ -221,14 +200,9 @@ async fn a_revoke_removes_the_peer_then_the_identity_then_closes_the_sockets() {
     assert_eq!(closed.try_recv().unwrap(), target);
 }
 
-/// The request the helper receives is the one it can act on: the **target** in
-/// `device_id`, that target's tunnel address, and the **requester's** signing
-/// key — two different devices, which is what a revoke is.
-///
-/// Asserted through the helper's own parser and its own verifier rather than
-/// by reading the JSON by eye. A test that checked the fields it wrote would
-/// prove only that it agrees with itself; this one fails if the envelope this
-/// daemon builds is not one the root process would accept.
+/// Parse and verify the daemon’s envelope through the helper’s own code. It must name the
+/// target device and address but carry the requester’s signing key. Independent field
+/// inspection would not establish that the root helper accepts the request.
 #[tokio::test]
 async fn the_request_names_the_target_and_carries_the_requesters_signature() {
     let dir = tempfile::tempdir().unwrap();
@@ -261,8 +235,6 @@ async fn the_request_names_the_target_and_carries_the_requesters_signature() {
         "the requester and the target must not have been collapsed into one"
     );
 
-    // The requester's record is still enrolled, so the helper's own membership
-    // check answers yes — and its signature check accepts the whole envelope.
     assert!(tunel_wg_helper::is_enrolled_key(
         &app.registry_path,
         &request.sign_pub
@@ -274,9 +246,8 @@ async fn the_request_names_the_target_and_carries_the_requesters_signature() {
     );
 }
 
-/// **The failure that must never be reported as success.** The device is off
-/// the tunnel and its enrolment is still in the registry. Saying `ok` there
-/// would leave the operator believing a removal that half happened.
+/// Revocation reports `IdentityNotRemoved` if the peer was removed but the registry
+/// save failed. Reporting success would conceal partial revocation.
 #[tokio::test]
 async fn a_registry_that_will_not_take_the_removal_is_not_reported_as_success() {
     if unsafe { libc::geteuid() } == 0 {
@@ -296,8 +267,7 @@ async fn a_registry_that_will_not_take_the_removal_is_not_reported_as_success() 
     let mut closed = app.revoked.subscribe();
     let (payload, sig) = signed_revoke(&requester, &target);
 
-    // A save replaces the file by renaming a fresh one over it, so a directory
-    // nothing may create in is a registry nothing may write.
+    // Prevent directory writes to make atomic rename-based registry saving fail.
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
     let outcome = revoke::run(&app, &asker, &target, &payload, &sig).await;
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -319,8 +289,8 @@ async fn a_registry_that_will_not_take_the_removal_is_not_reported_as_success() 
     );
 }
 
-/// A phone must not be able to cut itself off. The row it is holding never
-/// gets a control at all; this is the half that does not depend on the app.
+/// Enforce self-revocation refusal at the server even when a client bypasses the missing
+/// slider.
 #[tokio::test]
 async fn a_device_cannot_revoke_itself() {
     let dir = tempfile::tempdir().unwrap();
@@ -362,10 +332,8 @@ async fn a_target_this_server_does_not_have_is_refused_before_anything_is_touche
     assert!(helper.requests().is_empty());
 }
 
-/// A record that has never been seen since the tunnel address was recorded
-/// names no peer. Removing its identity alone would read as a revoke and leave
-/// a tunnel up, which is the partial the operator ruled out — so it is refused
-/// here, and the phone shows a desk instruction instead of a slider.
+/// Without a recorded tunnel address, removing only the identity could leave an active
+/// peer. Refuse phone removal and require the desk procedure.
 #[tokio::test]
 async fn a_record_with_no_tunnel_address_is_refused_rather_than_half_removed() {
     let dir = tempfile::tempdir().unwrap();
@@ -387,9 +355,8 @@ async fn a_record_with_no_tunnel_address_is_refused_rather_than_half_removed() {
     assert!(helper.requests().is_empty());
 }
 
-/// One phone carrying two app identities holds one tunnel. Removing "its"
-/// peer would cut off whichever enrolment was not being revoked, so the
-/// ambiguity is refused rather than guessed at.
+/// Two app enrolments can share one phone’s tunnel. Removing that peer would disconnect the
+/// other enrolment, so refuse the ambiguous address.
 #[tokio::test]
 async fn a_tunnel_address_two_enrolments_claim_is_refused_rather_than_guessed() {
     let dir = tempfile::tempdir().unwrap();
@@ -410,9 +377,8 @@ async fn a_tunnel_address_two_enrolments_claim_is_refused_rather_than_guessed() 
     assert!(helper.requests().is_empty());
 }
 
-/// The helper is a desk install and outside the deploy bundle's allowlist, so
-/// a server nobody has installed it on has a socket path nothing binds. That
-/// is a refusal, and nothing is removed on the strength of it.
+/// The helper requires a desk install and cannot arrive in a deploy bundle. Refuse without
+/// identity removal when its socket has no listener.
 #[tokio::test]
 async fn a_helper_that_is_not_installed_refuses_the_revoke_and_removes_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -437,13 +403,9 @@ async fn a_helper_that_is_not_installed_refuses_the_revoke_and_removes_nothing()
     assert!(closed.try_recv().is_err());
 }
 
-/// Every helper word except `unknown-address` stops the run, and travels
-/// verbatim: its refusals are about the tunnel and this side's are about this
-/// server, so translating one into the other would send the operator somewhere
-/// useless.
-///
-/// The list is the helper's own constants, not copies of them, so a word it
-/// renames is a word this test asks about under its new spelling.
+/// Revocation preserves helper refusal words except the successful `unknown-address`
+/// case. They identify tunnel failures distinct from this daemon’s own refusals. Use
+/// the helper’s constants so the test follows its protocol spellings.
 #[tokio::test]
 async fn every_other_word_the_helper_says_stops_the_run() {
     for reason in [
@@ -482,17 +444,11 @@ async fn every_other_word_the_helper_says_stops_the_run() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Where the helper is dialled. An override, not a requirement — the same rule
-// `preview_socket` follows, and for the same reason: a deploy bundle carries
-// binaries and static assets and never a config file, so a feature that needed
-// a key would be one a phone-updated server could never gain.
-// ---------------------------------------------------------------------------
+// The helper socket is an optional override. Like preview, its default must work without a
+// config edit because phone bundles carry no config files.
 
-/// A minimal, syntactically complete `tunneld.toml`, with `extra` above the
-/// `[wg]` table — below it TOML reads a top-level key as `wg.<key>`, which is
-/// a trap this project has already paid for once. The files behind the paths
-/// are never created: `Config::load` only parses.
+/// Place `extra` before `[wg]` so TOML reads its top-level keys correctly. Configured paths
+/// need not exist because `Config::load` only parses.
 fn minimal_toml(dir: &Path, extra: &str) -> String {
     format!(
         r#"
@@ -532,14 +488,9 @@ fn load_config(dir: &Path, extra: &str) -> tunneld::config::Config {
     tunneld::config::Config::load(&path).expect("a fully-specified config loads")
 }
 
-/// A config naming no helper socket gets the sibling of the control-plane
-/// socket it already names — which is the path `install-wg-helper.sh` gives
-/// the unit, and the only directory that works: it is what `tunneld.service`
-/// grants `ReadWritePaths=` on.
-///
-/// Mutation: in `config.rs`, drop the `wg_helper_socket.is_none()` fill from
-/// `Config::load`. Run by hand: this test fails with `None`, and the daemon it
-/// describes would dial nothing on every server nobody edited by hand.
+/// Derive a missing helper socket beside the control-plane socket. This matches
+/// `install-wg-helper.sh` and the state directory allowed by `ReadWritePaths`. Removing the
+/// fill from `Config::load` was measured to return `None` and fail this test.
 #[test]
 fn a_config_naming_no_helper_socket_gets_the_sibling_of_the_control_plane_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -555,9 +506,7 @@ fn a_config_naming_no_helper_socket_gets_the_sibling_of_the_control_plane_one() 
     );
 }
 
-/// The key deserializes under its own name — the only thing that catches a
-/// serde attribute typo, which every struct literal in this crate's tests
-/// would happily compile past.
+/// Parse the key from TOML to catch serde naming mistakes that struct literals bypass.
 #[test]
 fn a_config_may_name_the_helper_socket_itself() {
     let dir = tempfile::tempdir().unwrap();
@@ -574,9 +523,8 @@ fn a_config_may_name_the_helper_socket_itself() {
     );
 }
 
-/// A `Config` assembled in code is never loaded, so the field is `None` and a
-/// daemon reading it raw would dial nothing at all. `wg_helper_socket_path` is
-/// the one derivation both paths go through.
+/// Configs built directly can leave `wg_helper_socket` absent. The accessor must apply the
+/// same default as file loading.
 #[test]
 fn a_config_built_in_code_still_resolves_a_helper_socket() {
     let dir = tempfile::tempdir().unwrap();

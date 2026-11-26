@@ -4,6 +4,9 @@ import {
   boundedContext, DICTATION_MARKER, DictationController, type DictationTarget,
 } from '../src/dictation.js';
 import type { CaptureSession } from '../src/audio-capture.js';
+import './helpers/jsdom-ranges.js';
+import { EditorView } from '@codemirror/view';
+import { mountEditor, type EditorHandle } from '../src/editor/editor.js';
 import type { ConnEvent } from '../src/conn.js';
 
 function deferred<T>() {
@@ -21,17 +24,25 @@ function pointer(type: string, pointerId = 7): PointerEvent {
   return event;
 }
 
-function target(value: string): DictationTarget {
+type ComposerTarget = Extract<DictationTarget, { kind: 'composer' }>;
+
+function target(value: string): ComposerTarget {
   const shell = document.createElement('section');
   shell.setAttribute('data-session', 'resident-a');
   const input = document.createElement('textarea');
   input.value = value;
   const button = document.createElement('button');
   const status = document.createElement('div');
-  button.setPointerCapture = vi.fn();
   shell.append(input, button, status);
   document.body.append(shell);
-  return { shell, input, button, status };
+  return { kind: 'composer', shell, input, button, status };
+}
+
+/** A tap on the microphone. */
+function tap(controller: DictationController, t: DictationTarget, pointerId = 7): PointerEvent {
+  const event = pointer('pointerdown', pointerId);
+  controller.tap('resident-a', t, event);
+  return event;
 }
 
 class FakeTransport {
@@ -69,16 +80,17 @@ describe('DictationController', () => {
       requestId: () => 'request-1',
     });
 
-    const down = pointer('pointerdown');
-    controller.pointerDown('resident-a', t, down);
-    expect(capture).toHaveBeenCalledTimes(1); // same synchronous gesture stack
+    const down = tap(controller, t);
+    expect(capture).toHaveBeenCalledTimes(1); // Capture must start in the synchronous gesture call stack.
     expect(down.defaultPrevented).toBe(true);
-    expect(t.button.setPointerCapture).toHaveBeenCalledWith(7);
     expect(controller.state).toBe('acquiring-permission');
     expect(t.button.hasAttribute('data-recording')).toBe(false);
+    // Preparing the microphone shows on the button, not as words.
+    expect(t.button.hasAttribute('data-dictation-busy')).toBe(true);
+    expect(t.status.textContent).toBe('');
 
-    // Selection changes while permission/worklet readiness is pending. The
-    // ready selection, not pointer-down's stale one, is the dictated span.
+    // Set the selection again while permission is pending. Dictation samples
+    // it when the first PCM chunk arrives, not on pointer-down.
     t.input.setSelectionRange(7, 20);
     ready.resolve({ interrupted: interrupted.promise, stop, cancel });
     await Promise.resolve();
@@ -88,6 +100,7 @@ describe('DictationController', () => {
 
     expect(controller.state).toBe('recording');
     expect(t.button.hasAttribute('data-recording')).toBe(true);
+    expect(t.button.hasAttribute('data-dictation-busy')).toBe(false);
     expect(t.input.readOnly).toBe(false);
     expect(transports[0]?.begins).toEqual([['Before ', ' and x squared plus y squared after.']]);
     expect(transports[0]?.chunks[0]).toEqual(new Uint8Array([1, 2, 3]));
@@ -111,7 +124,7 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return ready.promise; },
       createTransport: () => transport, requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(controller, t);
     ready.resolve({ interrupted: interrupted.promise, stop: vi.fn(async () => {}), cancel: vi.fn(async () => {}) });
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
 
@@ -136,7 +149,7 @@ describe('DictationController', () => {
     expect(controller.state).toBe('idle');
   });
 
-  test('release while permission is pending admits nothing and reports late success', async () => {
+  test('a second tap while permission is pending admits nothing and a late success shows nothing', async () => {
     const ready = deferred<CaptureSession>();
     const cancel = vi.fn(async () => {});
     const transport = new FakeTransport();
@@ -145,8 +158,8 @@ describe('DictationController', () => {
       conn: { sendDictateBegin: vi.fn(() => 'nonce'), retireDictation: vi.fn() },
       capture: () => ready.promise, createTransport: () => transport, requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
-    t.button.dispatchEvent(pointer('pointerup'));
+    tap(controller, t);
+    tap(controller, t);
     ready.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel });
     for (let i = 0; i < 4; i += 1) await Promise.resolve();
     expect(controller.state).toBe('idle');
@@ -154,18 +167,19 @@ describe('DictationController', () => {
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(t.input.value).toBe('unchanged');
     expect(t.button.hasAttribute('data-recording')).toBe(false);
-    expect(t.status.textContent).toBe('Microphone ready — hold to dictate.');
+    expect(t.button.hasAttribute('data-dictation-busy')).toBe(false);
+    expect(t.status.textContent).toBe('');
   });
 
-  test('release while permission is pending reports denial without exposing its error', async () => {
+  test('a second tap while permission is pending still reports a denial without exposing its error', async () => {
     const ready = deferred<CaptureSession>();
     const t = target('unchanged');
     const controller = new DictationController({
       conn: { sendDictateBegin: vi.fn(() => 'nonce'), retireDictation: vi.fn() },
       capture: () => ready.promise, createTransport: () => new FakeTransport(), requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
-    t.button.dispatchEvent(pointer('pointerup'));
+    tap(controller, t);
+    tap(controller, t);
     ready.reject(new DOMException('private browser detail', 'NotAllowedError'));
     await Promise.resolve(); await Promise.resolve();
     expect(t.status.textContent).toBe('Microphone access is off.');
@@ -173,7 +187,7 @@ describe('DictationController', () => {
     expect(controller.state).toBe('idle');
   });
 
-  test('an early-release outcome cannot cross navigation or overwrite a subsequent press', async () => {
+  test('an early-stop outcome cannot cross navigation or overwrite a subsequent tap', async () => {
     const first = deferred<CaptureSession>();
     const second = deferred<CaptureSession>();
     const firstCancel = vi.fn(async () => {});
@@ -185,17 +199,17 @@ describe('DictationController', () => {
       capture: (cb) => { call += 1; pcm = cb; return call === 1 ? first.promise : second.promise; },
       createTransport: () => new FakeTransport(), requestId: () => `request-${call}`,
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
-    t.button.dispatchEvent(pointer('pointerup'));
-    controller.pointerDown('resident-a', t, pointer('pointerdown', 8));
-    expect(t.status.textContent).toBe('Preparing microphone…');
+    tap(controller, t);
+    tap(controller, t);
+    tap(controller, t, 8);
+    t.status.textContent = 'second tap';
     first.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel: firstCancel });
     await Promise.resolve(); await Promise.resolve();
     expect(firstCancel).toHaveBeenCalledTimes(1);
-    expect(t.status.textContent).toBe('Preparing microphone…');
+    expect(t.status.textContent).toBe('second tap');
     second.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel: vi.fn(async () => {}) });
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
-    expect(t.status.textContent).toBe('Listening…');
+    expect(controller.state).toBe('recording');
     controller.cancelForNavigation();
 
     const navigated = deferred<CaptureSession>();
@@ -204,8 +218,8 @@ describe('DictationController', () => {
       conn: { sendDictateBegin: vi.fn(() => 'nonce'), retireDictation: vi.fn() },
       capture: () => navigated.promise, createTransport: () => new FakeTransport(), requestId: () => 'request-nav',
     });
-    third.pointerDown('resident-a', t2, pointer('pointerdown'));
-    t2.button.dispatchEvent(pointer('pointerup'));
+    tap(third, t2);
+    tap(third, t2);
     third.cancelForNavigation();
     t2.status.textContent = 'new screen';
     const navCancel = vi.fn(async () => {});
@@ -223,8 +237,8 @@ describe('DictationController', () => {
       conn: { sendDictateBegin: vi.fn(() => 'nonce'), retireDictation: vi.fn() },
       capture: () => ready.promise, createTransport: () => new FakeTransport(), requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
-    t.button.dispatchEvent(pointer('pointerup'));
+    tap(controller, t);
+    tap(controller, t);
     controller.dispose();
     t.status.textContent = 'disposed surface';
     ready.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel });
@@ -233,7 +247,7 @@ describe('DictationController', () => {
     expect(t.status.textContent).toBe('disposed surface');
   });
 
-  test('release stops, finishes exactly once, then starts the final deadline', async () => {
+  test('a second tap stops, finishes exactly once, then starts the final deadline', async () => {
     const stopDone = deferred<void>();
     const finishDone = deferred<void>();
     let pcm!: (bytes: Uint8Array) => void;
@@ -247,12 +261,13 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: new Promise(() => {}), stop, cancel: vi.fn(async () => {}) }); },
       createTransport: () => transport, requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(controller, t);
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
-    t.button.dispatchEvent(pointer('pointerup'));
-    t.button.dispatchEvent(pointer('pointerup'));
+    tap(controller, t);
+    tap(controller, t);
     expect(controller.state).toBe('finalizing');
     expect(t.button.hasAttribute('data-recording')).toBe(false);
+    expect(t.button.hasAttribute('data-dictation-busy')).toBe(true);
     expect(stop).toHaveBeenCalledTimes(1);
     expect(transport.finish).not.toHaveBeenCalled();
     stopDone.resolve(); await Promise.resolve();
@@ -279,9 +294,9 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: new Promise(() => {}), stop, cancel: vi.fn(async () => {}) }); },
       createTransport: () => transport, requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(controller, t);
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
-    t.button.dispatchEvent(pointer('pointerup'));
+    tap(controller, t);
     await Promise.resolve(); await Promise.resolve();
     expect(order).toEqual(['pcm:1', 'pcm:99', 'flush-ack', 'finish']);
     expect(stop).toHaveBeenCalledTimes(1);
@@ -289,7 +304,7 @@ describe('DictationController', () => {
   });
 
   test.each(['track', 'context', 'worklet', 'consumer'] as const)(
-    '%s interruption after readiness but before first PCM leaves Preparing and cannot later start', async (reason) => {
+    '%s interruption after readiness but before first PCM stops preparing and cannot later start', async (reason) => {
     const interruption = deferred<typeof reason>();
     let pcm!: (bytes: Uint8Array) => void;
     const cancel = vi.fn(async () => {});
@@ -300,9 +315,10 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: interruption.promise, stop: vi.fn(async () => {}), cancel }); },
       createTransport: () => transport, requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(controller, t);
     await Promise.resolve();
-    expect(t.status.textContent).toBe('Preparing microphone…');
+    expect(t.status.textContent).toBe('');
+    expect(t.button.hasAttribute('data-dictation-busy')).toBe(true);
     interruption.resolve(reason); await Promise.resolve();
     expect(controller.state).toBe('idle');
     expect(t.status.textContent).toBe('Recording stopped. Edit the draft if needed.');
@@ -322,9 +338,9 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel: vi.fn(async () => {}) }); },
       createTransport: () => transport, requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(controller, t);
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
-    t.button.dispatchEvent(pointer('pointerup'));
+    tap(controller, t);
     for (let i = 0; i < 8; i += 1) await Promise.resolve();
     expect(vi.getTimerCount()).toBe(1);
     if (terminal === 'navigation') controller.cancelForNavigation();
@@ -334,7 +350,9 @@ describe('DictationController', () => {
     expect(t.status.textContent).not.toBe('Final check timed out. Edit the draft if needed.');
   });
 
-  test.each(['pointercancel', 'lostpointercapture'] as const)('%s cancels once', async (type) => {
+  // The finger is not held, so lifting it, or the browser taking the
+  // pointer away, ends nothing.
+  test.each(['pointerup', 'pointercancel', 'lostpointercapture'] as const)('%s does not end a recording', async (type) => {
     let pcm!: (bytes: Uint8Array) => void;
     const cancelCapture = vi.fn(async () => {});
     const transport = new FakeTransport();
@@ -344,13 +362,15 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel: cancelCapture }); },
       createTransport: () => transport, requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(controller, t);
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
     t.button.dispatchEvent(pointer(type));
     t.button.dispatchEvent(pointer(type));
-    expect(cancelCapture).toHaveBeenCalledTimes(1);
-    expect(transport.cancel).toHaveBeenCalledTimes(1);
-    expect(controller.state).toBe('idle');
+    expect(cancelCapture).not.toHaveBeenCalled();
+    expect(transport.cancel).not.toHaveBeenCalled();
+    expect(transport.finish).not.toHaveBeenCalled();
+    expect(controller.state).toBe('recording');
+    expect(t.button.hasAttribute('data-recording')).toBe(true);
   });
 
   test('no speech restores only an attempt with no partial; every failure retains visible words', async () => {
@@ -362,7 +382,7 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel: vi.fn(async () => {}) }); },
       createTransport: () => transport, requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(controller, t);
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
     controller.accept({ kind: 'dictation-partial', modelId: 'resident-a', requestId: 'request-1', revision: 2, text: 'NEW', audioThroughMs: 10 });
     controller.accept({ kind: 'dictation-failed', modelId: 'resident-a', requestId: 'request-1', stage: 'final', reason: 'timeout' });
@@ -376,7 +396,7 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel: vi.fn(async () => {}) }); },
       createTransport: () => new FakeTransport(), requestId: () => 'request-2',
     });
-    second.pointerDown('resident-a', t2, pointer('pointerdown'));
+    tap(second, t2);
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
     second.accept({ kind: 'dictation-failed', modelId: 'resident-a', requestId: 'request-2', stage: 'final', reason: 'no_speech' });
     await Promise.resolve(); await Promise.resolve();
@@ -390,7 +410,7 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel: vi.fn(async () => {}) }); },
       createTransport: () => new FakeTransport(), requestId: () => 'request-3',
     });
-    third.pointerDown('resident-a', t3, pointer('pointerdown'));
+    tap(third, t3);
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
     third.accept({ kind: 'dictation-partial', modelId: 'resident-a', requestId: 'request-3', revision: 1,
       text: 'VISIBLE', audioThroughMs: 10 });
@@ -420,26 +440,28 @@ describe('DictationController', () => {
       createTransport: () => new FakeTransport(), requestId: () => `request-${captureCalls + 1}`,
     });
 
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(controller, t);
     await Promise.resolve(); chunks[0]!(new Uint8Array([1])); await Promise.resolve();
     controller.accept({ kind: 'dictation-failed', modelId: 'resident-a', requestId: 'request-1',
       stage: 'admission', reason: 'unavailable' });
     expect(firstCancel).toHaveBeenCalledTimes(1);
     expect(controller.state).toBe('finalizing');
-    expect(t.status.textContent).toBe('Finishing…');
+    expect(t.status.textContent).toBe('');
+    expect(t.button.hasAttribute('data-dictation-busy')).toBe(true);
 
-    controller.pointerDown('resident-a', t, pointer('pointerdown', 8));
+    tap(controller, t, 8);
     expect(captureCalls).toBe(1);
+    expect(t.status.textContent).toBe('');
     closeFirst.resolve();
     await Promise.resolve(); await Promise.resolve();
     expect(controller.state).toBe('idle');
     expect(t.status.textContent).toBe('Transcription failed. Try again.');
 
-    controller.pointerDown('resident-a', t, pointer('pointerdown', 9));
+    tap(controller, t, 9);
     expect(captureCalls).toBe(2);
     await Promise.resolve(); chunks[1]!(new Uint8Array([2])); await Promise.resolve();
     expect(controller.state).toBe('recording');
-    expect(t.status.textContent).toBe('Listening…');
+    expect(t.status.textContent).toBe('');
   });
 
   test('filters wrong identity and non-increasing revisions, and navigation rejects late results', async () => {
@@ -451,7 +473,7 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel: vi.fn(async () => {}) }); },
       createTransport: () => new FakeTransport(), requestId: () => ids.shift()!,
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(controller, t);
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
     const partial = (modelId: string, requestId: string, revision: number, text: string): ConnEvent =>
       ({ kind: 'dictation-partial', modelId, requestId, revision, text, audioThroughMs: 1 });
@@ -465,7 +487,7 @@ describe('DictationController', () => {
     controller.accept(partial('resident-a', 'request-1', 3, 'late'));
     expect(t.input.value).toBe(`${DICTATION_MARKER}A right Z`);
 
-    controller.pointerDown('resident-a', t, pointer('pointerdown', 8));
+    tap(controller, t, 8);
     await Promise.resolve(); pcm(new Uint8Array([2])); await Promise.resolve();
     controller.accept(partial('resident-a', 'request-1', 4, 'older request'));
     expect(t.input.value).toBe(`${DICTATION_MARKER}A right Z`);
@@ -498,7 +520,7 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: interruption.promise, stop: vi.fn(async () => {}), cancel: cancelCapture }); },
       createTransport: () => transport, requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(controller, t);
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
     interruption.resolve(reason); await Promise.resolve();
     expect(cancelCapture).toHaveBeenCalledTimes(1);
@@ -518,21 +540,21 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel: vi.fn(async () => {}) }); },
       createTransport: () => transport, requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(controller, t);
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
     visibility = 'hidden'; visibilityDocument.dispatchEvent(new Event('visibilitychange'));
     expect(controller.state).toBe('idle');
     expect([t.input.selectionStart, t.input.selectionEnd]).toEqual([2, 10]);
 
-    // A new controller verifies the server's non-no-speech failure before any
-    // partial takes the same restore branch.
+    // An admission `busy` failure before any partial must restore the selection,
+    // as visibility cancellation does.
     visibility = 'visible';
     const second = new DictationController({
       conn: { sendDictateBegin: vi.fn(() => 'nonce'), retireDictation: vi.fn() }, visibilityDocument,
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel: vi.fn(async () => {}) }); },
       createTransport: () => new FakeTransport(), requestId: () => 'request-2',
     });
-    second.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(second, t);
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
     second.accept({ kind: 'dictation-failed', modelId: 'resident-a', requestId: 'request-2', stage: 'admission', reason: 'busy' });
     expect(t.input.value).toBe('A selected Z');
@@ -551,27 +573,28 @@ describe('DictationController', () => {
       capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: interruption.promise, stop, cancel }); },
       createTransport: () => transport, requestId: () => 'request-1',
     });
-    controller.pointerDown('resident-a', t, pointer('pointerdown'));
+    tap(controller, t);
     await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
     vi.advanceTimersByTime(120_000); await Promise.resolve(); await Promise.resolve();
     expect(stop).toHaveBeenCalledTimes(1);
     expect(transport.finish).toHaveBeenCalledTimes(1);
 
-    // An interruption resolving after the ordinary finish cannot turn it into
-    // a second terminal operation.
+    // An interruption after ordinary finish must not trigger another terminal operation.
     interruption.resolve('context'); await Promise.resolve();
     expect(cancel).not.toHaveBeenCalled();
     expect(transport.cancel).not.toHaveBeenCalled();
   });
 
-  // Operator, 2026-10-25: "Sometimes, when tapping the audio button (the microphone), the screen
-  // moves down (usually when the keyboard is visible) showing the same black background."
-  // Quantities (the keyboard itself is unobservable off-device): readOnly, beforeinput's effect on value.
+  // Tapping the microphone sometimes moved the screen down and exposed the black
+  // background, usually while the keyboard was visible.
+  // Check that typing is blocked through `beforeinput`
+  // without setting `readOnly`, which can dismiss the keyboard. This unit test
+  // cannot observe the real keyboard.
   describe('blocking typing without readOnly', () => {
     function typed(input: HTMLTextAreaElement): InputEvent {
       const e = new InputEvent('beforeinput', { inputType: 'insertText', data: 'x', cancelable: true, bubbles: true });
       input.dispatchEvent(e);
-      if (!e.defaultPrevented) input.value += 'x'; // what the browser does when nobody cancels
+      if (!e.defaultPrevented) input.value += 'x'; // Reproduce the browser default when the event is not cancelled.
       return e;
     }
     async function recording(value: string) {
@@ -586,7 +609,7 @@ describe('DictationController', () => {
         capture: (cb) => { pcm = cb; return ready.promise; },
         createTransport: () => transport, requestId: () => 'request-1',
       });
-      controller.pointerDown('resident-a', t, pointer('pointerdown'));
+      tap(controller, t);
       expect(t.input.readOnly).toBe(false);
       ready.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(() => stopDone.promise), cancel: vi.fn(async () => {}) });
       await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
@@ -597,7 +620,7 @@ describe('DictationController', () => {
       const { t, controller, stopDone } = await recording('draft');
       expect(controller.state).toBe('recording');
       expect(t.input.readOnly).toBe(false);
-      t.button.dispatchEvent(pointer('pointerup'));
+      tap(controller, t);
       expect(controller.state).toBe('finalizing');
       expect(t.input.readOnly).toBe(false);
       stopDone.resolve(); await Promise.resolve();
@@ -622,11 +645,21 @@ describe('DictationController', () => {
       expect(t.input.value).toBe(`${before}x`);
     });
 
-    test.each(['pointercancel', 'lostpointercapture'] as const)(
-      'typing works again after %s cancels a recording', async (type) => {
-      const { t, controller } = await recording('draft');
+    test('typing works again after a hidden page cancels a recording', async () => {
+      let visibility = 'visible';
+      const visibilityDocument = new EventTarget() as Document;
+      Object.defineProperty(visibilityDocument, 'visibilityState', { get: () => visibility });
+      let pcm!: (bytes: Uint8Array) => void;
+      const t = target('draft');
+      const controller = new DictationController({
+        conn: { sendDictateBegin: vi.fn(() => 'nonce'), retireDictation: vi.fn() }, visibilityDocument,
+        capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel: vi.fn(async () => {}) }); },
+        createTransport: () => new FakeTransport(), requestId: () => 'request-1',
+      });
+      tap(controller, t);
+      await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
       expect(typed(t.input).defaultPrevented).toBe(true);
-      t.button.dispatchEvent(pointer(type));
+      visibility = 'hidden'; visibilityDocument.dispatchEvent(new Event('visibilitychange'));
       expect(controller.state).toBe('idle');
       expect(typed(t.input).defaultPrevented).toBe(false);
     });
@@ -644,6 +677,334 @@ describe('DictationController', () => {
         text: 'spoken words', audioThroughMs: 500 });
       expect(typed(t.input).defaultPrevented).toBe(true);
       expect(t.input.value).toContain('spoken words');
+    });
+  });
+  function recordingFakes() {
+    let pcm!: (bytes: Uint8Array) => void;
+    const transport = new FakeTransport();
+    const stop = vi.fn(async () => {});
+    const cancel = vi.fn(async () => {});
+    const capture = vi.fn((cb: (bytes: Uint8Array) => void) => {
+      pcm = cb;
+      return Promise.resolve({ interrupted: new Promise<never>(() => {}), stop, cancel });
+    });
+    const controller = new DictationController({
+      conn: { sendDictateBegin: vi.fn(() => 'nonce'), retireDictation: vi.fn() },
+      capture, createTransport: () => transport, requestId: () => 'request-1',
+    });
+    return { controller, transport, stop, cancel, capture, pcm: (bytes: Uint8Array) => pcm(bytes) };
+  }
+
+  test.each(['hidden', 'navigation'] as const)('a repeated %s cancel acts once', async (signal) => {
+    let visibility = 'visible';
+    const visibilityDocument = new EventTarget() as Document;
+    Object.defineProperty(visibilityDocument, 'visibilityState', { get: () => visibility });
+    let pcm!: (bytes: Uint8Array) => void;
+    const cancelCapture = vi.fn(async () => {});
+    const transport = new FakeTransport();
+    const t = target('hello'); t.input.setSelectionRange(5, 5);
+    const controller = new DictationController({
+      conn: { sendDictateBegin: vi.fn(() => 'nonce'), retireDictation: vi.fn() }, visibilityDocument,
+      capture: (cb) => { pcm = cb; return Promise.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel: cancelCapture }); },
+      createTransport: () => transport, requestId: () => 'request-1',
+    });
+    tap(controller, t);
+    await Promise.resolve(); pcm(new Uint8Array([1])); await Promise.resolve();
+    for (let i = 0; i < 2; i += 1) {
+      if (signal === 'hidden') {
+        visibility = 'hidden'; visibilityDocument.dispatchEvent(new Event('visibilitychange'));
+      } else {
+        controller.cancelForNavigation();
+      }
+    }
+    expect(cancelCapture).toHaveBeenCalledTimes(1);
+    expect(transport.cancel).toHaveBeenCalledTimes(1);
+    expect(controller.state).toBe('idle');
+  });
+
+  test('a_second_tap_finishes_once', async () => {
+    const f = recordingFakes();
+    const t = target('hello'); t.input.setSelectionRange(5, 5);
+    tap(f.controller, t);
+    await Promise.resolve(); f.pcm(new Uint8Array([1])); await Promise.resolve();
+    expect(f.controller.state).toBe('recording');
+    // Another microphone is refused while this one records.
+    const other = target('other');
+    tap(f.controller, other, 9);
+    expect(other.status.textContent).toBe('Transcription is busy.');
+    expect(f.controller.state).toBe('recording');
+
+    tap(f.controller, t, 8);
+    tap(f.controller, t, 9);
+    tap(f.controller, t, 10);
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    expect(f.stop).toHaveBeenCalledTimes(1);
+    expect(f.transport.finish).toHaveBeenCalledTimes(1);
+    expect(f.cancel).not.toHaveBeenCalled();
+    expect(f.transport.cancel).not.toHaveBeenCalled();
+    expect(f.capture).toHaveBeenCalledTimes(1);
+    expect(f.controller.state).toBe('finalizing');
+    expect(t.status.textContent).toBe('');
+  });
+
+  test('no_status_text_while_recording', async () => {
+    const f = recordingFakes();
+    const t = target('hello'); t.input.setSelectionRange(5, 5);
+    t.status.textContent = 'No speech detected.';
+    const seen: string[] = [];
+    const look = () => seen.push(`${t.status.textContent}|${t.button.hasAttribute('data-dictation-busy') ? 'busy' : ''}|${t.button.hasAttribute('data-recording') ? 'rec' : ''}`);
+    tap(f.controller, t); look();
+    await Promise.resolve(); f.pcm(new Uint8Array([1])); await Promise.resolve(); look();
+    f.controller.accept({ kind: 'dictation-partial', modelId: 'resident-a', requestId: 'request-1', revision: 1,
+      text: ' world', audioThroughMs: 10 }); look();
+    tap(f.controller, t, 8); look();
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    f.controller.accept({ kind: 'dictation-final', modelId: 'resident-a', requestId: 'request-1', revision: 2,
+      text: ' world' });
+    await Promise.resolve(); await Promise.resolve(); look();
+    // An earlier failure is cleared by the next tap, and no state is said in words.
+    expect(seen).toEqual(['|busy|', '||rec', '||rec', '|busy|', '||']);
+    expect(f.controller.state).toBe('idle');
+  });
+
+  describe('the editor target', () => {
+    const mounted: EditorHandle[] = [];
+    afterEach(() => { while (mounted.length) mounted.pop()!.destroy(); });
+
+    function editorTarget(text: string, caret: number, head = caret) {
+      const host = document.createElement('div');
+      const bar = document.createElement('div');
+      const button = document.createElement('button');
+      const status = document.createElement('div');
+      bar.append(button, status);
+      document.body.append(host, bar);
+      const editor = mountEditor(host, { text, lang: 'plain', onDirty: () => {} });
+      editor.finishLoading();
+      mounted.push(editor);
+      const view = EditorView.findFromDOM(host.querySelector('.cm-editor') as HTMLElement) as EditorView;
+      view.dispatch({ selection: { anchor: caret, head } });
+      const t: DictationTarget = { kind: 'editor', shell: host, editor, button, status };
+      return { t, editor, view, host };
+    }
+
+    test('the_editor_target_inserts_at_the_cursor_without_focus_or_marker', async () => {
+      // A CRLF file: the caret after "two" is editor position 7, where the
+      // line break counts as one.
+      const { t, editor, view, host } = editorTarget('one\r\ntwo three\r\nfour', 7);
+      const outside = document.createElement('input');
+      document.body.append(outside);
+      outside.focus();
+      const f = recordingFakes();
+      tap(f.controller, t);
+      await Promise.resolve(); f.pcm(new Uint8Array([1])); await Promise.resolve();
+      expect(f.controller.state).toBe('recording');
+      expect(f.transport.begins).toEqual([['one\ntwo', ' three\nfour']]);
+
+      // Typing is held while the words arrive.
+      const typing = new InputEvent('beforeinput', { inputType: 'insertText', data: 'x', cancelable: true, bubbles: true });
+      host.querySelector('.cm-content')!.dispatchEvent(typing);
+      expect(typing.defaultPrevented).toBe(true);
+
+      f.controller.accept({ kind: 'dictation-partial', modelId: 'resident-a', requestId: 'request-1', revision: 1,
+        text: ' big', audioThroughMs: 10 });
+      expect(editor.text()).toBe('one\r\ntwo big three\r\nfour');
+      // The caret follows the arriving words.
+      expect(editor.selection()).toEqual({ from: 11, to: 11 });
+      f.controller.accept({ kind: 'dictation-partial', modelId: 'resident-a', requestId: 'request-1', revision: 2,
+        text: ' big red', audioThroughMs: 20 });
+      expect(editor.text()).toBe('one\r\ntwo big red three\r\nfour');
+      tap(f.controller, t, 8);
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      f.controller.accept({ kind: 'dictation-final', modelId: 'resident-a', requestId: 'request-1', revision: 3,
+        text: ' big red fox\nand' });
+      await Promise.resolve(); await Promise.resolve();
+      expect(f.controller.state).toBe('idle');
+      // The words land at the caret in the file's own line ends, with no
+      // marker, and the caret ends after them.
+      expect(editor.text()).toBe('one\r\ntwo big red fox\r\nand three\r\nfour');
+      expect(editor.text()).not.toContain('[Phone dictation');
+      expect(editor.selection()).toEqual({ from: 7 + ' big red fox\nand'.length, to: 7 + ' big red fox\nand'.length });
+      expect(view.hasFocus).toBe(false);
+      expect(document.activeElement).toBe(outside);
+      expect(t.status.textContent).toBe('');
+      const after = new InputEvent('beforeinput', { inputType: 'insertText', data: 'x', cancelable: true, bubbles: true });
+      host.querySelector('.cm-content')!.dispatchEvent(after);
+      expect(after.defaultPrevented).toBe(false);
+    });
+
+    test('a read-only editor takes no dictation', () => {
+      const { t, editor } = editorTarget('one\ntwo', 3);
+      editor.setReadOnly(true);
+      const f = recordingFakes();
+      tap(f.controller, t);
+      expect(f.capture).not.toHaveBeenCalled();
+      expect(f.controller.state).toBe('idle');
+      expect(t.button.hasAttribute('data-dictation-busy')).toBe(false);
+    });
+
+    test('a failure before any words leaves the editor as it was', async () => {
+      const { t, editor } = editorTarget('one\ntwo', 3);
+      const f = recordingFakes();
+      tap(f.controller, t);
+      await Promise.resolve(); f.pcm(new Uint8Array([1])); await Promise.resolve();
+      f.controller.accept({ kind: 'dictation-partial', modelId: 'resident-a', requestId: 'request-1', revision: 1,
+        text: ' said', audioThroughMs: 10 });
+      f.controller.accept({ kind: 'dictation-failed', modelId: 'resident-a', requestId: 'request-1',
+        stage: 'final', reason: 'timeout' });
+      await Promise.resolve(); await Promise.resolve();
+      // Words already shown stay, as in the composer.
+      expect(editor.text()).toBe('one said\ntwo');
+      // A file is not a draft: the editor says the first sentence only.
+      expect(t.status.textContent).toBe('Final check timed out.');
+
+      const second = recordingFakes();
+      tap(second.controller, t);
+      await Promise.resolve(); second.pcm(new Uint8Array([1])); await Promise.resolve();
+      second.controller.accept({ kind: 'dictation-failed', modelId: 'resident-a', requestId: 'request-1',
+        stage: 'final', reason: 'no_speech' });
+      await Promise.resolve(); await Promise.resolve();
+      expect(editor.text()).toBe('one said\ntwo');
+      expect(t.status.textContent).toBe('No speech detected.');
+    });
+
+    /** Partials arrive further apart than the editor's history joins
+     *  changes, as on a phone. */
+    async function dictateInto(t: DictationTarget, partials: string[]) {
+      const f = recordingFakes();
+      tap(f.controller, t);
+      await Promise.resolve(); f.pcm(new Uint8Array([1])); await Promise.resolve();
+      partials.forEach((text, i) => {
+        vi.advanceTimersByTime(1_000);
+        f.controller.accept({ kind: 'dictation-partial', modelId: 'resident-a', requestId: 'request-1',
+          revision: i + 1, text, audioThroughMs: (i + 1) * 1_000 });
+      });
+      vi.advanceTimersByTime(1_000);
+      return f;
+    }
+
+    test('one Undo takes back a whole dictation into the editor', async () => {
+      const { t, editor } = editorTarget('one two', 3);
+      const f = await dictateInto(t, [' big', ' big red']);
+      tap(f.controller, t, 8);
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      f.controller.accept({ kind: 'dictation-final', modelId: 'resident-a', requestId: 'request-1', revision: 3,
+        text: ' big red fox' });
+      await Promise.resolve(); await Promise.resolve();
+      expect(editor.text()).toBe('one big red fox two');
+      expect(editor.undo()).toBe(true);
+      expect(editor.text()).toBe('one two');
+      expect(editor.undo()).toBe(false);
+    });
+
+    test('one Undo takes back the kept words of a failed dictation', async () => {
+      const { t, editor } = editorTarget('one two', 3);
+      const f = await dictateInto(t, [' big', ' big red']);
+      f.controller.accept({ kind: 'dictation-failed', modelId: 'resident-a', requestId: 'request-1',
+        stage: 'final', reason: 'timeout' });
+      await Promise.resolve(); await Promise.resolve();
+      expect(editor.text()).toBe('one big red two');
+      expect(t.status.textContent).toBe('Final check timed out.');
+      expect(editor.undo()).toBe(true);
+      expect(editor.text()).toBe('one two');
+      expect(editor.undo()).toBe(false);
+    });
+
+    test('a dictation started on a selection replaces it, and Undo brings it back', async () => {
+      const { t, editor } = editorTarget('abc OLD xyz', 4, 7);
+      const f = await dictateInto(t, ['NEW']);
+      expect(f.transport.begins).toEqual([['abc ', ' xyz']]);
+      expect(editor.text()).toBe('abc NEW xyz');
+      expect(editor.selection()).toEqual({ from: 7, to: 7 });
+      tap(f.controller, t, 8);
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      f.controller.accept({ kind: 'dictation-final', modelId: 'resident-a', requestId: 'request-1', revision: 2,
+        text: 'NEWER' });
+      await Promise.resolve(); await Promise.resolve();
+      expect(editor.text()).toBe('abc NEWER xyz');
+      expect(editor.selection()).toEqual({ from: 9, to: 9 });
+      expect(editor.undo()).toBe(true);
+      expect(editor.text()).toBe('abc OLD xyz');
+    });
+
+    test('an editor turned read-only under a recording says Recording stopped', async () => {
+      const { t, editor } = editorTarget('one two', 3);
+      const f = await dictateInto(t, [' big']);
+      editor.setReadOnly(true);
+      f.controller.accept({ kind: 'dictation-final', modelId: 'resident-a', requestId: 'request-1', revision: 2,
+        text: ' big red' });
+      await Promise.resolve(); await Promise.resolve();
+      expect(f.controller.state).toBe('idle');
+      expect(t.status.textContent).toBe('Recording stopped.');
+      expect(f.transport.cancel).toHaveBeenCalledTimes(1);
+      expect(editor.text()).not.toContain('red');
+    });
+
+    // Undo and redo by keyboard act on keydown, which the typing block does
+    // not see. Under a recording they would move the text under its fixed
+    // positions, as the Undo arrow would.
+    // CodeMirror binds Mod to Ctrl off Apple platforms, as in jsdom, so the
+    // Cmd row shows the text unchanged here with or without the guard.
+    test.each([
+      ['Ctrl-Z', { key: 'z', ctrlKey: true }], ['Cmd-Z', { key: 'z', metaKey: true }],
+    ])('%s during a recording does nothing, and the final lands where the caret was', async (_name, keys) => {
+      const { t, editor, host } = editorTarget('one two', 3);
+      // An earlier edit, the one an undo would take back.
+      editor.insertAtCursor(' typed');
+      vi.advanceTimersByTime(1_000);
+      const f = await dictateInto(t, [' big']);
+      expect(editor.text()).toBe('one typed big two');
+      const press = new KeyboardEvent('keydown', { ...keys, bubbles: true, cancelable: true });
+      host.querySelector('.cm-content')!.dispatchEvent(press);
+      expect(editor.text()).toBe('one typed big two');
+      tap(f.controller, t, 8);
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      f.controller.accept({ kind: 'dictation-final', modelId: 'resident-a', requestId: 'request-1', revision: 2,
+        text: ' big red' });
+      await Promise.resolve(); await Promise.resolve();
+      expect(editor.text()).toBe('one typed big red two');
+      // Once the recording is over, the keyboard undoes again.
+      const after = new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true });
+      host.querySelector('.cm-content')!.dispatchEvent(after);
+      expect(editor.text()).toBe('one typed two');
+    });
+
+    test('leaving the editor during a recording takes the unchecked words out first', async () => {
+      const { t, editor } = editorTarget('one two', 3);
+      const f = await dictateInto(t, [' big', ' big red']);
+      expect(editor.isDirty()).toBe(true);
+      f.controller.leaveEditor();
+      expect(editor.text()).toBe('one two');
+      expect(editor.isDirty()).toBe(false);
+      expect(f.controller.state).toBe('idle');
+      expect(f.cancel).toHaveBeenCalledTimes(1);
+      expect(f.transport.cancel).toHaveBeenCalledTimes(1);
+      // A late result has nowhere to go.
+      f.controller.accept({ kind: 'dictation-final', modelId: 'resident-a', requestId: 'request-1', revision: 3,
+        text: ' late' });
+      expect(editor.text()).toBe('one two');
+    });
+
+    test('the composer keeps its full failure sentences', async () => {
+      const comp = target('abc');
+      const f = recordingFakes();
+      tap(f.controller, comp);
+      await Promise.resolve(); f.pcm(new Uint8Array([1])); await Promise.resolve();
+      f.controller.accept({ kind: 'dictation-partial', modelId: 'resident-a', requestId: 'request-1', revision: 1,
+        text: 'x', audioThroughMs: 10 });
+      f.controller.accept({ kind: 'dictation-failed', modelId: 'resident-a', requestId: 'request-1',
+        stage: 'final', reason: 'timeout' });
+      await Promise.resolve(); await Promise.resolve();
+      expect(comp.status.textContent).toBe('Final check timed out. Edit the draft if needed.');
+    });
+
+    test('belongsTo follows the editor on screen', async () => {
+      const { t, editor } = editorTarget('one', 3);
+      const f = recordingFakes();
+      tap(f.controller, t);
+      expect(f.controller.belongsTo({ kind: 'editor', modelId: 'resident-a', editor })).toBe(true);
+      expect(f.controller.belongsTo({ kind: 'editor', modelId: 'resident-a', editor: null })).toBe(false);
+      expect(f.controller.belongsTo({ kind: 'composer', modelId: 'resident-a' })).toBe(false);
+      expect(f.controller.belongsTo(null)).toBe(false);
     });
   });
 });

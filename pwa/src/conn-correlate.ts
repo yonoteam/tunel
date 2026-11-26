@@ -1,8 +1,6 @@
-/** Which pending entry an ack answers, and whether it is still outstanding.
- *
- *  The nonce identifies one request. `accept`, when given, checks any extra
- *  identity the answer must match. Rejecting that check leaves the entry
- *  pending rather than retiring a request the answer did not settle. */
+/** The nonce identifies a pending request. An optional `accept` check
+ * requires additional answer identity. A mismatch must leave the entry
+ * pending because that answer did not settle the request. */
 export function correlate<T>(
   pending: ReadonlyMap<string, T>,
   nonce: string,
@@ -21,7 +19,7 @@ export interface PendingEntry<T> {
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
-/** Owns injected deadlines and retires each accepted entry at most once. */
+/** Manage injected deadlines and retire each accepted request at most once. */
 export class PendingRequests<K, T> {
   private readonly pending = new Map<K, PendingEntry<T>>();
 

@@ -1,7 +1,8 @@
-//! Durable tombstones and ordered retirement evidence for forgotten residents.
+//! Durable tombstones for forgotten residents, and the ordered phases of their
+//! retirement.
 //!
-//! The first persisted phase is `Retiring`; callers must not begin deleting
-//! control, trace, or registry state until that write has completed.
+//! The first persisted phase is `Retiring`. Callers must not begin deleting
+//! control, trace or registry state until that write has completed.
 
 use crate::lockfile;
 use anyhow::{bail, Context};
@@ -42,8 +43,8 @@ pub struct RetirementRecord {
     pub model_id: String,
     pub phase: RetirementPhase,
     pub history: Vec<RetirementTransition>,
-    /// Revision of the message journal proving all surviving projections were
-    /// durably receipted before this resident's trace was deleted.
+    /// The message journal revision at which every surviving projection's
+    /// receipt was durable, recorded before this resident's trace was deleted.
     #[serde(default)]
     pub trace_deletion_revision: Option<String>,
 }
@@ -93,8 +94,9 @@ impl RetirementStore {
         })
     }
 
-    /// Writes the permanent tombstone before returning the first possible
-    /// next phase. Repeating a retirement never resets its recorded progress.
+    /// Writes the permanent `Retiring` tombstone and returns the record.
+    /// Repeating a retirement returns the existing record and never resets its
+    /// recorded progress.
     pub fn begin_retirement(
         &mut self,
         model_id: &str,
@@ -127,9 +129,9 @@ impl RetirementStore {
         Ok(record)
     }
 
-    /// Writes several independent point-of-no-return tombstones in one
-    /// replacement. Recovery still sees one ordinary `Retiring` record per
-    /// resident and can finish any subset after a crash.
+    /// Writes several independent tombstones in one file replacement. After
+    /// a crash, recovery reads one ordinary `Retiring` record per resident and
+    /// can finish any subset of them.
     pub(crate) fn begin_retirements(
         &mut self,
         model_ids: &[String],
@@ -178,7 +180,7 @@ impl RetirementStore {
             .cloned())
     }
 
-    /// Snapshot of durable retirement work for ordered startup reconciliation.
+    /// A copy of the durable retirement records, for startup reconciliation.
     pub fn records(&self) -> Vec<RetirementRecord> {
         self.file
             .lock()
@@ -187,8 +189,8 @@ impl RetirementStore {
             .clone()
     }
 
-    /// The next phase is the evidence a caller must durably record only after
-    /// positively observing the corresponding retirement effect.
+    /// The next phase a caller may record, and only after it has confirmed
+    /// that phase's retirement effect.
     pub fn next_phase(&self, model_id: &str) -> anyhow::Result<Option<RetirementPhase>> {
         let file = self.file.lock().expect("retirement store");
         let record = file
@@ -278,9 +280,9 @@ impl RetirementStore {
         Ok(())
     }
 
-    /// Advances the deletion boundary only with a sealed token minted from a
-    /// fully retired message journal after every surviving projection receipt
-    /// is durable.
+    /// Records `TraceDeleted` only with a `TraceDeletionReady` token, which the
+    /// message journal issues once it is fully retired and every surviving
+    /// projection's receipt is durable.
     pub fn advance_trace_deleted(
         &mut self,
         model_id: &str,
@@ -375,8 +377,9 @@ impl RetirementStore {
         Ok(())
     }
 
-    /// Existing tombstones refuse late events and acknowledgements at every
-    /// phase, including `Forgotten`.
+    /// Returns false while any tombstone exists for the resident, at every
+    /// phase including `Forgotten`, so late events and acknowledgements cannot
+    /// recreate its state.
     pub fn permits_state_recreation(&self, model_id: &str) -> anyhow::Result<bool> {
         Ok(!self
             .file

@@ -1,4 +1,3 @@
-// Complete-tree removal confirmations in real WebKit at Home Screen metrics.
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';

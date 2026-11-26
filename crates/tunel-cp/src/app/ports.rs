@@ -12,9 +12,9 @@
 //! `{ "version": 2, "next_seq": n, "folders": { "<folder>": { "port", "manifest", "seq", "reassigned" } } }`.
 //! `seq` is an open sequence number, not a clock: it increases on every open
 //! and survives a restart. Version 1 (`{ "<folder>": port }`) is migrated
-//! when read. A file that cannot be read never refuses opens: the map starts
-//! empty, and every port it hands out is `reassigned`, since nothing says who
-//! held it before.
+//! when read. A file that cannot be read never refuses opens. The map starts
+//! empty, and every fresh or reclaimed port it hands out is `reassigned`,
+//! because the previous holder of the port is unknown.
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -55,7 +55,8 @@ pub struct PortMap {
     range: RangeInclusive<u16>,
     next_seq: u64,
     folders: BTreeMap<String, Entry>,
-    /// The file could not be read; who held a port before is unknown.
+    /// Set when the file could not be read, so fresh ports are marked
+    /// `reassigned`.
     recovered: bool,
 }
 
@@ -163,7 +164,8 @@ impl PortMap {
         Some(assigned)
     }
 
-    /// The folder opened on its port; its origin's storage is its own now.
+    /// Called after an open of the folder succeeds. The origin's storage then
+    /// belongs to this folder.
     pub fn clear_reassigned(&mut self, folder: &Path) {
         let Some(entry) = folder.to_str().and_then(|k| self.folders.get_mut(k)) else {
             return;

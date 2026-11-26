@@ -1,20 +1,16 @@
-//! The policy a resident is started under, written out line by line.
+//! Check literal policy expectations independently of the builder, so changes
+//! to ordering, optionality or paths cannot update the test implicitly.
+//! The policy implements the corresponding systemd filesystem restrictions:
 //!
-//! Each line stands for one of the systemd properties residents were started
-//! under before `tunel-sandbox` built the boundary:
-//!
-//! | systemd property                              | policy line                    |
-//! |-----------------------------------------------|--------------------------------|
-//! | `ProtectSystem=strict`, `ProtectHome=read-only` | the read-only pass (no line)  |
-//! | `ReadWritePaths=` (mandatory)                 | `rw`                           |
-//! | `ReadOnlyPaths=` (every entry `-`, optional)  | `ro?`                          |
-//! | `InaccessiblePaths=` (every entry `-`)        | `hide?`, minus `/tmp`/`/var/tmp` |
-//! | `PrivateTmp=yes`                              | `private-tmp`                  |
-//! | `ProtectControlGroups=yes`                    | `ro-cgroup`                    |
-//! | `Type=exec` / `LoadCredential=`               | `ready resident`, `credentials-*` |
-//!
-//! The expectation is a literal, not a second copy of the builder, so a path
-//! that moves line, changes optionality or disappears fails here.
+//! | systemd property | policy directive |
+//! | --- | --- |
+//! | `ProtectSystem=strict`, `ProtectHome=read-only` | initial read-only mount pass |
+//! | mandatory `ReadWritePaths=` | `rw` |
+//! | optional `ReadOnlyPaths=` | `ro?` |
+//! | optional `InaccessiblePaths=` | `hide?`, excluding `/tmp` and `/var/tmp` |
+//! | `PrivateTmp=yes` | `private-tmp` |
+//! | `ProtectControlGroups=yes` | `ro-cgroup` |
+//! | readiness and `LoadCredential=` | `ready resident`, `credentials-*` |
 
 use std::path::{Path, PathBuf};
 use tunel_cp::launcher::{LaunchSpec, ResidentLimits};
@@ -64,8 +60,8 @@ fn rw(p: &str) -> Directive {
     }
 }
 
-/// A writable line whose path may be absent: another harness's state
-/// directory, which exists only where that harness has been installed.
+/// Other harness state directories are optional because only the resident's
+/// own harness must be installed.
 fn rw_if_present(p: &str) -> Directive {
     Directive::Rw {
         path: p.into(),
@@ -128,10 +124,9 @@ fn a_prompted_resident_gets_exactly_the_boundary_it_had_under_systemd() {
     );
 }
 
-/// Without a prompt there is no credential of the unit's own to give back:
-/// the whole tree stays covered. A control path under `/tmp` is already out
-/// of reach behind the private tmp, so it has no line; and one inside another
-/// hidden path is covered by that one.
+/// Without a prompt, keep the entire credential tree hidden. Private tmp
+/// already hides control paths under `/tmp`. An enclosing hidden path also
+/// makes a separate directive for its descendants unnecessary.
 #[test]
 fn a_promptless_resident_keeps_the_whole_credential_tree_covered() {
     let mut s = spec();
@@ -165,8 +160,6 @@ fn a_promptless_resident_keeps_the_whole_credential_tree_covered() {
     );
 }
 
-/// Both policies are ones the sandbox accepts: rendered and read back, they
-/// are the same lines.
 #[test]
 fn the_rendered_policy_reads_back_as_written() {
     for prompt in [Some("go".to_string()), None] {
@@ -183,9 +176,8 @@ fn the_rendered_policy_reads_back_as_written() {
     }
 }
 
-/// A control path at or above the credential tree would cover the unit's own
-/// credential, which the sandbox binds back by its path: refused before
-/// anything starts rather than by the sandbox at start.
+/// Refuse a control path at or above the credential tree before launch,
+/// because hiding it would prevent rebinding the unit's own credential.
 #[test]
 fn a_hidden_path_above_the_credential_tree_is_refused() {
     let mut s = spec();
@@ -195,10 +187,10 @@ fn a_hidden_path_above_the_credential_tree_is_refused() {
     assert!(err.to_string().contains("credential tree"), "{err}");
 }
 
-/// Only a line the sandbox wrote is the sandbox's: one that starts with its
-/// prefix. An app's own output that merely quotes the prefix mid-line (or an
-/// earlier app on the same reused unit name that printed it) is the app's,
-/// and must never turn a plain failed start into the sandbox sentence.
+/// The classifier requires the sandbox prefix at the start of a journal line.
+/// App output quoting it mid-line must not classify a normal start failure as a
+/// sandbox refusal. The classifier alone cannot establish which process wrote a
+/// line.
 #[test]
 fn a_line_that_only_contains_the_sandbox_prefix_is_not_the_sandboxs() {
     use tunel_cp::sandbox_policy::{classify_journal, SandboxJournal};
@@ -217,9 +209,8 @@ fn a_line_that_only_contains_the_sandbox_prefix_is_not_the_sandboxs() {
     );
 }
 
-/// The same rule from the other side: a Codex resident must have `~/.codex`
-/// and may write `~/.claude` only where Claude Code has been installed. The
-/// project stays mandatory either way.
+/// The policy requires the resident's own harness state and project directory,
+/// while allowing the other harness's state directory to be absent.
 #[test]
 fn a_codex_resident_requires_its_own_state_and_not_claude_codes() {
     let mut s = spec();
@@ -238,12 +229,9 @@ fn a_codex_resident_requires_its_own_state_and_not_claude_codes() {
     );
 }
 
-/// A project that is itself the other harness's state directory is still the
-/// project: it must exist, so a resident is never started with its working
-/// directory silently left read-only.
-///
-/// Mutation: drop the project exception from the optional rule. Run: the
-/// project's line reads `rw?`.
+/// The project must remain mandatory even if its path equals the optional
+/// other-harness state directory. Removing that exception was shown to produce
+/// `rw?`, which could leave the working directory read-only.
 #[test]
 fn a_project_that_is_the_other_harness_directory_stays_mandatory() {
     let mut s = spec();
@@ -368,7 +356,8 @@ fn unsafe_roots_and_unit_symlinks_refuse_without_writes_or_sweep() {
         "untouched"
     );
     assert!(!target.join("unit").exists());
-    // A distinct store owns the wrong-mode root; no previous root is repaired.
+    // Use a separate store for the wrong-mode case without repairing the
+    // previous store's unsafe root.
     let store2 = dir.path().join("store2");
     std::fs::create_dir(&store2).unwrap();
     let root2 = private_root_in(dir.path(), unsafe { libc::geteuid() }, &store2).unwrap();

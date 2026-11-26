@@ -55,13 +55,13 @@ describe('parseListing', () => {
   });
 
   it('rejects entries that are not an array', () => {
-    // `?? []` passes this through untouched: the default only fires on
-    // undefined, so a string arrives downstream where an array is expected.
+    // Nullish defaults apply only to null or undefined. A string would pass
+    // through `?? []` unchanged and reach code expecting an array.
     expect(parseListing({ path: '/x', parent: null, entries: 'not an array' }).ok).toBe(false);
   });
 
   it('rejects an entry missing its session count', () => {
-    // This is the one that renders "undefined sessions running" on the row.
+    // A missing count would render as "undefined sessions running".
     const r = parseListing({ path: '/x', parent: null, entries: [{ name: 'a', modified: 1 }] });
     expect(r.ok).toBe(false);
   });
@@ -85,9 +85,8 @@ describe('parseListing', () => {
   });
 
   it('rejects a correlation token that is present but not a string', () => {
-    // Nothing can be matched against it, and the browse it answers stays
-    // outstanding — which is the honest outcome for a reply this app cannot
-    // attribute to a folder.
+    // A non-string nonce cannot identify the folder request, so its browse
+    // request must remain outstanding rather than accepting an unattributable reply.
     expect(parseListing({ path: '/x', parent: null, entries: [], nonce: 7 }).ok).toBe(false);
   });
 
@@ -129,8 +128,8 @@ describe('parseActivity', () => {
   });
 
   it('rejects a body with no models array', () => {
-    // The live cast reads `.models` off whatever arrives. With no default,
-    // this is the session list disappearing or throwing.
+    // Using `.models` without validation could clear the session list or throw
+    // when the body has no models array.
     expect(parseActivity({}).ok).toBe(false);
     expect(parseActivity(undefined).ok).toBe(false);
   });
@@ -149,10 +148,8 @@ describe('parseActivity', () => {
   });
 
   it('carries a stop in flight and its account through, and omits both when absent', () => {
-    // The pill on the session list is drawn from these two, and the list is
-    // the screen the kill switch is on: a field dropped at the parser is a
-    // row that goes on saying `Running` through a kill the server already
-    // accepted.
+    // Dropping stop-progress fields would leave the kill-switch row labelled
+    // Running after the server accepts a stop.
     const r = parseActivity({
       models: [
         { id: 'a', state: 'running', last_activity: 1, stopping: true,
@@ -167,8 +164,8 @@ describe('parseActivity', () => {
     expect(r.value.models[0]!.stopping_note).toBe('waiting for a child process to exit');
     expect(r.value.models[1]!.stopping).toBe(false);
     expect(r.value.models[1]!.stopping_note).toBeUndefined();
-    // A server that predates the fields leaves both off, and absent must stay
-    // absent rather than becoming a `false` this side invented.
+    // Older servers omit both fields. Preserve absence rather than inventing
+    // an explicit false value.
     expect(r.value.models[2]!.stopping).toBeUndefined();
     expect(r.value.models[2]!.stopping_note).toBeUndefined();
   });
@@ -200,10 +197,8 @@ describe('parseActivity', () => {
   });
 
   it('reads a row that names no harness as a Claude row', () => {
-    // The server omits the field for its default, so the overwhelmingly
-    // common row carries no `harness` key at all. Absent is not missing data
-    // here, and there is no third state to fall into: every resident is one
-    // harness or the other.
+    // The server omits `harness` for its Claude default, so absence here
+    // indicates that default rather than unknown data.
     const body = JSON.parse('{"models":[{"id":"a","state":"running","last_activity":1}]}');
     const r = parseActivity(body);
     expect(r.ok).toBe(true);
@@ -211,8 +206,7 @@ describe('parseActivity', () => {
   });
 
   it('reads a row that names codex as a Codex row', () => {
-    // Without this the badge is drawn from a field nothing ever fills, and
-    // reads "Claude" for every resident forever with every test still green.
+    // Preserve the harness field so Codex rows do not display the default Claude badge.
     const body = JSON.parse('{"models":[{"id":"a","state":"running","last_activity":1,"harness":"codex"}]}');
     const r = parseActivity(body);
     expect(r.ok).toBe(true);
@@ -220,8 +214,7 @@ describe('parseActivity', () => {
   });
 
   it('rejects a harness that is present but not a string', () => {
-    // The same rule every other optional field here is held to: absent is
-    // fine, present-with-the-wrong-type is a server this app cannot read.
+    // Optional fields may be absent but must retain their declared type when present.
     const r = parseActivity({
       models: [{ id: 'a', state: 'running', last_activity: 1, harness: 7 }],
     });
@@ -229,10 +222,8 @@ describe('parseActivity', () => {
   });
 
   it('keeps a row whose harness word this build has never heard of', () => {
-    // A newer server naming a third harness must not cost the operator the
-    // row: this map is the screen the kill switch is on, and a resident that
-    // is missing from it cannot be stopped from the phone. It reads as the
-    // default rather than disappearing.
+    // Keep rows for unrecognized harness names so the operator can still stop
+    // the resident. Use the default badge rather than hiding the row.
     const r = parseActivity({
       models: [{ id: 'a', state: 'running', last_activity: 1, harness: 'gpt-5-cli' }],
     });
@@ -331,9 +322,9 @@ describe('parseAck', () => {
     expect(parseAck({ nonce: 'abc', result: 5 }).ok).toBe(false);
   });
 
-  // Found by mutating the check away and watching every test still pass. A
-  // `chat_ack` is routed to the send it answers by `model_id`, so an ack
-  // carrying one of some other type reaches the wrong session or none.
+  // The `chat_ack` routing uses `model_id`. Accepting a non-string id can
+  // misroute or discard the acknowledgement. Removing validation was previously
+  // measured to pass until this case was added.
   it('rejects a session id that is present but not a string', () => {
     expect(parseAck({ nonce: 'abc', model_id: 7 }).ok).toBe(false);
   });
@@ -362,9 +353,8 @@ describe('parseApprovalAck', () => {
     if (r.ok) expect(r.value.request_id).toBe('r1');
   });
 
-  // A phone can hold several cards for one session at once, so an ack that
-  // does not name its request cannot be routed to a card at all — the same
-  // reason the shared parser refuses an ack with no nonce.
+  // Several cards may be open for one session. Require the request id
+  // to route the acknowledgement to the correct card, in addition to its nonce.
   it('rejects an ack that does not say which request it answers', () => {
     expect(parseApprovalAck({ model_id: 'm1', nonce: 'n1', result: 'resolved' }).ok).toBe(false);
     expect(parseApprovalAck({ model_id: 'm1', request_id: 7, nonce: 'n1' }).ok).toBe(false);
@@ -437,11 +427,9 @@ describe('native cancellation and bulk removal acknowledgements', () => {
 });
 
 describe('parseHeartbeat', () => {
-  // The kill-switch warning is drawn from heartbeats arriving, not from
-  // anything inside one. A parser that refused a heartbeat would take the
-  // warning down while the link was healthy — nothing on screen would change,
-  // which is the failure shape this codebase fears most — so every one of
-  // these is a body that must still count as a beat.
+  // The connection updates kill-switch liveness on heartbeat arrival without
+  // parsing the body. Keep this parser equally permissive: an unreadable
+  // optional timestamp does not make a heartbeat invalid.
   it('never refuses a heartbeat, whatever shape its body arrives in', () => {
     expect(parseHeartbeat({ t: 1 }).ok).toBe(true);
     expect(parseHeartbeat({}).ok).toBe(true);
@@ -467,8 +455,7 @@ describe('parseResidentExited', () => {
     const clean = parseResidentExited({ model_id: 'm1', code: 0 });
     expect(clean.ok).toBe(true);
     if (clean.ok) expect(clean.value.code).toBe(0);
-    // A connection that ended without an exit code being read: the frame is
-    // published with `code` null rather than omitted.
+    // The server publishes `code: null` when it could not read an exit code.
     const unread = parseResidentExited({ model_id: 'm1', code: null });
     expect(unread.ok).toBe(true);
     if (unread.ok) expect(unread.value.code).toBeNull();
@@ -499,9 +486,8 @@ describe('parseRefused', () => {
     if (r.ok) expect([r.value.command, r.value.because]).toEqual(['stop', 'missing_field']);
   });
 
-  // A refusal nobody is shown is the state the record exists to end, so one
-  // that cannot say what was refused is reported rather than half-drawn: the
-  // list would otherwise carry a line naming no command.
+  // Reject an incomplete refusal rather than rendering a line with no command
+  // or reason. The parse failure must remain reportable.
   it('rejects a refusal that does not say which command, or why', () => {
     expect(parseRefused({ because: 'missing_field' }).ok).toBe(false);
     expect(parseRefused({ command: 'stop' }).ok).toBe(false);
@@ -510,15 +496,14 @@ describe('parseRefused', () => {
     expect(parseRefused(null).ok).toBe(false);
   });
 
-  // The link message that produces this record carries the device that sent
-  // the refused command, and the record deliberately drops it. A body that
-  // grows a field later must not stop the two words being read.
+  // The internal link message carries the device id, but the published refusal
+  // omits it. Tolerate additive fields if a later server includes them.
   it('tolerates a field it does not know rather than refusing the whole record', () => {
     expect(parseRefused({ command: 'stop', because: 'wrong_type', device_id: 'd1' }).ok).toBe(true);
   });
 
-  // A refusal on `control` names no session, so the nonce of the refused
-  // command is how the device that asked matches it to its own ask.
+  // A `control` refusal names no session. Its nonce identifies the pending
+  // request on the device that sent it.
   it('keeps an optional string nonce, and still reads a record without one', () => {
     expect(parseRefused({ command: 'launch_models', because: 'stale', nonce: '0a1b' }))
       .toEqual({ ok: true, value: { command: 'launch_models', because: 'stale', nonce: '0a1b' } });
@@ -538,8 +523,8 @@ describe('parseFileListing', () => {
     if (r.ok) expect(r.value.entries).toEqual([entry]);
   });
 
-  // The root of a session is `''`, and the failure arm carries no entries at
-  // all — neither is a listing with a hole in it.
+  // An empty path names the session root. A failed read can have no entries
+  // without being a malformed listing.
   it('accepts the root, and a read that failed', () => {
     expect(parseFileListing({ path: '', entries: [] }).ok).toBe(true);
     const r = parseFileListing({ path: 'gone', entries: [], error: 'no such directory' });
@@ -547,9 +532,8 @@ describe('parseFileListing', () => {
     if (r.ok) expect(r.value.error).toBe('no such directory');
   });
 
-  // `truncated` is omitted rather than sent as zero, so an ordinary listing
-  // must not come back claiming it was cut short by nothing: a reader drawing
-  // "and 0 more" on every directory is what a default here would produce.
+  // Defaulting absent `truncated` to zero would display "and 0 more"
+  // for every uncapped listing.
   it('leaves truncated absent on a listing that was not capped, rather than defaulting it to zero', () => {
     const whole = parseFileListing({ path: 'src', entries: [entry] });
     expect(whole.ok).toBe(true);
@@ -559,11 +543,8 @@ describe('parseFileListing', () => {
     if (capped.ok) expect(capped.value.truncated).toBe(400);
   });
 
-  // The rule `Entry` already states, and the reason it states it: a row read
-  // with a gap in it renders a file as an undefined number of bytes. The whole
-  // listing is refused rather than delivered with one bad row in it, which is
-  // what a per-row skip would do — and a skipped row is a name the operator
-  // never learns is there.
+  // A missing size can render an undefined byte count. Reject the complete
+  // listing instead of skipping the bad entry and silently hiding a filename.
   it('refuses the whole listing over one entry missing its size', () => {
     const r = parseFileListing({
       path: 'src',
@@ -592,9 +573,8 @@ describe('parseFileListing', () => {
     expect(parseFileListing({}).ok).toBe(true);
   });
 
-  // An open word, so the empty one is a kind this build does not know rather
-  // than a field that is missing — a name the operator cannot see at all is a
-  // worse answer than a row whose icon is wrong.
+  // Keep entries with unrecognized kinds, including the empty string.
+  // An inaccurate icon is preferable to hiding the filename.
   it('accepts an entry whose kind is a word it does not know, empty included', () => {
     expect(parseFileListing({ entries: [{ ...entry, kind: '' }] }).ok).toBe(true);
     expect(parseFileListing({ entries: [{ ...entry, kind: 'socket' }] }).ok).toBe(true);
@@ -623,11 +603,8 @@ describe('parseFileWindow', () => {
     if (r.ok) expect([r.value.total, r.value.offset, r.value.length]).toEqual([4096, 0, 13]);
   });
 
-  // The one field in this module where defaulting would be a defect rather
-  // than a leniency. Zero is the top of the file, so a window read through
-  // `?? 0` is indistinguishable from one that really does start at the
-  // beginning: the reader draws the middle of a file as its opening lines and
-  // puts the rail at the top, and nothing observably breaks.
+  // Defaulting an absent offset to zero would label middle-of-file text as
+  // opening lines and move the rail to the top without an explicit error.
   it('refuses a window that does not say where it starts', () => {
     const { offset, ...noOffset } = window;
     expect(offset).toBe(0);
@@ -635,9 +612,8 @@ describe('parseFileWindow', () => {
     expect(parseFileWindow({ ...window, offset: null }).ok).toBe(false);
   });
 
-  // Present and wrongly typed, which is the shape a default cannot catch at
-  // all: `"12"` is not undefined, so it sails past `?? 0` into arithmetic that
-  // produces `"120"` where the next offset should be.
+  // A numeric string passes a nullish default unchanged and can concatenate
+  // in arithmetic, producing values such as "120" instead of the next offset.
   it('refuses a window whose total is a string rather than a number', () => {
     expect(parseFileWindow({ ...window, total: '12' }).ok).toBe(false);
   });
@@ -648,14 +624,12 @@ describe('parseFileWindow', () => {
     expect(parseFileWindow(noTotal).ok).toBe(false);
     const { length, ...noLength } = window;
     expect(length).toBe(13);
-    // A defaulted zero here is not a short window, it is a rail that cannot
-    // advance: the reader adds this to the offset to ask for the next one.
+    // Defaulting length to zero prevents the next read offset from advancing.
     expect(parseFileWindow(noLength).ok).toBe(false);
   });
 
-  // Above the server's line-count ceiling there is no line number to send, and
-  // a 1-based number has no value meaning "unknown" — so it is absent, and a
-  // reader that saw zero would draw a line before the first one.
+  // Above the line-count ceiling the server omits `first_line`. Line numbers
+  // are one-based, so zero cannot represent unknown without drawing a false line.
   it('leaves first_line absent above the counting ceiling rather than defaulting it', () => {
     const { first_line, ...uncounted } = window;
     expect(first_line).toBe(1);
@@ -665,9 +639,9 @@ describe('parseFileWindow', () => {
     expect(parseFileWindow({ ...window, first_line: '7' }).ok).toBe(false);
   });
 
-  // The refusal arm: a machine word set *instead of* the text, open for the
-  // reason a refusal's `because` is open. An empty window of a real file is
-  // also a legitimate answer, so an empty `text` is not a shape to refuse.
+  // A refusal uses an open reason string instead of file text, allowing newer
+  // reasons without dropping the result. Empty text is also valid for a real
+  // empty window and must not itself be rejected.
   it('accepts a refused window, and an empty one', () => {
     const r = parseFileWindow({
       model_id: 'm1', path: 'assets/logo.png', total: 204800, offset: 0, length: 0,
@@ -707,9 +681,8 @@ describe('parsePreviewReady', () => {
     if (r.ok) expect([r.value.token, r.value.kind]).toEqual(['6f1c2d3e4f5a6b7c', 'pdf']);
   });
 
-  // The one field here that is a capability rather than a description. An
-  // empty one redeems nothing, and the app would frame `preview/` — a URL with
-  // a hole in it — so it is refused for the reason an ack's nonce is.
+  // The token is a capability. An empty token redeems no document and would
+  // produce an incomplete `/preview/` navigation URL.
   it('refuses a preview that names no token, empty as well as absent', () => {
     expect(parsePreviewReady({ ...ready, token: '' }).ok).toBe(false);
     const { token, ...noToken } = ready;
@@ -718,10 +691,9 @@ describe('parsePreviewReady', () => {
     expect(parsePreviewReady({ ...ready, token: 7 }).ok).toBe(false);
   });
 
-  // A preview is a PDF and nothing else. The page kind an earlier server sent
-  // is refused with every other word, so a token for a document nothing
-  // serves never reaches the screen; the server's own check refuses the same
-  // bodies, and the vectors walk both sides.
+  // Only PDF previews are served. Reject other kinds before exposing an
+  // unservable capability. Server validation and conformance vectors check
+  // the same restriction.
   it('a_preview_ready_of_kind_html_is_refused', () => {
     for (const kind of ['html', 'txt', 'PDF', '', 7, null, undefined]) {
       expect(parsePreviewReady({ ...ready, kind }).ok, String(kind)).toBe(false);
@@ -730,9 +702,8 @@ describe('parsePreviewReady', () => {
     expect(parsePreviewReady({ ...ready, kind: 'pdf' }).ok).toBe(true);
   });
 
-  // What an earlier server wrote beside the kind is a field this reader no
-  // longer knows, and it is ignored like any other: it is not read into the
-  // value, whatever it holds.
+  // Older servers can include `scripts`. Ignore it like other unknown fields
+  // rather than returning it or rejecting an otherwise valid PDF capability.
   it('ignores a scripts field rather than reading or refusing it', () => {
     for (const scripts of [true, false, 'yes', null, 1]) {
       const r = parsePreviewReady({ ...ready, scripts });
@@ -741,7 +712,6 @@ describe('parsePreviewReady', () => {
     }
   });
 
-  // Required to be present, and present as the one word there is.
   it('requires a kind', () => {
     const { kind, ...noKind } = ready;
     expect(kind).toBe('pdf');
@@ -767,8 +737,8 @@ describe('parsePreviewReady', () => {
 });
 
 describe('the kinds this module answers for', () => {
-  // The fifteen the control plane sends a device. A kind with no parser is a
-  // body still being cast and hoped over.
+  // Require parsers for structured control messages so their bodies cannot
+  // reach consumers as unchecked casts.
   const SERVER_KINDS = [
     'heartbeat', 'models', 'listing', 'stop_ack', 'launch_ack', 'resume_ack',
     'forget_ack', 'chat_ack', 'approval_ack', 'notify_state', 'resident_exited', 'refused',
@@ -783,9 +753,8 @@ describe('the kinds this module answers for', () => {
   });
 
   it('has none for a trace record, so nothing here can refuse one', () => {
-    // The trace body vocabulary is read by `trace.ts`, which falls an
-    // unrecognised record to a visible raw line rather than dropping it. A
-    // parser here would be a second, stricter opinion about the same bytes.
+    // The trace reader displays unrecognized records as raw text. Parsing them
+    // here would add a stricter validation step that could hide those records.
     expect(parserFor('trace')).toBeUndefined();
   });
 
@@ -799,12 +768,9 @@ describe('a record delivered in pieces', () => {
     ({ v: 2, channel: 'control', seq, ts: 0, type: 'models', content_type: 'application/json',
        body: { chunk }, part, parts } as Frame);
 
-  // The regression this pins is one the project has already paid for: a large
-  // record readable after reopening a session and never live. A parser that
-  // ever saw a `{"chunk": …}` piece would refuse it — no piece carries the
-  // fields of the record it belongs to — so the join has to complete before
-  // any of this module runs, and an incomplete set must produce no frame at
-  // all rather than a frame with a piece in it.
+  // Large records previously appeared after reopening but not live. Rejoin
+  // all pieces before parsing: a `chunk` object lacks the complete record's
+  // fields. An incomplete set must produce no frame.
   it('reaches its parser whole, and never as a piece', () => {
     const body = JSON.stringify({ models: [{ id: 'm1', state: 'running', last_activity: 1 }] });
     const cuts = [body.slice(0, 10), body.slice(10, 25), body.slice(25)];
@@ -816,16 +782,14 @@ describe('a record delivered in pieces', () => {
       if (r.frame) seen.push(r.frame);
     });
     expect(seen).toHaveLength(1);
-    // The piece bodies are what a parser must never be handed.
     expect((seen[0]!.body as { chunk?: string }).chunk).toBeUndefined();
     expect(parseActivity(seen[0]!.body).ok).toBe(true);
   });
 
   it('leaves the note for a set that would not rejoin intact', () => {
-    // Pieces that do not rejoin into a record become a note carrying
-    // `omitted_bytes` — the one line telling the reader something is here
-    // they are not seeing. It is drawn by `trace.ts`; nothing in this module
-    // claims that shape, and a parser that did would silence it.
+    // An invalid rejoined body becomes an `omitted_bytes` note displayed by
+    // `trace.ts`. A structured parser for trace records could reject and hide
+    // that omission notice.
     const first = rejoin(new Map(), piece(5, 0, 2, 'not '));
     expect(first.frame).toBeNull();
     const r = rejoin(first.pieces, piece(5, 1, 2, 'json'));
@@ -868,12 +832,11 @@ describe('parseDeployCard', () => {
     }
   });
 
-  // Property: a body missing a field this shape has never sent as anything
-  // else falls to reject, on `FileWindow`'s footing — nothing predates this
-  // shape, so there is no older server for the usual leniency to protect.
+  // Deploy cards require a bundle hash.
+  // There is no preexisting deploy-card shape requiring that leniency.
   // Mutation: read `bundle_sha256` through `?? ''` instead of refusing an
   // absent one — this passes wrongly, since a card claiming no hash at all
-  // would parse and render "authorizing" nothing nameable.
+  // would parse and render an approval for no identifiable bundle.
   it('rejects a body missing bundle_sha256, the fact the whole card rests on', () => {
     const { bundle_sha256: _h, ...noHash } = CARD_WITH_CLAIMS;
     expect(parseDeployCard(noHash).ok).toBe(false);
@@ -889,10 +852,9 @@ describe('parseDeployCard', () => {
     expect(parseDeployCard({ ...CARD_WITH_CLAIMS, bundle_sha256: '' }).ok).toBe(false);
   });
 
-  // Property: `bundle_sha256` must be exactly a SHA-256 digest's hex shape.
-  // Mutation: drop the `isLowercaseSha256Hex` check and accept any non-empty
-  // string — this passes wrongly, since a hash one character short is not a
-  // smaller version of the card's account of itself.
+  // A nonempty string is insufficient to identify a SHA-256 digest.
+  // Mutation: removing `isLowercaseSha256Hex` was run and failed this test's
+  // rejection assertion for a shortened hash.
   it('rejects a bundle_sha256 that is not 64 lowercase hex characters', () => {
     const short = CARD_WITH_CLAIMS.bundle_sha256.slice(0, 63);
     expect(parseDeployCard({ ...CARD_WITH_CLAIMS, bundle_sha256: short }).ok).toBe(false);
@@ -900,18 +862,15 @@ describe('parseDeployCard', () => {
     expect(parseDeployCard({ ...CARD_WITH_CLAIMS, bundle_sha256: uppercase }).ok).toBe(false);
   });
 
-  // A field present but of the wrong type — the shape of the live defects
-  // this whole module exists to catch. Mutation: read `serial` through
+  // Mutation: read `serial` through
   // `Number(serial)` or similar coercion instead of `isNum` — this passes
   // wrongly, silently turning a malformed field into a plausible-looking one.
   it('rejects a serial that is present but spelled as a string', () => {
     expect(parseDeployCard({ ...CARD_WITH_CLAIMS, serial: '42' }).ok).toBe(false);
   });
 
-  // `serial`, `staged_at`, `expires_at` and a target's `bytes` all have a real
-  // zero value, so a naive `!field` truthiness check would refuse a
-  // legitimate first staging attempt at the epoch. This pins that the check is
-  // presence (`isNum`), not truthiness.
+  // Zero is valid for serials, timestamps and target byte counts. A truthiness
+  // check would reject a legitimate zero instead of checking numeric presence.
   it('accepts a serial, staged_at or expires_at of exactly zero', () => {
     expect(parseDeployCard({ ...CARD_WITH_CLAIMS, serial: 0 }).ok).toBe(true);
     expect(parseDeployCard({ ...CARD_WITH_CLAIMS, staged_at: 0 }).ok).toBe(true);
@@ -927,8 +886,7 @@ describe('parseDeployCard', () => {
     expect(parseDeployCard({ ...CARD_WITH_CLAIMS, targets: 'nope' }).ok).toBe(false);
   });
 
-  // An unknown extra field is tolerated everywhere in this module — leniency
-  // about fields nobody asked for is what lets the protocol grow without a
+  // Tolerate additive fields so newer servers do not require a protocol
   // version bump. Mutation: reject on `Object.keys(body).length` exceeding
   // the known set — this fails a card from a server that has grown one field
   // this build predates.
@@ -937,15 +895,12 @@ describe('parseDeployCard', () => {
     expect(r.ok).toBe(true);
   });
 
-  // Adversarial: a body that would parse but whose claims contradict each
-  // other, or contradict what a claim can even look like. `claimed_commit`
-  // and `claimed_summary` are the staging process's own account of itself —
-  // never a fact this reader verifies, and never checked against one another
-  // or against `provenance`. Property: the parser carries them through
-  // verbatim regardless. Mutation: add a format check on `claimed_commit`
+  // The staging process supplies `claimed_commit` and `claimed_summary`. The
+  // parser does not verify either or compare them with each other or `provenance`.
+  // Mutation: add a format check on `claimed_commit`
   // (say, requiring hex) or a cross-check against `claimed_summary` — this
   // wrongly refuses a card whose only fault is that its own claims disagree,
-  // which is not this reader's business to adjudicate.
+  // which the parser does not verify.
   it('carries contradictory or nonsensical claims through unverified, exactly as sent', () => {
     const r = parseDeployCard({
       ...CARD_WITH_CLAIMS,
@@ -1030,24 +985,17 @@ describe('parseDeployResult', () => {
     if (r.ok) expect(r.value.message).toBe('');
   });
 
-  // Adversarial, required by name: a `deploy_result` naming an outcome word
-  // this build does not know — the scenario is a *newer* server sending a
-  // *older* phone a fourth outcome. Property: `outcome` is read as open text,
-  // on `state`/`kind`'s footing, deliberately not mirroring `DeployOutcome`'s
-  // closed Rust enum — see this parser's own doc comment for why refusing the
-  // whole body here would be the wrong trade (it throws away `request_id`,
-  // `serial` and the human-readable `message` at exactly the moment the
-  // operator is checking whether their approved install broke the server).
-  // Mutation: reintroduce a closed-set check on `outcome` (a `Set` of the
-  // three known words) — this test's first assertion then fails, since a
-  // fourth word would be refused rather than carried through.
+  // Read `outcome` as open text, unlike Rust's closed `DeployOutcome` enum.
+  // A newer server's result must retain its request id, serial and message
+  // on an older app, especially while the operator checks a deploy failure.
+  // Mutation: restoring the closed-set check for `installed`, `refused` and
+  // `rolled_back` was run and failed this test's first assertion.
   it('accepts an outcome word this build does not know, carrying the result through', () => {
     const r = parseDeployResult({ ...RESULT_INSTALLED, outcome: 'pending' });
     expect(r.ok).toBe(true);
     if (r.ok) {
       expect(r.value.outcome).toBe('pending');
-      // The reason this matters: message survives even when outcome is a
-      // stranger to this build.
+      // Preserve the diagnostic message even for an unrecognized outcome.
       expect(r.value.message).toBe(RESULT_INSTALLED.message);
     }
   });
@@ -1082,9 +1030,8 @@ describe('parseDeployFingerprint', () => {
     if (r.ok) expect(r.value).toEqual({ fingerprint: 'SHA256:abcd', nonce: 'n-enroll-1' });
   });
 
-  // `nonce` is the enroll's own correlation, matched strictly by the phone's
-  // direct-answer path (`pendingReads`-style correlation, `conn.ts`) — an
-  // empty one matches nothing it asked for. Mutation: default a missing or
+  // The direct-answer path strictly correlates enrolment by nonce.
+  // Mutation: default a missing or
   // empty `nonce` to `''` instead of refusing it — this passes wrongly, and
   // the fingerprint becomes undeliverable by construction rather than
   // visibly refused.
@@ -1258,8 +1205,8 @@ describe('parseFinishedChildrenAnswer', () => {
 
 describe('parseResolvePathsAnswer', () => {
   it('parses_busy', () => {
-    // Busy is its own answer. Read as an empty list it would say that none of
-    // the candidates is a file, which nobody looked at the disk to decide.
+    // A busy resolver has not checked the candidates. Treating busy as an empty
+    // result list would falsely claim that none resolved to a file.
     const parsed = parseResolvePathsAnswer({ nonce: 'n1', busy: true });
     expect(parsed).toEqual({ ok: true, value: { nonce: 'n1', busy: true } });
     expect(parsed.ok && 'results' in parsed.value).toBe(false);
@@ -1278,7 +1225,7 @@ describe('parseResolvePathsAnswer', () => {
       results: [{ path: 'crates/proto/src/payload.rs' }, null, { path: 'a..b.md' }],
     };
     expect(parseResolvePathsAnswer(body)).toEqual({ ok: true, value: body });
-    // A field from a later server is dropped, on the body and inside a result.
+    // Tolerate additive fields on both the answer and its result entries.
     expect(parseResolvePathsAnswer({
       nonce: 'n2', later: 1, results: [{ path: 'a.md', later: 1 }, null],
     })).toEqual({ ok: true, value: { nonce: 'n2', results: [{ path: 'a.md' }, null] } });
@@ -1297,12 +1244,12 @@ describe('parseResolvePathsAnswer', () => {
     for (const path of ['/etc/passwd', '..', '../outside', 'a/../../outside', 'a/..', '']) {
       expect(one(path).ok, path).toBe(false);
     }
-    // Two dots inside a name are a name.
+    // Dots within a path component are valid names, not parent traversal.
     for (const path of ['a..b.md', 'notes/..hidden', 'a/b...c/d']) {
       expect(one(path).ok, path).toBe(true);
     }
-    // One bad result refuses the answer whole: the rest cannot be lined up
-    // against the candidates once one of them is dropped.
+    // Reject the whole answer if one result is invalid. Dropping that result
+    // would misalign the remaining positions with the request candidates.
     expect(parseResolvePathsAnswer({
       nonce: 'n1', results: [{ path: 'ok.md' }, { path: '/abs' }],
     }).ok).toBe(false);

@@ -135,9 +135,8 @@ fn forget_claim_serializes_one_shot_resume_across_retirement_preflight() {
         std::thread::spawn(move || tunel_cp::testing::forget_resident(&forgetting_cp, model_id));
     selected.wait();
 
-    // This independent open is the cross-process seam: while forget is held
-    // after its capacity check, another file description must not acquire the
-    // resident's lifecycle claim.
+    // An independent open uses a separate file description, as another process would. It must
+    // not acquire the lifecycle claim while forget holds it after its capacity check.
     let claim_is_held =
         proto::lockfile::exclusive(&lifecycle_lock_path(&cfg.store_dir, model_id), false).is_err();
 

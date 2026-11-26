@@ -1,24 +1,15 @@
-// The model wheel at launch, measured in real WebKit at iPhone metrics against
-// the same real `tunneld`/`tunel-cp` stack the walkthrough boots.
-//
-// The operator: "shouldn't it be a spinning wheel (like the one shown when
-// choosing a time in a phone)"; "just the wheel without the alphabet on the
-// right but with the models most recently used at the top".
-//
-// The walkthrough proves the order, the recents and the refusal; jsdom has no
-// layout, so it cannot say whether the wheel is five rows tall, whether every
-// row is a finger target, whether the band sits behind the row in the middle
-// and can be seen there, whether the wheel opens on its opening row in an
-// engine that ignores `scrollTop` on a node it has not laid out, whether a
-// launch tapped while the wheel is still moving sends the row the band shows
-// at that instant, or whether the scroll snaps to a row.
-//
-// What none of these touch is a finger. WebKit gives Playwright no touch-move
-// to drag with (`Screen.scrollBy`'s own comment), so the wheel is turned here
-// by script and by the keyboard's native scrolling. How it feels under a
-// thumb is a manual check on the phone after the deploy.
-//
-// A pass here is `confirmed in simulator (WebKit, iPhone metrics)`. It is not
+// Select launch models with a scrolling wheel like a phone's time picker,
+// without an alphabet index on the right and with recently used models at the top.
+// Measure the launch model wheel in WebKit at iPhone metrics against the
+// walkthrough daemon stack. The requested wheel lists recent models first
+// and has no alphabet index. The walkthrough checks ordering, recents and refusal.
+// These stories check five visible rows, targets, the centre band, initial
+// scroll position, selection during scrolling and snapping. WebKit ignores
+// `scrollTop` on a node before layout, so check the opening row after insertion.
+// jsdom has no layout.
+// Playwright WebKit has no touch-move support, so scrolling uses script and
+// keyboard input. Thumb interaction still requires a manual phone check.
+// A pass is `confirmed in simulator (WebKit, iPhone metrics)`, not
 // `confirmed on device`.
 import { test, expect, afterEach } from 'vitest';
 import type { Stack } from '../walkthrough/server.js';
@@ -27,8 +18,8 @@ import {
 } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
 
-// Fires even when a story's own test has timed out, which is exactly when
-// `deviceStory`'s own `finally` does not run — see `live` in `screen.ts`.
+// A timeout can leave `deviceStory` suspended before its `finally` runs.
+// This hook provides teardown then. See `live` in `screen.ts`.
 afterEach(async () => {
   await teardownLiveDeviceStory();
 });
@@ -36,17 +27,14 @@ afterEach(async () => {
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
-/** One row, and the smallest a control may be (`WHEEL_ROW_PX`). */
+// Match `WHEEL_ROW_PX` and the minimum touch target.
 const ROW_PX = 44;
-/** Rows visible at once (`WHEEL_VISIBLE_ROWS`). */
+// Match `WHEEL_VISIBLE_ROWS`.
 const VISIBLE_ROWS = 5;
 const WHEEL = '[data-model-wheel]';
-/** Where the between-rows story puts the wheel: past the middle of the
- *  third row from the top, so the nearest row is the fourth. */
+// Place the wheel past the midpoint of the third row, nearest the fourth.
 const BETWEEN_ROWS_PX = 2 * ROW_PX + 30;
 
-/** Opens the launch picker, names a new folder, and chooses `harness`'s row,
- *  then waits for its wheel. */
 async function chooseRow(screen: Screen, folder: string, harness: string): Promise<void> {
   await screen.waitForSelector('[data-new-resident]');
   await screen.page.locator('[data-new-resident]').first().tap();
@@ -58,7 +46,6 @@ async function chooseRow(screen: Screen, folder: string, harness: string): Promi
   await screen.page.locator(WHEEL).scrollIntoViewIfNeeded();
 }
 
-/** The model on the first `thread/start` the fake Codex was handed. */
 async function launchedModel(stack: Stack, screen: Screen): Promise<string | undefined> {
   await screen.waitFor(async () => stack.codexJournal().some((e) => e.method === 'thread/start'),
     'the launched resident to start its thread', 30_000);
@@ -66,9 +53,6 @@ async function launchedModel(stack: Stack, screen: Screen): Promise<string | und
   return (start?.params as { model?: string } | null)?.model;
 }
 
-/* ---------------------------------------------------------------------------
- * The wheel's shape: five rows, finger targets, the band behind the middle
- * ------------------------------------------------------------------------- */
 
 runIf('the wheel is five rows tall, every row is a finger target, it opens on its opening row with the band behind it, and a long name keeps its tag in the row', async () => {
   await deviceStory('launch-wheel-geometry', async (_stack, screen) => {
@@ -112,24 +96,21 @@ runIf('the wheel is five rows tall, every row is a finger target, it opens on it
       expect(row.x + row.width, `row ${g.ids[i]} runs off the phone`).toBeLessThanOrEqual(g.viewportWidth + 0.5);
     }
 
-    // The opening row is the first local model Ollama listed, the last row
-    // alphabetically, so a wheel left at row 0 is caught.
+    // The default is the first local model returned by Ollama, sorted last here,
+    // so leaving the wheel at row zero must fail.
     expect(g.ids.indexOf(g.centred), 'the wheel opened on its top row').toBeGreaterThan(0);
     expect(g.centred).toBe('qwen3:0.6b');
     expect(g.scrollTop, 'the engine did not scroll to the opening row')
       .toBeCloseTo(g.ids.indexOf(g.centred) * ROW_PX, 0);
 
-    // The band's centre on the centred row's, and inside the wheel.
     expect(g.band.y + g.band.height / 2, 'the band is not on the centred row')
       .toBeCloseTo(g.centredBox.y + g.centredBox.height / 2, 0);
     expect(g.band.height).toBeCloseTo(ROW_PX, 0);
     expect(g.band.y).toBeGreaterThanOrEqual(g.scroller.y - 0.5);
     expect(g.band.y + g.band.height).toBeLessThanOrEqual(g.scroller.y + g.scroller.height + 0.5);
 
-    // Seen behind the rows: the band paints a colour, a row paints none over
-    // it, and the pixels in the band differ from the same column a row above
-    // until the band is hidden. Sampled at the row's left padding, where no
-    // text is drawn.
+    // A transparent row must expose the coloured band. Sample the left padding
+    // to exclude text, then hide the band to verify the source of the pixel difference.
     expect(g.bandBackground, 'the band paints nothing').not.toBe('rgba(0, 0, 0, 0)');
     expect(g.rowBackground, 'a row paints over the band').toBe('rgba(0, 0, 0, 0)');
     const sample = (y: number) => screen.page.screenshot({
@@ -147,10 +128,8 @@ runIf('the wheel is five rows tall, every row is a finger target, it opens on it
       (document.querySelector('.model-wheel-band') as HTMLElement).style.visibility = '';
     });
 
-    // The longest name the catalogue is known to carry, shown whole, its tag
-    // inside the row and clear of it. Measured at these metrics: the name
-    // fits, so the ellipsis the row carries for a longer one is not reached
-    // here.
+    // This long catalogue name fits at these metrics, so the test checks tag
+    // containment and separation but does not exercise the ellipsis for longer names.
     expect(g.name.scrollWidth, `the long name is cut (${g.name.scrollWidth}px in ${g.name.clientWidth}px)`)
       .toBeLessThanOrEqual(g.name.clientWidth);
     expect(g.tag.x).toBeGreaterThanOrEqual(g.long.x - 0.5);
@@ -162,7 +141,6 @@ runIf('the wheel is five rows tall, every row is a finger target, it opens on it
     await screen.assertNoOverflow();
     await screen.shot('launch-wheel-ollama', { fullPage: false });
     await screen.shot('launch-wheel-ollama-wheel', { of: '.model-wheel' });
-    // The long name in the band.
     await screen.page.locator('[data-wheel-row="deepseek-v4-pro:0813-cloud"]').tap();
     await screen.waitFor(async () => (await screen.page.locator('[data-wheel-row][data-centred]')
       .getAttribute('data-wheel-row')) === 'deepseek-v4-pro:0813-cloud', 'the long name to reach the band');
@@ -174,22 +152,16 @@ runIf('the wheel is five rows tall, every row is a finger target, it opens on it
   });
 }, 90_000);
 
-/* ---------------------------------------------------------------------------
- * The launch actions are on screen with the wheel, with nothing scrolled
- * ------------------------------------------------------------------------- */
 
-/** The Home Screen app's viewport on the operator's phone: the full screen of
- *  an iPhone 11, 414 by 896 CSS px, with no browser bars. The device layer's
- *  `iPhone 11` preset is Safari's, 715 tall, and resizing its page does not
- *  move the layout viewport the app's fixed scroller is sized by (measured:
- *  `innerHeight` read 896 while the scroller stayed 715 and the screenshot
- *  ended there). So the context is opened at that size from the start, with
- *  Playwright's `iPhone XR` preset: the same 414 by 896 CSS px, mobile and
- *  WebKit, as a viewport (its pixel scale is 3, not 2, which moves no CSS box). */
+// Use the Home Screen app's 414×896 CSS-pixel viewport from context creation.
+// The iPhone 11 Safari preset is 715px tall. Resizing was measured to report
+// `innerHeight` 896 while the fixed scroller and screenshot remained 715px.
+// The iPhone XR preset supplies 414×896 mobile WebKit metrics from the start.
+// Its pixel scale is 3 rather than 2, which does not change CSS box sizes.
 const HOME_SCREEN = { device: 'iPhone XR', height: 896 };
 
-// Operator ruling: "Remove inner limit" — one scroll for the whole page, no
-// scroll inside the launch panel.
+// Use one scroll for the whole page, with no inner height limit or scroll
+// inside the launch panel.
 runIf('with the wheel showing on any harness row, Launch here is on screen with nothing scrolled, and the launch panel has no scroll of its own', async () => {
   await deviceStory('launch-wheel-launch-visible', async (_stack, screen) => {
     await screen.open();
@@ -200,7 +172,6 @@ runIf('with the wheel showing on any harness row, Launch here is on screen with 
       await screen.page.locator(`[data-harness="${harness}"]`).tap();
       await screen.waitFor(async () => (await screen.count('[data-wheel-row]')) > 0, `the ${harness} wheel`, 20_000);
       const m = await screen.page.evaluate(() => {
-        // Nothing scrolled: the page back at its top, and the panel too.
         const app = document.getElementById('app') as HTMLElement;
         const dock = document.querySelector('.launch-dock') as HTMLElement;
         app.scrollTop = 0;
@@ -225,8 +196,8 @@ runIf('with the wheel showing on any harness row, Launch here is on screen with 
       expect(m.bottom, `Launch here is below the screen on ${harness} (${JSON.stringify(m)})`)
         .toBeLessThanOrEqual(m.innerHeight);
       expect(m.scrollerBottom, 'the page scroller is not the whole screen').toBe(m.innerHeight);
-      // A box past its panel's edge is clipped there, whatever its own rect
-      // says, so the panel's bottom bounds what can be seen too.
+      // A button can have an in-viewport rectangle while its panel clips it.
+      // Check the panel boundary too.
       expect(m.bottom, `Launch here is cut off by its panel on ${harness} (${JSON.stringify(m)})`)
         .toBeLessThanOrEqual(m.panelBottom + 0.5);
       expect(m.dockScroll, `the launch panel scrolls inside itself on ${harness}`).toBe(m.dockClient);
@@ -236,17 +207,14 @@ runIf('with the wheel showing on any harness row, Launch here is on screen with 
   }, { ollama: ['qwen3:0.6b', 'gemma4:e4b'] }, { device: HOME_SCREEN.device });
 }, 90_000);
 
-/* ---------------------------------------------------------------------------
- * A launch tapped while the wheel moves sends the row in the band then
- * ------------------------------------------------------------------------- */
 
 runIf('a launch tapped the instant a row is tapped sends the row the band shows at that instant', async () => {
   await deviceStory('launch-wheel-tap-then-launch', async (stack, screen) => {
     await screen.open();
     await chooseRow(screen, 'wheel-tap', 'codex');
 
-    // One task in the page: the row's click starts a smooth scroll, and the
-    // launch is clicked before any frame can move it further.
+    // Click the row and Launch in one page task so no animation frame can
+    // advance the smooth scroll between the two clicks.
     const seen = await screen.page.evaluate((sel) => {
       const scroller = document.querySelector(sel) as HTMLElement;
       (scroller.querySelector('[data-wheel-row="zeta-fake"]') as HTMLElement).click();
@@ -269,16 +237,11 @@ runIf('a launch tapped while the wheel is caught between rows sends the row near
     await screen.page.evaluate((sel) => { (document.querySelector(sel) as HTMLElement).scrollTop = 0; }, WHEEL);
     expect(await screen.waitForScrollSettle(WHEEL)).toBe(0);
 
-    // One task in the page: the wheel is put between rows, past the middle
-    // of the third, and Launch is clicked before the page can run anything
-    // else, so the wheel's own settle-on-rest has had no turn. A smooth
-    // scroll sampled frame by frame was the earlier way in, and a loaded
-    // machine draws only one or two frames of it, so the wheel was never
-    // seen between rows. WebKit snaps a scrollTop assignment at once
-    // (measured: 118 read back as 132), so the CSS snap is off for this one
-    // task only, standing in for the finger that holds a wheel mid-turn on a
-    // phone, and is put back before the task ends. What Launch reads is the
-    // row the band shows at that instant.
+    // Place the wheel between rows and click Launch in one task, before the
+    // settle handler runs. Under load, smooth scrolling can finish in one or two
+    // frames without a sampled intermediate position. WebKit was measured to snap
+    // a `scrollTop` assignment of 118 to 132 immediately. Disable CSS snapping
+    // only within this task to reproduce a wheel held between rows, then restore it.
     const seen = await screen.page.evaluate(({ sel, row, offset }) => {
       const scroller = document.querySelector(sel) as HTMLElement;
       scroller.style.scrollSnapType = 'none';
@@ -290,9 +253,8 @@ runIf('a launch tapped while the wheel is caught between rows sends the row near
       return { scrollTop, rows, between: scrollTop % row };
     }, { sel: WHEEL, row: ROW_PX, offset: BETWEEN_ROWS_PX });
 
-    // Between rows, off the starting row, and past the middle of a row, so
-    // the row nearest the band is neither the one it started on, nor a
-    // settled one, nor the row above it.
+    // Require a position past the row midpoint so rounding selects a different
+    // row from flooring, the starting row or an already snapped position.
     expect(seen.between, `the wheel was not between rows at the tap (scrollTop ${seen.scrollTop})`)
       .toBeGreaterThan(ROW_PX / 2);
     const expected = seen.rows[Math.round(seen.scrollTop / ROW_PX)];
@@ -303,13 +265,9 @@ runIf('a launch tapped while the wheel is caught between rows sends the row near
   }, { codexModelList: 'many' });
 }, 90_000);
 
-/* ---------------------------------------------------------------------------
- * The scroll comes to rest on a row
- * ------------------------------------------------------------------------- */
 
-/** Turns per story. A keyboard scroll was measured resting off a row in 6 of
- *  20 trials without the wheel's own settle, so one turn would catch its loss
- *  only about a third of the time. */
+// Without the wheel's settle handler, keyboard scrolling stopped between rows
+// in 6 of 20 measured trials. Multiple turns improve detection of its removal.
 const TURNS = 8;
 
 runIf('the wheel scrolled by an amount that is not a whole row comes to rest on a row, marked as in the band', async () => {
@@ -320,10 +278,8 @@ runIf('the wheel scrolled by an amount that is not a whole row comes to rest on 
     expect(opening % ROW_PX).toBe(0);
 
     for (let turn = 0; turn < TURNS; turn++) {
-      // Back on the opening row, and focus on the wheel so the arrow keys
-      // scroll it natively. Focus stays on it until the rest is read: taking
-      // focus away makes the engine snap again, which would hide a wheel left
-      // between rows.
+      // Keep focus on the wheel until its resting position is measured. Blurring
+      // triggers engine snapping and could hide a wheel left between rows.
       await screen.page.evaluate(({ sel, top }) => {
         const el = document.querySelector(sel) as HTMLElement;
         el.scrollTop = top;
@@ -331,14 +287,11 @@ runIf('the wheel scrolled by an amount that is not a whole row comes to rest on 
         el.focus();
       }, { sel: WHEEL, top: opening });
       await screen.frames(SETTLE_STILL_FRAMES);
-      // 1.5 rows: two presses of the engine's arrow-key step.
+      // Two arrow-key steps scroll about 1.5 rows.
       await screen.page.keyboard.press('ArrowDown');
       await screen.page.keyboard.press('ArrowDown');
-      // Moved is measured from the opening row, where the turn is known to
-      // have begun, never from where the wheel is when this reading starts:
-      // on a loaded machine the whole turn, settle included, can be over
-      // before it does, and a reading that took that as its start saw no
-      // movement at all.
+      // Measure movement from the opening row. Under load, scrolling and settling
+      // can finish before sampling begins, so using the first sample would miss movement.
       const rest = await screen.page.evaluate(({ sel, from, quiet, limit }) => new Promise<{ top: number; moved: boolean; marked: number; frames: number; seen: number[] }>((resolve) => {
         const el = document.querySelector(sel) as HTMLElement;
         let last = el.scrollTop;

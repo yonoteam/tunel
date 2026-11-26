@@ -1,28 +1,25 @@
-//! The JSON-RPC client `codex app-server` needs, rather than the one the
-//! protocol's shape suggests.
+//! The JSON-RPC client for `codex app-server`, shaped by the server's measured
+//! behaviour rather than by the protocol's declared shape.
 //!
-//! Three properties of the real server decide everything in this file, and all
-//! three were measured against the installed build rather than read off its
-//! own generated types:
+//! Three properties of the real server determine this file. All three were
+//! measured against the installed build, not read from its generated types:
 //!
-//! - **The next line is not your reply.** Unsolicited notifications arrive
-//!   before anything has been asked for, so a reply is found by its `id` and
-//!   never by its position in the stream.
-//! - **A malformed line draws no reply at all.** The server answers a bad
-//!   request with silence, so nothing in the protocol will ever end a wait.
-//!   Every request this side sends therefore carries its own deadline, and
-//!   `expired` is what turns a wait that will never end into something the
-//!   resident's trace can say out loud.
+//! - **The next line is not necessarily the reply.** Unsolicited notifications
+//!   arrive before any request, so a reply is matched by its `id` and never by
+//!   its position in the stream.
+//! - **A malformed line gets no reply at all.** The server does not answer a
+//!   bad request, so nothing in the protocol ends the wait. Every request this
+//!   client sends therefore carries its own deadline, and `expired` turns a
+//!   wait that would never end into a timeout the resident's trace records.
 //! - **The server sends fields its own generated TypeScript does not list.**
-//!   Nothing here refuses a message for carrying more than it was expected to:
-//!   a line is read as `serde_json::Value` and only the fields that decide what
-//!   it *is* are looked at. There is deliberately no `deny_unknown_fields` in
-//!   this module, and adding one would break this client against the very
-//!   build it was written for.
+//!   Nothing here refuses a message for carrying unexpected fields. A line is
+//!   read as `serde_json::Value`, and only the fields that classify it are
+//!   read. There is deliberately no `deny_unknown_fields` in this module:
+//!   adding one would break this client against the build it was written for.
 //!
-//! `RequestId` on this protocol is `string | number`, so an id is carried as a
-//! `serde_json::Value` and never narrowed to a `String` — narrowing loses
-//! replies, and a lost reply is a turn that never finishes.
+//! The type `RequestId` on this protocol is `string | number`, so an id is carried as a
+//! `serde_json::Value` and never narrowed to a `String`. Narrowing loses
+//! replies, and a lost reply leaves a turn that never finishes.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -34,42 +31,41 @@ use serde_json::{json, Value};
 /// How long a request waits for its reply before this client stops expecting
 /// one.
 ///
-/// Generous, because every request here is answered by a local process and the
-/// slow ones touch git and sqlite before they answer; bounded, because the
-/// alternative to a bound is a resident parked forever with nothing in its
-/// trace saying why. A call that is genuinely long-running gets its own
-/// deadline through `request_within` rather than moving this number.
-/// Reached only by this file's tests today: every caller in `session` names
-/// its own deadline, because none of the calls it makes has this one's shape.
-/// Marked at the item rather than by an allow over the whole module, so the
-/// day something does use it the marker is the thing that has to go.
+/// Long, because a local process answers every request and the slow ones run
+/// git and sqlite first. Bounded, because without a bound a resident can wait
+/// indefinitely with no trace record giving the reason. A long-running call
+/// sets its own deadline through `request_within` rather than changing this
+/// value. Only this file's tests use it: every caller in `session` sets its
+/// own deadline. The `dead_code` allow is on this item rather than on the
+/// module, so the first non-test use requires removing it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(60);
 
 /// One outstanding request and what to do with its reply.
 ///
-/// The method is kept because it is the only thing that can be said about a
-/// request that timed out: by then the params are gone and the id means
-/// nothing to anybody reading a transcript.
+/// The method is kept because it is the only useful description of a request
+/// that timed out: the params are no longer held, and the id means nothing to
+/// a reader of the transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pending {
     pub method: String,
     pub deadline: Instant,
 }
 
-/// The writing half of a conversation with app-server, and the record of what
-/// it is still waiting to hear back about.
+/// The writing half of a connection to app-server, with the requests still
+/// awaiting a reply.
 pub struct Rpc<W: Write> {
     out: W,
     next_id: u64,
-    /// Ordered, so a sweep reports timed-out requests in the order they were
-    /// sent — the order the trace should read in.
+    /// Ordered by id, so a sweep reports timed-out requests in the order they
+    /// were sent, which is the order the trace records them in.
     outstanding: BTreeMap<u64, Pending>,
     history: Arc<Mutex<Option<HistoryIdentity>>>,
 }
 
-/// The raw reader needs only this identity, never the session or stdin lock.
-/// This mutex is held only while copying/replacing these few scalar fields.
+/// The identity of the outstanding history-page request. The raw stdout
+/// reader reads only this, never the session or stdin lock, and the mutex
+/// around it is held only while these scalar fields are copied or replaced.
 #[derive(Clone, Copy)]
 pub struct HistoryIdentity {
     pub id: u64,
@@ -81,25 +77,25 @@ impl<W: Write> Rpc<W> {
     pub fn new(out: W) -> Self {
         Self {
             out,
-            // Ids start at one rather than zero. Zero is a legal request id and
-            // an equally legal "unset", and the two are impossible to tell
-            // apart in a log at the moment it matters.
+            // Ids start at one. Zero is a legal request id and also a common
+            // "unset" value, and a log cannot distinguish the two.
             next_id: 1,
             outstanding: BTreeMap::new(),
             history: Arc::default(),
         }
     }
 
-    /// Send a request with the default deadline, and report the id its reply
+    /// Sends a request with the default deadline and returns the id its reply
     /// will carry.
     ///
-    /// Reached only by this file's tests today; see [`DEFAULT_DEADLINE`].
+    /// Only this file's tests call it, as [`DEFAULT_DEADLINE`] explains.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn request(&mut self, method: &str, params: Value) -> anyhow::Result<u64> {
         self.request_within(method, params, DEFAULT_DEADLINE)
     }
 
-    /// The same, for a call whose honest deadline is not the default one.
+    /// Sends a request with the deadline `within` and returns the id its reply
+    /// will carry.
     pub fn request_within(
         &mut self,
         method: &str,
@@ -113,18 +109,19 @@ impl<W: Write> Rpc<W> {
         message.insert("method".into(), json!(method));
         insert_params(&mut message, params);
         if matches!(method, "thread/turns/list" | "thread/items/list") {
-            // Publish before the write: a fast server may answer before the
-            // sending thread returns. A failed write revokes this identity.
+            // Published before the write, because a fast server may answer
+            // before the sending thread returns. A failed write clears it.
             *self.history.lock().unwrap() = Some(HistoryIdentity {
                 id,
                 can_shrink: message["params"]["limit"].as_u64().is_some_and(|n| n > 1),
                 deadline: Instant::now() + within,
             });
         }
-        // Recorded only once the transport accepts the complete request. In
-        // production that is the bounded input queue; asynchronous pipe
-        // failure terminates the source visibly. An enqueue refusal is not
-        // left outstanding to produce a second, misleading timeout later.
+        // The request is recorded as outstanding only after the transport
+        // accepts all of it. In production the transport is the bounded input
+        // queue, and a later pipe failure ends the harness source with a
+        // reported error. A refused enqueue is not recorded, so it cannot
+        // produce a second, misleading timeout later.
         if let Err(error) = self.write_line(&Value::Object(message)) {
             self.clear_history(id);
             return Err(error);
@@ -139,7 +136,7 @@ impl<W: Write> Rpc<W> {
         Ok(id)
     }
 
-    /// Send a notification: no id, and so nothing to wait for.
+    /// Sends a notification, which has no id and gets no reply.
     pub fn notify(&mut self, method: &str, params: Value) -> anyhow::Result<()> {
         let mut message = serde_json::Map::new();
         message.insert("method".into(), json!(method));
@@ -147,35 +144,34 @@ impl<W: Write> Rpc<W> {
         self.write_line(&Value::Object(message))
     }
 
-    /// Answer a request the server made of us.
+    /// Answers a request the server made.
     ///
-    /// The id is handed back exactly as it arrived, whatever JSON type it was.
+    /// The id is sent back exactly as it arrived, whatever its JSON type.
     pub fn reply(&mut self, id: &Value, result: Value) -> anyhow::Result<()> {
         self.write_line(&json!({ "id": id, "result": result }))
     }
 
-    /// Refuse a request the server made of us, in the shape it expects.
+    /// Refuses a request the server made, with a JSON-RPC error object.
     pub fn reply_error(&mut self, id: &Value, code: i64, message: &str) -> anyhow::Result<()> {
         self.write_line(&json!({ "id": id, "error": { "code": code, "message": message } }))
     }
 
-    /// Take the outstanding request a reply belongs to, if it is still one.
+    /// Removes and returns the outstanding request a reply belongs to.
     ///
-    /// `None` means nothing here is waiting on that id — a reply that arrived
-    /// after its deadline had already been swept, or one to a request this
-    /// client never sent. Either way it is news, not something to act on
-    /// silently.
+    /// A `None` result means no request is waiting on that id: the reply arrived after
+    /// its request had been swept as expired, or it answers a request this
+    /// client never sent. The caller reports either case rather than acting
+    /// on the reply silently.
     pub fn resolve(&mut self, id: &Value) -> Option<Pending> {
         let id = our_id(id)?;
         self.clear_history(id);
         self.outstanding.remove(&id)
     }
 
-    /// Requests whose deadline has passed, removed from the outstanding map.
+    /// Removes and returns the requests whose deadline has passed.
     ///
-    /// Removed rather than left, because the caller writes the trace record
-    /// that accounts for each one and a request accounted for twice reads as
-    /// two failures.
+    /// They are removed because the caller writes one trace record for each,
+    /// and a request reported twice reads as two failures.
     pub fn expired(&mut self, now: Instant) -> Vec<(u64, Pending)> {
         let due: Vec<u64> = self
             .outstanding
@@ -191,10 +187,8 @@ impl<W: Write> Rpc<W> {
             .collect()
     }
 
-    /// How many requests are still waiting for a reply.
-    ///
-    /// Reached only by this file's tests today, which is where the outstanding
-    /// map is checked against what was sent.
+    /// The number of requests still waiting for a reply. Only this file's
+    /// tests call it, to check the outstanding map against what was sent.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn outstanding(&self) -> usize {
         self.outstanding.len()
@@ -215,10 +209,10 @@ impl<W: Write> Rpc<W> {
         self.outstanding.values().any(|p| p.method == method)
     }
 
-    /// One message, one line, flushed.
+    /// Writes one message as one line and flushes it.
     ///
-    /// `jsonrpc` is deliberately absent: this server omits it and its own
-    /// documentation says to.
+    /// The `jsonrpc` key is deliberately absent: this server omits it, and its
+    /// own documentation says to omit it.
     fn write_line(&mut self, message: &Value) -> anyhow::Result<()> {
         writeln!(self.out, "{message}")?;
         self.out.flush()?;
@@ -226,24 +220,23 @@ impl<W: Write> Rpc<W> {
     }
 }
 
-/// `params` goes in unless there is nothing to say.
+/// Inserts `params` unless it is null.
 ///
 /// Several methods on this protocol declare their params as `undefined`, which
-/// on the wire is an absent key and not a null one; a null where a struct is
-/// expected is a type error, and this server refuses those loudly.
+/// on the wire is an absent key, not a null one. The server refuses a null
+/// where it expects a struct with a type error.
 fn insert_params(message: &mut serde_json::Map<String, Value>, params: Value) {
     if !params.is_null() {
         message.insert("params".into(), params);
     }
 }
 
-/// The id of one of *our* requests, as it comes back.
+/// Parses the id of a reply to one of this client's requests.
 ///
-/// A number is what this client sends and what the server has been measured to
-/// echo. A string that spells the same number is accepted too: `RequestId` is
-/// `string | number` on this protocol, and refusing that form would silently
-/// drop every reply from a build that chose it — the loudest possible failure
-/// turned into the quietest one.
+/// This client sends numbers, and the server was measured to echo them as
+/// numbers. A string spelling the same number is accepted too: `RequestId` is
+/// `string | number` on this protocol, and refusing the string form would drop
+/// every reply from a build that uses it, with no error reported.
 fn our_id(id: &Value) -> Option<u64> {
     match id {
         Value::Number(n) => n.as_u64(),
@@ -273,21 +266,21 @@ pub enum Incoming {
         method: String,
         params: Value,
     },
-    /// A line this client could make nothing of. Kept whole: it is the only
-    /// evidence of a protocol that has moved, and dropping it leaves a silence
-    /// nobody can diagnose.
+    /// A line this client could not classify. It is kept whole because it is
+    /// the only evidence that the protocol changed, and dropping it leaves a
+    /// failure with nothing to diagnose it from.
     Unreadable {
         raw: String,
     },
 }
 
-/// What one line of app-server output is.
+/// Classifies one line of app-server output.
 ///
-/// **The order of these tests is the whole of this function.** A line carrying
-/// `method` *and* `id` is a request the server is blocked on; `method` alone is
-/// a notification. Read the other way round, a server request is dropped as
-/// news and the turn behind it waits forever — which is exactly what an
-/// approval request is.
+/// **The order of the checks is what matters in this function.** A line with
+/// both `method` and `id` is a request the server is blocked on, and `method`
+/// alone is a notification. With the checks reversed, a server request is
+/// handled as a notification and never answered, and the turn waiting on it
+/// waits indefinitely. Approval requests have exactly this shape.
 pub fn classify(line: &str) -> Incoming {
     let unreadable = || Incoming::Unreadable {
         raw: line.to_string(),
@@ -295,8 +288,9 @@ pub fn classify(line: &str) -> Incoming {
     let Ok(Value::Object(message)) = serde_json::from_str::<Value>(line) else {
         return unreadable();
     };
-    // An explicitly null id is not an id: JSON-RPC spells "nothing to answer"
-    // that way, and replying to it would address a request that does not exist.
+    // An explicitly null id is not an id. JSON-RPC uses it to mean "no reply
+    // expected", and replying to it would address a request that does not
+    // exist.
     let id = message.get("id").filter(|id| !id.is_null()).cloned();
     if let Some(method) = message.get("method").and_then(Value::as_str) {
         let method = method.to_string();
@@ -309,16 +303,15 @@ pub fn classify(line: &str) -> Incoming {
     if let Some(error) = message.get("error") {
         return Incoming::Failure {
             id: id.unwrap_or(Value::Null),
-            // Zero is not a code this protocol uses; it is what stands in when
-            // the server gave none, and it is better than refusing to report a
-            // failure that plainly happened.
+            // Zero is not a code this protocol uses. It stands in when the
+            // server sent none, so the failure is still reported.
             code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
             message: error
                 .get("message")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                // Better the whole error than the word "error": whatever shape
-                // it took, it is what somebody will have to read.
+                // Without a `message`, the whole error object is reported, so a
+                // reader sees whatever the server sent.
                 .unwrap_or_else(|| error.to_string()),
         };
     }
@@ -335,7 +328,6 @@ pub fn classify(line: &str) -> Incoming {
 mod tests {
     use super::*;
 
-    /// Everything a client wrote, as lines.
     fn lines_written(bytes: &[u8]) -> Vec<Value> {
         std::str::from_utf8(bytes)
             .expect("utf-8")
@@ -347,8 +339,8 @@ mod tests {
     #[test]
     fn a_notification_is_not_mistaken_for_a_reply() {
         // Measured: configWarning and remoteControl/status/changed arrive
-        // before anything is asked for. A reader that treats the next line as
-        // its reply is wrong from the first exchange onward.
+        // before any request. A reader that treats the next line as its reply
+        // misreads the first exchange.
         let line = r#"{"method":"configWarning","params":{"summary":"x"},"emittedAtMs":1}"#;
         match classify(line) {
             Incoming::Notification { method, params } => {
@@ -376,8 +368,8 @@ mod tests {
 
     #[test]
     fn a_string_id_survives_being_carried() {
-        // RequestId is `string | number`. Narrowing it to String loses replies;
-        // narrowing it to a number loses them the other way.
+        // The type `RequestId` is `string | number`. Narrowing it to a string loses
+        // numeric replies, and narrowing it to a number loses string ones.
         let line = r#"{"id":"req-a","result":{}}"#;
         match classify(line) {
             Incoming::Reply { id, .. } => assert_eq!(id, json!("req-a")),
@@ -387,9 +379,8 @@ mod tests {
 
     #[test]
     fn a_server_request_is_told_apart_from_a_notification_by_having_an_id() {
-        // The one that costs a turn if it is read the other way round: an
-        // approval request classified as news is never answered, and the
-        // harness waits on it forever.
+        // An approval request classified as a notification is never answered,
+        // and the harness waits on it indefinitely.
         let line =
             r#"{"id":3,"method":"item/fileChange/requestApproval","params":{"threadId":"t"}}"#;
         match classify(line) {
@@ -420,15 +411,14 @@ mod tests {
 
     #[test]
     fn a_request_nobody_answers_expires_instead_of_waiting_forever() {
-        // Measured: a malformed line draws no reply at all. Without a deadline
-        // the resident parks with nothing in the trace saying why.
+        // Measured: a malformed line gets no reply at all. Without a deadline
+        // the resident waits indefinitely with no trace record giving the
+        // reason.
         let mut rpc = Rpc::new(std::io::sink());
         let id = rpc.request("thread/start", json!({})).expect("sent");
         let expired = rpc.expired(Instant::now() + Duration::from_secs(120));
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].0, id);
-        // The method, because it is the only thing left that can be said about
-        // a request that timed out.
         assert_eq!(expired[0].1.method, "thread/start");
     }
 
@@ -442,9 +432,9 @@ mod tests {
 
     #[test]
     fn json_that_is_not_a_message_is_unreadable_rather_than_half_understood() {
-        // A bare value and an object with none of the four deciding keys are
-        // both things this protocol never sends; treating either as a reply
-        // would resolve a request with nothing in it.
+        // This protocol never sends a bare value or an object with none of
+        // the four classifying keys. Treating either as a reply would resolve
+        // a request with an empty result.
         for line in [r#"42"#, r#"["a"]"#, r#"{}"#, r#"{"emittedAtMs":1}"#, ""] {
             assert!(
                 matches!(classify(line), Incoming::Unreadable { .. }),
@@ -455,8 +445,8 @@ mod tests {
 
     #[test]
     fn an_unreadable_line_is_carried_whole() {
-        // It is the only evidence that the protocol moved; a marker without the
-        // text is a silence with a timestamp.
+        // The line is the only evidence that the protocol changed, and a
+        // marker without its text gives nothing to diagnose from.
         match classify("<html>502 Bad Gateway</html>") {
             Incoming::Unreadable { raw } => assert_eq!(raw, "<html>502 Bad Gateway</html>"),
             other => panic!("expected an unreadable line, got {other:?}"),
@@ -466,8 +456,8 @@ mod tests {
     #[test]
     fn a_null_id_beside_a_method_is_news_and_not_something_to_answer() {
         // Replying to it would address a request that does not exist, and this
-        // server has been measured to answer a bad line with silence — so the
-        // mistake would cost a deadline rather than an error.
+        // server was measured to send no reply to a bad line, so the mistake
+        // would surface as a timeout rather than an error.
         match classify(r#"{"id":null,"method":"configWarning","params":{}}"#) {
             Incoming::Notification { method, .. } => assert_eq!(method, "configWarning"),
             other => panic!("expected a notification, got {other:?}"),
@@ -487,8 +477,8 @@ mod tests {
 
     #[test]
     fn a_failure_with_no_message_still_says_what_the_server_sent() {
-        // The shape is not guaranteed by anything this side controls, and a
-        // failure reported as the empty string is a failure nobody can act on.
+        // This client does not control the error's shape, and a failure
+        // reported as an empty string gives the operator nothing to act on.
         match classify(r#"{"error":{"detail":"gone"},"id":4}"#) {
             Incoming::Failure { message, code, .. } => {
                 assert_eq!(code, 0);
@@ -510,15 +500,14 @@ mod tests {
         assert_eq!(written[0]["id"], json!(id));
         assert_eq!(written[0]["method"], "thread/start");
         assert_eq!(written[0]["params"]["cwd"], "/srv/p");
-        // Omitted, because this server omits it and its own documentation says
-        // to.
+        // The server omits `jsonrpc`, and its own documentation says to omit it.
         assert!(written[0].get("jsonrpc").is_none(), "{written:?}");
     }
 
     #[test]
     fn every_request_gets_an_id_of_its_own() {
-        // Two requests sharing an id is one reply resolving the wrong wait, and
-        // the other one timing out for no reason anybody can see.
+        // With a shared id, one reply resolves the wrong request and the other
+        // request times out with no visible cause.
         let mut rpc = Rpc::new(std::io::sink());
         let first = rpc.request("thread/start", json!({})).expect("sent");
         let second = rpc.request("turn/start", json!({})).expect("sent");
@@ -528,8 +517,8 @@ mod tests {
 
     #[test]
     fn a_notification_this_side_sends_carries_no_id_and_waits_for_nothing() {
-        // An id would make the server answer it, and nothing here would ever
-        // take that answer off the outstanding map.
+        // With an id the server would answer it, and no outstanding entry
+        // would exist for that answer to resolve.
         let mut buf = Vec::new();
         let mut rpc = Rpc::new(&mut buf);
         rpc.notify("initialized", json!({})).expect("sent");
@@ -542,8 +531,8 @@ mod tests {
 
     #[test]
     fn a_call_that_takes_no_params_sends_no_params_key() {
-        // `undefined` on this protocol is an absent key, not a null one, and a
-        // null where a struct is expected is refused.
+        // The type `undefined` on this protocol is an absent key, not a null one, and
+        // the server refuses a null where it expects a struct.
         let mut buf = Vec::new();
         let mut rpc = Rpc::new(&mut buf);
         rpc.request("account/logout", Value::Null).expect("sent");
@@ -553,9 +542,8 @@ mod tests {
 
     #[test]
     fn an_answer_to_the_server_carries_the_id_exactly_as_it_arrived() {
-        // The id came from the server, so its JSON type is the server's to
-        // choose. Sending a number back for a string is a request nobody
-        // answered.
+        // The server chose the id's JSON type. Answering a string id with a
+        // number leaves the server's request unanswered.
         let mut buf = Vec::new();
         let mut rpc = Rpc::new(&mut buf);
         rpc.reply(&json!("req-a"), json!({"decision": "approved"}))
@@ -572,9 +560,8 @@ mod tests {
 
     #[test]
     fn a_request_that_was_answered_is_not_reported_as_a_timeout() {
-        // The failure this guards: every answered request also expiring a
-        // minute later, so the trace fills with timeouts for work that
-        // completed.
+        // Guards against every answered request also expiring a minute later,
+        // which fills the trace with timeouts for work that completed.
         let mut rpc = Rpc::new(std::io::sink());
         let id = rpc.request("thread/start", json!({})).expect("sent");
         let resolved = rpc
@@ -597,9 +584,8 @@ mod tests {
 
     #[test]
     fn an_id_that_came_back_as_a_string_still_finds_its_request() {
-        // `RequestId` is `string | number`, and a build that echoed ids as
-        // strings would otherwise lose every reply — the quietest failure
-        // available here.
+        // The type `RequestId` is `string | number`. Without this, a build that echoed
+        // ids as strings would lose every reply with no error reported.
         let mut rpc = Rpc::new(std::io::sink());
         let id = rpc.request("thread/start", json!({})).expect("sent");
         assert!(rpc.resolve(&json!(id.to_string())).is_some());
@@ -607,8 +593,8 @@ mod tests {
 
     #[test]
     fn a_request_still_inside_its_deadline_is_left_alone() {
-        // The other half of the timeout rule: a sweep that took everything
-        // would abandon requests the server is about to answer.
+        // A sweep that removed every request would abandon requests the
+        // server has not answered yet.
         let mut rpc = Rpc::new(std::io::sink());
         rpc.request("thread/start", json!({})).expect("sent");
         assert!(rpc.expired(Instant::now()).is_empty());
@@ -617,8 +603,9 @@ mod tests {
 
     #[test]
     fn a_request_reports_its_timeout_once() {
-        // Removed by the sweep, because the caller writes a trace record for
-        // each one and a request accounted for twice reads as two failures.
+        // The sweep removes each expired request, because the caller writes a
+        // trace record for each and a request reported twice reads as two
+        // failures.
         let mut rpc = Rpc::new(std::io::sink());
         rpc.request("thread/start", json!({})).expect("sent");
         let late = Instant::now() + Duration::from_secs(120);
@@ -629,8 +616,8 @@ mod tests {
 
     #[test]
     fn a_call_may_name_a_deadline_of_its_own() {
-        // Not every call is answered on the same timescale, and the answer to
-        // one that is not must not be moving the number every other call uses.
+        // Calls are answered on different timescales. A slow call sets its own
+        // deadline instead of changing the default every other call uses.
         let mut rpc = Rpc::new(std::io::sink());
         let patient = rpc
             .request_within("turn/start", json!({}), Duration::from_secs(3600))
@@ -647,8 +634,8 @@ mod tests {
 
     #[test]
     fn timed_out_requests_are_reported_in_the_order_they_were_sent() {
-        // They become trace records, and a transcript that reports the second
-        // failure before the first is a transcript nobody can follow.
+        // Each expired request becomes a trace record, and a transcript that
+        // reports the second failure before the first is hard to follow.
         let mut rpc = Rpc::new(std::io::sink());
         let first = rpc.request("initialize", json!({})).expect("sent");
         let second = rpc.request("thread/start", json!({})).expect("sent");
@@ -662,9 +649,9 @@ mod tests {
 
     #[test]
     fn a_request_that_could_not_be_written_is_not_waited_on() {
-        // Nothing was sent, so nothing will answer. Held outstanding it would
-        // surface a minute later as a timeout — a second account of a failure
-        // the caller was already handed.
+        // Nothing was sent, so no reply will come. Held as outstanding, it
+        // would appear a minute later as a timeout, a second report of a
+        // failure the caller already received.
         struct Broken;
         impl Write for Broken {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {

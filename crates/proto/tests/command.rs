@@ -1,9 +1,10 @@
-//! The command table: one place that says what each phone command is.
+//! The command table, the single definition of each phone command.
 //!
-//! Every test here walks [`CommandKind::ALL`] rather than a list of its own, so
-//! a kind added to the table is held to every rule the moment it exists. The
-//! one hand list is the closed-list pin below, and it is a `match`, so a
-//! variant added to the enum and not to `ALL` fails it to compile.
+//! Every test here iterates [`CommandKind::ALL`] rather than a list of its
+//! own, so every rule applies to a kind as soon as it is added to the table.
+//! The one hand-written list is `EVERY` in `all_lists_every_kind_once`, paired
+//! with a `match` that has no catch-all arm, so a variant added to the enum
+//! does not compile until it has an arm there.
 
 #[path = "common/signed_payloads.rs"]
 mod signed_payloads;
@@ -26,20 +27,19 @@ fn parse(payload: &serde_json::Value) -> Result<SignedAction, proto::action::Act
     SignedAction::from_payload_str(&payload.to_string())
 }
 
-/// `ALL` is checked against a second list written out here, and that list
-/// against a `match` with no catch-all arm that gives each variant its
-/// position in it. A variant added to the enum does not compile until it has
-/// an arm here, beside the list its arm indexes into, and `ALL` must equal
-/// that list as a set and in length. A kind dropped from `ALL` fails the set
-/// comparison, whatever its length was edited to.
+/// `ALL` is checked against `EVERY`, and `EVERY` against a `match` with no
+/// catch-all arm that gives each variant its position in the list. A variant
+/// added to the enum does not compile until it has an arm here, and `ALL` must
+/// equal `EVERY` as a set and in length. A kind dropped from `ALL` fails the
+/// set comparison, whatever its declared length was changed to.
 ///
-/// The limit, stated: stable Rust cannot enumerate an enum's variants without
-/// a list, so an arm added with a position and no entry in `EVERY` is not
-/// caught at run time. The arm and the list sit together so that adding one
-/// without the other is a visible omission in one diff.
+/// Stable Rust cannot enumerate an enum's variants without a list, so an arm
+/// added with a position but no entry in `EVERY` is not caught at run time.
+/// The arm and the list sit together so that adding one without the other is
+/// a visible omission in one diff.
 #[test]
 fn all_lists_every_kind_once() {
-    const EVERY: [CommandKind; 29] = [
+    const EVERY: [CommandKind; 30] = [
         CommandKind::DictateBegin,
         CommandKind::Stop,
         CommandKind::ApprovalResponse,
@@ -69,6 +69,7 @@ fn all_lists_every_kind_once() {
         CommandKind::RenameDevice,
         CommandKind::Notify,
         CommandKind::DeployCommit,
+        CommandKind::WriteFile,
     ];
     fn position(kind: CommandKind) -> usize {
         match kind {
@@ -101,6 +102,7 @@ fn all_lists_every_kind_once() {
             CommandKind::RenameDevice => 26,
             CommandKind::Notify => 27,
             CommandKind::DeployCommit => 28,
+            CommandKind::WriteFile => 29,
         }
     }
     for (i, kind) in EVERY.into_iter().enumerate() {
@@ -137,7 +139,7 @@ fn every_kind_round_trips_its_wire_word() {
     assert_eq!(CommandKind::from_wire(""), None);
 }
 
-/// The frame kinds the wire already names by constant are the same words.
+/// Each kind that also has a named wire constant uses the same word.
 #[test]
 fn the_wire_words_match_the_named_constants() {
     for (kind, word) in [
@@ -148,6 +150,7 @@ fn the_wire_words_match_the_named_constants() {
             proto::payload::FOUND_TRANSCRIPT,
         ),
         (CommandKind::LaunchModels, proto::payload::LAUNCH_MODELS),
+        (CommandKind::WriteFile, proto::payload::WRITE_FILE),
         (CommandKind::UsageLimits, proto::payload::USAGE_LIMITS),
         (CommandKind::CloseApp, proto::payload::CLOSE_APP),
         (CommandKind::RenameDevice, proto::payload::RENAME_DEVICE),
@@ -162,8 +165,8 @@ fn the_wire_words_match_the_named_constants() {
 }
 
 /// No two kinds share an action word, so no payload signed for one kind
-/// passes the re-kinding check under another. Asked of `accepts` across every
-/// pair, not only of the words, because `accepts` is what the daemons call.
+/// passes the re-kinding check under another. The test checks `accepts` over
+/// every pair, not only the words, because the daemons call `accepts`.
 #[test]
 fn the_action_words_are_injective() {
     let mut seen: HashMap<&str, CommandKind> = HashMap::new();
@@ -189,8 +192,8 @@ fn the_action_words_are_injective() {
     }
 }
 
-/// The one kind whose action word is not its own wire word, and why it is
-/// not: `deploy_response` is fixed vocabulary on the `update` channel and the
+/// `deploy_response` is the one kind whose action word differs from its wire
+/// word. The word `deploy_response` is fixed on the `update` channel, and the
 /// deploy key signs the action `deploy`.
 #[test]
 fn the_action_word_is_the_kind_except_for_deploy_response() {
@@ -222,8 +225,8 @@ fn every_signed_kind_names_an_action_this_server_has() {
     }
 }
 
-/// The shared helper's list is a hand copy for the test targets of three
-/// crates; this keeps it the table's list, in both directions.
+/// `SIGNED_ACTION_WORDS` is a hand copy used by test targets in three crates.
+/// This test fails when it and the table differ in either direction.
 #[test]
 fn the_shared_signed_action_words_are_the_tables() {
     let table: BTreeSet<&str> = CommandKind::ALL
@@ -267,8 +270,8 @@ fn only_preview_has_an_optional_nonce() {
     }
 }
 
-/// `admit` refuses an empty required nonce whatever the struct says, and the
-/// parse refuses it too, so the two never disagree about a kind.
+/// `admit` refuses an empty required nonce for any struct, and the parse
+/// refuses it as well, so the two checks agree for every kind.
 #[test]
 fn every_required_nonce_kind_refuses_an_empty_nonce_at_parse() {
     for kind in CommandKind::ALL {
@@ -302,8 +305,9 @@ fn the_width_bound_covers_exactly_read_found_transcript_resolve_paths_and_finish
     assert_eq!(bounded, expected);
 }
 
-/// Today's direct answers and how each finds its asker. A kind missing here
-/// has its answer delivered to the device's newest connection instead.
+/// The kinds whose answer goes directly to the asking connection, and how
+/// each answer is matched to it. A kind missing here has its answer delivered
+/// to the device's newest connection instead.
 #[test]
 fn the_direct_answers_are_routed_as_today() {
     let by_nonce: BTreeSet<&str> = CommandKind::ALL
@@ -319,6 +323,7 @@ fn the_direct_answers_are_routed_as_today() {
         "preview",
         "launch_models",
         "open_app",
+        "write_file",
     ]
     .into_iter()
     .collect();
@@ -354,7 +359,8 @@ fn the_updater_and_revoke_paths_never_reach_the_control_plane() {
 }
 
 // ---------------------------------------------------------------------------
-// `admit`: freshness and spend, in one order, for both daemons.
+// `admit` checks freshness and spends the nonce, in one order, for both
+// daemons.
 
 const DEVICE: &str = "dev-a1";
 
@@ -362,8 +368,9 @@ fn log_in(dir: &tempfile::TempDir) -> NonceLog {
     NonceLog::open(&dir.path().join("nonces.jsonl"), FRESHNESS_WINDOW_MS).expect("open log")
 }
 
-/// A `stop` built without the parse's own nonce check, so `admit` is shown to
-/// refuse an empty required nonce even for a struct that lacks the attribute.
+/// A `stop` whose nonce is set after parsing, bypassing the parse's nonce
+/// check, so the tests show that `admit` refuses an empty required nonce even
+/// for a struct without the attribute.
 fn stop_with(nonce: &str, issued_at: u64) -> SignedAction {
     let mut payload = signed_payloads::minimal("stop");
     payload["nonce"] = serde_json::json!("n-placeholder");
@@ -402,8 +409,8 @@ fn admit_refuses_a_required_empty_nonce_as_malformed_and_spends_nothing() {
         Err(RefusalReason::Malformed),
         "the second refusal is still malformed, not replayed"
     );
-    // Nothing reached the log: the file was never written, and an empty nonce
-    // was never noted to be refused later as a replay.
+    // Nothing reached the log: the file does not exist, and the empty nonce
+    // was not recorded, so it is not later refused as a replay.
     assert!(!dir.path().join("nonces.jsonl").exists());
     assert_eq!(log.note(DEVICE, "", now), Ok(Persistence::Durable));
 }
@@ -440,14 +447,14 @@ fn admit_refuses_a_replay() {
         admit(NonceRule::Required, DEVICE, &stop, &log, now),
         Err(RefusalReason::Replayed)
     );
-    // Spent per device, across command kinds: a preview carrying the same
-    // nonce from the same device is the same spend.
+    // Nonces are spent per device across command kinds, so a preview with the
+    // same nonce from the same device is a replay.
     let preview = preview_with(Some("n-once"), now);
     assert_eq!(
         admit(NonceRule::Optional, DEVICE, &preview, &log, now),
         Err(RefusalReason::Replayed)
     );
-    // And across a restart: a second log over the same file remembers it.
+    // A second log opened over the same file still refuses it.
     drop(log);
     let reopened = log_in(&dir);
     assert_eq!(
@@ -469,7 +476,7 @@ fn an_optional_empty_nonce_is_admitted_spending_nothing() {
             );
         }
     }
-    // Still judged for freshness first.
+    // An optional nonce does not skip the freshness check.
     let stale = preview_with(None, now - 2 * FRESHNESS_WINDOW_MS);
     assert_eq!(
         admit(NonceRule::Optional, DEVICE, &stale, &log, now),
@@ -477,14 +484,15 @@ fn an_optional_empty_nonce_is_admitted_spending_nothing() {
     );
 }
 
-/// A note that cannot be written is not a refusal: the command is admitted,
-/// single-use until the daemon restarts, and the caller is told why.
+/// A failure to write the note does not refuse the command. `admit` accepts
+/// it, keeps the nonce in memory so it is single-use until the daemon
+/// restarts, and returns the write error to the caller.
 #[test]
 fn admit_admits_when_the_log_cannot_be_written() {
     let dir = tempfile::tempdir().unwrap();
     let log = log_in(&dir);
-    // A directory where the log file would be published makes the atomic
-    // replace fail after the note is taken in memory.
+    // A directory at the log file's path makes the atomic replace fail after
+    // the note is recorded in memory.
     std::fs::create_dir(dir.path().join("nonces.jsonl")).unwrap();
     let now = proto::frame::now_ms();
     let stop = stop_with("n-unwritten", now);

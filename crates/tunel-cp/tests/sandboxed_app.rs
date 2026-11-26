@@ -1,13 +1,10 @@
-//! Apps started the way the control plane starts them: `systemd-run --user`,
-//! the real `tunel-sandbox` from `target/` in the app shape (a helper says
-//! ready once the app's own `execve` has happened), and a fixture app. Each
-//! test reads what the app could and could not do from inside its view.
+//! Start fixture apps through `systemd-run --user` and the built
+//! `target/` sandbox. Its helper reports readiness after app `execve`.
+//! Inspect access from within the app's mount namespace.
 //!
-//! The sandbox runs from `target/`, not from the AppArmor profile's path, so
-//! these tests need a host that lets an unprivileged program create a user
-//! namespace. Each test has public ports of its own, outside the app range
-//! and apart from every other test file's, because the units they name are
-//! real units in the operator's manager and nextest runs tests side by side.
+//! The built sandbox has no installed AppArmor profile, so the host must
+//! permit unprivileged user namespaces. Tests use distinct ports outside
+//! the app range to avoid real-unit collisions under parallel nextest runs.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -23,8 +20,8 @@ use tunel_cp::sandbox_policy::SandboxUnavailable;
 
 const RESTRICT: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 
-/// Fails at once, with the reason, on a host where an unprivileged program
-/// cannot create a user namespace: every other failure here would be that.
+/// Fail before launch with the user-namespace prerequisite, rather than
+/// reporting its resulting namespace failure as an app defect.
 fn require_userns() {
     if let Ok(v) = std::fs::read_to_string(RESTRICT) {
         assert_eq!(
@@ -38,8 +35,8 @@ fn require_userns() {
     }
 }
 
-/// A short scratch directory under the checkout's `tmp/`: never under `/tmp`,
-/// which the unit's private tmp covers.
+/// The helper creates scratch outside `/tmp`, which private tmp hides from the
+/// unit.
 fn scratch() -> tempfile::TempDir {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/sa");
     std::fs::create_dir_all(&root).unwrap();
@@ -73,7 +70,7 @@ fn launch_dirs(store: &Path, unit: &str) -> Vec<String> {
     }
 }
 
-/// Stops the named units however the test ends.
+/// Stop units on assertion failure as well as successful completion.
 struct StopOnDrop(Vec<String>);
 
 impl Drop for StopOnDrop {
@@ -86,7 +83,6 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// A serve app on `port`, in `folder`, running `command`, writing `writes`.
 fn app(store: &Path, folder: &Path, port: u16, command: &[&str], writes: &[PathBuf]) -> AppLaunch {
     AppLaunch {
         unit: unit_for_port(port),
@@ -111,9 +107,8 @@ fn app(store: &Path, folder: &Path, port: u16, command: &[&str], writes: &[PathB
     }
 }
 
-/// An app whose program runs is acknowledged once it runs; one whose program
-/// cannot be executed (its interpreter does not exist) is a failed start,
-/// told apart from the sandbox being unusable, and leaves nothing behind.
+/// Distinguish an unexecutable app from an unusable sandbox, and ensure
+/// a refused start leaves neither a running unit nor a launch directory.
 #[test]
 fn a_running_app_is_acknowledged_and_one_that_cannot_run_is_refused() {
     require_userns();
@@ -158,10 +153,9 @@ fn a_running_app_is_acknowledged_and_one_that_cannot_run_is_refused() {
 
 const TUNEL_ORIGIN: &str = "https://10.7.0.1:8443";
 
-/// Closing an app and opening it again starts the same unit name on the same
-/// port. The second open meets a tmp of its own: the fixture refuses to run
-/// in a tmp an earlier start has already marked, as a server refuses to bind
-/// a socket an earlier one left.
+/// Reopen the same unit and port with fresh private tmp. The fixture rejects
+/// a marker from an earlier start, reproducing the stale-path conflict that
+/// would also prevent a server from binding an old socket path.
 #[test]
 fn close_then_reopen_gets_a_fresh_tmp() {
     require_userns();
@@ -246,8 +240,7 @@ fn toml_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Records, once released through its `go` fifo, whether it can read the
-/// path in `target`, then stays up.
+/// Release the read-access probe through `go`, then keep the app running.
 const PROBE_APP: &str = "#!/bin/sh
 read _ < \"$PWD/go\"
 if words=$(cat \"$(cat \"$PWD/target\")\" 2>/dev/null); then
@@ -258,7 +251,6 @@ fi
 exec tail -f /dev/null
 ";
 
-/// Releases a probe app and returns what it recorded.
 fn probe(folder: &Path, target: &Path) -> String {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -288,7 +280,6 @@ fn probe(folder: &Path, target: &Path) -> String {
     .to_string()
 }
 
-/// A probe app's folder, with its fifo and the one directory it may write.
 fn probe_folder(root: &Path, name: &str) -> PathBuf {
     let folder = root.join(name);
     std::fs::create_dir_all(folder.join("w")).unwrap();
@@ -297,13 +288,11 @@ fn probe_folder(root: &Path, name: &str) -> PathBuf {
     folder
 }
 
-/// Answers `--version`, then stays up on its input.
 const RESIDENT_HARNESS: &str =
     "#!/bin/sh\ncase \"$1\" in --version) echo '1.0.0 (Claude Code)'; exit 0;; esac\nwhile IFS= read -r line; do :; done\n";
 
-/// The operator's opening words reach only the resident they were written
-/// to. An app, sharing the operator's uid, cannot read them at their path,
-/// whether it was opened before the resident started or after.
+/// An app sharing the operator's UID must not read a resident's prompt
+/// credential, whether the app starts before or after that resident.
 #[test]
 fn an_app_cannot_read_a_prompted_residents_credential() {
     require_userns();
@@ -313,7 +302,8 @@ fn an_app_cannot_read_a_prompted_residents_credential() {
     for sub in ["home/.claude", "home/.codex"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }
-    // Hold the trace connection; the harness read loop keeps its I/O alive.
+    // Keep the adapter connection and harness stdin open so the resident
+    // remains live during the credential probes.
     let adapter = dir.path().join("adapter.sock");
     let listener = UnixListener::bind(&adapter).unwrap();
     let held: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
@@ -397,7 +387,7 @@ fn an_app_cannot_read_a_prompted_residents_credential() {
         .join(&resident.unit)
         .join(tunel_cp::launcher::PROMPT_CREDENTIAL);
     // A test running inside a resident inherits its hidden credential tree.
-    // Read from a fresh user service, outside the sandboxed units instead.
+    // Run the positive read control in a fresh service outside those namespaces.
     let readable = std::process::Command::new("systemd-run")
         .args([
             "--user",

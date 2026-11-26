@@ -1,9 +1,6 @@
 use tunel_cp::spool::Spool;
 
-/// A resident whose control plane never goes away never spools anything, and
-/// must leave nothing behind. This is the common case, and the one that made
-/// the litter easy to miss: the file only appears when delivery actually
-/// failed.
+/// The spool creates no file when every record was delivered directly.
 #[test]
 fn a_spool_that_was_never_needed_creates_no_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -18,10 +15,8 @@ fn a_spool_that_was_never_needed_creates_no_file() {
     );
 }
 
-/// Once the backlog has been handed over, the file holds nothing and says
-/// nothing. Under systemd it would die with the unit's private tmpfs, which is
-/// the right lifetime; outside systemd nothing cleans it up, so every run of
-/// the demo and every test left one behind permanently.
+/// Delete a drained spool explicitly so launchers without private tmp
+/// do not leave an empty file after every run.
 #[test]
 fn a_spool_drained_to_empty_is_removed() {
     let dir = tempfile::tempdir().unwrap();
@@ -39,9 +34,8 @@ fn a_spool_drained_to_empty_is_removed() {
     assert!(!path.exists(), "an empty spool should not outlive the shim");
 }
 
-/// A spool that still holds records is evidence: it names what never reached
-/// the control plane. Removing it would destroy exactly the thing the file
-/// exists to make visible.
+/// The spool retains undelivered records so delivery failures remain
+/// inspectable.
 #[test]
 fn a_spool_still_holding_records_is_kept() {
     let dir = tempfile::tempdir().unwrap();
@@ -62,14 +56,13 @@ fn a_spool_still_holding_records_is_kept() {
     );
 }
 
-/// Records dropped for want of room are counted, not stored — so a spool whose
-/// file is empty but which lost records is still holding something worth
-/// keeping: the count, reported from the file's continued existence.
+/// Dropped records increment an in-memory count even when no bytes fit.
+/// Preserve that count so the shim can report the loss even without a spool file.
 #[test]
 fn a_spool_that_lost_records_is_kept_even_when_empty() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m1.spool");
-    // A ceiling smaller than the record forces the loss path.
+    // Use a cap smaller than one record to force the loss counter.
     let mut spool = Spool::new(path.clone(), 4);
     spool.push("{\"a\":1}");
     spool.push("{\"b\":2}");
@@ -82,9 +75,8 @@ fn a_spool_that_lost_records_is_kept_even_when_empty() {
     );
 }
 
-/// Discarding closes the file before unlinking it, so a spool that is used
-/// again writes to a file that exists rather than to an unlinked inode nobody
-/// can read.
+/// Close before unlinking so reuse writes to a newly created visible file
+/// instead of an unlinked inode.
 #[test]
 fn a_discarded_spool_can_be_used_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -102,13 +94,9 @@ fn a_discarded_spool_can_be_used_again() {
         .contains("{\"b\":2}"));
 }
 
-/// Under systemd the spool defaults into the unit's own private tmp, which is
-/// destroyed with the unit. The child launcher has no such thing, so the same
-/// default lands in the host's real `/tmp` and stays there — one file per run,
-/// forever, from every `--no-systemd` run and every test that uses one.
-///
-/// So the child launcher names the spool itself, inside the state directory it
-/// was given, where it belongs to the deployment that made it.
+/// The child launcher has no private tmp. Pass an explicit spool path
+/// under its state directory so no-systemd launches do not accumulate files
+/// in the host's `/tmp`. Systemd launches use their private tmp instead.
 #[test]
 fn the_child_launcher_keeps_the_spool_out_of_the_host_tmp() {
     let dir = tempfile::tempdir().unwrap();

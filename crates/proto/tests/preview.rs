@@ -11,11 +11,11 @@ fn the_default_socket_is_a_sibling_of_the_control_plane_socket() {
     );
 }
 
-/// The whole point of the derivation: `tunneld` is told `unix_socket` and
-/// `tunel-cp` is told `tunnel_socket`, they must already be the same path or
-/// neither is talking to the other, and one function turns that agreement into
-/// agreement about a second socket. Two literals could drift; a shared
-/// function cannot.
+/// `tunneld` reads `unix_socket` and `tunel-cp` reads `tunnel_socket`. The two
+/// must already name the same path for the daemons to connect at all, and one
+/// function derives the preview socket from that path, so the daemons also
+/// agree on the second socket. Two literals could differ. A shared function
+/// cannot.
 #[test]
 fn two_daemons_naming_one_control_plane_socket_derive_one_preview_socket() {
     let agreed = Path::new("/opt/somewhere-else/state/cp.sock");
@@ -26,9 +26,9 @@ fn two_daemons_naming_one_control_plane_socket_derive_one_preview_socket() {
     );
 }
 
-/// A relative or parentless path is not a deployment this ships into — both
-/// daemons refuse a relative socket path long before this is reached — but it
-/// must not panic on the way to that refusal.
+/// Both daemons refuse a relative socket path before deriving from it, so no
+/// deployment passes one here. The derivation must still return a name rather
+/// than panic.
 #[test]
 fn a_path_with_no_directory_still_derives_a_name() {
     assert_eq!(

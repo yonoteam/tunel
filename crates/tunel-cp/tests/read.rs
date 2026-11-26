@@ -1,8 +1,5 @@
-//! The file explorer's server side: what a device may reach inside one
-//! resident's working directory, and what fits in one frame on the way back.
-//!
-//! These are pure functions over a root path — no daemon, no registry, no
-//! socket — so every test here is a directory and a call.
+//! Test file access within a resident's root and serialized frame size.
+//! These tests call reader functions directly without a daemon or sockets.
 
 use std::path::{Path, PathBuf};
 
@@ -11,7 +8,6 @@ use proto::payload::{FileWindow, ServerPayload, FILE_WINDOW};
 use tunel_cp::read::{listing, session_root, window, MAX_LISTING_ENTRIES, MAX_STAMPED_BYTES};
 use tunel_cp::store::MAX_DELIVER_BYTES;
 
-/// A session root with a sibling directory outside it to escape towards.
 fn fixture() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("work");
@@ -20,16 +16,11 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
     (tmp, session_root(&root).unwrap())
 }
 
-/// The frame the control plane will put a window in, stamped as the daemon
-/// stamps it.
-///
-/// Built here rather than borrowed from the module under test: a fitting check
-/// measured with the same helper the fitting loop used would agree with itself
-/// whatever either of them did.
+/// Build the daemon's frame independently of the reader's fitting helper, so
+/// a shared sizing error cannot make the test agree with the implementation.
 fn frame_for(window: &FileWindow, seq: u64) -> Frame {
     let mut body = window.clone();
-    // The two fields the handler fills in after this module has finished with
-    // the payload.
+    // The handler adds these fields after the reader constructs the payload.
     body.model_id = "tunel-2f9c1a".to_string();
     body.nonce = Some("6b1f0c4d9ae24f77".to_string());
     Frame {
@@ -47,14 +38,10 @@ fn frame_for(window: &FileWindow, seq: u64) -> Frame {
     }
 }
 
-/// The same frame, stamped as wide as the module says a caller may stamp it:
-/// the widest resident id, the widest echoed nonce, the trace channel that
-/// carries the id a second time, and a real clock and sequence.
-///
-/// A window is cut before any of these are filled in, so this is the frame the
-/// fitting has to have been measured against. With a realistic short id and
-/// nonce there are hundreds of spare bytes, which is enough to hide a missing
-/// sequence placeholder entirely.
+/// The helper uses the widest allowed stamps and a populated clock and sequence
+/// to test the size budget reserved before stamping. Short ids and nonces leave
+/// enough space to conceal a missing sequence allowance. The trace channel
+/// repeats the resident id.
 fn widest_frame_for(window: &FileWindow, seq: u64) -> Frame {
     let widest = "m".repeat(MAX_STAMPED_BYTES);
     let mut body = window.clone();
@@ -79,10 +66,8 @@ fn write(root: &Path, name: &str, bytes: impl AsRef<[u8]>) {
     std::fs::write(root.join(name), bytes).unwrap();
 }
 
-/// A run of control characters, each of which costs six bytes once escaped
-/// into a JSON string. NUL is deliberately left out: a NUL is what says a file
-/// is not text at all, so a run containing one would be refused rather than
-/// windowed.
+/// Control characters require six bytes each when JSON-escaped. Exclude NUL
+/// because it would cause a binary-file refusal before windowing.
 fn inflating_text(bytes: usize) -> String {
     (0..bytes)
         .map(|i| char::from(1 + (i % 0x1f) as u8))
@@ -92,7 +77,6 @@ fn inflating_text(bytes: usize) -> String {
 #[test]
 fn a_single_line_longer_than_a_window_still_advances_the_rail() {
     let (_tmp, root) = fixture();
-    // One minified line, no newline anywhere in it.
     write(&root, "bundle.js", "a".repeat(3 * 1024 * 1024));
 
     let first = window(&root, "bundle.js", 0);
@@ -105,7 +89,6 @@ fn a_single_line_longer_than_a_window_still_advances_the_rail() {
         "the second window starts where the first did, so the rail cannot advance"
     );
 
-    // And it walks the whole file rather than merely taking one step.
     let mut offset = 0u64;
     let mut steps = 0;
     while offset < first.total {
@@ -150,7 +133,7 @@ fn a_window_measured_against_a_real_sequence_still_fits() {
     let w = window(&root, "control.txt", 0);
     assert_eq!(w.refused, None, "the window was refused");
 
-    // The sequence is stamped after the window was cut, in `Outbox::publish`.
+    // The sequence is stamped after window sizing, in `Outbox::publish`.
     let seq = u64::from(u32::MAX);
     let size = serde_json::to_string(&widest_frame_for(&w, seq))
         .unwrap()
@@ -224,7 +207,6 @@ fn a_directory_of_nine_hundred_entries_shows_five_hundred_and_says_what_it_left_
 #[test]
 fn a_file_is_text_by_its_bytes_and_never_by_its_name() {
     let (_tmp, root) = fixture();
-    // A PNG header under a name that claims otherwise.
     write(
         &root,
         "notes.txt",
@@ -232,7 +214,6 @@ fn a_file_is_text_by_its_bytes_and_never_by_its_name() {
             0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
         ],
     );
-    // And text under a name that claims to be an image.
     write(&root, "diagram.png", "digraph { a -> b }\n");
 
     let binary = window(&root, "notes.txt", 0);
@@ -273,7 +254,8 @@ fn dotted_names_are_shown() {
     assert!(names.contains(&".env"), "listed: {names:?}");
     assert!(names.contains(&".git"), "listed: {names:?}");
 
-    // And a dotted file opens, since the path field would reach it anyway.
+    // Dotted files remain accessible through the path field, so hiding them
+    // from the listing would not restrict access.
     let w = window(&root, ".env", 0);
     assert_eq!(w.refused, None);
     assert_eq!(w.text, "SECRET=1\n");

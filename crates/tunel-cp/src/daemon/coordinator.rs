@@ -1,8 +1,8 @@
 //! Authenticated, durable message routing between independent residents.
 //!
-//! The coordinator boundary lives here rather than in the MCP parser: MCP
-//! arguments never carry identity, and every decision starts from the shim
-//! connection's registered resident id and epoch.
+//! The coordinator boundary is enforced here rather than in the MCP parser:
+//! MCP arguments never carry identity, and every decision starts from the
+//! registered resident id and epoch of the shim connection.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,6 +15,9 @@ use crate::message_journal::{
 };
 use crate::registry::{ResidentRecord, ResidentState};
 use proto::payload::ExecutionKind;
+
+use super::messaging::MessageProjectionGuard;
+use super::DaemonParts;
 
 const PROJECTION_ORIGIN_VERSION: u16 = 1;
 
@@ -187,8 +190,10 @@ fn route_and_wait(
                     .lease_if_epoch(&recipient.model_id, recipient_epoch)
                     .ok_or_else(|| anyhow::anyhow!("target epoch is stale"))?;
 
-                let gates = sorted_gates(cp, &[caller_id, &recipient.model_id]);
-                let _guards = lock_gates_until(&gates, deadline)?;
+                // Only the local gates are taken. They serialise with this daemon's
+                // stops, not with a one-shot command in another process.
+                let gates = cp.lifecycle.gates(&[caller_id, &recipient.model_id]);
+                let _guards = gates.try_lock_until(deadline)?;
                 if !caller_lease.is_active() || !recipient_lease.is_active() {
                     anyhow::bail!("caller or target shim epoch is stale");
                 }
@@ -209,56 +214,66 @@ fn route_and_wait(
                     recipient_now.model_id.clone(),
                 )?;
                 let record = {
-                    let _admission = cp
-                        .coordinator_admission_gate
-                        .lock()
-                        .expect("coordinator admission gate");
-                    let reservation = cp
-                        .exchange_store
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("coordinator routing is not enabled"))?
-                        .lock()
+                    let messaging = cp
+                        .daemon()
+                        .map_err(|not| not.saying("coordinator routing is not enabled"))?
+                        .messaging();
+                    let admission = messaging.admit();
+                    let reservation = messaging
+                        .lock_exchange()
                         .expect("exchange registry")
-                        .reserve_coordinator_exchange(&principal, &recipient_now.model_id, reply)?;
+                        .reserve_coordinator_exchange(
+                            &admission,
+                            &principal,
+                            &recipient_now.model_id,
+                            reply,
+                        )?;
                     let exchange_id = reservation.exchange_id().to_owned();
-                    let record = cp
-                        .message_journal
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("coordinator routing is not enabled"))?
-                        .lock()
+                    let record = messaging
+                        .lock_journal()
                         .expect("message journal")
-                        .append_pending(MessageDraft {
-                            exchange_id,
-                            sender_id: sender_now.model_id.clone(),
-                            sender_name: sender_now.name.clone(),
-                            recipient_id: recipient_now.model_id.clone(),
-                            recipient_name: recipient_now.name.clone(),
-                            direction: MessageDirection::CoordinatorToResident,
-                            created_at_ms: proto::frame::now_ms(),
-                            text,
-                            native_context: None,
-                        })?;
+                        .append_pending(
+                            &admission,
+                            MessageDraft {
+                                exchange_id,
+                                sender_id: sender_now.model_id.clone(),
+                                sender_name: sender_now.name.clone(),
+                                recipient_id: recipient_now.model_id.clone(),
+                                recipient_name: recipient_now.name.clone(),
+                                direction: MessageDirection::CoordinatorToResident,
+                                created_at_ms: proto::frame::now_ms(),
+                                text,
+                                native_context: None,
+                            },
+                        )?;
                     durable_record = Some(record.clone());
                     #[cfg(feature = "testing")]
-                    if cp.take_coordinator_fault(CoordinatorFault::AfterMessageJournalAppend) {
+                    if cp
+                        .test_hooks
+                        .take_coordinator_fault(CoordinatorFault::AfterMessageJournalAppend)
+                    {
                         anyhow::bail!("injected failure after durable message append");
                     }
-                    cp.exchange_store
-                        .as_ref()
-                        .expect("exchange store checked above")
-                        .lock()
+                    messaging
+                        .lock_exchange()
                         .expect("exchange registry")
-                        .commit_coordinator_exchange(reservation, &record.message_id)?;
+                        .commit_coordinator_exchange(&admission, reservation, &record.message_id)?;
                     record
                 };
                 #[cfg(feature = "testing")]
-                if cp.take_coordinator_fault(CoordinatorFault::AfterExchangeCommit) {
+                if cp
+                    .test_hooks
+                    .take_coordinator_fault(CoordinatorFault::AfterExchangeCommit)
+                {
                     crash_after_commit.set(true);
                     anyhow::bail!("injected crash after exchange commit");
                 }
                 project_message(cp, &record)?;
                 #[cfg(feature = "testing")]
-                if cp.take_coordinator_fault(CoordinatorFault::BeforeMessageDispatch) {
+                if cp
+                    .test_hooks
+                    .take_coordinator_fault(CoordinatorFault::BeforeMessageDispatch)
+                {
                     anyhow::bail!("injected pre-dispatch failure");
                 }
                 let message = cp_to_resident_message(&record);
@@ -283,7 +298,10 @@ fn route_and_wait(
                     super::shims::ShimWrite::Sent => {
                         bytes_written = true;
                         #[cfg(feature = "testing")]
-                        if cp.take_coordinator_fault(CoordinatorFault::AfterMessageSocketWrite) {
+                        if cp
+                            .test_hooks
+                            .take_coordinator_fault(CoordinatorFault::AfterMessageSocketWrite)
+                        {
                             anyhow::bail!("injected persistence ambiguity after socket write");
                         }
                         transition(cp, &record.message_id, MessageOutcome::TransportAccepted)?;
@@ -313,10 +331,10 @@ fn route_and_wait(
                 let principal =
                     ReplyPrincipal::from_authenticated_independent_shim(sender.model_id.clone())?;
                 let metadata = cp
-                    .exchange_store
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("coordinator routing is not enabled"))?
-                    .lock()
+                    .daemon()
+                    .map_err(|not| not.saying("coordinator routing is not enabled"))?
+                    .messaging()
+                    .lock_exchange()
                     .expect("exchange registry")
                     .authorize_reply(&exchange_id, &principal)?;
                 if metadata.recipient_id != sender.model_id {
@@ -347,8 +365,10 @@ fn route_and_wait(
                     .shims
                     .lease_if_epoch(&recipient.model_id, recipient_epoch)
                     .ok_or_else(|| anyhow::anyhow!("coordinator shim epoch is stale"))?;
-                let gates = sorted_gates(cp, &[caller_id, &recipient.model_id]);
-                let _guards = lock_gates_until(&gates, deadline)?;
+                // Only the local gates are taken. They serialise with this daemon's
+                // stops, not with a one-shot command in another process.
+                let gates = cp.lifecycle.gates(&[caller_id, &recipient.model_id]);
+                let _guards = gates.try_lock_until(deadline)?;
                 if !sender_lease.is_active() || !recipient_lease.is_active() {
                     anyhow::bail!("caller or coordinator shim epoch is stale");
                 }
@@ -363,35 +383,43 @@ fn route_and_wait(
                     Some(recipient_epoch),
                 )?;
                 let record = {
-                    let _admission = cp
-                        .coordinator_admission_gate
-                        .lock()
-                        .expect("coordinator admission gate");
-                    cp.message_journal
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("coordinator routing is not enabled"))?
-                        .lock()
+                    let messaging = cp
+                        .daemon()
+                        .map_err(|not| not.saying("coordinator routing is not enabled"))?
+                        .messaging();
+                    let admission = messaging.admit();
+                    messaging
+                        .lock_journal()
                         .expect("message journal")
-                        .append_pending(MessageDraft {
-                            exchange_id: metadata.exchange_id,
-                            sender_id: sender_now.model_id.clone(),
-                            sender_name: sender_now.name.clone(),
-                            recipient_id: recipient_now.model_id.clone(),
-                            recipient_name: recipient_now.name.clone(),
-                            direction: MessageDirection::ResidentToCoordinator,
-                            created_at_ms: proto::frame::now_ms(),
-                            text,
-                            native_context: None,
-                        })?
+                        .append_pending(
+                            &admission,
+                            MessageDraft {
+                                exchange_id: metadata.exchange_id,
+                                sender_id: sender_now.model_id.clone(),
+                                sender_name: sender_now.name.clone(),
+                                recipient_id: recipient_now.model_id.clone(),
+                                recipient_name: recipient_now.name.clone(),
+                                direction: MessageDirection::ResidentToCoordinator,
+                                created_at_ms: proto::frame::now_ms(),
+                                text,
+                                native_context: None,
+                            },
+                        )?
                 };
                 durable_record = Some(record.clone());
                 #[cfg(feature = "testing")]
-                if cp.take_coordinator_fault(CoordinatorFault::AfterMessageJournalAppend) {
+                if cp
+                    .test_hooks
+                    .take_coordinator_fault(CoordinatorFault::AfterMessageJournalAppend)
+                {
                     anyhow::bail!("injected failure after durable message append");
                 }
                 project_message(cp, &record)?;
                 #[cfg(feature = "testing")]
-                if cp.take_coordinator_fault(CoordinatorFault::BeforeMessageDispatch) {
+                if cp
+                    .test_hooks
+                    .take_coordinator_fault(CoordinatorFault::BeforeMessageDispatch)
+                {
                     anyhow::bail!("injected pre-dispatch failure");
                 }
                 let message = cp_to_resident_message(&record);
@@ -418,7 +446,10 @@ fn route_and_wait(
                     super::shims::ShimWrite::Sent => {
                         bytes_written = true;
                         #[cfg(feature = "testing")]
-                        if cp.take_coordinator_fault(CoordinatorFault::AfterMessageSocketWrite) {
+                        if cp
+                            .test_hooks
+                            .take_coordinator_fault(CoordinatorFault::AfterMessageSocketWrite)
+                        {
                             anyhow::bail!("injected persistence ambiguity after socket write");
                         }
                         transition(cp, &record.message_id, MessageOutcome::TransportAccepted)?;
@@ -472,8 +503,9 @@ fn route_and_wait(
         }
         if Instant::now() >= deadline {
             #[cfg(feature = "testing")]
-            let transition_failed =
-                cp.take_coordinator_fault(CoordinatorFault::FailDeadlineUnknownTransition);
+            let transition_failed = cp
+                .test_hooks
+                .take_coordinator_fault(CoordinatorFault::FailDeadlineUnknownTransition);
             #[cfg(not(feature = "testing"))]
             let transition_failed = false;
             if transition_failed {
@@ -569,16 +601,18 @@ fn authenticated_reply_recipient(cp: &super::Cp, caller_id: &str, epoch: Option<
         return false;
     };
     if caller.execution.kind != ExecutionKind::Independent
-        || cp.retirement_store.as_ref().is_some_and(|store| {
-            !store
+        || cp.daemon().is_ok_and(|daemon| {
+            !daemon
+                .retirement()
                 .lock()
                 .expect("retirement store")
                 .permits_state_recreation(caller_id)
                 .unwrap_or(false)
         })
-        || cp.message_journal.as_ref().is_some_and(|store| {
-            store
-                .lock()
+        || cp.daemon().is_ok_and(|daemon| {
+            daemon
+                .messaging()
+                .lock_journal()
                 .expect("message journal")
                 .participant_is_retired(caller_id)
                 .unwrap_or(true)
@@ -586,8 +620,8 @@ fn authenticated_reply_recipient(cp: &super::Cp, caller_id: &str, epoch: Option<
     {
         return false;
     }
-    // Discovery is stable for the lifetime of an MCP session. This advertises
-    // only the operation shape; `route_and_wait` still requires the exact
+    // Discovery is stable for the lifetime of an MCP session, and this result
+    // only advertises the operation. `route_and_wait` still requires the exact
     // durable exchange binding and revalidates its coordinator before dispatch.
     true
 }
@@ -608,8 +642,9 @@ fn ensure_routable(
     if cp.shims.registered_at(id, epoch).is_none() {
         anyhow::bail!("target shim epoch is stale");
     }
-    if cp.retirement_store.as_ref().is_some_and(|store| {
-        !store
+    if cp.daemon().is_ok_and(|daemon| {
+        !daemon
+            .retirement()
             .lock()
             .expect("retirement store")
             .permits_state_recreation(id)
@@ -617,9 +652,10 @@ fn ensure_routable(
     }) {
         anyhow::bail!("target is retired");
     }
-    if cp.message_journal.as_ref().is_some_and(|store| {
-        store
-            .lock()
+    if cp.daemon().is_ok_and(|daemon| {
+        daemon
+            .messaging()
+            .lock_journal()
             .expect("message journal")
             .participant_is_retired(id)
             .unwrap_or(true)
@@ -627,41 +663,6 @@ fn ensure_routable(
         anyhow::bail!("target is retired");
     }
     Ok(())
-}
-
-fn sorted_gates(cp: &super::Cp, ids: &[&str]) -> Vec<Arc<std::sync::Mutex<()>>> {
-    let mut ids = ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
-    ids.sort();
-    ids.dedup();
-    ids.iter().map(|id| cp.stop_gate(id)).collect()
-}
-
-fn lock_gates_until<'a>(
-    gates: &'a [Arc<std::sync::Mutex<()>>],
-    deadline: Instant,
-) -> anyhow::Result<Vec<std::sync::MutexGuard<'a, ()>>> {
-    let mut guards = Vec::with_capacity(gates.len());
-    for gate in gates {
-        loop {
-            if Instant::now() >= deadline {
-                anyhow::bail!("resident lifecycle gate remained busy until the message deadline");
-            }
-            match gate.try_lock() {
-                Ok(guard) => {
-                    if Instant::now() >= deadline {
-                        anyhow::bail!("message outcome deadline elapsed during gate admission");
-                    }
-                    guards.push(guard);
-                    break;
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(std::sync::TryLockError::Poisoned(_)) => panic!("resident gate poisoned"),
-            }
-        }
-    }
-    Ok(guards)
 }
 
 fn current_pair(
@@ -718,19 +719,21 @@ fn transition(
         // Retirement holds admission from capacity preflight through its
         // tombstone and outcome write. Every other outcome mutation uses the
         // same serialization, then releases admission before projection.
-        let _admission = cp
-            .coordinator_admission_gate
-            .lock()
-            .expect("coordinator admission gate");
-        cp.message_journal
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("message journal unavailable"))?
-            .lock()
+        let messaging = cp
+            .daemon()
+            .map_err(|not| not.saying("message journal unavailable"))?
+            .messaging();
+        let admission = messaging.admit();
+        messaging
+            .lock_journal()
             .expect("message journal")
-            .transition_outcome(message_id, next, proto::frame::now_ms())?
+            .transition_outcome(&admission, message_id, next, proto::frame::now_ms())?
     };
     #[cfg(feature = "testing")]
-    if cp.take_coordinator_fault(CoordinatorFault::ProjectionAfterDurableOutcome) {
+    if cp
+        .test_hooks
+        .take_coordinator_fault(CoordinatorFault::ProjectionAfterDurableOutcome)
+    {
         tracing::warn!(
             message_id,
             "injected projection failure after durable coordinator outcome"
@@ -798,38 +801,45 @@ fn terminal_or_unknown(cp: &super::Cp, fallback: &MessageRecord, detail: String)
 }
 
 fn journal_get(cp: &super::Cp, message_id: &str) -> anyhow::Result<Option<MessageRecord>> {
-    cp.message_journal
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("message journal unavailable"))?
-        .lock()
+    cp.daemon()
+        .map_err(|not| not.saying("message journal unavailable"))?
+        .messaging()
+        .lock_journal()
         .expect("message journal")
         .get(message_id)
 }
 
 fn project_message(cp: &super::Cp, record: &MessageRecord) -> anyhow::Result<()> {
-    let _projection = cp
-        .message_projection_gate
-        .lock()
-        .expect("message projection gate");
-    project_message_gated(cp, record)
+    let projection = cp
+        .daemon()
+        .map_err(|not| not.saying("message journal unavailable"))?
+        .messaging()
+        .project();
+    project_message_gated(cp, &projection, record)
 }
 
-/// The caller already owns `message_projection_gate`. Keeping this separate
-/// lets retirement serialize projection repair and trace unlink without
-/// recursively taking the same mutex.
-fn project_message_gated(cp: &super::Cp, record: &MessageRecord) -> anyhow::Result<()> {
-    let projections = cp
-        .message_journal
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("message journal unavailable"))?
-        .lock()
+/// The caller already holds the message projection gate, as the
+/// `projection_gate` argument requires. A separate function lets retirement
+/// serialize projection repair and trace unlink without recursively taking
+/// the same mutex.
+fn project_message_gated(
+    cp: &super::Cp,
+    projection_gate: &MessageProjectionGuard<'_>,
+    record: &MessageRecord,
+) -> anyhow::Result<()> {
+    let messaging = cp
+        .daemon()
+        .map_err(|not| not.saying("message journal unavailable"))?
+        .messaging();
+    let projections = messaging
+        .lock_journal()
         .expect("message journal")
         .projection_work()?
         .into_iter()
         .filter(|projection| projection.message_id == record.message_id)
         .collect::<Vec<_>>();
     #[cfg(feature = "testing")]
-    cp.wait_on_coordinator_projection_barrier_for_test();
+    cp.test_hooks.wait_on_coordinator_projection_barrier();
     for projection in projections {
         if !participant_may_be_projected(cp, &projection.participant_id)? {
             continue;
@@ -854,12 +864,11 @@ fn project_message_gated(cp: &super::Cp, record: &MessageRecord) -> anyhow::Resu
         if !existing {
             cp.record_marker(&projection.participant_id, projection_body(&projection))?;
         }
-        cp.message_journal
-            .as_ref()
-            .expect("message journal")
-            .lock()
+        messaging
+            .lock_journal()
             .expect("message journal")
             .record_projection_receipt(
+                projection_gate,
                 &projection.message_id,
                 &projection.participant_id,
                 projection.stage,
@@ -869,19 +878,20 @@ fn project_message_gated(cp: &super::Cp, record: &MessageRecord) -> anyhow::Resu
     Ok(())
 }
 
-/// Completes every missing stage for exchanges touching `retired_id` while
-/// the caller owns `message_projection_gate`. The journal's retirement
-/// tombstone excludes the retired side; only surviving participant work is
-/// projected and receipted.
+/// Completes every missing stage for exchanges involving `retired_id`. The
+/// caller holds the message projection gate, as the `projection` argument
+/// requires. The journal's retirement tombstone excludes the retired side, so
+/// only the surviving participant's work is projected and receipted.
 pub(super) fn project_retired_survivors_gated(
     cp: &super::Cp,
+    projection: &MessageProjectionGuard<'_>,
     retired_id: &str,
 ) -> anyhow::Result<()> {
-    let Some(journal) = &cp.message_journal else {
+    let Some(messaging) = cp.daemon().ok().map(DaemonParts::messaging) else {
         return Ok(());
     };
     let records = {
-        let journal = journal.lock().expect("message journal");
+        let journal = messaging.lock_journal().expect("message journal");
         let mut seen = std::collections::BTreeSet::new();
         journal
             .projection_work()?
@@ -899,7 +909,7 @@ pub(super) fn project_retired_survivors_gated(
             .collect::<Vec<_>>()
     };
     for record in records {
-        project_message_gated(cp, &record)?;
+        project_message_gated(cp, projection, &record)?;
     }
     Ok(())
 }
@@ -944,7 +954,7 @@ fn participant_may_be_projected(cp: &super::Cp, participant_id: &str) -> anyhow:
     {
         return Ok(false);
     }
-    if let Some(retirement) = &cp.retirement_store {
+    if let Some(retirement) = cp.daemon().ok().map(DaemonParts::retirement) {
         if !retirement
             .lock()
             .expect("retirement store")
@@ -961,7 +971,7 @@ pub(super) fn reconcile(cp: &super::Cp) -> anyhow::Result<()> {
 }
 
 pub(super) fn reconcile_at(cp: &super::Cp, now_ms: u64) -> anyhow::Result<()> {
-    let Some(journal) = &cp.message_journal else {
+    let Some(messaging) = cp.daemon().ok().map(DaemonParts::messaging) else {
         return Ok(());
     };
     {
@@ -969,19 +979,16 @@ pub(super) fn reconcile_at(cp: &super::Cp, now_ms: u64) -> anyhow::Result<()> {
         // through its tombstone and outcome settlement. Deadline
         // reconciliation changes that same serialized shape, so it may run
         // only before or after the complete retirement sequence.
-        let _admission = cp
-            .coordinator_admission_gate
-            .lock()
-            .expect("coordinator admission gate");
-        journal
-            .lock()
+        let admission = messaging.admit();
+        messaging
+            .lock_journal()
             .expect("message journal")
-            .reconciliation_work(now_ms)?;
+            .reconciliation_work(&admission, now_ms)?;
     }
     let records = {
-        // A pending row is only a projection source. It contains no dispatch
-        // token and this function never writes text to a shim.
-        let journal = journal.lock().expect("message journal");
+        // A pending row is used only for projection. It contains no dispatch
+        // token, and this function never writes text to a shim.
+        let journal = messaging.lock_journal().expect("message journal");
         let mut seen = std::collections::BTreeSet::new();
         journal
             .projection_work()?
@@ -1010,13 +1017,15 @@ pub(super) fn accept_outcome(
     outcome: ResidentMessageOutcome,
 ) -> anyhow::Result<()> {
     // The sender holds this same gate through its socket write and durable
-    // TransportAccepted transition. The recipient shim can react immediately
+    // TransportAccepted transition. The recipient shim can report immediately
     // after reading the bytes, so serializing this small journal update behind
-    // that transition prevents a valid fast result from being dropped as an
+    // that transition keeps a valid fast result from being dropped as an
     // illegal Pending -> HarnessAccepted jump. This does not wait on the
-    // harness; it runs only after the harness has produced its result.
-    let gate = cp.stop_gate(model_id);
-    let _guard = gate.lock().expect("resident gate");
+    // harness, it runs only after the harness has produced its result.
+    // Only the local gate is taken. It serialises with this daemon's stops,
+    // not with a one-shot command in another process.
+    let gate = cp.lifecycle.gate(model_id);
+    let _guard = gate.lock();
     let epoch = epoch.ok_or_else(|| anyhow::anyhow!("message outcome has no shim epoch"))?;
     if cp.shims.registered_at(model_id, epoch).is_none() {
         anyhow::bail!("message outcome came from a stale shim epoch");
@@ -1038,9 +1047,10 @@ pub(super) fn accept_outcome(
     Ok(())
 }
 
-/// What a sender is told when the recipient's harness took the text but has no
-/// way to say it read it. Worded as exactly what is known, so a model does not
-/// read silence as failure and send again.
+/// The detail returned to a sender when the recipient's harness accepted the
+/// text but has no read confirmation. It states exactly what is known, so the
+/// sending model does not treat the missing confirmation as a failure and
+/// send again.
 const DELIVERED_DETAIL: &str = "delivered to the session; Claude does not confirm it read it";
 
 fn message_response(record: &MessageRecord) -> McpResponse {
@@ -1108,6 +1118,7 @@ fn send_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::lifecycle_claims::Lifecycle;
     use crate::launcher::{LaunchSpec, Liveness, Peer, ResidentLauncher, StopOutcome};
     use crate::message_journal::MessageDraft;
     use crate::registry::{Registry, ResidentRecord};
@@ -1185,30 +1196,34 @@ mod tests {
             .bind();
         let _worker = crate::testing::connect_shim(&cp, "worker");
         let epoch = cp.shims.current_epoch("worker").unwrap();
-        let message = cp
-            .message_journal
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .append_pending(MessageDraft {
-                exchange_id: "exchange-race-1".into(),
-                sender_id: "coordinator".into(),
-                sender_name: "Planner".into(),
-                recipient_id: "worker".into(),
-                recipient_name: "Implementer".into(),
-                direction: MessageDirection::CoordinatorToResident,
-                created_at_ms: proto::frame::now_ms(),
-                text: "accepted as soon as the shim receives it".into(),
-                native_context: None,
-            })
-            .unwrap();
+        let message = {
+            let messaging = cp.daemon().unwrap().messaging();
+            let admission = messaging.admit();
+            messaging
+                .lock_journal()
+                .unwrap()
+                .append_pending(
+                    &admission,
+                    MessageDraft {
+                        exchange_id: "exchange-race-1".into(),
+                        sender_id: "coordinator".into(),
+                        sender_name: "Planner".into(),
+                        recipient_id: "worker".into(),
+                        recipient_name: "Implementer".into(),
+                        direction: MessageDirection::CoordinatorToResident,
+                        created_at_ms: proto::frame::now_ms(),
+                        text: "accepted as soon as the shim receives it".into(),
+                        native_context: None,
+                    },
+                )
+                .unwrap()
+        };
 
-        // The route worker still owns this gate after its socket write and
-        // until it records transport-accepted. A very fast harness can report
-        // its correlated result in precisely that interval.
-        let gate = cp.stop_gate("worker");
-        let guard = gate.lock().unwrap();
+        // The route worker holds this gate from its socket write until it
+        // records transport-accepted. A very fast harness can report its
+        // correlated result within that interval.
+        let gate = cp.lifecycle.gate("worker");
+        let guard = gate.lock();
         let (started_tx, started_rx) = mpsc::channel();
         let worker_cp = Arc::clone(&cp);
         let message_id = message.message_id.clone();
@@ -1235,11 +1250,16 @@ mod tests {
 
     #[test]
     fn sorted_resident_gates_expire_before_the_relay_deadline() {
-        let gate = Arc::new(std::sync::Mutex::new(()));
-        let held = gate.lock().unwrap();
-        let gates = vec![Arc::clone(&gate)];
+        let lifecycle = Lifecycle::new(
+            #[cfg(feature = "testing")]
+            Default::default(),
+        );
+        let gate = lifecycle.gate("worker");
+        let held = gate.lock();
+        let gates = lifecycle.gates(&["worker"]);
         let started = Instant::now();
-        let error = lock_gates_until(&gates, started + Duration::from_millis(40))
+        let error = gates
+            .try_lock_until(started + Duration::from_millis(40))
             .expect_err("a busy lifecycle gate cannot consume the MCP relay timeout");
         assert!(error.to_string().contains("gate remained busy"));
         assert!(started.elapsed() < Duration::from_millis(500));

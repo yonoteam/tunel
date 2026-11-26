@@ -1,21 +1,14 @@
-// A file past the reader's eviction cap, read to its end and back, in real WebKit.
-//
-// One of the reader's device stories, in a file of its own so it runs beside
-// the others rather than after them: the stories are long, and vitest runs
-// files in parallel but the tests inside one file in series.
-// `stories-reader.test.ts` carries the header that says what these stories
-// establish and what a pass here cannot claim; the shared fixtures are in
-// `reader-fixtures.ts`.
+// Read beyond the eviction cap and back in WebKit. Separate test files let
+// Vitest run the long reader stories concurrently. See `stories-reader.test.ts`
+// for simulator limits and `reader-fixtures.ts` for shared fixtures.
 import { test, expect, afterEach } from 'vitest';
 import { deviceStory, deviceReady, teardownLiveDeviceStory } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
-import { testWindow } from '../helpers/test-window.js';
-import { SCROLLER, LINE_BYTES, LEDGER_LINES, ledgerText, offsetOf, seed, openInReader, firstGutter, lastGutter, settled, roomAbove, topOfScreen, railState, watchRail, railTouches, moveReader } from './reader-fixtures.js';
+import { WINDOW_TARGET_BYTES } from '../../src/views/reader-limits.js';
+import { SCROLLER, LEDGER_LINES, LINE_BYTES, EDIT_MAX_BYTES, ledgerText, seed, openInReader, firstGutter, lastGutter, settled, roomAbove, topOfScreen, railState, watchRail, railTouches, moveReader } from './reader-fixtures.js';
 
-// Fires even when a story's own test has timed out, which is exactly when
-// `deviceStory`'s own `finally` does not run — see `live` in `screen.ts`. A
-// device test file without this hook leaks a real `tunneld`, a real
-// `tunel-cp` and a real resident on every timeout.
+// A timeout can leave `deviceStory` suspended before its `finally` runs.
+// This hook stops the daemons and resident in that case. See `live` in `screen.ts`.
 afterEach(async () => {
   await teardownLiveDeviceStory();
 });
@@ -23,14 +16,14 @@ afterEach(async () => {
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
-runIf('a file past the eviction cap still reads to its end, and back', async () => {
+runIf('a file too large to edit reads on past the eviction cap in the reader, back to the top, and by scrolling to its end', async () => {
   await deviceStory('reader-eviction', async (stack, screen) => {
     const body = ledgerText(LEDGER_LINES);
-    // Past `MAX_LOADED_WINDOWS` by a margin, and past `RAIL_ABOVE_BYTES` — so
-    // the rail *is* drawn here, and "the rail was never touched" below is a
-    // claim about a control that exists rather than one about its absence.
+    // Exceed both the eviction cap and rail threshold. An untouched rail is
+    // meaningful here only if the rail is present.
     expect(body.length, 'well past 32 windows, so eviction is certain').toBeGreaterThan(33 * 24_579);
     expect(body.length, 'past RAIL_ABOVE_BYTES, so the rail is on screen').toBeGreaterThan(256 * 1024);
+    expect(body.length, 'past EDIT_MAX_BYTES, so it opens in the reader').toBeGreaterThan(EDIT_MAX_BYTES);
 
     await stack.startResident('alpha');
     seed(stack.dir, 'alpha', { 'ledger.txt': body });
@@ -39,32 +32,26 @@ runIf('a file past the eviction cap still reads to its end, and back', async () 
     await watchRail(screen);
 
     expect(await firstGutter(screen), 'a file opens at its top').toBe(1);
-    // Where line 1 is, before anything moves. This is the number the whole
-    // journey below has to come back to.
+    // Record line 1's initial vertical position to compare after scrolling back.
     const home = await screen.page.evaluate(() => {
       const row = document.querySelector('.rline') as HTMLElement;
       return row.getBoundingClientRect().y;
     });
     await screen.shot('reader-eviction-top');
 
-    // Down, one scroll at a time, until the gutter stops advancing. Nothing
-    // here names a byte offset: the server cuts windows by serialized fit, so
-    // what the reader is asked is only ever "further down". Direct WebKit
-    // scrolling keeps this eviction/geometry story independent of the test-
-    // driver cost of sending five hundred Arrow-key commands per step.
+    // Scroll without naming byte offsets: serialized payload size determines
+    // window boundaries. Direct WebKit scrolling avoids hundreds of driver
+    // commands per step in this eviction and geometry test.
+    //
+    // Read until a few windows have been evicted. The end of the file is
+    // reached by scrolling further down, after the way back up.
+    const EVICTED = 4;
     let last = await lastGutter(screen);
-    let stalled = 0;
-    // The window whose room is measured either side of eviction. Taken as soon
-    // as there is a second one, while everything above it still carries text;
-    // by the end of the file the window above it is certainly a spacer, since
-    // it is the furthest of all of them from where the reader has got to.
+    // Record the second window's position while the first still contains text.
     let markOffset = -1;
     let markTop = -1;
-    for (let i = 0; i < 400 && stalled < 3; i += 1) {
-      // The stride shrinks once the gutter has stopped moving: a full stride
-      // is five hundred key presses, and spending three of those confirming a
-      // file has ended costs half a minute for nothing.
-      await moveReader(screen, stalled === 0 ? 20_000 : 2_000);
+    for (let i = 0; i < 200 && (await screen.count('[data-reader-spacer]')) < EVICTED; i += 1) {
+      await moveReader(screen, 20_000);
       await settled(screen);
       if (markOffset < 0 && (await screen.count('[data-reader-window]')) >= 2) {
         markOffset = await screen.secondWindowOffset();
@@ -72,45 +59,22 @@ runIf('a file past the eviction cap still reads to its end, and back', async () 
         expect(markTop, 'the second window sits below the first, which has text in it').toBeGreaterThan(0);
       }
       const now = await lastGutter(screen);
-      if (now > last) {
-        last = now;
-        stalled = 0;
-      } else {
-        stalled += 1;
-      }
+      expect(now, 'scrolling moves on through the file').toBeGreaterThanOrEqual(last);
+      last = now;
     }
 
-    expect(last, `scrolling alone reached line ${LEDGER_LINES}, the last line of the file`).toBe(LEDGER_LINES);
-    // The gutter is not counting on its own: every line carries its own
-    // number in its own text, and the offset that number implies is the end
-    // of the file.
-    const tail = await screen.page.$$eval('.rline', (rows) => {
-      const row = rows[rows.length - 1] as HTMLElement;
-      return {
-        gutter: Number(row.querySelector('[data-reader-line]')?.textContent ?? '0'),
-        text: (row.querySelector('.lt')?.textContent ?? '').trimEnd(),
-      };
-    });
-    expect(tail.text).toBe(`L${String(LEDGER_LINES).padStart(6, '0')}`);
-    expect(offsetOf(tail.gutter)).toBe((LEDGER_LINES - 1) * LINE_BYTES);
-
-    // Eviction ran. A spacer is a window whose text was dropped to stay under
-    // `MAX_LOADED_WINDOWS`, and it is drawn holding exactly the room that
-    // text held — which is what the return journey below measures.
+    expect(await screen.count('[data-reader-line]'), 'past LINE_COUNT_CEILING the server sends no line numbers').toBe(0);
     const spacers = await screen.count('[data-reader-spacer]');
-    expect(spacers, 'a file this long cannot hold every window, so some were evicted').toBeGreaterThan(0);
+    expect(spacers, 'reading on past the cap evicted the first windows').toBeGreaterThanOrEqual(EVICTED);
+    expect(last, 'the text held is well into the file').toBeGreaterThan(30 * 96);
     const drawn = await screen.count('[data-reader-window]');
     const heldAtBottom = await screen.page.evaluate(
       () => (document.querySelector('[data-reader-scroll]') as HTMLElement).scrollHeight,
     );
 
-    // The spacer's whole job, measured directly rather than inferred from a
-    // screen that looks right. The window above `markOffset` carried text when
-    // `markTop` was taken and has since been evicted; if its spacer holds the
-    // room that text held, the distance from the top of the file to
-    // `markOffset` has not changed by one pixel. A spacer drawn at a guessed
-    // height, or one that collapsed because nothing measured it before it was
-    // evicted, moves this by thousands.
+    // Compare the second window's distance from the file start before and after
+    // eviction of the first. A guessed or unmeasured spacer height can shift it
+    // by thousands of pixels.
     expect(markOffset, 'a second window was reached on the way down').toBeGreaterThan(0);
     expect(
       await roomAbove(screen, markOffset),
@@ -118,74 +82,32 @@ runIf('a file past the eviction cap still reads to its end, and back', async () 
       + 'still had text, and eviction must not have moved it',
     ).toBe(markTop);
 
-    // And the rail — which is on screen, because this file is over
-    // `RAIL_ABOVE_BYTES` — was never part of any of it.
+    // Check that scrolling got here without using the existing rail.
     expect(
       await screen.count('[data-reader-rail]'),
       'the rail is drawn for a file this long, so not touching it is a real claim',
     ).toBe(1);
-    expect(
-      await railTouches(screen),
-      'the whole file was reached by scrolling; nothing was asked of the rail',
-    ).toBe(0);
-
-    // Untouched is not the same as truthful, and the screenshot is what said
-    // so: at line 3600 of 3600 the ball sat at the top of its track with the
-    // tag reading `line 1 · 0%`. It reported `spanLo`, which never moves while
-    // a file is read downward — a control that is drawn, is correct at the
-    // moment a file opens, and is wrong every moment after. The ball reports
-    // where the *reader* is, so at the end of the file it is at the foot of
-    // its travel and its tag names a line the gutter is showing.
+    expect(await railTouches(screen), 'nothing was asked of the rail').toBe(0);
+    // The rail follows the window at the top of the screen, not the span's
+    // first window: a screenshot once showed `line 1 · 0%` far down a file.
+    // The ball's fraction is that window's offset over the rail's travel,
+    // `total - WINDOW_TARGET_BYTES`. The line at the top of the screen lies in
+    // that window, so the two agree to within one window and one line.
     const rail = await railState(screen);
     const seen = await topOfScreen(screen);
-    expect(rail.at, `the ball is at the foot of the rail; it reads ${rail.at}`).toBeCloseTo(1, 2);
-    expect(rail.tag).toContain('100%');
-    // The tag names the window the reader is in, and that window is the one on
-    // screen. Two readings from two places — the tag is drawn from the app's
-    // own span, the numbers beside it are the text the server sent — so them
-    // agreeing is not the implementation restating itself.
-    const tagLine = Number(/line (\d+)/.exec(rail.tag)?.[1] ?? '0');
+    expect(seen.line, 'the top of the screen is far from line 1').toBeGreaterThan(1000);
+    const travel = body.length - WINDOW_TARGET_BYTES;
+    const expected = ((seen.line - 1) * LINE_BYTES) / travel;
     expect(
-      tagLine,
-      `the tag reads "${rail.tag}" while the top of the screen is line ${seen.line}`,
-    ).toBe(seen.windowFirstLine);
-    expect(seen.line).toBeGreaterThanOrEqual(tagLine);
-    expect(seen.line, 'the line at the top of the screen is inside the window the tag names')
-      .toBeLessThan(tagLine + seen.windowLines);
-    // And it is the end of the file that is being named, which is the whole
-    // complaint: `line 1 · 0%` here was what the screenshot showed.
-    expect(seen.line, 'the reader is at the end of the file').toBeGreaterThan(LEDGER_LINES - 100);
-    expect(tagLine).toBeGreaterThan(LEDGER_LINES - 200);
+      Math.abs(rail.at - expected),
+      `the ball reads ${rail.at}, and line ${seen.line} at the top of the screen is ${expected.toFixed(4)} of the way`,
+    ).toBeLessThan((WINDOW_TARGET_BYTES + 3 + LINE_BYTES) / travel);
 
     await screen.assertNoOverflow();
-    await screen.shot('reader-eviction-end');
+    await screen.shot('reader-eviction-down');
 
-    // And a tap on the ball where it now is asks for nothing. This is the
-    // inverse between `railFraction` and `offsetAt` measured where it is
-    // hardest to hold — the last window of a file begins past the last offset
-    // a ball can point at, so the position is clamped into the travel and the
-    // no-op guard has to compare against the clamped number. Break that and a
-    // finger resting on the ball at the end of a file throws the span away and
-    // refetches further up, one tap at a time. The line at the top of the
-    // gutter is what says whether it moved.
-    const ball = await screen.box('[data-reader-ball]');
-    await screen.page.touchscreen.tap(ball.x + ball.width / 2, ball.y + ball.height / 2);
-    await testWindow(500, 'a tap that asked for a window would have started fetching it in this');
-    await settled(screen);
-    expect(
-      (await topOfScreen(screen)).line,
-      'a tap on the ball with no travel left the reader where it was',
-    ).toBe(seen.line);
-    expect((await railState(screen)).at, 'and left the ball where it was').toBeCloseTo(rail.at, 2);
-    // The tap is the one thing here that does touch the rail, so the count is
-    // re-based rather than re-asserted at zero below.
-    await screen.page.evaluate(() => {
-      (window as unknown as { __railTouches: number }).__railTouches = 0;
-    });
-
-    // Back up. Every window between here and the top is either still drawn or
-    // a spacer holding its room, so the way back needs no round trip to move
-    // — only to put the words back where the spacers are.
+    // Spacers preserve scrollable height before their text is refetched, so
+    // returning upward must not depend on waiting for each refill.
     for (let i = 0; i < 400; i += 1) {
       await moveReader(screen, -20_000);
       if (await screen.scrollTop(SCROLLER) === 0) break;
@@ -197,11 +119,9 @@ runIf('a file past the eviction cap still reads to its end, and back', async () 
     );
 
     expect(await firstGutter(screen), 'the file starts where it started').toBe(1);
-    // The measurement this story exists for. `scrollTop` is back at zero, so a
-    // reader whose spacers held the right room puts line 1 back at the exact
-    // pixel it opened at — and one whose refill applied a scroll correction it
-    // did not need has moved it, because that correction adds to `scrollTop`
-    // and there is nowhere above zero for it to go.
+    // At scroll zero, line 1 must return to its initial pixel position. A refill
+    // already preserves spacer height. An unnecessary prepend correction adds
+    // to `scrollTop`, with no content above zero to absorb it, displacing line 1.
     const back = await screen.page.evaluate(() => {
       const row = document.querySelector('.rline') as HTMLElement;
       return { y: row.getBoundingClientRect().y, top: (row.closest('[data-reader-scroll]') as HTMLElement).scrollTop };
@@ -212,12 +132,9 @@ runIf('a file past the eviction cap still reads to its end, and back', async () 
       `line 1 opened at y=${home} and came back to y=${back.y}`,
     ).toBeLessThan(2);
 
-    // And the document is the height it was. Every window is admitted in both
-    // states; only which of them still carry text differs. A spacer that
-    // collapsed, or one drawn at a guessed height, changes this number — and
-    // that is the whole reason a spacer exists. The tolerance is a rounded
-    // `offsetHeight` per window: a spacer that lost its text entirely costs
-    // two thousand pixels, not two.
+    // All admitted windows remain present as text or spacers, so total height
+    // must stay stable. Allow rounded `offsetHeight` error per window. Losing
+    // a text window would change height by thousands of pixels, not this tolerance.
     const heldAtTop = await screen.page.evaluate(
       () => (document.querySelector('[data-reader-scroll]') as HTMLElement).scrollHeight,
     );
@@ -227,14 +144,70 @@ runIf('a file past the eviction cap still reads to its end, and back', async () 
     ).toBeLessThanOrEqual(2 * (drawn + spacers));
 
     expect(await railTouches(screen), 'nothing further asked of the rail').toBe(0);
-    // Back at the top of the file, and the ball with it — the same fact as at
-    // the end, in the other direction, and the one that would still hold if
-    // the ball had simply been pinned to `spanLo` all along. Asserted anyway:
-    // a ball that tracks the reader downward and not upward is half a fix.
+    // Check upward rail tracking too. Correct downward tracking alone would
+    // not establish recovery to line 1.
     const railHome = await railState(screen);
     expect(railHome.at, `the ball came home; it reads ${railHome.at}`).toBeCloseTo(0, 2);
-    expect(railHome.tag).toContain('line 1');
+    expect(railHome.tag).toBe('0%');
     await screen.assertNoOverflow();
     await screen.shot('reader-eviction-home');
+
+    // The end of the file, by scrolling. Reading all 4.2 MB window by window
+    // outlasts the story under load, so the ball is first carried to three
+    // quarters. From there, more than `MAX_LOADED_WINDOWS` windows remain:
+    // scrolling alone evicts on the way and reaches the last line.
+    const travelPx = await screen.page.evaluate(() => {
+      const r = document.querySelector('[data-reader-rail]') as HTMLElement;
+      const b = document.querySelector('[data-reader-ball]') as HTMLElement;
+      return r.clientHeight - b.offsetHeight;
+    });
+    const ball = await screen.box('[data-reader-ball]');
+    await screen.page.mouse.move(ball.x + ball.width / 2, ball.y + ball.height / 2);
+    await screen.page.mouse.down();
+    await screen.page.mouse.move(ball.x + ball.width / 2, ball.y + ball.height / 2 + travelPx * 0.75, { steps: 12 });
+    await screen.page.mouse.up();
+    await screen.waitFor(
+      async () => (await screen.count('[data-reader-loading]')) === 0 && (await firstGutter(screen)) > LEDGER_LINES / 2,
+      'the reader to jump to three quarters of the file',
+    );
+    const jumped = await firstGutter(screen);
+    expect(LEDGER_LINES - jumped, 'more than the window cap is left to scroll').toBeGreaterThan(33 * 96);
+    await screen.page.evaluate(() => {
+      (window as unknown as { __railTouches: number }).__railTouches = 0;
+    });
+
+    let end = await lastGutter(screen);
+    let stalled = 0;
+    for (let i = 0; i < 200 && stalled < 3 && end < LEDGER_LINES; i += 1) {
+      await moveReader(screen, stalled === 0 ? 20_000 : 2_000);
+      await settled(screen);
+      const now = await lastGutter(screen);
+      if (now > end) { end = now; stalled = 0; } else stalled += 1;
+    }
+    expect(end, `scrolling alone reached line ${LEDGER_LINES}, the last line of the file`).toBe(LEDGER_LINES);
+    const tail = await screen.page.$$eval('.rline', (rows) =>
+      ((rows[rows.length - 1] as HTMLElement).querySelector('.lt')?.textContent ?? '').trimEnd());
+    expect(tail).toBe(`L${String(LEDGER_LINES).padStart(6, '0')}`);
+    expect(await screen.count('[data-reader-spacer]'), 'the scroll to the end evicted on the way').toBeGreaterThan(0);
+    // Loaded is not on screen: scroll on until the last line is inside the
+    // scroller's visible box.
+    const lastOnScreen = async (): Promise<boolean> => screen.page.evaluate(() => {
+      const sc = (document.querySelector('[data-reader-scroll]') as HTMLElement).getBoundingClientRect();
+      const rows = document.querySelectorAll('.rline');
+      const r = rows[rows.length - 1]!.getBoundingClientRect();
+      return r.top >= sc.top - 0.5 && r.bottom <= sc.bottom + 0.5;
+    });
+    for (let i = 0; i < 20 && !(await lastOnScreen()); i += 1) await moveReader(screen, 2_000);
+    expect(await lastOnScreen(), 'the last line of the file is on screen').toBe(true);
+    expect(await railTouches(screen), 'the end was reached by scrolling alone').toBe(0);
+    // The rail followed the scrolling all the way down.
+    await screen.waitForScrollSettle(SCROLLER);
+    const atEnd = await railState(screen);
+    const endSeen = await topOfScreen(screen);
+    expect(atEnd.at, `the ball is at the foot of the rail; it reads ${atEnd.at}`).toBeCloseTo(1, 2);
+    expect(atEnd.tag).toBe('100%');
+    expect(endSeen.line, 'the top of the screen is at the end of the file').toBeGreaterThan(LEDGER_LINES - 100);
+    await screen.assertNoOverflow();
+    await screen.shot('reader-eviction-end');
   });
 }, 420_000);

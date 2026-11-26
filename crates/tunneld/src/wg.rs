@@ -1,5 +1,5 @@
-/// Render a WireGuard client config. AllowedIPs routes only the tunnel subnet
-/// (split tunnel) so the phone's other traffic is unaffected.
+/// Route only the tunnel subnet through `AllowedIPs` so the phone's other
+/// traffic keeps its existing route.
 pub fn render_client_config(
     device_priv_b64: &str,
     device_ip: &str,

@@ -16,8 +16,7 @@ fn fixture() -> tempfile::TempDir {
         .prefix("config-keys-")
         .tempdir_in(scratch)
         .unwrap();
-    // Render the shipped templates without the optional key, as on a server
-    // installed before preview_socket was written explicitly.
+    // Omit `preview_socket` to exercise configs that depend on the derived default.
     for name in ["cp", "tunneld"] {
         let template =
             std::fs::read_to_string(repo_root().join(format!("deploy/{name}.toml.example")))

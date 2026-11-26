@@ -1,17 +1,17 @@
-//! Codex, behind the harness seam.
+//! The Codex harness shim.
 //!
-//! Split three ways, because the three things it has to do fail differently.
-//! `rpc` is the transport: newline-delimited JSON-RPC over the app-server's
-//! stdio, ids correlated, deadlines kept. `session` is the conversation:
-//! the handshake, the thread, the turns, and what a notification means to a
-//! trace. `approvals` is the part a person answers: a request the server is
-//! blocked on, turned into a card and back again.
+//! The code is split into three modules because their failures differ.
+//! The module `rpc` is the transport: newline-delimited JSON-RPC over the app-server's
+//! stdio, with request ids correlated to replies and deadlines enforced.
+//! The module `session` runs the conversation: the handshake, the thread, the turns, and
+//! the trace record each notification produces. The module `approvals` turns a request
+//! the server is blocked on into a card and sends the operator's answer back.
 //!
 //! Everything here targets one measured build of `codex app-server`. Its
-//! behaviour was probed on 23 August 2026
-//! and has to be re-measured against another version — in particular that the
-//! server sends fields its own generated types do not list, which is why
-//! nothing in this module refuses a message for carrying more than expected.
+//! behaviour was probed on 23 August 2026 and must be re-measured for another
+//! version. That probe found the server sends fields its own generated types
+//! do not list, so nothing in this module refuses a message for carrying
+//! unexpected fields.
 
 pub mod approvals;
 pub mod catalog;
@@ -24,18 +24,15 @@ use tunel_cp::adapter::ShimToCp;
 
 use super::{StartFailure, HARNESS_NOT_RUNNABLE};
 
-/// The account a resident's own trace carries when its harness could not be
-/// executed at all, plus the exit that ends the unit.
+/// Builds the `harness_failed` trace record for a harness that could not be
+/// executed at all, followed by the `Exited` message that ends the unit.
 ///
-/// The binary is named as `harness_bin` — the same word the launch spec and
-/// the shim's own flag use for "the program this resident runs", and now the
-/// same word Claude's record uses too. It was chosen here first: Claude's
-/// record called it `claude_bin`, and borrowing that key would have had a
-/// Codex resident's only account of its own failure read
-/// `claude_bin: /usr/bin/codex`, naming a setting that does not exist. The
-/// operator's *config* keys are still `claude_bin` and `codex_bin`, one per
-/// harness — a record says which program failed, a config says which program
-/// to run, and they are not the same question.
+/// The record names the binary under `harness_bin`, the key the launch spec,
+/// the shim's flag and Claude's record also use. A `claude_bin` key would make
+/// a Codex resident's failure read `claude_bin: /usr/bin/codex`, naming a
+/// setting that does not exist for Codex. The operator's config keys remain
+/// `claude_bin` and `codex_bin`, one per harness: the record names the program
+/// that failed, and the config names the program to run.
 pub fn could_not_start(model_id: &str, harness_bin: &str, err: std::io::Error) -> StartFailure {
     StartFailure {
         records: vec![
@@ -64,11 +61,11 @@ mod tests {
 
     #[test]
     fn a_codex_that_cannot_be_run_names_the_setting_the_operator_has_to_change() {
-        // The failure this guards is a sentence on the operator's screen that
-        // is simply false: a Codex resident reporting a `claude_bin` it does
-        // not have and cannot be given. Both harnesses now write
-        // `harness_bin`, so the `claude_bin` check below no longer
-        // distinguishes them — it is kept as a floor, not as the evidence.
+        // Guards against a false sentence on the operator's screen: a Codex
+        // resident reporting a `claude_bin` setting it does not have. Both
+        // harnesses write `harness_bin`, so the `claude_bin` assertion no
+        // longer distinguishes them. It remains as a minimum check, and the
+        // `harness_bin` assertion is the evidence.
         let failure = could_not_start(
             "tunel-abcd",
             "/usr/bin/codex",
@@ -91,8 +88,9 @@ mod tests {
 
     #[test]
     fn a_harness_that_never_ran_still_reports_an_exit() {
-        // Without it the resident sits on the activity map as `starting`
-        // forever: the trace record says why, but nothing says it is over.
+        // Without the `Exited` message the resident stays `starting` on the
+        // activity map indefinitely: the trace record gives the reason, but
+        // nothing ends the resident.
         let failure = could_not_start(
             "tunel-abcd",
             "/usr/bin/codex",

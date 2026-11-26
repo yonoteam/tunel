@@ -1,4 +1,6 @@
-//! The shared budget for resident and App units, outside the control plane.
+//! The shared systemd slice that bounds resident and App units together,
+//! outside the control plane's own budget, and the admission checks a launch
+//! passes before it starts a process.
 
 use std::io::{Read as _, Write as _};
 use std::num::NonZeroUsize;
@@ -16,9 +18,10 @@ pub const UNAVAILABLE_REASON: &str =
 pub const DISK_EMERGENCY_REASON: &str = "A writable filesystem is at Tunel’s emergency reserve. No resident was started. Free space, then try again.";
 pub const DISK_UNAVAILABLE_REASON: &str =
     "Tunel could not read the disk safety status. No resident was started. Try again shortly.";
-/// Three missed sampling intervals expire a completed observation. A completed
-/// sample that retains an unreadable path still refreshes the coordinator's
-/// decision; a blocked worker cannot keep an old Allowed decision alive.
+/// A disk decision older than three sampling intervals is treated as
+/// unavailable. A completed sample that includes an unreadable path still
+/// refreshes the decision. A worker that has blocked publishes nothing, so an
+/// old `Allowed` decision expires instead of admitting launches indefinitely.
 pub const DISK_STATUS_MAX_AGE: std::time::Duration =
     crate::daemon::disk_guard::SAMPLE_INTERVAL.saturating_mul(3);
 
@@ -70,7 +73,8 @@ impl ResidentSliceLimits {
     }
 }
 
-/// Unmanaged mode permits development fixtures but never attests a boundary.
+/// Admission state for launches. Unmanaged mode admits development fixtures,
+/// but `established` never reports a boundary for it.
 pub struct ResidentSafety {
     managed: bool,
     available: AtomicBool,
@@ -79,8 +83,10 @@ pub struct ResidentSafety {
     writer: Option<Mutex<RolloutWriter>>,
     admission_path: Option<PathBuf>,
     disk_admission_path: Option<PathBuf>,
-    /// A failed proof write retains EX here: old Allowed bytes cannot admit
-    /// a process while resident/App stop paths run without process admission.
+    /// Holds the exclusive disk-admission lock after a failed proof write, so
+    /// the `Allowed` decision still in the file cannot admit a process. Stop
+    /// paths for residents and Apps take no process admission, so this lock
+    /// does not block them.
     disk_latch: Mutex<Option<crate::lockfile::FileLock>>,
     disk: Mutex<Option<(DiskDecision, u64)>>,
     #[cfg(any(test, feature = "testing"))]
@@ -118,9 +124,10 @@ impl ResidentSafety {
         }
         match writer {
             Some(Ok(mut writer)) => {
-                // Explicit unmanaged mode has no startup sampling guarantee.
-                // Preserve that fixture behavior until its first observation,
-                // while allowing later decisions to reach unmanaged one-shots.
+                // Unmanaged mode has no disk sample at startup, so the proof
+                // starts as `Allowed` for fixtures. The first published
+                // decision replaces this value. Later published decisions
+                // still reach unmanaged one-shot commands through the file.
                 if !safety.managed {
                     writer.proof.disk = Some(serde_json::json!([DiskDecision::Allowed, u64::MAX]));
                     if let Err(error) = writer.publish(RolloutState::Pending) {
@@ -373,12 +380,14 @@ impl ResidentSafety {
         self.disk_write_refused.store(refuse, Ordering::SeqCst);
     }
 
-    /// No filesystem probes run here. The worker has already completed its
-    /// observation. Exclude process creation only while publishing the decision.
+    /// Publishes a decision the disk worker has already sampled. No filesystem
+    /// probe runs here. Process creation is excluded only while the decision is
+    /// being written.
     pub(crate) fn publish_disk(&self, decision: DiskDecision) -> anyhow::Result<()> {
         let at = boottime_ms();
-        // Publishers take only disk EX, never resource EX or any lifecycle,
-        // registry or App lock. Creation takes resource SH then disk SH.
+        // A publisher takes only the exclusive disk lock, never the exclusive
+        // resource lock or any lifecycle, registry or App lock. Process
+        // creation takes the shared resource lock, then the shared disk lock.
         let mut latch = self.disk_latch.lock().expect("disk admission latch");
         if latch.is_none() {
             *latch = self
@@ -399,8 +408,9 @@ impl ResidentSafety {
             let state = writer.proof.state;
             writer.publish(state)?;
         }
-        // Pending/Emergency refuse from durable proof. A publication error
-        // returns above, retaining EX until a later successful publication.
+        // From here a `Pending` or `Emergency` decision refuses launches through
+        // the durable proof. A publication error returned above, keeping the
+        // exclusive lock until a later publication succeeds.
         latch.take();
         Ok(())
     }
@@ -431,9 +441,10 @@ impl ResidentSafety {
         })
     }
 
-    /// The shared lease excludes replacement startup through lifecycle writes
-    /// and the final launch decision. A waiting startup never blocks a new
-    /// command: nonblocking contention is the existing safety refusal.
+    /// Takes the shared admission leases. Held through lifecycle writes and
+    /// the final launch decision, they keep a replacement daemon from starting
+    /// in between. The lock attempt does not block: a waiting startup turns a
+    /// new command into the ordinary safety refusal instead of delaying it.
     pub fn admit(&self) -> anyhow::Result<ProcessAdmission> {
         let acquire = || -> anyhow::Result<ProcessAdmission> {
             let lease = {
@@ -475,7 +486,7 @@ impl ResidentSafety {
     }
 }
 
-/// Held until the admitted lifecycle mutation and process creation resolve.
+/// Held until the admitted lifecycle change and process creation finish.
 #[must_use]
 pub struct ProcessAdmission {
     _lease: Option<std::fs::File>,
@@ -508,9 +519,10 @@ struct RolloutProof {
     disk: Option<serde_json::Value>,
 }
 
-/// The singleton's stable pidfile is already hidden from residents. Never
-/// rename it: its inode is the lock. Retaining the existing lock also keeps a
-/// startup App worker from publishing after a replacement daemon takes over.
+/// Writes the rollout proof into the singleton's pidfile, which is already
+/// hidden from residents. The file is rewritten in place and never renamed,
+/// because its inode carries the singleton lock. Holding that lock also keeps a
+/// startup App worker from publishing after a replacement daemon has started.
 pub(crate) struct RolloutWriter {
     path: PathBuf,
     proof: RolloutProof,
@@ -580,8 +592,8 @@ fn live_proof(path: &Path) -> anyhow::Result<Option<RolloutProof>> {
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     let proof: RolloutProof = serde_json::from_str(&text)?;
-    // A durable ready word is not evidence that its daemon still owns the
-    // singleton. Only contention on this same stable inode counts.
+    // A stored `ready` state does not show that its daemon still holds the
+    // singleton lock. Only a failed lock attempt on this same inode shows it.
     // SAFETY: file owns this valid descriptor throughout the call.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {

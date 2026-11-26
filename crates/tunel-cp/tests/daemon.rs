@@ -15,8 +15,7 @@ use tunel_cp::registry::ResidentState;
 use tunel_cp::store::{joined_body, TraceStore, MAX_CHUNKED_BYTES, MAX_DELIVER_BYTES};
 use tunneld::hub::Hub;
 
-/// Registers a resident without starting anything, so a test can drive the
-/// shim socket itself and decide exactly what a resident says.
+/// Start no processes so tests can send shim messages directly and control their order.
 struct NoLaunch;
 
 impl ResidentLauncher for NoLaunch {
@@ -26,25 +25,20 @@ impl ResidentLauncher for NoLaunch {
     fn stop(&self, _unit: &str) -> anyhow::Result<StopOutcome> {
         Ok(StopOutcome::NotFound)
     }
-    /// This double launches nothing, so it has no process to recognise: it
-    /// accepts whoever connects, which is what lets the test below drive the
-    /// shim socket by hand and exercise the *binding* rules on a connection
-    /// that has already been accepted. The identity rule itself is covered by
-    /// `a_connection_that_is_not_the_residents_own_cannot_speak_for_it`,
-    /// which launches through a real `ChildLauncher`.
+    /// The fixture accepts test connections without peer verification to isolate binding rules. The real
+    /// `ChildLauncher` test `a_connection_that_is_not_the_residents_own_cannot_speak_for_it`
+    /// checks process identity.
     fn verify_peer(&self, _model_id: &str, _peer: Peer) -> anyhow::Result<()> {
         Ok(())
     }
-    /// Nothing was launched, so nothing can be said about what became of it.
-    /// The tests here drive the shim socket by hand; none of them restart a
-    /// control plane, which is the only thing that asks.
+    /// Return unknown liveness because this fixture launches no process. Socket tests supply
+    /// their own shim connections.
     fn liveness(&self, unit: &str) -> Liveness {
         Liveness::Unknown(format!("this double launches nothing, including {unit}"))
     }
 }
 
-/// Starts nothing and remembers what it was asked to start, for a test about
-/// the spec a launch would carry rather than about launching.
+/// The launcher records launch specs without starting a process so tests can inspect launch parameters.
 #[derive(Default)]
 struct RecordingLaunch {
     specs: std::sync::Mutex<Vec<LaunchSpec>>,
@@ -64,12 +58,12 @@ impl ResidentLauncher for RecordingLaunch {
     fn stop(&self, _unit: &str) -> anyhow::Result<StopOutcome> {
         Ok(StopOutcome::NotFound)
     }
-    /// Nothing was launched, so there is no process to recognise. No test using
-    /// this double drives the adapter socket.
+    /// Peer identity is irrelevant here because this fixture launches no process and its tests
+    /// do not drive the adapter socket.
     fn verify_peer(&self, _model_id: &str, _peer: Peer) -> anyhow::Result<()> {
         Ok(())
     }
-    /// Nothing was launched, so nothing can be said about what became of it.
+    /// Return unknown liveness because no process was launched.
     fn liveness(&self, unit: &str) -> Liveness {
         Liveness::Unknown(format!("this double launches nothing, including {unit}"))
     }
@@ -82,8 +76,7 @@ fn fixture(name: &str) -> String {
         .to_string()
 }
 
-/// Stands in for tunneld: accepts one connection on the socket the control
-/// plane dials, exactly as `crates/tunneld/src/cplink.rs` does in production.
+/// The fake tunnel accepts the control-plane connection on the socket normally bound by `tunneld`.
 struct FakeTunnel {
     _dir: tempfile::TempDir,
     path: std::path::PathBuf,
@@ -115,13 +108,8 @@ impl FakeTunnel {
         }
     }
 
-    /// Starts collecting what `cp` writes here, the same way
-    /// `tunel_cp::testing::TestCp::collect_link` does for a control plane
-    /// built through `CpBuilder`. The tests here build `cp` through `Cp::new`
-    /// instead, for the real adapter socket a shim connection needs, which
-    /// `CpBuilder::open` does not bind — so this reuses the same collector
-    /// over this struct's own already-bound listener rather than going
-    /// through `TestCp`.
+    /// The helper reuses the shared collector on this listener. These tests construct `Cp::new` to bind a
+    /// real adapter socket instead of using a one-shot handle.
     fn collect(&self, cp: Arc<Cp>) -> tunel_cp::testing::CollectedLink {
         tunel_cp::testing::collect(cp, self.listener.try_clone().expect("clone the listener"))
     }
@@ -145,8 +133,7 @@ fn config_for_tunnel_socket(tunnel_socket: &std::path::Path, dir: &std::path::Pa
         heartbeat_ms: 50,
         browse_root: None,
         preview_socket: None,
-        // The shipped ceilings. A test that means to drive one names it for
-        // itself; nothing here is about what a resident may take.
+        // Use default ceilings. Resource-limit cases supply their own values.
         memory_max: "8G".into(),
         tasks_max: 4096,
         cpu_weight: 50,
@@ -228,8 +215,8 @@ fn coordinator_launch_requires_enabled_harness_mcp() {
 
     for (label, harness, codex_version) in [
         ("claude", proto::harness::Harness::ClaudeCode, None),
-        // Any version is admitted; a binary whose first line does not name
-        // Codex is not.
+        // Codex admission checks the first version line's harness name rather than enforcing a
+        // version range.
         (
             "unsupported-codex",
             proto::harness::Harness::Codex,
@@ -418,11 +405,8 @@ fn the_daemon_streams_heartbeat_models_and_resident_traces_to_the_tunnel() {
     let (channel, seq) = delivered_trace.expect("the resident's trace never reached the tunnel");
     assert_eq!(channel, format!("trace/{model_id}"));
 
-    // Store before deliver: the exact frame the tunnel was handed is already
-    // in the resident's own channel file, so the phone's scrollback survives
-    // a restart. The store maps `trace/<id>` to a percent-encoded name, so
-    // the file is found by the channel its frames declare rather than by
-    // guessing that mapping here.
+    // Store before delivery so scrollback is durable across restarts. Find the file by its
+    // frames' channel rather than duplicating the percent-encoding mapping.
     let mut found = false;
     for entry in store_dir.read_dir().unwrap() {
         let path = entry.unwrap().path();
@@ -430,8 +414,7 @@ fn the_daemon_streams_heartbeat_models_and_resident_traces_to_the_tunnel() {
             continue;
         }
         let text = std::fs::read_to_string(path).unwrap();
-        // The daemon is still appending as this runs, so a torn final line is
-        // possible and is not what is being asserted.
+        // Ignore an incomplete final line because the daemon can still be appending it.
         for f in text
             .lines()
             .filter_map(|l| serde_json::from_str::<proto::frame::Frame>(l).ok())
@@ -447,7 +430,7 @@ fn the_daemon_streams_heartbeat_models_and_resident_traces_to_the_tunnel() {
         "seq {seq} was delivered to the tunnel but is not in {channel} on disk"
     );
 
-    // History is served from the store, not from memory.
+    // Read history through the link to check the persisted records can be replayed.
     let req = TunToCp::RangeRequest {
         device_id: "d1".into(),
         channel: format!("trace/{model_id}"),
@@ -474,9 +457,8 @@ fn the_daemon_streams_heartbeat_models_and_resident_traces_to_the_tunnel() {
 
 #[test]
 fn a_second_daemon_does_not_take_over_a_live_ones_socket() {
-    // Two daemons on one config would write the same registry and the same
-    // channel files with independent sequence caches, so the second is
-    // refused rather than allowed to unlink the first's socket.
+    // Independent sequence caches in two daemons would corrupt their shared registry and
+    // channels. Refuse the second daemon before it can unlink the first socket.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&tunnel, dir.path());
@@ -491,13 +473,11 @@ fn a_second_daemon_does_not_take_over_a_live_ones_socket() {
         err.to_string().contains("already owns"),
         "unhelpful error: {err}"
     );
-    // The first daemon's socket is still the one on disk, so its residents
-    // are still talking to it.
+    // The original socket must remain connectable after the second daemon is refused.
     std::os::unix::net::UnixStream::connect(&adapter).expect("the live socket survived");
 }
 
-/// Answers `liveness` from a script the test sets, so a record can be put in
-/// front of a starting control plane with each of the three verdicts.
+/// Supply each liveness verdict deterministically during daemon startup.
 struct SaysLiveness(Liveness);
 
 impl ResidentLauncher for SaysLiveness {
@@ -515,19 +495,11 @@ impl ResidentLauncher for SaysLiveness {
     }
 }
 
-/// `Cp::new` for a control plane taking over from one that has just gone,
-/// retried briefly.
-///
-/// The singleton guard is an `flock`, and this test binary runs many threads
-/// that fork. A child that has forked but not yet exec'd still holds a
-/// duplicate of every descriptor, and `FD_CLOEXEC` only fires at the exec — so
-/// for as long as that gap lasts, a lock the previous `Cp` has already closed
-/// is still held by somebody. Measured here at 200 refusals in 200 attempts
-/// with a fork deliberately in flight. Production never sees it: a daemon
-/// holds its guard for its whole life, so nothing re-takes one while that
-/// daemon is still forking. Retrying is the test's business, not the
-/// singleton's — a control plane that finds the socket owned should still say
-/// so at once rather than pause and hope.
+/// Retry only singleton-lock refusals in this test. A forked child inherits the old lock
+/// descriptor until exec closes it, so dropping the previous `Cp` may not release the flock
+/// immediately. A deliberate in-flight fork produced 200 refusals in 200 attempts. Production
+/// admission still refuses an owned socket immediately. The daemon normally retains its guard
+/// for its entire lifetime.
 fn restarted_cp(cfg: CpConfig, launcher: Arc<dyn ResidentLauncher>) -> Cp {
     wait(
         "the restarted control plane to get the socket",
@@ -539,8 +511,7 @@ fn restarted_cp(cfg: CpConfig, launcher: Arc<dyn ResidentLauncher>) -> Cp {
     )
 }
 
-/// Registers a resident, then abandons the control plane that started it —
-/// which is what a restart looks like from the registry's side.
+/// The helper leaves a registry record after dropping the control plane to model restart recovery.
 fn abandoned_record(
     dir: &std::path::Path,
     tunnel: &FakeTunnel,
@@ -561,16 +532,12 @@ fn abandoned_record(
 
 #[test]
 fn a_restarted_control_plane_does_not_keep_claiming_a_resident_that_is_gone() {
-    // A control plane's own restart ends every resident it started, because a
-    // shim is its unit's main process. Records that outlive it therefore
-    // describe processes nothing in the new process ever saw, and left alone
-    // they put a model on the activity map as running with nothing behind it.
+    // A restart can inherit records whose units have already ended. Reconcile them rather than
+    // displaying a running resident without a process.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let (cfg, id) = abandoned_record(dir.path(), &tunnel, Liveness::Gone);
-    // As old as an inherited record really is. Reconciliation leaves a record
-    // still inside its startup deadline alone, because a launch that is coming
-    // up is not yet a claim about a process that has been seen.
+    // Age beyond the startup deadline so reconciliation examines this inherited record.
     age_record(&cfg.registry_path, &id);
 
     let restarted = restarted_cp(cfg, Arc::new(SaysLiveness(Liveness::Gone)));
@@ -593,24 +560,14 @@ fn a_restarted_control_plane_does_not_keep_claiming_a_resident_that_is_gone() {
 
 #[test]
 fn a_restarted_control_plane_does_not_write_off_a_resident_it_cannot_read() {
-    // The counterpart, and the one that matters more: a launcher that could
-    // not determine the state has said nothing about whether the resident is
-    // running. Writing `stopped` on that would be the same lie in the other
-    // direction — the phone told a working model had stopped, and its stop
-    // button pointed at a record the control plane had already given up on,
-    // with resume free to open a second writer on a transcript something may
-    // still be appending to and `forget` free to delete it.
-    //
-    // The record inherited here never had a harness speak for it, so nothing
-    // has ever established that its launch arrived. `unreachable` says exactly
-    // that, and the phone offers a stop from it; what it must never be is
-    // `stopped`.
+    // Unknown liveness must not produce `Stopped`, which permits resume and irreversible
+    // removal while a harness may still be writing. This record never received a harness
+    // message, so `Unreachable` retains a stop action without claiming termination.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let unknown = Liveness::Unknown("the bus was busy".into());
     let (cfg, id) = abandoned_record(dir.path(), &tunnel, unknown.clone());
-    // Aged, so the record is one reconciliation examines rather than one it
-    // steps over for being too fresh to have concluded anything about.
+    // Age beyond the deadline so reconciliation actually examines the record.
     age_record(&cfg.registry_path, &id);
 
     let restarted = restarted_cp(cfg, Arc::new(SaysLiveness(unknown)));
@@ -628,8 +585,8 @@ fn a_restarted_control_plane_does_not_write_off_a_resident_it_cannot_read() {
     );
 }
 
-/// Reports every unit gone, and answers the journal question a sweep asks
-/// about a unit it has just found gone.
+/// Supply both confirmed absence and the memory-limit journal result queried by
+/// reconciliation.
 struct SweptGone {
     at_a_limit: bool,
 }
@@ -652,8 +609,7 @@ impl ResidentLauncher for SweptGone {
     }
 }
 
-/// Puts a record in `Running` — the state a resident that has spoken sits in,
-/// and the one a sweep finds when the control plane was not watching it die.
+/// The helper models an established resident whose death was not observed through its shim.
 fn make_running(registry_path: &std::path::Path, model_id: &str) {
     let mut registry = tunel_cp::registry::Registry::load_or_create(registry_path).unwrap();
     registry
@@ -662,8 +618,7 @@ fn make_running(registry_path: &std::path::Path, model_id: &str) {
         .expect("a harness speaking moves a starting record");
 }
 
-/// The obligations a record is holding, read through its own short-lived
-/// `Registry`: one holds the file lock for its whole lifetime.
+/// Release the registry file lock as soon as the queued trace marks have been copied.
 fn marks_owed(
     registry_path: &std::path::Path,
     model_id: &str,
@@ -676,12 +631,8 @@ fn marks_owed(
         .clone()
 }
 
-/// A resident the machine stopped at its memory ceiling says so, in the one
-/// sentence the operator gets for it.
-///
-/// The account has to come from the control plane: the shim is *inside* the
-/// ceiling and is killed with the rest of the unit, so nothing the resident
-/// writes can be the record of its own death.
+/// The control plane must record a memory-limit explanation because the shim is killed with
+/// the unit and cannot report its own termination.
 #[test]
 fn a_resident_stopped_at_a_ceiling_says_so_rather_than_merely_being_gone() {
     let tunnel = FakeTunnel::bind();
@@ -701,10 +652,8 @@ fn a_resident_stopped_at_a_ceiling_says_so_rather_than_merely_being_gone() {
         Some("stopped at a memory limit"),
         "a resident the machine stopped must say what stopped it"
     );
-    // And the trace says it too, in the same words: the activity map is a
-    // moment and the trace is the account, so an explanation that exists and
-    // is left out of the account is the hole the obligation queue was built to
-    // close.
+    // Queue the stopped trace mark with the same explanation so it remains available after the
+    // activity map changes.
     let owed = marks_owed(&registry_path, &id);
     assert_eq!(owed.len(), 1, "a ceiling kill owed no mark: {owed:?}");
     assert_eq!(
@@ -721,10 +670,8 @@ fn a_resident_stopped_at_a_ceiling_says_so_rather_than_merely_being_gone() {
     );
 }
 
-/// The other half, and the one that keeps the sentence honest: a resident that
-/// is simply gone is not reported as having been stopped at a limit. Without
-/// this, matching the wrong journal line — or matching nothing at all — would
-/// pass the test above and caption every dead resident with a ceiling.
+/// The control case prevents an unconditional memory-limit explanation from passing the
+/// positive case.
 #[test]
 fn a_resident_that_is_merely_gone_is_not_captioned_with_a_ceiling() {
     let tunnel = FakeTunnel::bind();
@@ -763,9 +710,8 @@ fn a_resident_cannot_report_another_residents_exit() {
     let mandate = proj.join("mandate.md");
     std::fs::write(&mandate, "x").unwrap();
     let victim = cp.start_resident(&proj, &mandate, Some("x")).unwrap();
-    // A second, distinct directory: this test is about shim identity, not
-    // about two residents sharing one project, and a live resident already
-    // owns `proj` by the time `liar` would start.
+    // Use distinct workspaces to isolate shim identity. Independent residents may also share a
+    // workspace.
     let proj2 = dir.path().join("proj2");
     std::fs::create_dir_all(&proj2).unwrap();
     let mandate2 = proj2.join("mandate.md");
@@ -777,8 +723,7 @@ fn a_resident_cannot_report_another_residents_exit() {
     let (stream, _) = tunnel.listener.accept().unwrap();
     let mut reader = BufReader::new(stream);
 
-    // The connection binds to `liar` on its first message, and its attempt to
-    // speak for `victim` afterwards is refused.
+    // Bind the connection to `liar` before attempting to report an exit for `victim`.
     let mut shim = std::os::unix::net::UnixStream::connect(&adapter).unwrap();
     for msg in [
         serde_json::json!({ "op": "trace", "model_id": liar, "record": { "type": "assistant" } }),
@@ -810,19 +755,15 @@ fn a_resident_cannot_report_another_residents_exit() {
             }
         }
     }
-    // The state on the activity map is the display the user reads to decide
-    // whether a stop worked; nothing but the model itself may move it.
+    // An exit from another resident must not change the victim's published state.
     assert_eq!(
         victim_state, "starting",
         "the forged exit reached the activity map"
     );
 }
 
-/// The adapter socket is reachable by every resident: they run as the same
-/// account the socket is owned by, and a resident with a shell can open it.
-/// So the connection itself proves nothing — only what the kernel says about
-/// the process on the other end does. A connection that is not the resident's
-/// own must not be able to say anything in its name.
+/// Residents share the socket owner's account and can open the adapter socket. Verify the
+/// kernel peer identity before accepting any claim to speak for a resident.
 #[test]
 fn a_connection_that_is_not_the_residents_own_cannot_speak_for_it() {
     let tunnel = FakeTunnel::bind();
@@ -842,9 +783,8 @@ fn a_connection_that_is_not_the_residents_own_cannot_speak_for_it() {
     let feeder = cp.clone();
     std::thread::spawn(move || tunel_cp::testing::run_link(&feeder));
     let (stream, _) = tunnel.listener.accept().unwrap();
-    // Nothing drives a heartbeat here (`run_link` serves the link and
-    // nothing else), so reads are bounded rather than left to block on a
-    // stream that has simply gone quiet.
+    // Bound reads because this link loop emits no heartbeat and can remain open without
+    // sending data.
     stream
         .set_read_timeout(Some(std::time::Duration::from_millis(500)))
         .unwrap();
@@ -856,13 +796,12 @@ fn a_connection_that_is_not_the_residents_own_cannot_speak_for_it() {
     std::fs::write(&mandate, "x").unwrap();
     let victim = cp.start_resident(&proj, &mandate, Some("x")).unwrap();
 
-    // The victim's own shim has connected and reported its session by the
-    // time the registry says `running`.
+    // Wait for the real victim shim to register before attempting the forged exit.
     wait_past(PROCESS_START, "the victim's own shim to register", || {
         Ok((cp.registry_state(&victim) == Some(ResidentState::Running)).then_some(()))
     });
 
-    // Anything on this host running as the operator can do exactly this.
+    // Any process under the operator's account can open this socket.
     let mut liar = std::os::unix::net::UnixStream::connect(&adapter).unwrap();
     writeln!(
         liar,
@@ -871,10 +810,8 @@ fn a_connection_that_is_not_the_residents_own_cannot_speak_for_it() {
     )
     .unwrap();
     liar.flush().unwrap();
-    // A refused connection is closed, so this returns as soon as the daemon
-    // has looked at the message; where it is *not* refused, the timeout is
-    // what bounds the wait. Either way the daemon has had its chance by the
-    // time the observations below are taken.
+    // A refused connection closes after the daemon reads the message. Bound the read too so an
+    // incorrectly accepted connection cannot hang the test.
     liar.set_read_timeout(Some(WAIT)).unwrap();
     let _ = std::io::Read::read(&mut liar, &mut [0u8; 1]);
 
@@ -890,7 +827,7 @@ fn a_connection_that_is_not_the_residents_own_cannot_speak_for_it() {
         }
         match serde_json::from_str::<CpToTun>(&line) {
             Ok(CpToTun::Deliver { frame, .. }) => exit_frame |= frame.kind == "resident_exited",
-            Ok(CpToTun::Notify { kind, .. }) => exit_push |= kind == "resident_exited",
+            Ok(CpToTun::Notify { kind, .. }) => exit_push |= kind.as_wire() == "resident_exited",
             _ => {}
         }
     }
@@ -900,16 +837,14 @@ fn a_connection_that_is_not_the_residents_own_cannot_speak_for_it() {
 
     assert!(!exit_frame, "a forged exit reached the phone");
     assert!(!exit_push, "a forged exit woke the phone with a push");
-    // The state on the activity map is what the user reads to decide whether
-    // a model is still working; only the model itself may move it.
+    // The unverified exit must leave the victim's activity state unchanged.
     assert_eq!(
         state,
         Some(tunel_cp::registry::ResidentState::Running),
         "the forged exit reached the activity map"
     );
-    // And the victim's own shim socket is still registered: an exit
-    // unregisters it, so a forged one would leave the model unreachable and
-    // every later chat message silently undeliverable.
+    // An exit also unregisters the shim. Check chat still reaches it, or a forged exit could
+    // leave a running resident undeliverable.
     still_reachable.expect("the victim's shim socket was unregistered by another connection");
     assert_eq!(stopped.unwrap(), "stopped");
 }
@@ -937,8 +872,6 @@ fn the_registry_entry_exists_before_the_process_starts() {
     );
 }
 
-/// Connects to the adapter socket and speaks for `model_id`, the way a shim
-/// does.
 fn shim_connection(socket: &std::path::Path, model_id: &str) -> std::os::unix::net::UnixStream {
     let sock = std::os::unix::net::UnixStream::connect(socket).unwrap();
     sock.set_read_timeout(Some(WAIT)).unwrap();
@@ -953,15 +886,14 @@ fn shim_connection(socket: &std::path::Path, model_id: &str) -> std::os::unix::n
     sock
 }
 
-/// Ok once a message sent to `model_id` lands on this connection, which is
-/// how a test can tell the daemon has finished binding it.
+/// A delivered probe establishes that this socket is registered for the resident.
 fn receives_a_message(
     cp: &Cp,
     sock: &std::os::unix::net::UnixStream,
     model_id: &str,
 ) -> Result<(), String> {
-    // A send is written before it returns, so a message bound for this
-    // connection is already readable; one that is not went to another.
+    // Sending completes the write before returning. Read the probe here to distinguish this
+    // socket from a different registered connection.
     let mut reader = BufReader::new(sock.try_clone().unwrap());
     sock.set_nonblocking(true).unwrap();
     let bound =
@@ -980,12 +912,8 @@ fn receives_a_message(
     bound
 }
 
-/// Waits for `sock` to stop being the connection `model_id` is bound to, which
-/// is what any path that believes a resident has ended does first.
-///
-/// Drains what it sends. A socket nobody is reading fills, and a write into a
-/// full one fails for a reason that has nothing to do with the binding — which
-/// would answer this question `true` whatever the daemon did.
+/// Drain probes while checking for unregistration. Otherwise a full socket can cause a send
+/// failure that falsely appears to prove the binding was removed.
 fn stops_being_the_residents_connection(
     cp: &Cp,
     sock: &std::os::unix::net::UnixStream,
@@ -1006,12 +934,8 @@ fn stops_being_the_residents_connection(
 
 #[test]
 fn an_exit_from_a_replaced_connection_does_not_silence_the_live_resident() {
-    // A resident that has been interrupted is killed and relaunched under the
-    // same model id, so the exit of the connection that died can arrive after
-    // its replacement has already registered. Acting on it would retract the
-    // *live* resident's socket, and everything the user then sent to that
-    // model would be written into a dead connection: lost, while looking
-    // delivered.
+    // Interrupt relaunches reuse the resident id. An old connection's delayed exit must not
+    // unregister its replacement and discard subsequent chat.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&tunnel, dir.path());
@@ -1032,11 +956,9 @@ fn an_exit_from_a_replaced_connection_does_not_silence_the_live_resident() {
     let first = shim_connection(&adapter, &id);
     receives_a_message(&cp, &first, &id).expect("the first connection never became the resident's");
 
-    // The replacement, as a relaunched resident's shim would.
     let second = shim_connection(&adapter, &id);
     receives_a_message(&cp, &second, &id).expect("the replacement connection never took over");
 
-    // Now the old connection reports the exit that killed it.
     let mut w = first.try_clone().unwrap();
     writeln!(
         w,
@@ -1047,7 +969,7 @@ fn an_exit_from_a_replaced_connection_does_not_silence_the_live_resident() {
     w.flush().unwrap();
     drop(w);
     drop(first);
-    // Nothing observable follows a notice the daemon declines.
+    // Ignoring a stale exit emits no completion signal to wait on.
     window(
         std::time::Duration::from_millis(200),
         "the stale exit is read and declined",
@@ -1059,11 +981,8 @@ fn an_exit_from_a_replaced_connection_does_not_silence_the_live_resident() {
 
 #[test]
 fn an_exit_notice_from_a_replaced_connection_does_not_stop_the_live_resident() {
-    // The other half of the defect above. The old connection's `Exited`
-    // leaves the *new* resident's socket alone, but until this fix it still
-    // wrote `Stopped` over the registry unconditionally — so a resident that
-    // is running was marked dead on a stale notice, with nothing afterwards
-    // to correct it: the row goes cold while the process keeps working.
+    // Reject stale exits for registry changes as well as socket removal, or a live replacement
+    // can remain marked `Stopped` indefinitely.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&tunnel, dir.path());
@@ -1087,9 +1006,8 @@ fn an_exit_notice_from_a_replaced_connection_does_not_stop_the_live_resident() {
     let second = shim_connection(&adapter, &id);
     receives_a_message(&cp, &second, &id).expect("the replacement connection never took over");
 
-    // Promote the replacement to `running`, the way an established resident's
-    // own trace does, so this exercises a resident that is genuinely live —
-    // not merely one still sitting at `starting`.
+    // Promote the replacement to `Running` so this exercises an established resident rather
+    // than a pending launch.
     let mut w2 = second.try_clone().unwrap();
     writeln!(
         w2,
@@ -1102,7 +1020,6 @@ fn an_exit_notice_from_a_replaced_connection_does_not_stop_the_live_resident() {
         Ok((cp.registry_state(&id) == Some(ResidentState::Running)).then_some(()))
     });
 
-    // Now the old connection reports the exit that killed it, arriving late.
     let mut w = first.try_clone().unwrap();
     writeln!(
         w,
@@ -1110,11 +1027,8 @@ fn an_exit_notice_from_a_replaced_connection_does_not_stop_the_live_resident() {
         serde_json::json!({ "op": "exited", "model_id": id, "code": 0 })
     )
     .unwrap();
-    // A marker right behind it on the same connection. That connection's
-    // thread reads its messages one at a time, so the marker landing is proof
-    // the reader got past the exit notice rather than still sitting on it. A
-    // trace is what serves: it is the one message that records something
-    // without touching the state this test is about.
+    // The marker follows the exit on one sequential reader. Its trace proves the exit was
+    // processed without changing the replacement's state.
     writeln!(
         w,
         "{}",
@@ -1150,13 +1064,9 @@ fn an_exit_notice_from_a_replaced_connection_does_not_stop_the_live_resident() {
         link.notifications()
     );
 
-    // The same notice, byte for byte, on the connection that *is* this
-    // resident's. Everything above turns on a message being ignored, and a
-    // stale one leaves nothing of its own behind to show it was even
-    // understood — a mistyped op or a renamed field is skipped by the reader
-    // as unparseable, and every assertion above then passes on a message the
-    // daemon never acted on. This is what says the shape is one it acts on:
-    // sent on the live connection it has to be believed.
+    // Send the same exit on the current connection as a positive control. Otherwise an
+    // unparseable message could satisfy every stale-exit assertion without exercising the
+    // handler.
     writeln!(
         w2,
         "{}",
@@ -1174,19 +1084,9 @@ fn an_exit_notice_from_a_replaced_connection_does_not_stop_the_live_resident() {
 
 #[test]
 fn an_exit_notice_for_a_record_already_stopped_announces_nothing_a_second_time() {
-    // One end, one announcement. A stop performed by a one-shot `tunel-cp`
-    // writes `stopped` through the registry file — the only ordering the
-    // daemon shares with that process — and the harness's own exit notice can
-    // still arrive afterwards on a connection that is current. The record is
-    // already where the exit would put it and the operator has already been
-    // told, so restamping it and pushing a second banner for one finish is
-    // wrong twice: the fresh stamp also restarts the window reconciliation
-    // measures.
-    //
-    // What makes the two agree is that the announcement rides what the
-    // lifecycle machine wrote, rather than a guard the handler keeps of its
-    // own. Before that, the handler's guard listed the states an exit may not
-    // move and `stopped` was not among them, so this published.
+    // A one-shot stop can write `Stopped` before the current shim reports its exit. Derive
+    // announcements from the lifecycle transition so the delayed exit neither pushes a second
+    // banner nor refreshes the reconciliation timestamp.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&tunnel, dir.path());
@@ -1208,8 +1108,8 @@ fn an_exit_notice_for_a_record_already_stopped_announces_nothing_a_second_time()
 
     let sock = shim_connection(&adapter, &id);
     receives_a_message(&cp, &sock, &id).expect("the connection never became the resident's");
-    // Established, the way a working resident is: an exit against a record
-    // still at `starting` is a different cell of the table entirely.
+    // Establish `Running` first because an exit during `Starting` exercises a different
+    // transition.
     let mut w = sock.try_clone().unwrap();
     writeln!(
         w,
@@ -1222,8 +1122,7 @@ fn an_exit_notice_for_a_record_already_stopped_announces_nothing_a_second_time()
         Ok((cp.registry_state(&id) == Some(ResidentState::Running)).then_some(()))
     });
 
-    // The stop, from the other process: its kill confirmed, written where the
-    // daemon will read it.
+    // Model the confirmed kill written by the one-shot process to the shared registry.
     {
         let mut registry = tunel_cp::registry::Registry::load_or_create(&registry_path).unwrap();
         registry
@@ -1233,18 +1132,14 @@ fn an_exit_notice_for_a_record_already_stopped_announces_nothing_a_second_time()
     assert_eq!(cp.registry_state(&id), Some(ResidentState::Stopped));
     let stamped = cp.record(&id).unwrap().state_since;
 
-    // And now the harness reports the exit that kill caused.
     writeln!(
         w,
         "{}",
         serde_json::json!({ "op": "exited", "model_id": id, "code": 0 })
     )
     .unwrap();
-    // A marker right behind it on the same connection. That connection's
-    // thread reads its messages one at a time, so the marker landing is proof
-    // the reader got past the exit notice rather than still sitting on it —
-    // without which every assertion below would pass against a notice that had
-    // simply not arrived yet.
+    // Wait for a following trace on this sequential connection so the assertions cannot pass
+    // before the exit is processed.
     writeln!(
         w,
         "{}",
@@ -1269,9 +1164,8 @@ fn an_exit_notice_for_a_record_already_stopped_announces_nothing_a_second_time()
         "one finish was published twice: {:?}",
         link.bodies("resident_exited")
     );
-    // The stop's own `stopped` mark carries the one push this end gets; the
-    // exit notice that follows it must not add a second. A drain first, so the
-    // stop's mark has certainly been written and this counts its push too.
+    // Drain the queued stopped mark before counting notifications. That mark sends the only
+    // push for this termination.
     tunel_cp::testing::drain_marks_once(&cp);
     assert_eq!(
         link.notifications()
@@ -1292,8 +1186,8 @@ fn an_exit_notice_for_a_record_already_stopped_announces_nothing_a_second_time()
     drop(sock);
 }
 
-/// Signals each time the daemon finishes deciding about a closed connection —
-/// after its wait for the unit, and before the drain that follows.
+/// Signal after the closed-connection liveness decision and before the subsequent trace-mark
+/// drain.
 fn closes_decided(cp: &Cp) -> std::sync::mpsc::Receiver<String> {
     let (decided, closes) = std::sync::mpsc::channel();
     tunel_cp::testing::after_lost_resident_complete(
@@ -1311,21 +1205,16 @@ fn close_decided(closes: &std::sync::mpsc::Receiver<String>) {
 
 #[test]
 fn a_resident_killed_without_warning_is_recorded_stopped_and_announced() {
-    // A stop freezes the unit's cgroup and SIGKILLs everything in it, so the
-    // resident is gone before it can report anything and the socket simply
-    // closes — no `Exited` is ever sent, on the one path every stop takes.
-    // Everything the clean-exit path does has to come from the close as well,
-    // or a stop is silent twice over: no notification for a device that asked
-    // about the session, and a record still claiming `running` for a process
-    // that is gone — which the phone offers to chat with and `forget`
-    // correctly refuses to remove, so no control in the app can reach it.
+    // A systemd stop freezes the resident's cgroup, SIGKILLs every process in it and thaws it
+    // to deliver the signal. The shim cannot send `Exited` on this stop path. Socket closure
+    // must update the record and notify subscribers, or the map offers chat to a dead process
+    // while removal refuses it as running.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&tunnel, dir.path());
     let adapter = cfg.adapter_socket.clone();
-    // `SaysLiveness(Gone)`, not `NoLaunch`: the record is only corrected on
-    // the launcher's word that the unit is really gone, since `stopped` is
-    // what makes a session's trace deletable and its transcript resumable.
+    // Require `Liveness::Gone` before recording `Stopped`, since that state permits resume and
+    // irreversible trace removal.
     let cp = Arc::new(Cp::new(cfg, Arc::new(SaysLiveness(Liveness::Gone))).unwrap());
     let link = tunnel.collect(cp.clone());
 
@@ -1342,9 +1231,7 @@ fn a_resident_killed_without_warning_is_recorded_stopped_and_announced() {
 
     let sock = shim_connection(&adapter, &id);
     receives_a_message(&cp, &sock, &id).expect("the connection never became the resident's");
-    // One record, so the resident is `running` the way a working one is,
-    // rather than still `starting`: the state this has to correct is the one
-    // an established resident leaves behind.
+    // Start from `Running` to reproduce an established resident killed without an exit notice.
     let mut w = sock.try_clone().unwrap();
     writeln!(
         w,
@@ -1357,16 +1244,15 @@ fn a_resident_killed_without_warning_is_recorded_stopped_and_announced() {
         Ok((cp.registry_state(&id) == Some(ResidentState::Running)).then_some(()))
     });
 
-    // The kill: the connection just ends, with nothing said on it.
+    // Model a kill by closing without an `Exited` message.
     drop(w);
     drop(sock);
 
     wait("a killed resident to be recorded stopped", || {
         Ok((cp.registry_state(&id) == Some(ResidentState::Stopped)).then_some(()))
     });
-    // The push rides the `stopped` mark, written by the drain that follows the
-    // close handler; driving the pass here means it has been written, by one
-    // drain or the other, before anything is counted.
+    // The stopped trace mark sends the push. Drain explicitly so either this drain or the
+    // close handler has completed before counting.
     tunel_cp::testing::drain_marks_once(&cp);
     let exits: Vec<serde_json::Value> = link.bodies("resident_exited");
     assert_eq!(
@@ -1383,7 +1269,7 @@ fn a_resident_killed_without_warning_is_recorded_stopped_and_announced() {
          of the ones that opted into this session"
     );
 
-    // A later pass confirms the same end again; it must not push again.
+    // A repeated confirmation of the same end must not send another push.
     tunel_cp::testing::reconcile_once(&cp);
     tunel_cp::testing::drain_marks_once(&cp);
     assert_eq!(
@@ -1393,8 +1279,7 @@ fn a_resident_killed_without_warning_is_recorded_stopped_and_announced() {
     );
 }
 
-/// Moves a record through `events` the way another process would: through the
-/// registry file both share.
+/// The helper uses the registry file shared with a one-shot process to apply lifecycle events.
 fn apply_events(
     registry_path: &std::path::Path,
     model_id: &str,
@@ -1406,9 +1291,8 @@ fn apply_events(
     }
 }
 
-/// Pushes are queued by the drain that raises them and `notifications` waits
-/// for everything queued to cross the link, so a count read after a drain has
-/// returned is complete.
+/// The drain queues notifications before returning, and `notifications` waits until the
+/// collector has received the queued messages.
 fn exit_pushes(link: &tunel_cp::testing::CollectedLink) -> usize {
     link.notifications()
         .iter()
@@ -1418,9 +1302,8 @@ fn exit_pushes(link: &tunel_cp::testing::CollectedLink) -> usize {
 
 #[test]
 fn a_reconfiguring_parent_confirmed_gone_pushes_once() {
-    // A write-grant reconfiguration that ends with no generation of the
-    // resident left running is the parent ending, confirmed by the grant
-    // store's own evidence. It pushes once, like every other confirmed end.
+    // A grant reconfiguration confirmed to leave no generation running is a resident
+    // termination and must send one push.
     use tunel_cp::lifecycle::Event;
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
@@ -1455,11 +1338,9 @@ fn a_reconfiguring_parent_confirmed_gone_pushes_once() {
 
 #[test]
 fn a_banner_waits_until_its_mark_is_struck_off() {
-    // The push for an end goes out only once the mark that records it is both
-    // written and struck off. If the strike-off fails the mark is written again
-    // on the next pass, and pushing before it would push that end twice — the
-    // repeated banner is the failure the operator complained of, so a strike-off
-    // that fails pushes nothing and the pass that completes pushes once.
+    // Send the push only after appending the trace mark and removing it from `marks_owed`. A
+    // failed registry save retries the append next pass, so pushing before that save would
+    // send duplicate banners.
     use std::os::unix::fs::PermissionsExt as _;
     use tunel_cp::lifecycle::Event;
     let tunnel = FakeTunnel::bind();
@@ -1480,8 +1361,8 @@ fn a_banner_waits_until_its_mark_is_struck_off() {
     );
     assert_eq!(cp.registry_state(&id), Some(ResidentState::Stopped));
 
-    // The registry's directory refuses the rename every save makes, so the
-    // strike-off fails after the marker has been written.
+    // Deny the directory write needed by atomic registry replacement so clearing `marks_owed`
+    // fails after the trace append succeeds.
     let registry_dir = registry_path.parent().unwrap().to_path_buf();
     std::fs::set_permissions(&registry_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     tunel_cp::testing::drain_marks_once(&cp);
@@ -1513,8 +1394,8 @@ fn a_banner_waits_until_its_mark_is_struck_off() {
     );
 }
 
-/// A launcher whose answer the test changes, for a unit that outlives its
-/// shim's connection and only later goes.
+/// The launcher models a unit that remains alive after its shim disconnects, then terminates before a later
+/// sweep.
 struct LivenessThatChanges(std::sync::Mutex<Liveness>);
 
 impl ResidentLauncher for LivenessThatChanges {
@@ -1534,10 +1415,8 @@ impl ResidentLauncher for LivenessThatChanges {
 
 #[test]
 fn a_parent_whose_end_the_sweep_confirms_later_pushes_exactly_once() {
-    // A connection closing under a unit the launcher can still see — or cannot
-    // read at all — is not the parent ending, so it pushes nothing. When the
-    // unit then goes and a later pass confirms it, that is the parent ending,
-    // and the operator is told then: once, and never again for the same end.
+    // Do not push at connection close for `Alive` or `Unknown`. Push once when a later sweep
+    // confirms `Gone`.
     for at_close in [
         Liveness::Alive,
         Liveness::Unknown("systemctl said nothing".into()),
@@ -1583,7 +1462,7 @@ fn a_parent_whose_end_the_sweep_confirms_later_pushes_exactly_once() {
             cp.registry_state(&id) != Some(ResidentState::Stopped),
             "{at_close:?}: written off at the close"
         );
-        // Past the settle window, so the sweep looks at this record at all.
+        // Age beyond the settle window so the sweep actually probes the record.
         age_record(&registry_path, &id);
         tunel_cp::testing::reconcile_once(&cp);
         tunel_cp::testing::drain_marks_once(&cp);
@@ -1593,14 +1472,12 @@ fn a_parent_whose_end_the_sweep_confirms_later_pushes_exactly_once() {
             link.notifications()
         );
 
-        // The unit goes; the next pass confirms it.
         *launcher.0.lock().unwrap() = Liveness::Gone;
         age_record(&registry_path, &id);
         tunel_cp::testing::reconcile_once(&cp);
         tunel_cp::testing::drain_marks_once(&cp);
         assert_eq!(cp.registry_state(&id), Some(ResidentState::Stopped));
 
-        // And again: a further pass confirms nothing new.
         tunel_cp::testing::reconcile_once(&cp);
         tunel_cp::testing::drain_marks_once(&cp);
         assert_eq!(
@@ -1614,17 +1491,10 @@ fn a_parent_whose_end_the_sweep_confirms_later_pushes_exactly_once() {
 
 #[test]
 fn a_lost_connection_whose_unit_is_still_alive_neither_pushes_nor_writes_it_off() {
-    // The shim is not the whole resident. It is the unit's main process, but
-    // the harness it started is a separate process that can outlive it, so a
-    // closed connection is first-hand evidence about the shim and no evidence
-    // at all about the harness. The end is still published on the control
-    // channel, but nothing is pushed to the phone: a shim redialling under a
-    // live unit is not the session ending, and a push for every redial is a
-    // banner the operator learns to ignore. `stopped` is withheld for the same
-    // reason, because that state is what offers the session's trace to
-    // `forget`, whose only other guard is the shim connection that just went
-    // away, and what lets `resume` open a second writer onto a transcript
-    // something may still be appending to.
+    // A closed shim connection does not prove the whole unit ended: its harness can outlive
+    // the shim. Publish the connection-end frame without a push and retain the running state
+    // while the unit is alive. Recording `Stopped` would permit resume or irreversible removal
+    // while the harness still writes.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&tunnel, dir.path());
@@ -1661,10 +1531,8 @@ fn a_lost_connection_whose_unit_is_still_alive_neither_pushes_nor_writes_it_off(
     drop(w);
     drop(sock);
 
-    // Past the deadline the daemon waits for the unit, not merely past the
-    // announcement: the state is written after that wait, so asserting a
-    // moment after the close would pass just as well against code that gave
-    // up waiting and wrote `stopped` at the end of it.
+    // Wait for the full lost-unit decision, or the assertion could pass before a defective
+    // handler eventually writes `Stopped`.
     close_decided(&closes);
     assert_eq!(
         cp.registry_state(&id),
@@ -1688,15 +1556,9 @@ fn a_lost_connection_whose_unit_is_still_alive_neither_pushes_nor_writes_it_off(
 
 #[test]
 fn a_lost_connection_whose_unit_cannot_be_read_stops_claiming_the_resident_runs() {
-    // The third reading, and the one the record had no word for. A shim that
-    // is gone while the launcher cannot say what became of the unit is neither
-    // a resident that is still there nor one that is proven dead — and leaving
-    // it `running` is a fail-open: every control on the phone that could reach
-    // the row refuses a running record, so the session becomes unreachable
-    // from the app while a harness may or may not still be writing to it.
-    // `unreachable` says exactly what is known, and the phone offers a stop
-    // from it. It must still not be `stopped`, which is what authorizes resume
-    // onto a live transcript and an irreversible removal of it.
+    // A lost connection with unknown unit liveness becomes `Unreachable`, which offers Stop
+    // without permitting resume or removal. Retaining `Running` misrepresents reachability,
+    // while `Stopped` would allow a second transcript writer or irreversible removal.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&tunnel, dir.path());
@@ -1726,8 +1588,8 @@ fn a_lost_connection_whose_unit_cannot_be_read_stops_claiming_the_resident_runs(
 
     let sock = shim_connection(&adapter, &id);
     receives_a_message(&cp, &sock, &id).expect("the connection never became the resident's");
-    // Established and running, the way a working resident is: the state this
-    // has to correct is the one a live session leaves behind, not `starting`.
+    // Start from an established `Running` resident so this checks the lost-connection
+    // transition.
     let mut w = sock.try_clone().unwrap();
     writeln!(
         w,
@@ -1743,9 +1605,7 @@ fn a_lost_connection_whose_unit_cannot_be_read_stops_claiming_the_resident_runs(
     drop(w);
     drop(sock);
 
-    // The reading is only settled once the daemon has stopped waiting for the
-    // unit to become positively gone, which is the whole point of the wait:
-    // asserting before it would pass against code that never waited at all.
+    // Wait for the entire lost-unit decision before checking the resulting state.
     close_decided(&closes);
     assert_eq!(
         cp.registry_state(&id),
@@ -1771,9 +1631,8 @@ fn a_lost_connection_whose_unit_cannot_be_read_stops_claiming_the_resident_runs(
     );
 }
 
-/// Both declarations the kill path writes, each with the state it leaves. A
-/// test that covered only one would miss the arm that suppresses on the other,
-/// and the two are suppressed by different match arms throughout the daemon.
+/// The tests exercise both kill declarations because `HandingOff` and `Starting` suppress exit handling
+/// through different match arms.
 fn declarations() -> [(tunel_cp::lifecycle::Event, ResidentState); 2] {
     [
         (
@@ -1787,16 +1646,9 @@ fn declarations() -> [(tunel_cp::lifecycle::Event, ResidentState); 2] {
     ]
 }
 
-/// Writes a record the way a one-shot `tunel-cp` does just before it kills:
-/// `handoff` declares its handover and `stop --interrupt` declares its
-/// restart, so that the control plane watching the connection reads what the
-/// death meant. That process can then die — Ctrl-C, a dropped ssh session, the
-/// OOM killer — and never deliver the kill it declared.
-///
-/// Driven through the same events the kill path raises, because those are what
-/// stamp the record, and reconciliation reads that stamp. Both declarations are
-/// only defined over a record that is up, so the record is raised first — which
-/// is also how it really stands when a declaration is written over it.
+/// The helper models a one-shot process that writes a kill declaration and then exits before delivering
+/// the kill. Apply `HarnessSpoke` first because declarations apply to an established resident,
+/// and use real events so `state_since` is stamped by production code.
 fn declared_but_never_killed(
     registry_path: &std::path::Path,
     model_id: &str,
@@ -1809,11 +1661,8 @@ fn declared_but_never_killed(
     registry.apply(model_id, declaration).unwrap();
 }
 
-/// A control plane serving its adapter socket, with a resident registered and
-/// one shim connection bound to it — the state a declaration is written over.
-///
-/// Returns the connection too: it has to stay open, because a connected shim is
-/// the whole evidence this rule turns on.
+/// Keep the returned shim socket open. Reconciliation uses its continued registration as
+/// evidence when resolving an abandoned declaration.
 fn a_bound_shim(
     dir: &std::path::Path,
     tunnel: &FakeTunnel,
@@ -1848,23 +1697,18 @@ fn a_bound_shim(
 
 #[test]
 fn a_declaration_whose_process_died_is_taken_back_by_the_resident_still_being_there() {
-    // Nothing else can take it back: the connection's own close path
-    // suppresses on exactly these two states, and no kill is coming from the
-    // process that declared one — so without this, the record would sit at the
-    // wrong state for as long as the connection holds, offering the phone a
-    // chat with a resident it mislabels. A connected shim settles it at once: a
-    // live connection is a live resident, whatever the record says, and it
-    // outranks any launcher probe.
+    // An aged `HandingOff` or `Starting` declaration can remain after its CLI process dies
+    // without killing. The close and exit handlers suppress these states. Reconciliation must
+    // restore `Running` from the still-connected shim rather than leave the declaration
+    // indefinitely or rely on a weaker launcher probe.
     for (declaration, declared) in declarations() {
         let tunnel = FakeTunnel::bind();
         let dir = tempfile::tempdir().unwrap();
         let (cp, id, registry_path, sock, _link) = a_bound_shim(dir.path(), &tunnel);
 
         declared_but_never_killed(&registry_path, &id, &declaration);
-        // Nobody has touched the record since, which is what says the process
-        // that wrote it is not coming back: a declaration refreshes this
-        // timestamp as it is written, so one that is old is one that has been
-        // sitting there.
+        // Age after the declaration so its fresh timestamp does not exclude it from
+        // reconciliation.
         age_record(&registry_path, &id);
         tunel_cp::testing::reconcile_once(&cp);
 
@@ -1881,23 +1725,15 @@ fn a_declaration_whose_process_died_is_taken_back_by_the_resident_still_being_th
 
 #[test]
 fn a_declaration_that_was_just_written_is_left_to_the_kill_it_declared() {
-    // The other side of the same rule, and the reason it needs a window at
-    // all. A declaration is written and *then* the kill runs — a probe, a
-    // freeze, a signal, a confirmation — and for those seconds the record
-    // honestly says the session is going down while the shim is still
-    // connected, because the resident is not dead yet. Correcting it there
-    // would put `running` back under a handoff about to complete, and the
-    // death moments later would reach the phone as "your session ended" for a
-    // session that was deliberately handed to a terminal: the exact push this
-    // state exists to suppress, on essentially every handoff a heartbeat
-    // happens to land in.
+    // A declaration precedes probing, freezing, signalling and confirmation. During that
+    // interval the shim is still connected. Do not restore `Running` yet, or a successful
+    // handoff would generate an ordinary session-end notification.
     for (declaration, declared) in declarations() {
         let tunnel = FakeTunnel::bind();
         let dir = tempfile::tempdir().unwrap();
         let (cp, id, registry_path, sock, _link) = a_bound_shim(dir.path(), &tunnel);
 
-        // Deliberately not aged: this is a declaration a moment old, with the
-        // kill it describes still in flight.
+        // Leave this declaration fresh to model a kill still in flight.
         declared_but_never_killed(&registry_path, &id, &declaration);
         tunel_cp::testing::reconcile_once(&cp);
 
@@ -1912,25 +1748,15 @@ fn a_declaration_that_was_just_written_is_left_to_the_kill_it_declared() {
     }
 }
 
-/// A launcher that reports every unit gone, and whose `stop` can be held open
-/// for as long as a test wants.
-///
-/// Both halves are the point. `liveness` is what reconciliation asks before it
-/// settles anything — a harness can outlive the shim that started it, and
-/// `Stopped` is what offers a trace to `forget` and a session to `resume`. And a `stop` that never returns is how the declaring process
-/// is made to die inside its own kill: the declaration is on disk, the outcome
-/// never arrives.
+/// The launcher reports `Gone` so reconciliation has evidence permitting resume and removal. Hold `stop`
+/// open to model a kill whose result has not arrived.
 struct GoneLauncher {
-    /// While set, `stop` does not return. Cleared by the test at the end so no
-    /// thread is left parked; bounded anyway, because a test that hangs the
-    /// harness is a far worse way to find out than one that fails.
+    /// The flag lets the test guard release the bounded stop even when assertions panic.
     hold_stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// A one-shot child-process launcher that announces entry into `stop` and
-/// then stays there until the parent kills the process. This lets the daemon
-/// regression model a real CLI crash: the child's lifecycle flock is released
-/// by process exit, rather than pretending a live thread is a dead process.
+/// The launcher blocks a real subprocess inside `stop` until its parent kills it. Process exit releases the
+/// lifecycle flock, unlike a live blocked helper thread.
 struct ProcessHeldStop {
     entered_socket: std::path::PathBuf,
 }
@@ -1957,8 +1783,8 @@ impl ResidentLauncher for ProcessHeldStop {
     }
 }
 
-/// Lets a test model a CLI that vanished inside `stop` without leaving its
-/// helper thread parked when an assertion fails.
+/// Release the held stop during unwinding so a failed assertion cannot leave the helper thread
+/// parked.
 struct ReleaseHeldStop(Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for ReleaseHeldStop {
@@ -1985,8 +1811,7 @@ impl ResidentLauncher for GoneLauncher {
     }
 }
 
-/// A control plane over `launcher` with one registered resident that carries a
-/// session id, which is what `handoff` needs to have anything to hand over.
+/// Supply a session id because handoff refuses residents without a resumable session.
 fn a_resident_with_a_session(
     dir: &std::path::Path,
     tunnel: &FakeTunnel,
@@ -2006,9 +1831,8 @@ fn a_resident_with_a_session(
 
 #[test]
 fn a_handoff_whose_process_died_mid_kill_does_not_strand_the_record_forever() {
-    // The subprocess re-enters this exact test with an environment marker.
-    // Keeping the seam here ensures the test binary and lifecycle code are
-    // identical across the parent/one-shot process boundary.
+    // Re-enter this test in a subprocess so the parent and one-shot child run the same
+    // lifecycle code.
     if std::env::var_os("TUNEL_TEST_HANDOFF_CRASH_CHILD").is_some() {
         let dir = std::path::PathBuf::from(
             std::env::var_os("TUNEL_TEST_HANDOFF_CRASH_DIR").expect("child config dir"),
@@ -2029,19 +1853,10 @@ fn a_handoff_whose_process_died_mid_kill_does_not_strand_the_record_forever() {
         panic!("the test subprocess must remain in stop until killed by its parent");
     }
 
-    // `handing-off` is written *before* the kill, so the process watching the
-    // resident's connection reads what the death meant. The process doing the
-    // writing is a one-shot CLI, and it can die inside the second or two its
-    // kill takes — Ctrl-C, a dropped ssh session, the OOM killer — leaving a
-    // declaration nothing will ever settle.
-    //
-    // Nothing else reaches that record: both the close path and the `Exited`
-    // arm suppress on the handoff states by design, and `forget` and resume
-    // each refuse a kill in flight outright — so absent reconciliation, the row
-    // would sit on the activity map indefinitely, settled only by `tunel-cp
-    // stop` at the server.
-    // Keep store and socket scratch in the repository's designated directory.
-    // A relative path also stays below Unix's sockaddr_un path limit.
+    // A one-shot CLI can die after writing `HandingOff` but before confirming its kill. Exit
+    // and close handlers suppress handoff states, and phone resume and forget refuse a kill in
+    // flight. Reconciliation must resolve the abandoned declaration. Keep scratch inside the
+    // checkout and use a relative socket path to stay within `sockaddr_un` limits.
     let scratch = std::path::Path::new("../../tmp/multi-resident-workspaces");
     std::fs::create_dir_all(scratch).unwrap();
     let dir = tempfile::tempdir_in(scratch).unwrap();
@@ -2051,8 +1866,8 @@ fn a_handoff_whose_process_died_mid_kill_does_not_strand_the_record_forever() {
     });
     let (cp, id, registry_path) = a_resident_with_a_session(dir.path(), &tunnel, launcher);
 
-    // The declaring one-shot CLI dies inside its own kill: the declaration
-    // lands, the outcome never does, and its OS lock is freed by process exit.
+    // Kill the CLI after its declaration is durable but before a stop outcome, releasing the
+    // real lifecycle flock through process exit.
     let entered_socket = current_dir_relative(&dir.path().join("stop-entered.sock"));
     let entered_listener = std::os::unix::net::UnixListener::bind(&entered_socket).unwrap();
     let cfg = config(&tunnel, dir.path());
@@ -2095,9 +1910,7 @@ fn a_handoff_whose_process_died_mid_kill_does_not_strand_the_record_forever() {
         .expect("the OS must release the lifecycle flock when its process exits");
     drop(released);
 
-    // Nobody has touched the record since, which is what says nothing is
-    // coming back for it. Aged after the declaration, because the declaration
-    // is what sets this timestamp.
+    // Age after the declaration because that event sets `state_since`.
     age_record(&registry_path, &id);
     wait("a pass to settle the abandoned handoff", || {
         tunel_cp::testing::reconcile_once(&cp);
@@ -2119,14 +1932,9 @@ fn a_handoff_whose_process_died_mid_kill_does_not_strand_the_record_forever() {
     );
 }
 
-/// The row this control plane would publish for `model_id` right now, read
-/// back off the link through the publish funnel itself.
-///
-/// Through `publish_models_if_changed` and never composed a second way: the
-/// whole hazard of a field folded on the way to the wire is a helper that
-/// builds the map its own way and passes while the real path leaves the field
-/// off. `forget_published_models` first, so a map identical to the last one
-/// still goes out — otherwise a second reading in one test sees nothing.
+/// Read through `publish_models_if_changed` so the helper cannot hide missing wire-projection
+/// fields by composing its own map. Clear publication deduplication first so repeated reads
+/// still produce a frame.
 fn published_row(
     cp: &Cp,
     link: &tunel_cp::testing::CollectedLink,
@@ -2150,13 +1958,9 @@ fn published_row(
 
 #[test]
 fn a_row_says_a_stop_is_in_flight_for_exactly_as_long_as_one_is() {
-    // The kill freezes, signals, thaws and then polls until the unit is
-    // positively gone, so the phone can be looking at the row for the whole of
-    // it — and a row that goes on saying `Running` through a kill that has
-    // already been accepted is the kill switch appearing not to have worked.
-    // Derived on the way to the wire and never written down: the record on
-    // disk must not claim a resident is on its way down, because nothing could
-    // take that claim back if the process holding it died mid-kill.
+    // Publish an in-memory stopping flag while the kill freezes, signals, thaws and confirms.
+    // A persisted flag could remain after the stopping process dies, while omitting it makes
+    // an accepted kill appear ineffective on the phone.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2189,13 +1993,8 @@ fn a_row_says_a_stop_is_in_flight_for_exactly_as_long_as_one_is() {
     );
 }
 
-/// A launcher whose unit is stuck part-way through dying, until a test says
-/// it is not.
-///
-/// `deactivating` and `liveness` move together on purpose: a unit systemd is
-/// still stopping is a unit whose processes are still there, which is exactly
-/// `Alive`. Reporting one without the other would be a state no manager
-/// produces, and a test written against it would prove nothing about the pass.
+/// The launcher keeps `is_deactivating` and `Liveness::Alive` consistent while the test holds a stopping
+/// unit. When released, report `Gone`.
 struct SettlingLauncher {
     deactivating: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -2230,12 +2029,8 @@ impl ResidentLauncher for SettlingLauncher {
 
 #[test]
 fn a_unit_that_will_not_finish_dying_says_so_on_its_row() {
-    // A stop that freezes and signals still waits on the manager, and a unit
-    // that sits `deactivating` is one whose processes are still there — a
-    // child the harness spawned that has not taken the signal. The operator
-    // watching a row that will not move is owed the reason; without it, a kill
-    // that is working and a kill switch that is broken look identical from the
-    // phone, which is this system's most feared shape of failure.
+    // A deactivating unit still has processes awaiting termination. Explain that wait on the
+    // row so the operator can distinguish it from an unresponsive kill switch.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let deactivating = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2245,10 +2040,8 @@ fn a_unit_that_will_not_finish_dying_says_so_on_its_row() {
     let (cp, id, registry_path) = a_resident_with_a_session(dir.path(), &tunnel, launcher);
     let link = tunnel.collect(cp.clone());
 
-    // Only the sweep looks, and it only answers for a record that has sat
-    // untouched past the settle window — every ordinary stop is over long
-    // before that, and a sentence on every one of them is a sentence nobody
-    // reads.
+    // Age beyond the settle window before probing for deactivation. Ordinary short stops
+    // should not display this explanation.
     age_record(&registry_path, &id);
     tunel_cp::testing::reconcile_once(&cp);
 
@@ -2265,7 +2058,6 @@ fn a_unit_that_will_not_finish_dying_says_so_on_its_row() {
          saying there is not one"
     );
 
-    // The child took the signal in the end.
     deactivating.store(false, std::sync::atomic::Ordering::SeqCst);
     tunel_cp::testing::reconcile_once(&cp);
 
@@ -2282,22 +2074,12 @@ fn a_unit_that_will_not_finish_dying_says_so_on_its_row() {
 
 #[test]
 fn a_handoff_that_completed_is_left_alone_however_long_it_sits() {
-    // A handoff that *completed* leaves `handed-off` behind for good, and
-    // legitimately: the operator has the session open in a terminal. `forget`
-    // and the phone's resume each run the same process scan before acting on
-    // such a record, and refuse it as `in-use` exactly when that scan finds
-    // the terminal — but the scan is best-effort and cannot prove a negative,
-    // so the record staying at `handed-off` rather than being reclaimed as
-    // `stopped` is what a missed scan still has to fall back on. Settling it
-    // after a minute would hand a live terminal's session to whoever taps
-    // resume first, on the strength of state alone, and delete the account of
-    // the work on the next tap after that.
-    //
-    // That reconciliation leaves it alone is a `lifecycle.rs` table cell,
-    // pinned exhaustively there. What this test holds is the rest of the
-    // heartbeat: everything set up below is what the pass looks for — no shim
-    // connected, the unit reported gone, and a record long past the
-    // deadline — and it still may not reach a completed handoff.
+    // Keep `HandedOff` after completion even with no shim, an absent unit and an old
+    // timestamp. The terminal may still own the session. Resume and forget perform a
+    // best-effort holder scan, and reconciliation must not erase the handoff state or its
+    // explanation when that scan could miss a terminal.
+    // The transition table in `lifecycle/tests/transitions.rs` covers every liveness verdict.
+    // This test also exercises daemon reconciliation with no shim and an aged record.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2321,18 +2103,14 @@ fn a_handoff_that_completed_is_left_alone_however_long_it_sits() {
 
 #[test]
 fn a_declaration_dates_itself_so_an_idle_residents_record_is_not_read_as_abandoned() {
-    // The window above is measured from `state_since`, which the declaration's
-    // own write stamps. Measured from when the resident last spoke it would be
-    // zero for exactly the case it exists to cover: a resident that has been
-    // waiting on its user is already long past every deadline the moment a
-    // handoff is declared over it. Driven through the real declaration rather
-    // than a hand-written record, because that is the code the property lives
-    // in.
+    // Stamp the declaration itself. Using `last_trace_ts` would classify a fresh handoff of an
+    // idle resident as abandoned immediately. Exercise the real declaration rather than
+    // supplying a pre-stamped record.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let (cp, id, registry_path, sock, _link) = a_bound_shim(dir.path(), &tunnel);
     tunel_cp::testing::set_session(&cp, &id, "sess-idle").unwrap();
-    // A resident that has been waiting on its user rather than working.
+    // Age the idle resident before declaring the handoff.
     age_record(&registry_path, &id);
 
     cp.handoff(&id).unwrap();
@@ -2349,28 +2127,17 @@ fn a_declaration_dates_itself_so_an_idle_residents_record_is_not_read_as_abandon
 
 #[test]
 fn an_exit_that_arrives_during_a_declared_stop_is_not_announced() {
-    // A stop or handoff declares its outcome in the registry before it
-    // kills — `stop_resident_locked` writes `starting` (an interrupt with a
-    // session) or `handing-off` (a handoff), then probes, freezes, signals
-    // and confirms, which runs on the order of a hundred milliseconds. A
-    // harness that happens to finish on its own inside that window — not
-    // killed, just done — sends a perfectly genuine `Exited` on the
-    // connection that is still current: the epoch check alone believes it.
-    // Believing it in full would write `Stopped` over a session that is
-    // mid-handoff or mid-interrupt, publish the frame, and push the phone a
-    // notice that it ended — before the declaring process's own confirmed
-    // outcome ever lands.
+    // An interrupt or handoff writes `Starting` or `HandingOff` before killing. A genuine exit
+    // on the current connection can race that kill. The epoch check alone cannot suppress it:
+    // writing `Stopped` and sending an end notification would overwrite the intentional
+    // operation before its confirmation.
     for (declaration, declared) in declarations() {
         let tunnel = FakeTunnel::bind();
         let dir = tempfile::tempdir().unwrap();
         let (cp, id, registry_path, sock, link) = a_bound_shim(dir.path(), &tunnel);
 
-        // Promoted to `running` first, the way an established resident's own
-        // trace does. Without this, the connection's own promotion-on-connect
-        // logic (which fires on the first non-`hello` message it sees) would
-        // read the declared `starting` written below and lift it straight
-        // back to `running` before the `Exited` arm ever ran, defeating the
-        // setup rather than testing it.
+        // Promote before declaring. Otherwise the first non-hello message could promote the
+        // declared `Starting` record before the exit handler runs, invalidating the scenario.
         let mut w = sock.try_clone().unwrap();
         writeln!(
             w,
@@ -2383,8 +2150,7 @@ fn an_exit_that_arrives_during_a_declared_stop_is_not_announced() {
             Ok((cp.registry_state(&id) == Some(ResidentState::Running)).then_some(()))
         });
 
-        // The declaration a concurrent stop or handoff writes just before its
-        // kill — the window this test lands inside.
+        // Apply the declaration while its kill would still be in flight.
         declared_but_never_killed(&registry_path, &id, &declaration);
 
         writeln!(
@@ -2394,22 +2160,15 @@ fn an_exit_that_arrives_during_a_declared_stop_is_not_announced() {
         )
         .unwrap();
         w.flush().unwrap();
-        // That the notice was read and acted on, before anything is asserted
-        // about what it did *not* do. The arm retracts this connection's
-        // socket before it decides whether to suppress, so a model that can
-        // no longer be reached through it is proof the message was parsed and
-        // dispatched — without which a mistyped op or a renamed field would be
-        // skipped by the reader as unparseable and every assertion below would
-        // pass on a message the daemon never acted on. Asked through
-        // `receives_a_message` rather than a bare write, because a write alone
-        // also fails once nothing is draining the socket, which would answer
-        // the same either way.
+        // Verify the exit was parsed by waiting for unregistration, which precedes
+        // suppression. Drain probes so a send failure from a full socket cannot be mistaken
+        // for unregistration.
+        // Without this check, an unparseable exit could pass every negative assertion.
         stops_being_the_residents_connection(&cp, &sock, &id).expect(
             "the exit notice was never handled: this connection is still the \
              resident's, so nothing below is being asserted about it",
         );
-        // And a moment for the rest of the arm — the state, the frame, the
-        // notification — which is what would follow the retraction if the
+        // Allow the state update, frame and notification that would follow unregistration if
         // suppression were missing.
         window(
             std::time::Duration::from_millis(300),
@@ -2440,11 +2199,9 @@ fn an_exit_that_arrives_during_a_declared_stop_is_not_announced() {
 
 #[test]
 fn a_replaced_connection_closing_does_not_bury_the_live_resident() {
-    // The other half of the rule above. An interrupt relaunches under the same
-    // model id, so the connection of the process that was killed can close
-    // after its replacement has registered — and treating that as the
-    // resident's end would record a live resident as stopped and push a
-    // notification saying its session was over while it worked on.
+    // An interrupt reuses the id, so the old connection can close after its replacement
+    // registers. That close must neither mark the replacement stopped nor notify the phone
+    // that it ended.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&tunnel, dir.path());
@@ -2469,7 +2226,7 @@ fn a_replaced_connection_closing_does_not_bury_the_live_resident() {
     receives_a_message(&cp, &second, &id).expect("the replacement connection never took over");
 
     drop(first);
-    // A stale close is declined, and nothing observable follows that.
+    // Ignoring a stale close emits no completion signal to wait on.
     window(
         std::time::Duration::from_millis(300),
         "the stale close is declined",
@@ -2489,22 +2246,14 @@ fn a_replaced_connection_closing_does_not_bury_the_live_resident() {
         .expect("a stale close retracted the live resident's connection");
 }
 
-/// Ages a record so the startup deadline has passed for it, the way a
-/// resident that never connected would look after a minute.
-///
-/// Reconciliation ages by `state_since`. `last_trace_ts` is pushed back with
-/// it so the record cannot read as one that has spoken since its state was
-/// written, which is a different situation with a different outcome.
-///
-/// Dated rather than zeroed: an unset `state_since` is how a registry written
-/// before that field existed is recognised, and every load would then take the
-/// record for one of those and re-derive the stamp from `last_trace_ts`.
+/// Age both `state_since` and `last_trace_ts` so reconciliation examines the record without a
+/// later trace changing the scenario. Keep `state_since` nonzero: zero triggers legacy
+/// migration and re-derives it from `last_trace_ts`.
 fn age_record(registry_path: &std::path::Path, model_id: &str) {
     age_record_by(registry_path, model_id, 120_000);
 }
 
-/// `age_record` by a chosen amount, for the tests that sit a record between the
-/// two windows reconciliation measures.
+/// Choose the age explicitly for cases between the startup and settle windows.
 fn age_record_by(registry_path: &std::path::Path, model_id: &str, ms: u64) {
     let then = proto::frame::now_ms() - ms;
     let mut registry = tunel_cp::registry::Registry::load_or_create(registry_path).unwrap();
@@ -2514,17 +2263,10 @@ fn age_record_by(registry_path: &std::path::Path, model_id: &str, ms: u64) {
 
 #[test]
 fn a_resident_that_never_connects_stops_saying_it_is_starting() {
-    // `systemd-run` succeeds as soon as the unit is accepted, which says
-    // nothing about whether the harness inside could be executed. A
-    // `claude_bin` that does not resolve produces a perfectly successful
-    // launch of a shim that dies at once — and nothing then contradicted the
-    // record, so the model sat on the map as `starting` for the rest of the
-    // daemon's life with no account of why.
-    //
-    // `SaysLiveness(Gone)` because `stopped` is written on the launcher's word
-    // and nothing else: that state authorizes resume and an irreversible
-    // removal, so silence from a resident that never connected is not enough
-    // on its own. A unit that cannot be read is the separate case covered by
+    // A successful `systemd-run` waits for shim readiness, not harness execution. The shim can
+    // then fail to execute the harness without registering a connection. Without reconciliation
+    // the row would remain `Starting` indefinitely. Confirm `Gone` before writing `Stopped`,
+    // which permits resume and removal. Unknown liveness is checked separately by
     // `a_start_that_never_arrived_and_cannot_be_read_is_unreachable`.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
@@ -2539,7 +2281,6 @@ fn a_resident_that_never_connects_stops_saying_it_is_starting() {
     let id = cp.start_resident(&proj, &mandate, Some("x")).unwrap();
     assert_eq!(cp.registry_state(&id).unwrap(), ResidentState::Starting);
 
-    // Still inside the deadline: nothing is concluded yet.
     tunel_cp::testing::reconcile_once(&cp);
     assert_eq!(
         cp.registry_state(&id).unwrap(),
@@ -2562,8 +2303,7 @@ fn a_resident_that_never_connects_stops_saying_it_is_starting() {
     );
 }
 
-/// A launcher whose stop takes a while, so the number of stops the daemon runs
-/// at once is observable from inside it.
+/// The launcher holds stops long enough to observe their peak concurrency inside the launcher.
 struct SlowStop {
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
     peak: Arc<std::sync::atomic::AtomicUsize>,
@@ -2590,15 +2330,9 @@ impl ResidentLauncher for SlowStop {
     }
 }
 
-/// Every inbound stop used to get a thread of its own, created on the spot. A
-/// stop can block for the launcher's whole deadline, so a phone — or a device
-/// that has been taken over — sending stops faster than they complete would
-/// have the daemon spawning threads without limit until the process died,
-/// taking the kill switch with it.
-///
-/// The concurrency is bounded, and a frame that cannot be admitted is answered
-/// rather than dropped: the phone reads a missing `stop_ack` as the kill switch
-/// being down, so "I did not carry this out" has to arrive as an ack.
+/// The daemon bounds concurrent stop workers so a burst cannot exhaust daemon threads while stops await
+/// launcher deadlines. A request denied capacity must still receive `stop_ack`, or the phone
+/// interprets silence as kill-switch failure.
 #[test]
 fn a_burst_of_stops_is_bounded_and_every_one_of_them_is_answered() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2615,9 +2349,8 @@ fn a_burst_of_stops_is_bounded_and_every_one_of_them_is_answered() {
     let registry_path = cfg.registry_path.clone();
     let cp = Cp::new(cfg, launcher).unwrap();
 
-    // This is explicitly a concurrency fixture: seed distinct pre-existing
-    // rows so the new admission ceiling does not shrink unrelated worker
-    // coverage.
+    // Seed distinct existing rows so launch admission limits do not reduce the concurrency
+    // exercised by the worker test.
     let resident_cap = tunel_cp::daemon::MAX_INBOUND_WORKERS;
     let worker_cap = tunel_cp::daemon::MAX_INBOUND_WORKERS;
     let burst = worker_cap;
@@ -2637,8 +2370,7 @@ fn a_burst_of_stops_is_bounded_and_every_one_of_them_is_answered() {
     for n in 0..burst {
         let id = &ids[n % ids.len()];
         let payload =
-            // Stamped as the app stamps every command it signs: an unstamped
-            // one is refused as stale before it reaches a worker.
+            // Include `issued_at` so freshness validation admits the request to a worker.
             serde_json::json!({
                 "action": "stop", "model_id": id, "nonce": format!("n-{n}"),
                 "issued_at": proto::frame::now_ms(),
@@ -2694,15 +2426,9 @@ fn a_burst_of_stops_is_bounded_and_every_one_of_them_is_answered() {
     );
 }
 
-/// The `stop` and `launch` arms both answer a request they cannot admit, so
-/// the phone can tell "busy" from "broken" rather than reading an unanswered
-/// request as the connection being down. The `browse` arm did not: it
-/// returned without publishing anything when every worker slot was taken,
-/// and the client sets no timeout on a browse, so the browser screen would
-/// sit blank forever. This fills every slot with slow stops on distinct
-/// models — so none of them serialise behind the same model's stop gate —
-/// then sends a browse and expects a `listing` naming the server as busy,
-/// not silence.
+/// Fill worker slots with stops on distinct residents so they do not serialise on one resident
+/// gate. Browse must answer with a busy listing when no slot is free, rather than leave the
+/// screen waiting without a result.
 #[test]
 fn a_browse_that_arrives_with_every_worker_slot_taken_is_still_answered() {
     use std::sync::atomic::AtomicUsize;
@@ -2731,7 +2457,6 @@ fn a_browse_that_arrives_with_every_worker_slot_taken_is_still_answered() {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
 
-    // Fill all worker slots with distinct, already-running residents.
     for n in 0..tunel_cp::daemon::MAX_INBOUND_WORKERS {
         let id = &ids[n % ids.len()];
         let payload = serde_json::json!({
@@ -2758,10 +2483,8 @@ fn a_browse_that_arrives_with_every_worker_slot_taken_is_still_answered() {
         };
         writeln!(writer, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
     }
-    // Sent right behind them, on the same reader loop: by the time this line
-    // is read, all `cap` stops above have already claimed their slot
-    // synchronously (before their worker thread is even spawned), so this
-    // browse is guaranteed to find none free.
+    // The reader claims slots synchronously before spawning each stop worker. Sending browse
+    // next on that reader tests refusal while those slots remain occupied.
     let browse_msg = TunToCp::Inbound {
         device_id: "d1".into(),
         frame: proto::frame::Frame {
@@ -2807,21 +2530,13 @@ fn a_browse_that_arrives_with_every_worker_slot_taken_is_still_answered() {
             .contains("busy"),
         "{listing:?}"
     );
-    // And it says which browse it refuses. The busy answer is built on the
-    // reader loop rather than on the worker that never got a slot, which is
-    // exactly the path where the token is easiest to drop — and a refusal
-    // nothing can correlate is shown against whatever folder the screen is
-    // on, blaming a directory that read perfectly well.
+    // The busy response is built on the reader, which must retain the browse nonce so the
+    // phone correlates it with the requested folder.
     assert_eq!(listing["nonce"], "b-1", "{listing:?}");
 }
 
-/// A resume that arrives with every worker slot taken used to be acked
-/// `failed`, which the app renders as "The resident is down." — but nothing
-/// was attempted, and the resident's own state (running, stopped, handed off,
-/// whatever it actually is) was never read. This fills every slot with slow
-/// stops on distinct models, exactly as the browse test above does, then
-/// sends a resume and expects `busy` rather than a claim about a state nobody
-/// checked.
+/// Capacity refusal must return `busy`. Returning `failed` would tell the app the resident is
+/// down even though neither its state nor a resume attempt was checked.
 #[test]
 fn a_resume_that_arrives_with_every_worker_slot_taken_is_acked_busy_not_failed() {
     use std::sync::atomic::AtomicUsize;
@@ -2850,7 +2565,6 @@ fn a_resume_that_arrives_with_every_worker_slot_taken_is_acked_busy_not_failed()
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
 
-    // Fill all worker slots with distinct, already-running residents.
     for n in 0..tunel_cp::daemon::MAX_INBOUND_WORKERS {
         let id = &ids[n % ids.len()];
         let payload = serde_json::json!({
@@ -2877,12 +2591,8 @@ fn a_resume_that_arrives_with_every_worker_slot_taken_is_acked_busy_not_failed()
         };
         writeln!(writer, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
     }
-    // Sent right behind them, on the same reader loop: by the time this line
-    // is read, all `cap` stops above have already claimed their slot
-    // synchronously (before their worker thread is even spawned), so this
-    // resume is guaranteed to find none free. The model id it names does not
-    // even need to be registered — a `busy` refusal never reaches the
-    // registry at all.
+    // The reader claims slots before starting stop workers. Send resume next to test capacity
+    // refusal before any registry lookup, even for an unregistered id.
     let resume_payload = serde_json::json!({
         "action": "resume", "model_id": "nonexistent-model", "nonce": "r1",
         "issued_at": proto::frame::now_ms(),
@@ -2933,14 +2643,8 @@ fn a_resume_that_arrives_with_every_worker_slot_taken_is_acked_busy_not_failed()
     );
 }
 
-/// A chat that arrives with every worker slot taken used to return without
-/// publishing anything. The device sets no timer on a chat — nothing on the
-/// phone ever gives up on one — so the message sat on screen over a still
-/// session for as long as the app was open, indistinguishable from a model
-/// thinking, and its outstanding entry was never released. That is the whole
-/// defect the ack exists to remove, arriving through the one door that had no
-/// ack on it. Filled exactly as the two tests above fill it, then a chat, and
-/// the answer must name the send it belongs to.
+/// A capacity refusal still needs a `chat_ack` carrying the send nonce. Without it the phone
+/// reaches its receipt deadline and reports unknown delivery instead of rejection.
 #[test]
 fn a_chat_that_arrives_with_every_worker_slot_taken_is_still_answered() {
     use std::sync::atomic::AtomicUsize;
@@ -2995,8 +2699,8 @@ fn a_chat_that_arrives_with_every_worker_slot_taken_is_still_answered() {
         };
         writeln!(writer, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
     }
-    // Sent right behind them on the same reader loop, so by the time it is
-    // read every slot above has already been claimed synchronously.
+    // Send chat after the stop frames on the same reader, which claims worker slots
+    // synchronously.
     let chat_msg = TunToCp::Inbound {
         device_id: "d1".into(),
         frame: proto::frame::Frame {
@@ -3045,10 +2749,8 @@ fn a_chat_that_arrives_with_every_worker_slot_taken_is_still_answered() {
     );
 }
 
-/// The compact and model sheets draw an ack's detail as a sentence of its own,
-/// not after "Not delivered — " as the chat row does, so a capacity refusal
-/// there must start with a capital. They shared the chat clause once, and the
-/// sheet read "busy. Try again.".
+/// Compact and model sheets display the detail as a standalone sentence. Chat places it after
+/// "Not delivered — ", so its lowercase clause cannot be reused here.
 #[test]
 fn a_compact_and_a_model_switch_refused_for_capacity_read_as_sentences() {
     use std::sync::atomic::AtomicUsize;
@@ -3155,11 +2857,9 @@ fn a_compact_and_a_model_switch_refused_for_capacity_read_as_sentences() {
     assert_eq!(switch_ack["detail"], "Busy. Try again.", "{switch_ack:?}");
 }
 
-/// The outbox cap exists for a link that has stopped draining. It was enforced
-/// by evicting the oldest message that could be recovered by a range request —
-/// and when every queued message is one that cannot (a push wake-up, a stop
-/// ack), there was nothing to evict and the queue grew without limit, exactly
-/// under the conditions the cap exists for.
+/// The daemon keeps the outbox bounded even when it contains only messages unavailable through range
+/// replay, such as pushes and acknowledgements. Preferring recoverable frames for eviction
+/// must not disable the cap when none remain.
 #[test]
 fn an_outbox_full_of_unevictable_messages_still_stops_growing() {
     use proto::link::CpToTun;
@@ -3171,19 +2871,19 @@ fn an_outbox_full_of_unevictable_messages_still_stops_growing() {
             CpToTun::Notify {
                 device_id: None,
                 model_id: None,
-                kind: format!("push-{n}"),
+                kind: proto::push::NotifyKind::from_word(&format!("push-{n}")),
             },
         );
     }
 
     assert_eq!(queue.len(), cap, "the cap is not a bound");
-    // The oldest go first: a wake-up the phone has already timed out on is
-    // worth less than the one that just arrived, and a daemon that grows until
-    // it is killed takes the stop path down with it.
+    // Discard the oldest messages first when no recoverable frame remains. Keeping recent
+    // wake-ups is preferable to allowing memory growth that could terminate the daemon and its
+    // stop path.
     let kinds: Vec<String> = queue
         .iter()
         .map(|m| match m {
-            CpToTun::Notify { kind, .. } => kind.clone(),
+            CpToTun::Notify { kind, .. } => kind.as_wire().to_string(),
             _ => unreachable!(),
         })
         .collect();
@@ -3191,8 +2891,7 @@ fn an_outbox_full_of_unevictable_messages_still_stops_growing() {
     assert_eq!(kinds.last().unwrap(), &format!("push-{}", cap + 9));
 }
 
-/// The cap still prefers to discard what a range request can recover: a
-/// deliverable trace goes before an ack does.
+/// The daemon prefers range-recoverable trace frames over acknowledgements when evicting from the outbox.
 #[test]
 fn the_outbox_discards_a_recoverable_frame_before_an_acknowledgement() {
     use proto::link::CpToTun;
@@ -3236,9 +2935,8 @@ fn the_outbox_discards_a_recoverable_frame_before_an_acknowledgement() {
     );
 }
 
-/// A launch ack is held the same way, and losing it is worse than losing a stop
-/// ack: the resident is up and holding write access to a directory while the app
-/// times out and tells the user nothing started.
+/// The daemon preserves launch acknowledgements ahead of recoverable traces. Otherwise the app can time out while
+/// a resident already has write access to the directory.
 #[test]
 fn the_outbox_discards_a_recoverable_frame_before_a_launch_acknowledgement() {
     use proto::link::CpToTun;
@@ -3282,12 +2980,10 @@ fn the_outbox_discards_a_recoverable_frame_before_a_launch_acknowledgement() {
     );
 }
 
-/// The reply to a range request goes to the phone inside one encrypted
-/// message, and that transport refuses anything over 64KiB — it fails the
-/// session, which drops the WebSocket. Capping the reply by frame count alone
-/// let a few hundred real harness records past that limit, so tapping the gap
-/// marker on a busy model reset the connection every time and the gap could
-/// never be expanded. The reply is now a page, and the phone walks the rest.
+/// Page by serialized bytes as well as frame count. A few hundred harness records can exceed
+/// Noise's 65,535-byte message limit, which includes its 16-byte authentication tag. An
+/// oversized history envelope fails the session and drops the WebSocket, preventing the phone
+/// from loading the same gap on retry.
 #[test]
 fn a_long_history_is_answered_in_pages_the_phone_can_walk() {
     let tunnel = FakeTunnel::bind();
@@ -3295,8 +2991,7 @@ fn a_long_history_is_answered_in_pages_the_phone_can_walk() {
     let cfg = config(&tunnel, dir.path());
     let cp = Arc::new(Cp::new(cfg, Arc::new(NoLaunch)).unwrap());
 
-    // 200 records of about 1KiB each: no more than a working model produces in
-    // a few minutes, and far past what one encrypted message can carry.
+    // Seed about 200 KiB so the history cannot fit in one encrypted reply.
     let total = 200;
     let big = "y".repeat(1024);
     for n in 0..total {
@@ -3334,7 +3029,7 @@ fn a_long_history_is_answered_in_pages_the_phone_can_walk() {
             }
         };
         assert!(!frames.is_empty(), "a page of a non-empty range was empty");
-        // What the tunnel will hand to the phone's session, envelope included.
+        // Include the server-message envelope in the transport-size check.
         let encoded = serde_json::to_string(&proto::wire::ServerMsg::History {
             channel: "trace/m1".into(),
             frames: frames.clone(),
@@ -3361,9 +3056,7 @@ fn a_long_history_is_answered_in_pages_the_phone_can_walk() {
     );
 }
 
-/// Drives one `TailRequest` over a live link and returns the `Tail` that answers
-/// it, skipping the heartbeats and activity maps the daemon is emitting all the
-/// while.
+/// The helper skips unrelated link messages while waiting for the Tail answer.
 fn ask_for_a_tail(
     reader: &mut BufReader<std::os::unix::net::UnixStream>,
     writer: &mut std::os::unix::net::UnixStream,
@@ -3380,9 +3073,8 @@ fn ask_for_a_tail(
     };
     writeln!(writer, "{}", serde_json::to_string(&req).unwrap()).unwrap();
     writer.flush().unwrap();
-    // `run_link` serves the link and nothing else — no heartbeat thread —
-    // so a link with nothing more to say goes silent rather than closing, and
-    // an unbounded read here would hang instead of failing.
+    // Bound the read because `run_link` emits no heartbeat and an unanswered request leaves
+    // the connection open and silent.
     writer
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .unwrap();
@@ -3408,10 +3100,8 @@ fn ask_for_a_tail(
     }
 }
 
-/// The whole point of asking the store: a phone opening a session gets the end
-/// of the conversation and an exact account of what it is not being shown.
-/// `tunneld`'s ring answers this "complete, and empty" for any channel quiet
-/// since the last restart, which every deploy performs.
+/// Read the stored tail and omitted range. After a tunnel restart, its empty in-memory ring
+/// alone cannot provide history for channels that have remained quiet.
 #[test]
 fn a_tail_request_is_answered_with_the_newest_records_and_the_span_it_leaves_out() {
     let tunnel = FakeTunnel::bind();
@@ -3438,8 +3128,8 @@ fn a_tail_request_is_answered_with_the_newest_records_and_the_span_it_leaves_out
         (31..=40).collect::<Vec<u64>>(),
         "a tail of 10 over 40 records must be the newest ten, oldest-first"
     );
-    // Read the records, not just their sequence numbers: a reply carrying the
-    // right seqs and somebody else's bodies would satisfy the line above.
+    // Check bodies as well as sequence numbers to exclude records from a different
+    // conversation.
     assert_eq!(frames[0].body.as_ref().unwrap()["n"], 31);
     assert_eq!(frames[9].body.as_ref().unwrap()["n"], 40);
     assert_eq!(
@@ -3449,9 +3139,8 @@ fn a_tail_request_is_answered_with_the_newest_records_and_the_span_it_leaves_out
     );
 }
 
-/// A gap announced for records that were never written is a marker the phone
-/// can never clear: the range request it invites comes back empty every time,
-/// because there is nothing on disk to answer it with.
+/// The daemon does not report gaps for records never written: range requests would return empty forever and
+/// the phone could not clear the gap marker.
 #[test]
 fn a_channel_shorter_than_the_tail_says_nothing_is_missing() {
     let tunnel = FakeTunnel::bind();
@@ -3481,19 +3170,15 @@ fn a_channel_shorter_than_the_tail_says_nothing_is_missing() {
         "a channel of three records claimed {missing_from}..={missing_to} was being held back"
     );
 
-    // And a channel nothing has ever written to: no records and, again, no
-    // marker for records that do not exist.
     let (frames, missing_from, missing_to) =
         ask_for_a_tail(&mut reader, &mut writer, "trace/never", 0, 100);
     assert!(frames.is_empty());
     assert_eq!((missing_from, missing_to), (0, 0));
 }
 
-/// The store spends a page's byte budget from the oldest record of the tail
-/// forward, so a tail of large records runs out partway and stops short of the
-/// newest one — the very records a phone opens a session to read. They would go
-/// missing with nothing marking them, because the marker this reply carries
-/// names what is *older* and the app draws one marker per channel.
+/// Choose the newest records within the byte budget. Cutting an oldest-first tail page can
+/// omit the channel end without a gap marker, since the reply marks only the older omitted
+/// range.
 #[test]
 fn a_tail_of_large_records_still_reaches_the_end_of_the_channel() {
     let tunnel = FakeTunnel::bind();
@@ -3502,9 +3187,7 @@ fn a_tail_of_large_records_still_reaches_the_end_of_the_channel() {
     let cp = Arc::new(Cp::new(cfg, Arc::new(NoLaunch)).unwrap());
     let link = tunnel.collect(cp.clone());
 
-    // 100 records of ~64KiB: a tail of a hundred of these is megabytes, far
-    // past any single page budget, and no larger than a session that has been
-    // reading files all morning.
+    // Seed roughly 6 MiB so a requested tail exceeds the page budget.
     let total = 100u64;
     let big = "y".repeat(64 * 1024);
     for n in 1..=total {
@@ -3547,8 +3230,7 @@ fn a_tail_of_large_records_still_reaches_the_end_of_the_channel() {
          it is the part that did not arrive",
         last.seq
     );
-    // Whole records only at the far end too, or the newest thing the resident
-    // said renders as a blank strip.
+    // Include the last part of the newest record, or the phone cannot render it.
     assert!(
         matches!((last.part, last.parts), (None, None) | (Some(_), Some(_)))
             && !matches!((last.part, last.parts), (Some(p), Some(n)) if p + 1 < n),
@@ -3557,8 +3239,8 @@ fn a_tail_of_large_records_still_reaches_the_end_of_the_channel() {
         last.part,
         last.parts
     );
-    // Whatever it could not carry is announced, and the two accounts meet
-    // exactly: no record falls between the marker and the first record shown.
+    // The omitted range must end immediately before the first returned record so no sequence
+    // is both unshown and unmarked.
     let first = frames.first().unwrap().seq;
     if first > 1 {
         assert_eq!(
@@ -3573,16 +3255,10 @@ fn a_tail_of_large_records_still_reaches_the_end_of_the_channel() {
     }
 }
 
-/// A trace record over the transport's per-frame limit used to be dropped by
-/// the tunnel's size guard *before* the replay log, so it consumed no
-/// sequence number, left no gap for the phone's `replay_gap` machinery to
-/// report, and told the user nothing — while the full record sat in the store
-/// on disk. One `Read` of a large file produces a record this big in ordinary
-/// use, so the trace the user was shown was quietly, routinely incomplete.
-///
-/// A record this size (well under the chunking ceiling) now arrives in pieces
-/// built where the record is already on disk, each small enough on its own
-/// that the guard has nothing legitimate left to drop.
+/// Split oversized records before the tunnel size guard. A dropped whole record never enters
+/// the replay log, so the phone receives neither its content nor a detectable sequence gap
+/// even though it is stored on disk. Records below the chunking ceiling must arrive in
+/// accepted parts.
 #[test]
 fn a_record_too_large_to_deliver_arrives_in_pieces_the_tunnel_accepts() {
     let tunnel = FakeTunnel::bind();
@@ -3632,12 +3308,8 @@ fn a_record_too_large_to_deliver_arrives_in_pieces_the_tunnel_accepts() {
         "every piece stands at the record's own position"
     );
 
-    // The tunnel's guard is the last line of defence and still drops anything
-    // oversized. Each piece that arrives here must get past it on its own, or
-    // the phone is shown nothing at all at this position. Checked one piece
-    // at a time, against a fresh log per piece, because the replay log's own
-    // redelivery dedup is keyed on sequence alone and is a separate concern
-    // from the size guard this test is about.
+    // Check each part against a fresh hub to isolate the size guard from replay handling of
+    // shared sequence numbers and distinct parts.
     for f in &delivered {
         let mut hub = Hub::new(16);
         hub.ingest(f.clone());
@@ -3655,7 +3327,7 @@ fn a_record_too_large_to_deliver_arrives_in_pieces_the_tunnel_accepts() {
     let joined = tunel_cp::store::joined_body(&delivered).expect("the pieces rejoin");
     assert_eq!(joined["text"], serde_json::json!(huge));
 
-    // And the record itself is on disk, whole and unedited.
+    // Keep the original record whole in storage while delivery splits it.
     let stored = tunel_cp::store::TraceStore::open(&store_dir, u64::MAX)
         .unwrap()
         .range("trace/m1", 1, 2)
@@ -3664,9 +3336,8 @@ fn a_record_too_large_to_deliver_arrives_in_pieces_the_tunnel_accepts() {
     assert_eq!(stored[0].body.as_ref().unwrap()["text"], huge);
 }
 
-/// The marker's size must not follow the record's. A record whose own content
-/// is megabytes — a `Read` of a whole source tree, a command that printed
-/// forever — still has to be represented by something the link can carry.
+/// The daemon bounds omission-marker size independently of record size so even multi-megabyte tool output
+/// can be represented on the link.
 #[test]
 fn a_pathological_record_still_produces_a_marker_under_the_limit() {
     let tunnel = FakeTunnel::bind();
@@ -3674,7 +3345,7 @@ fn a_pathological_record_still_produces_a_marker_under_the_limit() {
     let cfg = config(&tunnel, dir.path());
     let cp = Arc::new(Cp::new(cfg, Arc::new(NoLaunch)).unwrap());
 
-    // Every field a marker might be tempted to echo, each far over the limit.
+    // Oversize every field the marker might copy so no unbounded echo can pass.
     let vast = "q".repeat(2 * 1024 * 1024);
     tunel_cp::testing::record_trace(
         &cp,
@@ -3710,7 +3381,7 @@ fn a_pathological_record_still_produces_a_marker_under_the_limit() {
         encoded.len()
     );
 
-    // And it survives the guard, which is the only thing that matters.
+    // Check the tunnel accepts the marker in addition to measuring its size.
     let mut hub = Hub::new(16);
     hub.ingest(delivered);
     match hub.replay("trace/m1", 0, 0) {
@@ -3719,10 +3390,8 @@ fn a_pathological_record_still_produces_a_marker_under_the_limit() {
     }
 }
 
-/// Above the frame ceiling but within the chunking ceiling, live delivery no
-/// longer replaces a record with a marker: it now sends the record in pieces
-/// at its own sequence, the same thing a history replay would produce for the
-/// same record — that agreement is the whole point of chunking both paths.
+/// Live and history delivery must split records below the chunking ceiling into identical
+/// parts at the record's sequence.
 #[test]
 fn a_large_record_is_delivered_in_pieces_that_rejoin() {
     let tunnel = FakeTunnel::bind();
@@ -3749,8 +3418,6 @@ fn a_large_record_is_delivered_in_pieces_that_rejoin() {
         if frame.kind != "trace" {
             continue;
         }
-        // The last piece of a split record names its own index one below the
-        // total; an unsplit "trace" frame (parts absent) is complete on its own.
         let done = match (frame.part, frame.parts) {
             (Some(p), Some(n)) => p + 1 == n,
             _ => true,
@@ -3774,10 +3441,7 @@ fn a_large_record_is_delivered_in_pieces_that_rejoin() {
     assert_eq!(joined["text"], serde_json::json!(big));
 }
 
-/// Past the chunking ceiling a record is still too much to reassemble on a
-/// phone even in pieces, so live delivery falls back to the marker — the same
-/// substitute `Cp::publish` has always used for a record the link cannot
-/// carry.
+/// Above `MAX_CHUNKED_BYTES`, send an omission marker to bound phone reassembly memory.
 #[test]
 fn a_record_beyond_the_chunking_ceiling_is_still_a_marker() {
     let tunnel = FakeTunnel::bind();
@@ -3820,14 +3484,9 @@ fn a_record_beyond_the_chunking_ceiling_is_still_a_marker() {
     assert_eq!(delivered.parts, None);
 }
 
-/// One reply to a range request is one encrypted message, capped well below a
-/// chunked record's own ceiling — so a record cut into pieces cannot fit one
-/// reply, and a page can end partway through it. `from_part` is the resume
-/// point that makes that recoverable: advance past the last part it saw
-/// without one, and the rest of the record is lost forever; re-ask for the
-/// same `from_seq` without one, and the walk spins on the piece it already
-/// has. This test never advances `seq` while parts remain, and asserts the
-/// pieces collected are exactly `0..n` once each, in order.
+/// A history page can end inside a split record. Resume with both sequence and `from_part`:
+/// advancing the sequence loses remaining parts, while repeating the sequence without a part
+/// cursor loops over the first page.
 #[test]
 fn a_history_walk_resumes_inside_a_record_it_could_not_finish() {
     let dir = tempfile::tempdir().unwrap();
@@ -3866,7 +3525,6 @@ fn a_history_walk_resumes_inside_a_record_it_could_not_finish() {
         }
     }
 
-    // No gap and no repeat: the pieces are 0..n exactly once, in order.
     let n = collected[0]
         .parts
         .expect("a piece names how many there are");
@@ -3881,14 +3539,9 @@ fn a_history_walk_resumes_inside_a_record_it_could_not_finish() {
     );
 }
 
-/// The live path and the history path must not just each be internally
-/// consistent — they must cut the *same* record into the *same* pieces:
-/// identical count, identical `part` numbering, identical bytes. A phone that
-/// sees some pieces live and asks for the rest as history (or the reverse,
-/// after a reconnect) must see one trace, not two different slicings of it
-/// stitched together. This is what a shared `MAX_DELIVER_BYTES` — rather than
-/// each path reaching for its own byte budget — is for; a regression here
-/// means the two ceilings drifted apart again.
+/// Live delivery and history use identical part counts, numbering and bytes. The phone can
+/// receive one record through both paths after reconnecting, so independent split budgets
+/// would prevent correct reassembly. Both use `MAX_DELIVER_BYTES`.
 #[test]
 fn the_live_path_and_the_history_path_split_a_record_identically() {
     let tunnel = FakeTunnel::bind();
@@ -3900,7 +3553,6 @@ fn the_live_path_and_the_history_path_split_a_record_identically() {
     let big = "v".repeat(200_000);
     tunel_cp::testing::record_trace(&cp, "m1", serde_json::json!({ "text": big.clone() })).unwrap();
 
-    // The live pieces, exactly as a connected phone would receive them.
     let runner = cp.clone();
     std::thread::spawn(move || tunel_cp::testing::run_link(&runner));
     let (stream, _) = tunnel.listener.accept().unwrap();
@@ -3927,9 +3579,8 @@ fn the_live_path_and_the_history_path_split_a_record_identically() {
         }
     }
 
-    // The same record, walked as history instead — same store, same seq,
-    // reached the other way, with a page budget (`MAX_HISTORY_BYTES`) that
-    // has nothing to do with `MAX_DELIVER_BYTES` on purpose.
+    // Read the same stored record through history with a page budget separate from the
+    // part-size budget.
     let store = TraceStore::open(&store_dir, u64::MAX).unwrap();
     let mut history: Vec<proto::frame::Frame> = Vec::new();
     let (mut seq, mut part) = (1u64, 0u32);
@@ -3975,20 +3626,11 @@ fn the_live_path_and_the_history_path_split_a_record_identically() {
 
 #[test]
 fn a_resident_that_finishes_at_once_still_has_its_trace() {
-    // A short task is a normal thing to ask for: the harness emits its records
-    // and exits within milliseconds. Everything it said is already written and
-    // buffered in the socket by then, so nothing about its speed justifies
-    // losing it.
-    //
-    // READ THIS BEFORE TRUSTING IT. This passes only because `ChildLauncher`
-    // recognises a peer from what it recorded when it spawned it, which
-    // outlives the process. `SystemdLauncher` reads `/proc/<pid>` instead —
-    // see `a_peer_that_has_already_exited_cannot_be_identified` — and the
-    // identity is established when the connection's *first message* is read,
-    // which can be after the sender has exited. So the production path has a
-    // race this test cannot reach: the only seam the hermetic suite has is the
-    // launcher, and this launcher is the one that tolerates a dead peer.
-    // Covering it needs a live user manager.
+    // A short-lived harness can exit after buffering its entire trace in the socket. This case
+    // uses `ChildLauncher`, whose recorded peer identity remains after exit. Production
+    // `SystemdLauncher` verifies `/proc/<pid>` when reading the first message and can refuse
+    // an already-exited peer. The live-manager race is outside this fixture's coverage. See
+    // `a_peer_that_has_already_exited_cannot_be_identified`.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(&tunnel, dir.path());
@@ -4009,15 +3651,14 @@ fn a_resident_that_finishes_at_once_still_has_its_trace() {
     std::fs::write(&mandate, "x").unwrap();
     let id = cp.start_resident(&proj, &mandate, Some("x")).unwrap();
 
-    // A resident that finished at once still registers its session, or its
-    // whole trace was refused because it had already exited.
+    // Check session registration so refusal of the already-exited peer cannot pass unnoticed.
     let session = wait_past(PROCESS_START, "the quick resident's session", || {
         Ok(cp.record(&id).and_then(|rec| rec.session_id))
     });
     assert_eq!(session, "quick-1");
 
-    // The daemon handles SessionStarted and Trace as separate adapter events,
-    // so observing the session id does not mean the following trace is stored.
+    // The `SessionStarted` and `Trace` adapter events are separate, so wait for the trace
+    // independently of session registration.
     wait("the resident's records to reach the store", || {
         let stored = store_dir.read_dir().unwrap().any(|entry| {
             let path = entry.unwrap().path();
@@ -4039,8 +3680,7 @@ fn a_resident_that_finishes_at_once_still_has_its_trace() {
     adapter.join().unwrap();
 }
 
-/// Refuses every connection, and reports whatever liveness the test sets — the
-/// two inputs `note_refused_connection` weighs.
+/// Control peer refusal and liveness independently to exercise `note_refused_connection`.
 struct RefusesEveryone(Liveness);
 
 impl ResidentLauncher for RefusesEveryone {
@@ -4059,11 +3699,8 @@ impl ResidentLauncher for RefusesEveryone {
 }
 
 fn registered(dir: &std::path::Path, tunnel: &FakeTunnel, verdict: Liveness) -> (Arc<Cp>, String) {
-    // `config(tunnel, dir)`'s fields, pointed at through `CpBuilder` instead of
-    // a `Cp::new` literal: same registry/store/adapter layout, the same
-    // `allowed_tools`/`heartbeat_ms` this file's tests need, and the tunnel
-    // socket handed in rather than the builder's own default, since it must
-    // be the one `FakeTunnel` already bound.
+    // Use the socket already bound by `FakeTunnel` and retain this file's config layout and
+    // heartbeat settings.
     let cp = tunel_cp::testing::CpBuilder::new(dir)
         .tunnel_socket(tunnel.path.clone())
         .allowed_tools(Some("Bash".into()))
@@ -4080,9 +3717,8 @@ fn registered(dir: &std::path::Path, tunnel: &FakeTunnel, verdict: Liveness) -> 
 
 #[test]
 fn a_refused_connection_from_a_resident_that_has_ended_says_so_on_the_map() {
-    // A resident that exits before it can be identified is refused, correctly.
-    // Left there, the row sits at `starting` with nothing to explain it and
-    // the only account is in a journal the user is not holding.
+    // Explain a refused connection whose unit is gone instead of leaving its row at `Starting`
+    // with only a journal diagnostic.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let (cp, id) = registered(dir.path(), &tunnel, Liveness::Gone);
@@ -4119,10 +3755,9 @@ fn a_refused_connection_from_a_resident_that_has_ended_says_so_on_the_map() {
 
 #[test]
 fn a_refusal_cannot_be_used_to_write_off_a_working_resident() {
-    // The model id on a refused connection is unverified by definition — that
-    // is why it was refused. So it must not be enough, on its own, to move a
-    // record. Anything running as the operator could otherwise name a healthy
-    // model and have it written off.
+    // The refused connection's resident id is unverified. Require independent liveness
+    // evidence before changing that record, or a same-account process could mark a healthy
+    // resident stopped.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let (cp, id) = registered(dir.path(), &tunnel, Liveness::Alive);
@@ -4137,7 +3772,7 @@ fn a_refusal_cannot_be_used_to_write_off_a_working_resident() {
 
 #[test]
 fn a_refusal_writes_nothing_when_the_units_state_cannot_be_read() {
-    // Unknown is not gone, here as everywhere else.
+    // Unknown liveness does not prove termination.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let (cp, id) = registered(
@@ -4171,8 +3806,7 @@ fn a_resident_started_without_a_prompt_gets_no_opening_message() {
         heartbeat_ms: 10_000,
         browse_root: None,
         preview_socket: None,
-        // The shipped ceilings. A test that means to drive one names it for
-        // itself; nothing here is about what a resident may take.
+        // Use default ceilings. Resource-limit cases supply their own values.
         memory_max: "8G".into(),
         tasks_max: 4096,
         cpu_weight: 50,
@@ -4200,9 +3834,8 @@ fn a_resident_started_without_a_prompt_gets_no_opening_message() {
         .can_delegate());
 }
 
-/// One resident on the activity map, in the state a running one is published
-/// in. The rows here exist to be compared against each other, so every field
-/// but the id is the same for all of them.
+/// The helper keeps all row fields equal except the id so publication comparisons vary only the intended
+/// field.
 fn a_row(model_id: &str) -> proto::payload::ModelRow {
     proto::payload::ModelRow {
         id: model_id.to_string(),
@@ -4242,9 +3875,7 @@ fn a_row(model_id: &str) -> proto::payload::ModelRow {
     }
 }
 
-/// The tick runs every few seconds whether or not anything changed, and every
-/// published frame redraws the phone's interface. An unchanged activity map is
-/// not news.
+/// Suppress unchanged heartbeat maps to avoid unnecessary redraws on the phone.
 #[test]
 fn the_activity_map_is_published_only_when_it_changes() {
     let cp = tunel_cp::testing::CpBuilder::new_temp_with(|b| b.launcher(Arc::new(NoLaunch)));
@@ -4260,20 +3891,17 @@ fn the_activity_map_is_published_only_when_it_changes() {
     };
 
     assert!(cp.publish_models_if_changed(quiet.clone()).unwrap());
-    // The same map again says nothing new, so nothing goes out.
     assert!(!cp.publish_models_if_changed(quiet.clone()).unwrap());
     assert!(!cp.publish_models_if_changed(quiet.clone()).unwrap());
-    // A real change does.
     assert!(cp.publish_models_if_changed(busy).unwrap());
-    // And changing back is a change too — suppression must not latch.
+    // Publishing an earlier map after a change must still send a new frame.
     assert!(cp.publish_models_if_changed(quiet).unwrap());
 
     assert_eq!(cp.bodies("models").len(), 3);
 }
 
-/// Suppressing an unchanged map assumes the last one sent is still somewhere a
-/// device can be given it. A tunnel that has restarted holds nothing, so the
-/// map has to go out again even though, from this side, nothing changed.
+/// Republish after reconnecting because a restarted tunnel no longer holds the last map for
+/// devices, even when the control plane's map is unchanged.
 #[test]
 fn a_fresh_link_to_the_tunnel_re_publishes_the_activity_map() {
     let cp = tunel_cp::testing::CpBuilder::new_temp_with(|b| b.launcher(Arc::new(NoLaunch)));
@@ -4294,10 +3922,7 @@ fn a_fresh_link_to_the_tunnel_re_publishes_the_activity_map() {
     assert_eq!(cp.bodies("models").len(), 2);
 }
 
-/// Registers a resident through `start_resident`, the ordinary way, so it has
-/// a real registry entry — but never connects a shim for it. Models the gap
-/// `send_to_resident` reports: a model the daemon knows about with no live
-/// connection to deliver a chat to.
+/// Register without connecting a shim to model a known resident with no chat delivery path.
 fn register_without_shim(cp: &Arc<Cp>, dir: &std::path::Path, name: &str) -> String {
     let proj = dir.join(name);
     std::fs::create_dir_all(&proj).unwrap();
@@ -4306,9 +3931,7 @@ fn register_without_shim(cp: &Arc<Cp>, dir: &std::path::Path, name: &str) -> Str
     cp.start_resident(&proj, &mandate, Some("x")).unwrap()
 }
 
-/// Delivers a chat the way the tunnel reader does — an `Inbound` frame of
-/// kind `chat` — and waits for the worker it spawns to finish, the same
-/// pattern `tests/forget.rs`'s `deliver_and_settle` uses for `forget`.
+/// Wait for the inbound worker so assertions inspect completed chat delivery.
 fn deliver_chat(cp: &Arc<Cp>, model_id: &str, text: &str, nonce: &str) {
     tunel_cp::testing::deliver(
         cp,
@@ -4329,10 +3952,7 @@ fn deliver_chat(cp: &Arc<Cp>, model_id: &str, text: &str, nonce: &str) {
     );
 }
 
-/// Every record stored for a model's trace channel, read back from disk
-/// through a fresh store handle — the same way
-/// `a_record_too_large_to_deliver_arrives_as_a_marker_the_tunnel_accepts`
-/// confirms what actually landed there.
+/// Read through a fresh store handle so assertions inspect persisted bodies.
 fn stored_records(store_dir: &std::path::Path, model_id: &str) -> Vec<serde_json::Value> {
     tunel_cp::store::TraceStore::open(store_dir, u64::MAX)
         .unwrap()
@@ -4343,9 +3963,8 @@ fn stored_records(store_dir: &std::path::Path, model_id: &str) -> Vec<serde_json
         .collect()
 }
 
-/// A chat that reached the resident's shim belongs in the trace beside the
-/// model's reply — otherwise the screen shows an answer to a question nobody
-/// can see, and a send looks identical to nothing having happened.
+/// Persist delivered chat beside the model's reply so the conversation includes the operator's
+/// question.
 #[test]
 fn a_delivered_chat_is_recorded_in_the_trace() {
     let tunnel = FakeTunnel::bind();
@@ -4367,9 +3986,8 @@ fn a_delivered_chat_is_recorded_in_the_trace() {
     );
 }
 
-/// The other half of the same rule: a message that never reached the
-/// resident must not be written as though it had. A trace that contradicts
-/// the ack is worse than a trace that omits the message.
+/// The daemon does not persist undelivered text as a user message because the trace would contradict its
+/// acknowledgement.
 #[test]
 fn a_chat_that_could_not_be_delivered_is_not_recorded() {
     let tunnel = FakeTunnel::bind();
@@ -4390,31 +4008,17 @@ fn a_chat_that_could_not_be_delivered_is_not_recorded() {
 
 #[test]
 fn a_fresh_connection_speaking_during_a_handoff_leaves_the_handoff_standing() {
-    // A harness message promotes a record out of most states, and deliberately
-    // so — a connection that was accepted and then spoke is a live process, and
-    // positive liveness has to outrank a record claiming otherwise. `handing-off`
-    // is the exception, and this is what the exception buys.
-    //
-    // A handoff writes its declaration and *then* kills. A shim that redials
-    // inside that window registers a connection that is genuinely current, and
-    // the harness behind it is genuinely alive — it just has moments to live,
-    // because a kill was declared for it. Promoting on that lifted the record to
-    // `running`, the kill then confirmed from there, and a handoff that reported
-    // success left `stopped` behind: the operator was told their session ended
-    // when it had been handed to their terminal, and the close of the connection
-    // was announced instead of suppressed.
-    //
-    // Holding cannot strand the record, which is the whole reason this arm is
-    // safe where the same `Stay` from `stopped` would not be: every exit from
-    // `handing-off` carries its own evidence — the kill confirming, the kill
-    // failing, or a sweep that reads a resident still there.
+    // Keep `HandingOff` when a fresh connection speaks during its kill. Promoting to `Running`
+    // would make `KillConfirmed` settle as `Stopped` and send an ordinary end notification
+    // despite successful handoff. Remaining in `HandingOff` is recoverable through kill
+    // confirmation, kill failure or reconciliation evidence.
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&tunnel, dir.path());
     let adapter = cfg.adapter_socket.clone();
     let store_dir = cfg.store_dir.clone();
-    // Held open so the declaration is on disk with its kill genuinely still in
-    // flight — the window this is about — and released by the guard.
+    // Hold the kill until after the new connection speaks. The guard releases it on test
+    // failure.
     let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let _release_held_stop = ReleaseHeldStop(hold.clone());
     let cp = Arc::new(
@@ -4449,8 +4053,7 @@ fn a_fresh_connection_speaking_during_a_handoff_leaves_the_handoff_standing() {
         Ok((cp.registry_state(&id) == Some(ResidentState::HandingOff)).then_some(()))
     });
 
-    // A replacement connection that speaks, while the kill it is about to be
-    // part of has not come back.
+    // Connect a replacement while the declared kill remains in flight.
     let second = shim_connection(&adapter, &id);
     receives_a_message(&cp, &second, &id).expect("the replacement connection never took over");
     let mut w = second.try_clone().unwrap();
@@ -4461,10 +4064,8 @@ fn a_fresh_connection_speaking_during_a_handoff_leaves_the_handoff_standing() {
     )
     .unwrap();
     w.flush().unwrap();
-    // Asserted as a record that *stays* put, because there is nothing else to
-    // watch: the promotion site declining is a write that does not happen. A
-    // second covers the promotion, which under the defect landed in
-    // milliseconds.
+    // No write signals a declined promotion, so observe that `HandingOff` remains unchanged
+    // during this window.
     window(std::time::Duration::from_secs(1), "a promotion would land");
     assert_eq!(
         cp.registry_state(&id),
@@ -4472,8 +4073,7 @@ fn a_fresh_connection_speaking_during_a_handoff_leaves_the_handoff_standing() {
         "a live harness spoke inside a declared handoff and took the record back"
     );
 
-    // And the handover completes as one, which is the thing that was being
-    // lost: `handed-off`, not `stopped`.
+    // Successful confirmation must settle as `HandedOff` rather than `Stopped`.
     hold.store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(
         handoff.join().unwrap().is_ok(),
@@ -4483,10 +4083,8 @@ fn a_fresh_connection_speaking_during_a_handoff_leaves_the_handoff_standing() {
     wait("the confirmed kill to settle the record", || {
         Ok((cp.registry_state(&id) == Some(ResidentState::HandedOff)).then_some(()))
     });
-    // The words themselves, once the gate the declaring kill held is released
-    // — the connection's thread is parked in the drain until then. Without
-    // this the loop above could have been asserting against a message that had
-    // not been read at all, which would make it a test of nothing.
+    // Wait for the trace after releasing the kill's gate. The adapter drain blocks on that
+    // gate, so the earlier state assertion alone cannot prove this message was read.
     wait("the replacement's words to reach the trace", || {
         Ok((stored_records(&store_dir, &id)
             .iter()
@@ -4502,7 +4100,7 @@ fn a_fresh_connection_speaking_during_a_handoff_leaves_the_handoff_standing() {
     drop(w);
     drop(second);
     drop(first);
-    // A session handed to a terminal did not end, so nothing announces one.
+    // A completed handoff must not be announced as the session ending.
     close_decided(&closes);
     assert!(
         link.bodies("resident_exited").is_empty(),
@@ -4511,12 +4109,8 @@ fn a_fresh_connection_speaking_during_a_handoff_leaves_the_handoff_standing() {
     );
 }
 
-/// A control plane over a launcher with one fixed liveness answer, opened
-/// rather than run: these tests drive the reconciliation pass by hand, and
-/// none of them needs the adapter socket or the tunnel link.
-///
-/// The tunnel is held only because a `CpConfig` names its socket; nothing
-/// connects to it here.
+/// Drive reconciliation manually without serving adapter or tunnel loops. Retain the fake
+/// tunnel only to provide the configured socket path.
 struct SweptCp {
     cp: Arc<Cp>,
     registry_path: std::path::PathBuf,
@@ -4539,12 +4133,8 @@ fn harness_with_liveness(liveness: Liveness) -> (SweptCp, tempfile::TempDir) {
     )
 }
 
-/// Like `harness_with_liveness`, but through `Cp::new` rather than `Cp::open`.
-///
-/// `save_pending`'s disk mirror is written only by a control plane holding the
-/// singleton — `Cp::open` deliberately never touches it, which is exactly right
-/// for the reconciliation tests above that never look at the pending set. A
-/// test that asserts through the mirror needs the other constructor.
+/// The helper uses `Cp::new` because only the singleton daemon writes the pending-approval disk mirror. A
+/// one-shot `Cp::open` cannot support assertions through that mirror.
 fn harness_with_liveness_persisting(liveness: Liveness) -> (SweptCp, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let tunnel = FakeTunnel::bind();
@@ -4561,15 +4151,13 @@ fn harness_with_liveness_persisting(liveness: Liveness) -> (SweptCp, tempfile::T
     )
 }
 
-/// Inserts a record directly, bypassing `start_resident`: reconciliation is
-/// about what a pass does with a record already on disk, and `start_resident`
-/// can only ever produce `Starting`.
+/// Insert arbitrary persisted states directly because `start_resident` only creates `Starting`
+/// records.
 fn register(cp: &SweptCp, model_id: &str, state: ResidentState, session_id: Option<&str>) {
     register_at(&cp.registry_path, model_id, state, session_id);
 }
 
-/// The same insert, against a registry path directly — for the tests that
-/// stock a registry before any control plane is opened on it.
+/// Seed records before constructing the control plane for startup recovery cases.
 fn register_at(
     registry_path: &std::path::Path,
     model_id: &str,
@@ -4582,16 +4170,13 @@ fn register_at(
     });
 }
 
-/// `age_record` against the registry a `SweptCp` was opened on.
 fn age_state(cp: &SweptCp, model_id: &str) {
     age_record(&cp.registry_path, model_id);
 }
 
-/// A resident can die in a way nothing observes — an unconfirmed kill that
-/// really landed, a harness that outlived its shim — and no close, no exit and
-/// no operator command ever reaches the record. Reconciliation is the only
-/// thing that does, so without it the row claims a running resident until the
-/// control plane is next restarted.
+/// Reconciliation must detect deaths without a close or exit event, such as a harness
+/// outliving its shim or a kill whose confirmation failed, rather than retain `Running` until
+/// restart.
 #[test]
 fn a_sweep_settles_a_running_record_whose_unit_is_gone() {
     let (cp, _tmp) = harness_with_liveness(Liveness::Gone);
@@ -4611,8 +4196,7 @@ fn a_sweep_settles_a_running_record_whose_unit_is_gone() {
     );
 }
 
-/// A probe that could not read the unit is not evidence of death, and `Stopped`
-/// is what authorizes resume and irreversible removal.
+/// Unknown liveness must not authorise resume or irreversible removal through `Stopped`.
 #[test]
 fn a_sweep_that_cannot_read_the_unit_changes_nothing() {
     let (cp, _tmp) = harness_with_liveness(Liveness::Unknown("unreadable".into()));
@@ -4632,9 +4216,8 @@ fn a_sweep_that_cannot_read_the_unit_changes_nothing() {
     );
 }
 
-/// A completed handoff is a legitimate resting state: the operator holds the
-/// session in a terminal, and settling it would offer that live transcript to
-/// the phone's resume and its trace to `forget`.
+/// A completed handoff can still be active in a terminal. Reconciliation must preserve that
+/// state and its explanation.
 #[test]
 fn a_completed_handoff_is_left_alone_by_the_sweep() {
     let (cp, _tmp) = harness_with_liveness(Liveness::Gone);
@@ -4654,8 +4237,8 @@ fn a_completed_handoff_is_left_alone_by_the_sweep() {
     );
 }
 
-/// A handoff nothing came back to settles down, so it stops being a state with
-/// no exit.
+/// Reconcile an aged `HandingOff` declaration to `Stopped` when the unit is confirmed gone,
+/// allowing phone controls again.
 #[test]
 fn an_abandoned_handoff_settles_stopped() {
     let (cp, _tmp) = harness_with_liveness(Liveness::Gone);
@@ -4675,11 +4258,8 @@ fn an_abandoned_handoff_settles_stopped() {
     );
 }
 
-/// A record is aged by when its *state* was written, never by when the resident
-/// last spoke. The two come apart exactly here: a resident that goes on working
-/// keeps refreshing the latter, so a declaration written over it and then
-/// abandoned would read as freshly made for as long as the resident stayed
-/// busy, and nothing would ever come back to it.
+/// Age by `state_since`, not `last_trace_ts`. Continuing trace activity must not indefinitely
+/// postpone reconciliation of an abandoned declaration.
 #[test]
 fn a_busy_resident_does_not_keep_an_abandoned_handoff_looking_fresh() {
     let (cp, _tmp) = harness_with_liveness(Liveness::Gone);
@@ -4690,7 +4270,7 @@ fn a_busy_resident_does_not_keep_an_abandoned_handoff_looking_fresh() {
         Some("sess-sweep-busy"),
     );
     age_state(&cp, "proj-aaaa");
-    // The resident goes on talking, exactly as a working one does.
+    // Refresh trace activity without refreshing the declared state timestamp.
     tunel_cp::testing::record_trace(
         &cp.cp,
         "proj-aaaa",
@@ -4706,8 +4286,7 @@ fn a_busy_resident_does_not_keep_an_abandoned_handoff_looking_fresh() {
     );
 }
 
-/// A launch that never connected and whose unit cannot be read is not proven
-/// dead, and `Stopped` would authorize resume and removal on a resident that
+/// Unknown liveness after the startup deadline does not permit `Stopped`, because the harness
 /// may still be writing.
 #[test]
 fn a_start_that_never_arrived_and_cannot_be_read_is_unreachable() {
@@ -4728,10 +4307,8 @@ fn a_start_that_never_arrived_and_cannot_be_read_is_unreachable() {
     );
 }
 
-/// Fails every launch and reports a fixed liveness — a stale unit still
-/// holding the name from an earlier attempt is exactly what makes a launch
-/// fail, so the two are the inputs the registry write on a failed start
-/// weighs.
+/// A failed start can result from a stale unit retaining the name. Supply liveness
+/// independently so failure alone cannot be treated as evidence of termination.
 struct FailsToLaunch(Liveness);
 
 impl ResidentLauncher for FailsToLaunch {
@@ -4749,8 +4326,6 @@ impl ResidentLauncher for FailsToLaunch {
     }
 }
 
-/// Starts a resident under a launcher that refuses, and answers with the
-/// records left behind.
 fn a_failed_start(liveness: Liveness) -> Vec<tunel_cp::registry::ResidentRecord> {
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
@@ -4774,9 +4349,8 @@ fn a_failed_start(liveness: Liveness) -> Vec<tunel_cp::registry::ResidentRecord>
         .collect()
 }
 
-/// A launch that never started anything, on a unit the launcher can confirm
-/// gone, leaves no row: nothing ran, so there is nothing to stop, pick up or
-/// read, and a row would only keep its name from being used again.
+/// Remove a failed launch row only with confirmed absence, leaving no unusable row or reserved
+/// name for a process that never started.
 #[test]
 fn a_start_whose_launch_failed_over_a_unit_confirmed_gone_leaves_no_row() {
     let records = a_failed_start(Liveness::Gone);
@@ -4784,10 +4358,8 @@ fn a_start_whose_launch_failed_over_a_unit_confirmed_gone_leaves_no_row() {
     assert!(records.is_empty(), "{records:?}");
 }
 
-/// The same failure over a unit the launcher cannot read is not evidence that
-/// nothing is running: a stale unit holding the name is one of the ways a
-/// launch fails in the first place. `Stopped` would authorize a resume onto
-/// that session's transcript and an irreversible removal of its trace.
+/// A failed launch with unknown unit liveness can leave a stale process. Keep `Unreachable`
+/// rather than permit resume or trace removal through `Stopped`.
 #[test]
 fn a_start_whose_launch_failed_over_a_unit_it_cannot_read_is_unreachable() {
     let records = a_failed_start(Liveness::Unknown("the bus was busy".into()));
@@ -4801,10 +4373,8 @@ fn a_start_whose_launch_failed_over_a_unit_it_cannot_read_is_unreachable() {
     );
 }
 
-/// Blocks inside `liveness` until the test releases it, and says when it has
-/// been entered — so a test can land a write in the exact window between the
-/// candidate read and the write that follows the probe. Bounded, because a test
-/// that hangs the harness is a far worse way to find out than one that fails.
+/// Signal entry and bound the blocked probe so the test can write between candidate selection
+/// and reconciliation's result application.
 struct HoldsLiveness {
     entered: Arc<std::sync::atomic::AtomicBool>,
     hold: Arc<std::sync::atomic::AtomicBool>,
@@ -4831,18 +4401,10 @@ impl ResidentLauncher for HoldsLiveness {
     }
 }
 
-/// The probe is taken with no registry lock held, on purpose — holding it would
-/// block every other writer in this process and in any one-shot `tunel-cp` for
-/// as long as the launcher took to answer. The cost is that by the time the
-/// probe returns, its reading may describe a resident somebody else has since
-/// decided something about, from evidence this pass never had. Whoever wrote
-/// last wrote from something newer, and must win.
-///
-/// Here that is a handoff: a one-shot CLI declares its handover while the pass
-/// is mid-probe. Written back over, the record would say a handover nothing
-/// came back for, the operator would be told their session ended at the moment
-/// it was handed to them, and the confirmed kill landing afterwards would find
-/// nothing left to settle.
+/// Probe without the registry lock to avoid blocking other writers for the launcher's entire
+/// response time. Revalidate the state generation before applying the result. A handoff
+/// declared during the probe must win, or a stale `Gone` reading can overwrite it and notify
+/// an ordinary end before its kill confirms.
 #[test]
 fn a_declaration_that_lands_while_the_pass_is_probing_is_not_written_over() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4882,8 +4444,7 @@ fn a_declaration_that_lands_while_the_pass_is_probing_is_not_written_over() {
         Ok((entered.load(std::sync::atomic::Ordering::SeqCst)).then_some(()))
     });
 
-    // The one-shot CLI, writing its intent before its kill, while the probe
-    // above is still in flight.
+    // Declare the one-shot handoff while the sweep's probe is blocked.
     {
         let mut registry = tunel_cp::registry::Registry::load_or_create(&registry_path).unwrap();
         registry
@@ -4901,17 +4462,9 @@ fn a_declaration_that_lands_while_the_pass_is_probing_is_not_written_over() {
     );
 }
 
-/// A record is examined once its state has stood for a while, so a state
-/// written with a stale stamp is examined the moment it lands. That is what a
-/// clean exit produces: the arm records `stopped` on a record whose state was
-/// last written when the harness first spoke, hours earlier for anything
-/// long-lived.
-///
-/// Left unstamped, the very next pass reads a record claiming down while the
-/// launcher can still see the transient unit finishing, lifts it back to
-/// `running` with a reason, and settles it again on the pass after — a row that
-/// flaps on the phone after an ordinary exit, and a window in which pick-up and
-/// removal are both refused.
+/// The daemon stamps a clean exit with a fresh `state_since`. An old running timestamp would let the next
+/// sweep apply `Alive` while the unit finishes stopping, briefly restore `Running`, lose the
+/// exit explanation and refuse resume or removal.
 #[test]
 fn a_clean_exit_is_not_lifted_back_by_the_next_pass() {
     let tunnel = FakeTunnel::bind();
@@ -4919,8 +4472,7 @@ fn a_clean_exit_is_not_lifted_back_by_the_next_pass() {
     let cfg = config(&tunnel, dir.path());
     let adapter = cfg.adapter_socket.clone();
     let registry_path = cfg.registry_path.clone();
-    // The unit is still visible, the way one that has just been asked to stop
-    // is: that reading is the whole hazard.
+    // Report `Alive` to model the transient unit still finishing after an exit.
     let cp = Arc::new(Cp::new(cfg, Arc::new(SaysLiveness(Liveness::Alive))).unwrap());
 
     let runner = cp.clone();
@@ -4947,8 +4499,7 @@ fn a_clean_exit_is_not_lifted_back_by_the_next_pass() {
     wait("the resident to come up as running", || {
         Ok((cp.registry_state(&id) == Some(ResidentState::Running)).then_some(()))
     });
-    // A resident that has been working for a while, which is what makes the
-    // stamp it carries into its exit an old one.
+    // Age before exit so the exit handler must refresh the timestamp.
     age_record(&registry_path, &id);
 
     writeln!(
@@ -4974,11 +4525,8 @@ fn a_clean_exit_is_not_lifted_back_by_the_next_pass() {
     drop(sock);
 }
 
-/// An inherited row is the headline case, and it must not have to wait out a
-/// launch's window to be corrected. A resident that had been running for a few
-/// seconds when the control plane died carries a stamp that young, and left
-/// under the startup deadline the row would go on claiming a running resident
-/// for the rest of the minute.
+/// Reconcile inherited running records after the settle window rather than delaying them for a
+/// full startup window.
 #[test]
 fn a_running_record_is_reconciled_without_waiting_out_a_launchs_window() {
     let (cp, _tmp) = harness_with_liveness(Liveness::Gone);
@@ -4988,8 +4536,7 @@ fn a_running_record_is_reconciled_without_waiting_out_a_launchs_window() {
         ResidentState::Running,
         Some("sess-inherited"),
     );
-    // Past what a kill or an exit takes to finish, and far short of what a
-    // launch is given.
+    // Choose an age past settling but within the startup window.
     age_record_by(&cp.registry_path, "proj-aaaa", 20_000);
 
     tunel_cp::testing::reconcile_once(&cp.cp);
@@ -5000,11 +4547,8 @@ fn a_running_record_is_reconciled_without_waiting_out_a_launchs_window() {
     );
 }
 
-/// The other half: a launch really does need the long window. A one-shot
-/// `tunel-cp start` in another process registers `Starting` and then launches,
-/// and a harness can take a while to come up behind it — so a record at that
-/// state is left alone for as long as a launch is allowed to take, whatever the
-/// launcher says about a unit that may not exist yet.
+/// A one-shot start records `Starting` before launching. Keep the full startup window because
+/// a probe can report `Gone` before the unit is created.
 #[test]
 fn a_starting_record_keeps_the_whole_launch_window() {
     let (cp, _tmp) = harness_with_liveness(Liveness::Gone);
@@ -5026,11 +4570,8 @@ fn a_starting_record_keeps_the_whole_launch_window() {
     );
 }
 
-/// A launcher whose every probe takes real time, and which counts them.
-///
-/// The delay is the whole point: it stands in for a user manager that is slow
-/// to answer, which is both what makes a pass expensive and the moment an
-/// operator is most likely to be reaching for the stop button.
+/// Delay and count liveness probes to model a slow user manager while measuring heartbeat
+/// timing.
 struct SlowLiveness {
     probes: Arc<std::sync::atomic::AtomicUsize>,
     delay: std::time::Duration,
@@ -5054,16 +4595,9 @@ impl ResidentLauncher for SlowLiveness {
     }
 }
 
-/// The heartbeat is the phone's evidence that the kill switch is still there,
-/// and it gives up on it after a few seconds. Reconciliation costs one launcher
-/// probe per record it examines, each bounded by the launcher rather than by
-/// anything here — so run in line with the heartbeat, a handful of slow units
-/// stops the heartbeat for as long as they take to answer, and the phone tells
-/// the operator the stop path may be down at exactly the wrong moment.
-///
-/// Measured rather than argued: heartbeats are timed off the link while probes
-/// are demonstrably in flight, and the pass is made to cost far longer than the
-/// gap being asserted.
+/// Run reconciliation separately from heartbeats. Several slow unit probes would otherwise
+/// pause heartbeats and produce a false kill-switch warning just when the user needs Stop.
+/// Measure heartbeat gaps while probes are actually in flight.
 #[test]
 fn the_heartbeat_keeps_its_cadence_while_reconciliation_probes() {
     let tunnel = FakeTunnel::bind();
@@ -5071,8 +4605,8 @@ fn the_heartbeat_keeps_its_cadence_while_reconciliation_probes() {
     let cfg = config(&tunnel, dir.path());
     let registry_path = cfg.registry_path.clone();
     let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    // Ten records at 400 ms a probe: four seconds of probing, against a 50 ms
-    // heartbeat and the one-second gap asserted below.
+    // Ten 400 ms probes exceed both the configured 50 ms heartbeat interval and the asserted
+    // 1,500 ms maximum gap.
     let rows = 10;
     let delay = std::time::Duration::from_millis(400);
     let cp = Cp::new(
@@ -5096,8 +4630,7 @@ fn the_heartbeat_keeps_its_cadence_while_reconciliation_probes() {
 
     let mut beats: Vec<std::time::Instant> = Vec::new();
     let mut line = String::new();
-    // Read until the pass is well under way but not finished, so the gaps below
-    // are gaps observed *during* the probing.
+    // Measure only while reconciliation has started and remains incomplete.
     while probes.load(std::sync::atomic::Ordering::SeqCst) < rows - 2 {
         line.clear();
         if reader.read_line(&mut line).unwrap() == 0 {
@@ -5116,9 +4649,8 @@ fn the_heartbeat_keeps_its_cadence_while_reconciliation_probes() {
         "the pass never got going, so nothing below was measured against it: \
          {probed} probes"
     );
-    // Two is enough to have a gap, and under a shared thread two is what
-    // arrives: the point of the bound below is the size of the gap, not how
-    // many fit inside the pass.
+    // Require a pair of heartbeats to measure a gap. A shared-thread implementation can still
+    // emit two, so the gap duration is the decisive assertion.
     assert!(
         beats.len() >= 2,
         "no pair of heartbeats to measure a gap between: {}",
@@ -5137,9 +4669,8 @@ fn the_heartbeat_keeps_its_cadence_while_reconciliation_probes() {
     );
 }
 
-/// Answers `first` once and `then` from the second probe on, so one test can
-/// drive a write that turns on one reading and the pass that follows it on
-/// another.
+/// Change the liveness answer between refusal and reconciliation to expose stale timestamp
+/// handling.
 struct SaysLivenessThen {
     first: Liveness,
     then: Liveness,
@@ -5169,16 +4700,9 @@ impl ResidentLauncher for SaysLivenessThen {
     }
 }
 
-/// The other half of the rule that every write of a record's state stamps when
-/// it was written. A refusal is the one write left that carries its own
-/// explanation rather than the machine's, and it lands on a record that is
-/// stale by construction: the launch it refuses may have been registered long
-/// before the connection arrived.
-///
-/// Unstamped, the row is examined by the very next pass, and a probe that now
-/// answers differently from the one the refusal acted on puts `running` back on
-/// a resident that was refused and is down — with the account of the refusal
-/// dropped, because a state carries its predecessor's reason nowhere.
+/// The daemon refreshes `state_since` when recording a refused connection as stopped. Otherwise the next
+/// sweep can immediately apply a different liveness result, restore `Running` and erase the
+/// refusal explanation.
 #[test]
 fn a_refusal_is_not_undone_by_the_next_pass() {
     let tmp = tempfile::tempdir().unwrap();
@@ -5190,8 +4714,6 @@ fn a_refusal_is_not_undone_by_the_next_pass() {
             Cp::open(
                 cfg,
                 Arc::new(SaysLivenessThen {
-                    // What the refusal acts on, and what the pass behind it
-                    // reads a moment later.
                     first: Liveness::Gone,
                     then: Liveness::Alive,
                     probes: std::sync::atomic::AtomicUsize::new(0),
@@ -5227,23 +4749,16 @@ fn a_refusal_is_not_undone_by_the_next_pass() {
     );
 }
 
-/// A pass waits for the registry rather than giving up on it.
-///
-/// The heartbeat declines to wait, and must: a tick that queues behind another
-/// writer arrives late, and a late heartbeat is the phone reporting that the
-/// kill switch may be down. Reconciliation runs on its own thread and is
-/// watched by nothing, so the same reflex only costs it a whole interval —
-/// including the boot pass, which is what corrects the rows inherited from
-/// whatever ran before. A one-shot `tunel-cp` holding the registry through a
-/// kill is enough to trigger it.
+/// Reconciliation must wait for the registry lock, unlike the heartbeat, whose timeliness
+/// protects the kill-switch indicator. Abandoning a sweep because a one-shot kill holds the
+/// lock delays recovery for an entire reconciliation interval, including at startup.
 #[test]
 fn a_pass_that_finds_the_registry_held_waits_for_it() {
     let (cp, _tmp) = harness_with_liveness(Liveness::Gone);
     register(&cp, "proj-aaaa", ResidentState::Running, Some("sess-held"));
     age_state(&cp, "proj-aaaa");
 
-    // A one-shot CLI in the middle of its own transaction. The lock is the
-    // cross-process one, so this is what another process looks like from here.
+    // Hold the same cross-process registry lock as a one-shot transaction.
     let held = tunel_cp::registry::Registry::load_or_create(&cp.registry_path).unwrap();
 
     let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5256,7 +4771,7 @@ fn a_pass_that_finds_the_registry_held_waits_for_it() {
     wait("the pass to start", || {
         Ok((started.load(std::sync::atomic::Ordering::SeqCst)).then_some(()))
     });
-    // Long enough that a pass unwilling to wait has certainly given up.
+    // Allow a nonblocking sweep to return before releasing the registry lock.
     window(
         std::time::Duration::from_millis(300),
         "an impatient pass gives up",
@@ -5272,7 +4787,6 @@ fn a_pass_that_finds_the_registry_held_waits_for_it() {
     );
 }
 
-/// One question a resident is blocked on, as the shim projects it.
 fn a_blocking_question(request_id: &str) -> tunel_cp::approval::ApprovalRequest {
     tunel_cp::approval::ApprovalRequest {
         request_id: request_id.into(),
@@ -5289,17 +4803,9 @@ fn a_blocking_question(request_id: &str) -> tunel_cp::approval::ApprovalRequest 
     }
 }
 
-/// A handoff kills the resident, and a killed harness is not one that was left
-/// waiting on a person.
-///
-/// Nothing else releases what it was holding. `handoff` and `stop --interrupt`
-/// run in a one-shot CLI process, whose own pending map is empty, so the drop
-/// beside their kill reaches nothing; and in the serving daemon the shim's EOF
-/// lands on the two handoff states, which the close path returns early on —
-/// before the liveness poll and before the drop that follows it. Left in place,
-/// the sweep finds them fifteen minutes later and writes `expired` into the
-/// transcript: the model told nobody was there to answer, when the truth is it
-/// was killed and told nothing at all.
+/// Remove pending approvals when handoff kills their harness. The one-shot process has an
+/// empty pending map, while the daemon's close handler suppresses handoff states. Failing to
+/// clear its map would later record `expired` for a killed request that no model received.
 #[test]
 fn an_intentional_kill_takes_the_questions_its_resident_was_blocked_on_with_it() {
     for (declaration, state) in [
@@ -5320,9 +4826,7 @@ fn an_intentional_kill_takes_the_questions_its_resident_was_blocked_on_with_it()
             .expect("the resident asked something");
         assert_eq!(tunel_cp::testing::pending_on_disk(&registry_path).len(), 1);
 
-        // What a one-shot `tunel-cp handoff` writes before its kill. The
-        // completed case is the same declaration plus its confirmation, which
-        // is the state a handoff that returned successfully leaves behind.
+        // Exercise both an in-flight handoff declaration and its confirmed `HandedOff` state.
         declared_but_never_killed(
             &registry_path,
             &id,
@@ -5335,7 +4839,6 @@ fn an_intentional_kill_takes_the_questions_its_resident_was_blocked_on_with_it()
         }
         assert_eq!(cp.registry_state(&id), Some(state), "the setup is wrong");
 
-        // The kill closes the resident's connection.
         drop(sock);
 
         wait(
@@ -5343,8 +4846,7 @@ fn an_intentional_kill_takes_the_questions_its_resident_was_blocked_on_with_it()
             || Ok((tunel_cp::testing::pending_on_disk(&registry_path).is_empty()).then_some(())),
         );
 
-        // And so the sweep has nothing to answer for, whatever it is told
-        // about the clock.
+        // Advance approval expiry to ensure removal prevents any later expired outcome.
         tunel_cp::testing::age_pending_approvals(&cp, tunel_cp::daemon::APPROVAL_EXPIRY * 2);
         tunel_cp::testing::sweep_expired_approvals(&cp);
         assert!(
@@ -5354,15 +4856,9 @@ fn an_intentional_kill_takes_the_questions_its_resident_was_blocked_on_with_it()
     }
 }
 
-/// A resident that dies in a way nothing observed — a machine that rebooted
-/// under it, a harness that outlived its shim — is answered for by the
-/// reconciliation pass, and the questions it was blocked on die with it.
-///
-/// The pass writing `Stopped` has exactly the evidence a confirmed kill has:
-/// the launcher says the unit is gone. Leaving the entries would have the sweep
-/// write an `expired` outcome for a question nothing was ever told — and after
-/// a restart, that includes every question carried across it whose resident did
-/// not come back.
+/// When reconciliation confirms a unit gone, remove its pending approvals too. This includes
+/// requests restored after restart whose residents never returned. Otherwise expiry records an
+/// outcome that no harness could receive.
 #[test]
 fn a_record_the_sweep_confirms_dead_releases_what_it_was_waiting_on() {
     let (cp, _tmp) = harness_with_liveness_persisting(Liveness::Gone);
@@ -5384,10 +4880,8 @@ fn a_record_the_sweep_confirms_dead_releases_what_it_was_waiting_on() {
     );
 }
 
-/// The opposite case, and the reason the drop above is not simply "on any
-/// state the sweep writes": a unit the launcher cannot read is not a dead one.
-/// A harness that is still there can still be answered, and dropping its
-/// question would take the operator's only way to unblock it.
+/// The daemon retains approvals when liveness is unknown because the harness may still need the operator's
+/// answer.
 #[test]
 fn a_record_the_sweep_cannot_read_keeps_what_it_was_waiting_on() {
     let (cp, _tmp) = harness_with_liveness_persisting(Liveness::Unknown("the bus was busy".into()));
@@ -5410,20 +4904,10 @@ fn a_record_the_sweep_cannot_read_keeps_what_it_was_waiting_on() {
     );
 }
 
-/// `tunel-cp stop --interrupt` kills the harness and starts a new one on the
-/// same session. The new harness knows none of the old request ids, so every
-/// question the old one was blocked on is dead — but nothing in the daemon
-/// sees that kill.
-///
-/// The declaration is `RestartDeclared`, which writes `Starting`, not either
-/// handoff state; the CLI's own drop mutates a map that dies with the CLI; and
-/// the old connection's close either reads `Starting` — indistinguishable, by
-/// state alone, from a launch in flight — or never reaches the close handler at
-/// all, because the replacement can register first. Left alone, the sweep wrote
-/// `expired` fifteen minutes later: the operator told the model had been left
-/// unanswered, when it was killed and told nothing. Until then the record reads
-/// `starting` or `running`, so the phone went on offering Allow and Decline for
-/// a request the live harness has never heard of.
+/// An interrupt restarts the harness on the same session with new request ids. The CLI cannot
+/// clear the daemon's map, and the old close can read `Starting` or be superseded by a
+/// replacement connection. Clear the predecessor's approvals on generation change so the phone
+/// cannot offer actions for dead requests or later record a false expiry.
 #[test]
 fn an_interrupt_relaunch_takes_the_dead_harnesss_questions_with_it() {
     let tunnel = FakeTunnel::bind();
@@ -5447,13 +4931,11 @@ fn an_interrupt_relaunch_takes_the_dead_harnesss_questions_with_it() {
     receives_a_message(&cp, &first, &id).expect("the connection never became the resident's");
     tunel_cp::testing::on_approval_requested(&cp, id.clone(), a_blocking_question("r1"))
         .expect("the resident asked something");
-    // The question was asked before the operator reached for the interrupt,
-    // which is the only order that can happen and the one the rule turns on.
-    // Moved rather than slept for, so this does not depend on the test taking
-    // longer than a millisecond to reach the line below.
+    // Age the request explicitly before declaring restart so generation ordering does not
+    // depend on a millisecond of test runtime.
     tunel_cp::testing::age_pending_approvals(&cp, std::time::Duration::from_millis(50));
 
-    // What a one-shot `tunel-cp stop --interrupt` writes before its kill.
+    // Apply the one-shot interrupt's pre-kill declaration.
     declared_but_never_killed(
         &registry_path,
         &id,
@@ -5465,9 +4947,8 @@ fn an_interrupt_relaunch_takes_the_dead_harnesss_questions_with_it() {
         "the setup is wrong: an interrupt declares a restart, which writes `starting`"
     );
 
-    // The kill closes the old connection and the relaunch opens a new one. In
-    // that order, because that is the order the CLI does it in — and the
-    // assertion must not depend on which the daemon processes first.
+    // Close then reconnect in CLI order. Correctness must not depend on which event the daemon
+    // processes first.
     drop(first);
     let second = shim_connection(&adapter, &id);
     receives_a_message(&cp, &second, &id).expect("the replacement connection never took over");
@@ -5485,8 +4966,8 @@ fn an_interrupt_relaunch_takes_the_dead_harnesss_questions_with_it() {
         || Ok((tunel_cp::testing::pending_on_disk(&registry_path).is_empty()).then_some(())),
     );
 
-    // And nothing was recorded as answered, because nothing was answered: the
-    // harness that asked was killed, not left waiting on a person.
+    // The killed harness received no answer. Advancing expiry must not create an
+    // `approval_resolved` record for it.
     tunel_cp::testing::age_pending_approvals(&cp, tunel_cp::daemon::APPROVAL_EXPIRY * 2);
     tunel_cp::testing::sweep_expired_approvals(&cp);
     assert!(
@@ -5496,9 +4977,8 @@ fn an_interrupt_relaunch_takes_the_dead_harnesss_questions_with_it() {
     );
 }
 
-/// The real first harness message is normally `SessionStarted`, not a trace.
-/// Its session-id write and promotion share one registry transaction, so the
-/// replacement-generation cleanup must run through that deferred path too.
+/// Session registration and promotion share one registry transaction. Clear predecessor
+/// requests through that deferred path as well as through trace messages.
 #[test]
 fn an_interrupt_relaunch_whose_first_message_starts_a_session_takes_the_old_questions() {
     let tunnel = FakeTunnel::bind();
@@ -5540,17 +5020,9 @@ fn an_interrupt_relaunch_whose_first_message_starts_a_session_takes_the_old_ques
     drop(replacement);
 }
 
-/// The counterweight, and the reason the rule reads the generation stamp rather
-/// than simply firing whenever a fresh connection speaks: a shim redials — that
-/// is what makes a control-plane restart survivable — and the harness on the
-/// other end of the new connection is the same one that asked. Throwing its
-/// questions away there would leave it blocked with nothing to answer it, which
-/// is the whole defect this round exists to remove.
-///
-/// Driven over a record that is still `starting`, which is the sharp case: the
-/// redial's first message promotes it, so the rule really does run and really
-/// does have to decline. A question asked *after* that `starting` was stamped
-/// was asked under it, by the harness the record is about.
+/// A redial can reconnect the same harness, including while the record is `Starting`. Retain
+/// questions asked after that generation's state timestamp. Clearing every request on a fresh
+/// connection would leave the same harness blocked without an answerable card.
 #[test]
 fn a_shim_that_redials_keeps_the_questions_its_own_harness_is_blocked_on() {
     let tunnel = FakeTunnel::bind();
@@ -5566,9 +5038,8 @@ fn a_shim_that_redials_keeps_the_questions_its_own_harness_is_blocked_on() {
         "the setup is wrong: this test is about a promotion that actually happens"
     );
 
-    // The same harness, on a new connection, speaking again — which promotes
-    // the record. Held open beside the first so this is a redial and not a
-    // resident going down.
+    // Keep both sockets open to model redial without resident death while the new connection
+    // promotes the record.
     let second = speaks_on_a_new_connection(&cp, &adapter, &id);
     wait("the redial to promote the record", || {
         Ok((cp.registry_state(&id) == Some(ResidentState::Running)).then_some(()))
@@ -5579,13 +5050,8 @@ fn a_shim_that_redials_keeps_the_questions_its_own_harness_is_blocked_on() {
         "a shim redialling took its own harness's question with it"
     );
 
-    // And again over a record that is already running, where the promotion
-    // writes nothing at all — the other half of what a redial can find.
-    //
-    // Waited on rather than asserted straight away: what follows is that
-    // nothing changed, and a trace line the daemon has not read yet has not
-    // had its chance to change anything. The record arriving in the transcript
-    // is what says this connection's message was handled.
+    // Repeat at `Running`, where promotion changes no state. Wait for its trace before
+    // asserting no approvals changed, or an unread message could make the assertion pass.
     let third = speaks_on_a_new_connection(&cp, &adapter, &id);
     wait("the redial's message to be handled", || {
         Ok((assistant_records(&link) == 2).then_some(()))
@@ -5600,9 +5066,7 @@ fn a_shim_that_redials_keeps_the_questions_its_own_harness_is_blocked_on() {
     drop(third);
 }
 
-/// The counterweight for the `SessionStarted` path: a reconnecting shim can
-/// start by repeating the same harness's session. A question asked after the
-/// current `Starting` stamp belongs to that harness and must remain answerable.
+/// A redial through `SessionStarted` must retain the current harness's answerable questions.
 #[test]
 fn a_session_started_redial_keeps_the_current_harnesss_questions() {
     let tunnel = FakeTunnel::bind();
@@ -5633,8 +5097,7 @@ fn a_session_started_redial_keeps_the_current_harnesss_questions() {
     drop(redial);
 }
 
-/// Opens another adapter connection whose first harness message is the
-/// session registration emitted by both supported harnesses.
+/// Send session registration first, matching both supported harnesses.
 fn starts_session_on_a_new_connection(
     cp: &Cp,
     link: &tunel_cp::testing::CollectedLink,
@@ -5678,8 +5141,7 @@ fn starts_session_on_a_new_connection(
     sock
 }
 
-/// Opens another adapter connection for `model_id` and says something on it, so
-/// the control plane treats it as a harness that spoke.
+/// Send trace on a replacement connection to trigger harness-message promotion.
 fn speaks_on_a_new_connection(
     cp: &Cp,
     adapter: &std::path::Path,
@@ -5698,8 +5160,7 @@ fn speaks_on_a_new_connection(
     sock
 }
 
-/// How many `assistant` records this control plane has taken, which is what
-/// says a connection's trace line has actually been handled.
+/// The trace count provides evidence that the connection's message was processed.
 fn assistant_records(link: &tunel_cp::testing::CollectedLink) -> usize {
     link.bodies("trace")
         .iter()
@@ -5707,27 +5168,16 @@ fn assistant_records(link: &tunel_cp::testing::CollectedLink) -> usize {
         .count()
 }
 
-/// `unreachable` is the one state written *because* a harness may still be
-/// alive and blocked: a shim closed and the launcher would not confirm the unit
-/// dead, so `announce_lost_resident` deliberately keeps the questions rather
-/// than releasing them, on the grounds that the answer can still be delivered
-/// once the shim comes back.
-///
-/// This is that coming back. The promotion out of `unreachable` restamps
-/// nothing the question can be older than in any meaningful sense — the record
-/// was restamped when it went unreachable, *after* the question was asked — so
-/// a release keyed on the stamp alone would take it, and the reconnection those
-/// questions were preserved for would be the thing that destroyed them. Nothing
-/// would be recorded, no expiry could fire, and the harness would be blocked for
-/// the rest of its life while the phone's replayed card still offered Allow and
-/// Decline.
+/// The daemon retains questions across `Unreachable` because unknown liveness can leave the same harness
+/// blocked. That transition stamps the state after its question was asked, so comparing
+/// timestamps alone on reconnection would wrongly clear it. Resume question delivery without
+/// erasing the card or leaving the harness blocked forever.
 #[test]
 fn a_resident_that_comes_back_from_unreachable_can_still_be_answered() {
     let tunnel = FakeTunnel::bind();
     let dir = tempfile::tempdir().unwrap();
-    // `NoLaunch` launched nothing and says so: its liveness is `Unknown`, which
-    // is exactly the reading — a `systemctl` that will not answer — that
-    // `unreachable` exists for.
+    // Use the fixture's `Liveness::Unknown` to model a manager that cannot confirm
+    // termination.
     let (cp, id, registry_path, first, _link) = a_bound_shim(dir.path(), &tunnel);
     let adapter = dir.path().join("adapter.sock");
     let running = speaks_on_a_new_connection(&cp, &adapter, &id);
@@ -5739,10 +5189,8 @@ fn a_resident_that_comes_back_from_unreachable_can_still_be_answered() {
     tunel_cp::testing::on_approval_requested(&cp, id.clone(), a_blocking_question("r1"))
         .expect("the resident asked something");
 
-    // The connection ends without the unit being confirmed gone.
     drop(running);
-    // A lost connection asks the launcher about the unit for
-    // `LOST_RESIDENT_DEADLINE` before it writes anything at all.
+    // Allow the lost-connection handler's liveness deadline before it records `Unreachable`.
     wait_past(
         tunel_cp::daemon::LOST_RESIDENT_DEADLINE,
         "the lost connection to reach `unreachable`",
@@ -5755,8 +5203,7 @@ fn a_resident_that_comes_back_from_unreachable_can_still_be_answered() {
          connection closed"
     );
 
-    // The shim comes back, and the harness — the same one, still blocked —
-    // speaks.
+    // Reconnect the same harness, which remains blocked on its question.
     let back = shim_connection(&adapter, &id);
     let mut reader = BufReader::new(back.try_clone().unwrap());
     let mut w = back.try_clone().unwrap();
@@ -5776,8 +5223,8 @@ fn a_resident_that_comes_back_from_unreachable_can_still_be_answered() {
         [(id.clone(), "r1".to_string())],
         "the reconnection those questions were kept for is what destroyed them"
     );
-    // And it is not merely present: it still answers, which is the whole point
-    // of having kept it.
+    // Check resolution and delivery, since retaining the entry alone does not prove the
+    // question remains answerable.
     assert_eq!(
         tunel_cp::testing::resolve_approval(
             &cp,
@@ -5794,9 +5241,7 @@ fn a_resident_that_comes_back_from_unreachable_can_still_be_answered() {
     assert_eq!(decided["decision"]["decision"], "declined");
 }
 
-/// Reads from a shim connection until a message of `op` arrives, or fails. The
-/// control plane also writes chat down this socket, so the message being waited
-/// for is not necessarily the first.
+/// The helper skips other shim messages, including chat, until the requested operation arrives.
 fn within_a_few_lines(
     reader: &mut BufReader<std::os::unix::net::UnixStream>,
     op: &str,
@@ -5813,15 +5258,8 @@ fn within_a_few_lines(
     })
 }
 
-/// `chat` is unsigned — authenticated by the Noise session and the enrolment,
-/// not by a per-frame signature — but it is a *mutating* command: it injects
-/// text into a live harness and writes a record into the operator's own
-/// conversation.
-///
-/// It used to read its text with `unwrap_or_default()`, so a body with no
-/// `text` at all became an empty message that was delivered to the model and
-/// written to the trace as something the operator said. Nothing reported a
-/// fault; the conversation simply grew a line nobody typed.
+/// Chat is unsigned but mutates the harness and trace. Refuse missing or non-string text
+/// instead of defaulting it to an empty message the operator never wrote.
 #[test]
 fn a_chat_with_no_text_is_refused_and_never_delivered_as_an_empty_one() {
     for body in [
@@ -5837,9 +5275,8 @@ fn a_chat_with_no_text_is_refused_and_never_delivered_as_an_empty_one() {
         let cp = Arc::new(Cp::new(cfg, Arc::new(NoLaunch)).unwrap());
         let model_id = "alpha".to_string();
         let _shim = tunel_cp::testing::connect_shim(&cp, &model_id);
-        // The refusal is filed against a session resolved through the
-        // registry, never against a name a frame supplied — so the session has
-        // to exist for there to be anywhere to file it.
+        // Register the session because refusals are attached through the registry rather than
+        // to an unverified frame name.
         {
             let mut registry =
                 tunel_cp::registry::Registry::load_or_create(&registry_path).unwrap();
@@ -5908,11 +5345,9 @@ fn a_chat_with_no_text_is_refused_and_never_delivered_as_an_empty_one() {
     }
 }
 
-/// Leniency where a field carries no authority. Only a *signed* payload
-/// rejects unknown fields, because there a field the signer wrote and the
-/// server ignored changes the meaning of what was signed. Rejecting them here
-/// would make every additive change to this body a version bump, and a bump
-/// wedges the operator's app until they force-close it.
+/// The daemon allows unknown chat fields for additive protocol changes. Unlike signed payloads, these
+/// fields carry no signed authority that the server would silently ignore. Rejecting each
+/// addition would require a protocol-version change and force the operator to reopen the app.
 #[test]
 fn a_chat_carrying_a_field_this_server_does_not_know_is_still_delivered() {
     let tunnel = FakeTunnel::bind();
@@ -5943,17 +5378,9 @@ fn a_chat_carrying_a_field_this_server_does_not_know_is_still_delivered() {
     assert_eq!(user.len(), 1, "an unknown field was treated as a fault");
 }
 
-// --- The adapter's withdrawal verb, wired to the store it clears -----------
-
-/// A request the harness abandoned reaches the pending store *through
-/// `on_shim_message`*, which is the only way a real one ever arrives.
-///
-/// `Cp::withdraw_approval` is tested on its own elsewhere. What is tested here
-/// is the wiring: an arm that decodes the verb and then only logs it leaves
-/// the whole feature dead — the card sits on the phone with its buttons for
-/// fifteen minutes, asking about work that is over, and a tap on it reaches a
-/// request that no longer exists. That defect is invisible to every test of
-/// `withdraw_approval` itself, because they call it directly.
+/// The test exercises withdrawal through shim dispatch. Direct `withdraw_approval` tests cannot catch a
+/// handler that merely logs the verb and leaves the card actionable until expiry, after the
+/// harness abandoned its request.
 #[test]
 fn a_withdrawal_from_the_shim_reaches_the_pending_store() {
     let cp = tunel_cp::testing::CpBuilder::new_temp();
@@ -5978,8 +5405,8 @@ fn a_withdrawal_from_the_shim_reaches_the_pending_store() {
         None,
         "the withdrawal was decoded and dropped: the card keeps its buttons"
     );
-    // The card is drawn from the trace, so clearing it means a record and not
-    // merely an empty pending set.
+    // The phone draws cards from trace records, so clearing the pending set must also publish
+    // a withdrawn outcome.
     let resolved = cp.records("approval_resolved");
     assert_eq!(resolved.len(), 1, "{resolved:?}");
     assert_eq!(resolved[0]["request_id"], "r1");
@@ -6002,17 +5429,9 @@ fn withdrawal_request_fixture() -> tunel_cp::approval::ApprovalRequest {
     }
 }
 
-/// `tunneld` mints an ask id per request so it can send the answer to the one
-/// connection that asked, rather than to whichever connection the device last
-/// registered. The control plane does nothing with the id but give it back:
-/// an answer carrying the wrong one, or `0`, reaches the device route instead
-/// of the screen that is waiting for it.
-///
-/// "I cannot load the previous conversations from any of the residents that
-/// were there before the deploy" … "It seems they were all taking some time to
-/// load"
-///
-/// Quantity: the `ask` on the `Tail` and on the `History` the daemon writes.
+/// Echo the per-request `ask` id so `tunneld` routes history to the exact connection that
+/// asked. A wrong id or zero falls back to device routing and can leave the requesting screen
+/// waiting.
 #[test]
 fn a_tail_and_a_range_answer_echo_the_ask_they_were_given() {
     let tunnel = FakeTunnel::bind();
@@ -6026,8 +5445,8 @@ fn a_tail_and_a_range_answer_echo_the_ask_they_were_given() {
     std::thread::spawn(move || tunel_cp::testing::run_link(&runner));
 
     let (stream, _) = tunnel.listener.accept().unwrap();
-    // `run_link` has no heartbeat thread, so a link with nothing more to say
-    // goes silent rather than closing; bound the read so silence fails.
+    // Bound reads because `run_link` has no heartbeat and can remain open without further
+    // data.
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;

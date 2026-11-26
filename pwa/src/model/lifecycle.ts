@@ -12,9 +12,9 @@ export const initialLifecycle: LifecycleState = {
   pendingLaunchName: null,
 };
 
-/** Applies a native cancellation event only while its activation is current.
- *  The activity row is the authority for the generation; trusting the event
- *  alone would let a delayed ack overwrite the next activation's state. */
+/** The transition matches cancellation to the activity row’s current generation.
+ * Trusting the event alone could apply a delayed acknowledgement to
+ * the next activation. */
 export function nativeCancellationEvent(
   s: LifecycleState,
   e: Extract<ConnEvent, { kind: 'native-cancel' }>,
@@ -31,36 +31,20 @@ export function nativeCancellationEvent(
   return { ...s, nativeCancellations };
 }
 
-/** Whether an event may change the entry a lifecycle map holds for its model.
+/** Each lifecycle map stores one request per resident. A `pending`
+ * event replaces its entry. Reject answers and timeouts only if a different
+ * nonce is stored, preventing late outcomes from overwriting newer requests.
  *
- *  Each of these maps keeps one entry per model, so two asks for one model can
- *  be out at once (a second tap, or a second device) while only the newer one
- *  is recorded. A `pending` event is a new ask and always takes the entry. Any
- *  other event is an answer or a timeout, and is refused only when the entry
- *  holds a different ask: otherwise an earlier ask's late answer would
- *  overwrite the newer ask's state, and the screen would report an outcome for
- *  a request that is not the one still waiting.
- *
- *  An answer that finds no entry still applies. A stop and a resume clear each
- *  other's entries, so with both out at once the one cleared first finds
- *  nothing when its answer lands, and that answer is still the latest word on
- *  the model: a `resumed` dropped there would leave "Stopped." on a session
- *  that is running again. */
+ * Accept an answer with no stored entry: stop and resume clear each other’s
+ * entries, but their eventual answers still apply. Dropping `resumed` after
+ * a stop cleared its entry could leave "Stopped." on a running session. */
 function ownsEntry(e: { state: string; nonce: string }, stored: { nonce?: string } | undefined): boolean {
   return e.state === 'pending' || stored?.nonce === undefined || stored.nonce === e.nonce;
 }
 
-/** What a `compact` event does to this device's per-model bookkeeping.
- *
- *  One entry per model and not per nonce: only one compact can be in flight
- *  for a session at a time — the sheet is the only way to ask for one and it
- *  shows the outcome of the ask it made — so a second entry would be a second
- *  answer for a screen that can only show one.
- *
- *  Deliberately *not* cleared by a stop or a resume, unlike the way those two
- *  clear each other. A compaction changes what the model remembers and says
- *  nothing about whether the session is running, so neither transition makes
- *  its outcome untrue. */
+/** The transition keeps one compaction outcome per resident because the sheet can
+ * show only one request. Stop and resume do not clear it: compaction
+ * changes context without establishing whether the resident is running. */
 export function compactEvent(
   s: LifecycleState,
   e: Extract<ConnEvent, { kind: 'compact' }>,
@@ -76,28 +60,16 @@ export function compactEvent(
   return { ...s, compacts };
 }
 
-/** What a `harness-model` event does to this device's per-model bookkeeping.
+/** The transition keeps one model-switch entry per resident. A second tap supersedes
+ * the first for the single banner and sheet. Capture `reported` only on
+ * `pending` and preserve it through acknowledgement so the arrow clears
+ * when the reported model changes from the send-time value, rather than
+ * when an alias equals a reported id. Rereading at acknowledgement could
+ * capture the already-changed model and keep the arrow pending.
  *
- *  One entry per model, on `compactEvent`'s footing: the sheet is the only way
- *  to ask for a switch and there is one banner to show its outcome, so a second
- *  entry would be a second answer for a screen that can only draw one. A second
- *  tap therefore supersedes the first, which is also what the operator means by
- *  it.
- *
- *  `reported` is what the resident was last known to be running, and it is
- *  **only** recorded on the `pending` event — the moment of the tap. That is
- *  the whole mechanism behind the arrow: it clears when the reported string
- *  differs from the one captured here, never when it equals the string that was
- *  asked for. The acknowledgement that follows carries the captured value
- *  forward rather than re-reading it, because by then the harness may already
- *  have moved and re-reading would clear the arrow on the ack instead of on the
- *  change.
- *
- *  Deliberately not cleared by a stop or a resume, for `compactEvent`'s reason:
- *  neither makes the outcome of a switch untrue. What a stop *does* do is lose
- *  the model on the harness's side, which is why the server stores the choice
- *  and re-applies it on relaunch — nothing this side can do about it belongs
- *  here. */
+ * Stop and resume do not invalidate a switch outcome. The server persists
+ * and reapplies model choice on relaunch because stopping loses the
+ * harness’s in-memory selection. */
 export function harnessModelEvent(
   s: LifecycleState,
   e: Extract<ConnEvent, { kind: 'harness-model' }>,
@@ -105,9 +77,8 @@ export function harnessModelEvent(
 ): LifecycleState {
   const previous = s.harnessModelSwitches.get(e.modelId);
   if (!ownsEntry(e, previous)) return s;
-  // The value captured at the tap, carried across every later event for this
-  // model. `previous` is only trusted while it belongs to the same ask — a
-  // second tap is a fresh capture, which is what `pending` means here.
+  // Capture on each new `pending` event. Preserve that request’s
+  // baseline through later events without reusing a previous tap’s baseline.
   const wasReported = e.state === 'pending' ? reported : previous?.wasReported;
   const switches = new Map(s.harnessModelSwitches);
   switches.set(e.modelId, {
@@ -121,16 +92,10 @@ export function harnessModelEvent(
   return { ...s, harnessModelSwitches: switches };
 }
 
-/** What a `stop` event does to this device's per-model bookkeeping: records
- *  the outcome, and clears any earlier resume result held for the same
- *  model. A stop supersedes it — once a model is stopped again, whatever the
- *  last Pick up said was true of the *previous* cycle, and left in place it
- *  would render next to the fresh stop banner as a second one contradicting
- *  it ("Stopped" beside a stale "Resumed"). Deliberately not cleared on
- *  `onBack` or by opening a different model: returning to a stopped session
- *  and still being told why the last Pick up failed is useful, and a stop is
- *  the one transition that actually invalidates a resume result — the model
- *  it described is not in that state any more. */
+/** The stop transition clears the resident’s resume result when a stop event applies.
+ * Otherwise a stale "Resumed" notice could contradict the new stop feedback.
+ * Keep feedback across Back and session changes so failed pick-up reasons
+ * remain available on return. Navigation alone does not invalidate them. */
 export function stopEvent(s: LifecycleState, e: Extract<ConnEvent, { kind: 'stop' }>): LifecycleState {
   if (!ownsEntry(e, s.stops.get(e.modelId))) return s;
   const stops = new Map(s.stops);
@@ -140,19 +105,9 @@ export function stopEvent(s: LifecycleState, e: Extract<ConnEvent, { kind: 'stop
   return { ...s, stops, resumes };
 }
 
-/** The symmetric half of `stopEvent`: a successful resume supersedes
- *  whatever the last stop said, the same way a fresh stop supersedes the
- *  last resume. Without this, a model stopped and then picked up routes to
- *  the live detail view still carrying the previous cycle's stop outcome —
- *  the stop banner's "Stopped." rendered on a session that is, by the
- *  same event, now running. That sentence is the
- *  kill switch's most load-bearing claim; showing it on a live session
- *  reads as a lie about the model's actual state.
- *
- *  Only a *successful* resume clears it — `result === 'resumed'` — not a
- *  pending or failed one: a resume still in flight, or one that was
- *  refused, has not changed what the last stop said, so the stop banner
- *  (if the row is still shown stopped) is still true and must stay. */
+/** The resume transition clears the stop result only on `resumed`. A pending or failed
+ * resume has not invalidated it. Retaining "Stopped." after a successful
+ * resume would falsely report a running session as stopped. */
 export function resumeEvent(s: LifecycleState, e: Extract<ConnEvent, { kind: 'resume' }>): LifecycleState {
   if (!ownsEntry(e, s.resumes.get(e.modelId))) return s;
   const resumes = new Map(s.resumes);
@@ -163,14 +118,12 @@ export function resumeEvent(s: LifecycleState, e: Extract<ConnEvent, { kind: 're
   return { ...s, stops, resumes };
 }
 
-/** Retires only a successful resume answer, and only when the composition
- *  point applies a later valid activity snapshot. The ack and the activity
- *  map are independent publications: a map can say running before the ack
- *  reaches this device, so the row's current state cannot explain an answer
- *  that has not arrived yet. Applying this after a validated models frame
- *  gives the receipt a causal boundary: an ack is first rendered on its own
- *  event, and the next authoritative snapshot can retire it. Invalid maps,
- *  pending requests, and every refusal leave their status intact. */
+/** Retire successful resume feedback only on a subsequent valid
+ * activity snapshot. A map can report running before the independent
+ * acknowledgement arrives, so current row state cannot retire a receipt
+ * that has not been applied. Render the acknowledgement on its own event
+ * and retire it on the next snapshot. Invalid maps, pending requests
+ * and refusals preserve feedback. */
 export function retireSuccessfulResumes(s: LifecycleState): LifecycleState {
   let resumes: Map<string, ResumeStatus> | undefined;
   for (const [modelId, status] of s.resumes) {
@@ -181,35 +134,28 @@ export function retireSuccessfulResumes(s: LifecycleState): LifecycleState {
   return resumes ? { ...s, resumes } : s;
 }
 
-/** Starts a stop. Progress and completion arrive back through `stopEvent`,
- *  via the `stop` `ConnEvent` `conn.sendStop` emits synchronously — so this
- *  asks for the effect and leaves the state itself untouched. */
+/** The connection synchronously emits stop progress and later
+ * completion through `stopEvent`. Request the effect without changing
+ * state here. */
 export function requestStop(s: LifecycleState, modelId: string): Transition<LifecycleState> {
   return { state: s, effects: [{ kind: 'send-stop', modelId }] };
 }
 
-/** Starts a resume, optionally carrying a first message. Symmetric with
- *  `requestStop`: progress and completion arrive back through `resumeEvent`,
- *  via the `resume` `ConnEvent` `conn.sendResume` emits synchronously. */
+/** The connection synchronously emits resume progress and later
+ * completion through `resumeEvent`, as in `requestStop`. */
 export function requestResume(s: LifecycleState, modelId: string, prompt?: string): Transition<LifecycleState> {
   return { state: s, effects: [{ kind: 'send-resume', modelId, prompt }] };
 }
 
-/** Records the nonce of a launch this device just asked for, and the name it
- *  goes by (`null` where none could be predicted). Only records —
- *  it does not act, so it hands back state alone rather than a `Transition`.
- *  `applyLaunch`'s fan-out across navigation/trace/activity for what the
- *  launch's own outcome means stays where it is; this owns only the nonce
- *  that decides which future `launch` event is this device's current one. */
+/** Own only the launch nonce and typed or predicted name here.
+ * The router’s `applyLaunch` composes activity, navigation and trace
+ * changes for launch outcomes. */
 export function launchRequested(s: LifecycleState, nonce: string, name: string | null): LifecycleState {
   return { ...s, pendingLaunchNonce: nonce, pendingLaunchName: name };
 }
 
-/** Clears the pending nonce once its launch has settled — a terminal event
- *  (an acknowledged success, a refusal, or an unacknowledged timeout). Also
- *  record-only: the caller decides *when* a launch has settled (see
- *  `LaunchAction.terminal` in `app-model.ts`), this only clears what it
- *  is told to. */
+/** The transition clears the pending launch nonce and name. The caller decides when a launch
+ * has settled through `LaunchAction.terminal`. */
 export function launchSettled(s: LifecycleState): LifecycleState {
   return { ...s, pendingLaunchNonce: null, pendingLaunchName: null };
 }

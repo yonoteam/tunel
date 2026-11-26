@@ -1,4 +1,5 @@
-//! Capacity observation and emergency policy. Warnings alone never stop work.
+//! Disk capacity sampling and the disk emergency policy. A warning alone never
+//! stops work.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::io;
@@ -12,7 +13,9 @@ use proto::payload::{DiskWarning, DiskWarningKind, DiskWarningLevel};
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const GIB: u64 = 1024 * 1024 * 1024;
 
-/// Integer arithmetic rounds reserves down to whole bytes, without overflowing.
+/// Returns the emergency and warning reserves for a filesystem of `total`
+/// bytes. The integer arithmetic rounds down to whole bytes and cannot
+/// overflow.
 pub fn thresholds(total: u64) -> (u64, u64) {
     let percent = |n: u64| ((u128::from(total) * u128::from(n)) / 100) as u64;
     let emergency = (10 * GIB).max(percent(2)).min(total / 2);
@@ -24,7 +27,8 @@ pub fn thresholds(total: u64) -> (u64, u64) {
 pub struct FsStats {
     pub blocks: u64,
     pub available: u64,
-    /// Root-reserved blocks are deliberately never used for classification.
+    /// Includes the root-reserved blocks, so it is deliberately never used for
+    /// classification, which reads `available`.
     pub free: u64,
     pub block_size: u64,
 }
@@ -41,7 +45,8 @@ pub trait MountSource: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct Mount {
-    /// Linux major:minor identifies the capacity pool across bind aliases.
+    /// The Linux `major:minor` device number, which identifies one capacity
+    /// pool across bind-mount aliases.
     pub device: String,
     pub point: PathBuf,
     pub writable: bool,
@@ -63,7 +68,8 @@ impl Default for DiskInputs {
 #[derive(Debug, Default)]
 pub struct Scope {
     pub explicit: Vec<PathBuf>,
-    /// Only these roots discover nested mounts; explicit `/` never does.
+    /// Only these roots include the mounts nested below them. An explicit `/`
+    /// never does.
     pub authority_roots: Vec<PathBuf>,
 }
 
@@ -178,9 +184,10 @@ impl Scope {
     fn resolve(&self, mounts: &[Mount], probe: &dyn FsProbe) -> Selection {
         let mut selection = Selection::default();
         let mut candidates = BTreeMap::<String, PathBuf>::new();
-        // Resolve each explicit path, including missing paths, before selecting its
-        // deepest containing mount. Resolve authority roots too, but do not use a
-        // missing root's ancestor to broaden nested-mount discovery.
+        // Each explicit path, missing or not, is resolved to an existing
+        // ancestor before its deepest containing mount is selected. Authority
+        // roots are resolved too, but a missing root's ancestor is not used to
+        // widen nested-mount discovery.
         for path in self.explicit.iter().chain(&self.authority_roots) {
             let existing = match probe.existing_ancestor(path) {
                 Ok(path) => path,
@@ -217,8 +224,9 @@ impl Scope {
                     continue;
                 }
             };
-            // An absent authority root is sampled at its ancestor above, but
-            // cannot turn that ancestor into newly granted recursive scope.
+            // An absent authority root was sampled at its ancestor above, but
+            // `authority_root` returns `None` for it, so the mounts nested
+            // below that ancestor are not added to the scope.
             for mount in mounts {
                 if mount.point.starts_with(&canonical)
                     && mount.writable
@@ -235,9 +243,10 @@ impl Scope {
                 }
             }
         }
-        // A failed retained path can no longer be canonicalized. Preserve its
-        // prior association below; a lexical mount match is a fallback only
-        // when no earlier association is known. Independent paths still sample.
+        // A retained path that failed can no longer be canonicalized. Its
+        // previous device association is kept below, and a lexical mount match
+        // is used only when no earlier association exists. Other paths are
+        // still sampled.
         for path in &selection.failed {
             if let Some(mount) = mounts
                 .iter()
@@ -323,8 +332,9 @@ impl DiskGuard {
             let stats = match result {
                 Ok(stats) => stats,
                 Err(error) => {
-                    // Unreadable is not recovered. Keep the last observation and
-                    // report the failed probe, rather than clearing a warning.
+                    // A failed sample is not treated as recovery: the last
+                    // observation is kept and the failure logged, so a warning is
+                    // not cleared.
                     tracing::warn!(path = %path.display(), %error, "disk sample failed");
                     if let Some(old) = previous.get(device.as_str()) {
                         filesystems.insert(device, (*old).clone());
@@ -396,7 +406,8 @@ impl DiskGuard {
             .cloned()
             .collect()
     }
-    /// Records confirmed harness delivery, never merely a socket write.
+    /// Records that the harness confirmed delivery of the notice. A socket
+    /// write alone is not recorded.
     pub fn notice_confirmed(&mut self, resident: &str, filesystem: &FilesystemState) {
         self.notices.insert(
             (
@@ -601,11 +612,14 @@ pub fn parse_mountinfo(input: &str) -> io::Result<Vec<Mount>> {
         .collect()
 }
 
-/// No filesystem syscall runs on the coordinator or with a control-plane lock.
-/// One persistent worker accepts at most one request at a time. If a filesystem
-/// syscall never returns, shutdown abandons at most this one thread; process
-/// exit is its cancellation boundary. It owns snapshots and probe inputs only.
-/// Closed channels make a late result exit without publishing or retaining Cp.
+/// How long the observer parks between polls for a pending probe result.
+///
+/// Probes run on one persistent worker thread, so no filesystem syscall runs
+/// on the coordinator or under a control-plane lock. The worker accepts at
+/// most one request at a time. If a filesystem syscall never returns,
+/// shutdown abandons that one thread and only process exit ends it. The
+/// worker holds snapshots and probe inputs only, never `Cp`, and once its
+/// channels are closed a late result is discarded without being published.
 const PROBE_SHUTDOWN_POLL: Duration = Duration::from_millis(50);
 
 struct ProbeRequest {
@@ -679,8 +693,9 @@ impl Drop for ProbeWorker {
             if handle.is_finished() {
                 let _ = handle.join();
             }
-            // Never join a thread still in a filesystem syscall. There is no
-            // replacement worker, so repeated ticks cannot accumulate threads.
+            // A thread still in a filesystem syscall is never joined. No
+            // replacement worker is started, so repeated ticks cannot
+            // accumulate threads.
         }
     }
 }
@@ -727,19 +742,9 @@ fn probe_request(request: ProbeRequest, inputs: &DiskInputs) -> io::Result<Probe
 }
 
 impl super::Cp {
-    #[cfg(feature = "testing")]
-    pub(crate) fn set_disk_inputs_for_test(&self, inputs: DiskInputs) {
-        *self.disk_inputs_override.lock().expect("disk inputs") = Some(inputs);
-    }
-
     pub(super) fn disk_loop(&self) {
         #[cfg(feature = "testing")]
-        let inputs = self
-            .disk_inputs_override
-            .lock()
-            .expect("disk inputs")
-            .take()
-            .unwrap_or_default();
+        let inputs = self.test_hooks.take_disk_inputs().unwrap_or_default();
         #[cfg(not(feature = "testing"))]
         let inputs = DiskInputs::default();
         let mut worker = match ProbeWorker::new(inputs) {
@@ -749,11 +754,11 @@ impl super::Cp {
                 return;
             }
         };
-        while !self.stopping() {
+        while !self.shutdown.stopping() {
             if !worker.in_flight {
                 match self.disk_request() {
                     Ok(request) => {
-                        if self.stopping() {
+                        if self.shutdown.stopping() {
                             break;
                         }
                         if !worker.submit(request) {
@@ -762,14 +767,14 @@ impl super::Cp {
                     }
                     Err(error) => {
                         tracing::warn!(%error, "disk observer snapshot failed");
-                        self.park(SAMPLE_INTERVAL);
+                        self.shutdown.park(SAMPLE_INTERVAL);
                         continue;
                     }
                 }
             }
             match worker.poll() {
                 Some(Ok(result)) => {
-                    if self.stopping() {
+                    if self.shutdown.stopping() {
                         break;
                     }
                     let state = self
@@ -781,16 +786,16 @@ impl super::Cp {
                     self.publish_models_now();
                     self.apply_disk_policy(&state);
                     self.deliver_disk_notices(&state, &result.affected);
-                    self.park(SAMPLE_INTERVAL);
+                    self.shutdown.park(SAMPLE_INTERVAL);
                 }
                 Some(Err(error)) => {
                     tracing::warn!(%error, "disk observer sample failed");
                     if worker.handle.as_ref().is_some_and(|h| h.is_finished()) {
                         break;
                     }
-                    self.park(SAMPLE_INTERVAL);
+                    self.shutdown.park(SAMPLE_INTERVAL);
                 }
-                None => self.park(PROBE_SHUTDOWN_POLL),
+                None => self.shutdown.park(PROBE_SHUTDOWN_POLL),
             }
         }
     }
@@ -804,9 +809,9 @@ impl super::Cp {
             DiskDecision::Allowed
         }) {
             tracing::error!(%error, "could not publish disk safety decision");
-            // The separate exclusive disk latch stays held when publication
-            // fails, so stale Allowed bytes cannot admit processes. Stop
-            // machinery needs no disk lease and containment still proceeds.
+            // When publication fails the separate exclusive disk latch stays
+            // held, so a stale published `Allowed` cannot admit processes. The
+            // stop path needs no disk lease, so containment still proceeds.
         }
         if !emergency {
             return;
@@ -831,13 +836,14 @@ impl super::Cp {
                 )
             })
             .collect::<Vec<_>>();
-        // Persist every explanation and stop intent before the first kill can
-        // consume the remaining reserve. No capacity syscall runs under locks.
+        // Every explanation and stop intent is persisted before the first kill,
+        // which may use up the remaining reserve. No capacity syscall runs under
+        // these locks.
         for record in &active {
             let persist = || -> anyhow::Result<()> {
-                let gate = self.stop_gate(&record.model_id);
-                let _local = gate.lock().expect("resident stop gate");
-                let _lifecycle = self.resident_lifecycle_lock(&record.model_id)?;
+                let gate = self.lifecycle.gate(&record.model_id);
+                let local = gate.lock();
+                let _lifecycle = local.flock(&self.cfg.store_dir)?;
                 self.registry.with(|r| {
                     r.apply(&record.model_id, &crate::lifecycle::Event::DiskEmergency)?;
                     if record.execution.kind == proto::payload::ExecutionKind::Independent {
@@ -865,14 +871,15 @@ impl super::Cp {
             }
         }
         self.apps.stop_for_disk_emergency();
-        // Final containment also catches unregistered descendants and units.
-        // The control plane is a sibling, never a member of this slice.
+        // Stopping the whole slice also stops unregistered descendants and
+        // units. The control plane is a sibling of this slice, never inside it.
         if let Err(error) = self.launcher.stop_resident_slice() {
             tracing::error!(%error, "disk emergency slice containment failed");
         }
-        // A per-unit stop may fail before slice containment succeeds. Keep its
-        // durable intent until this existing resolver positively observes death,
-        // including after a daemon restart, rather than losing the fixed cause.
+        // A per-unit stop may fail before the slice stop succeeds. Its durable
+        // stop intent stays recorded until this resolver observes the unit is
+        // gone, including after a daemon restart, so the recorded disk cause is
+        // not lost.
         if let Err(error) = self.reconcile_owner_hard_stop_intents() {
             tracing::error!(%error, "disk emergency stop intents remain unresolved");
         }
@@ -1330,7 +1337,7 @@ mod tests {
             )
             .unwrap();
         cp.cp.trace.note_disk_warnings(seed.warnings());
-        *cp.cp.disk_inputs_override.lock().unwrap() = Some(DiskInputs {
+        cp.cp.test_hooks.set_disk_inputs(DiskInputs {
             probe: Arc::new(BlockedProbe {
                 entered: entered_tx,
                 release: Mutex::new(release_rx),
@@ -1350,8 +1357,8 @@ mod tests {
             }
             done_tx.send(()).unwrap();
         });
-        // Preserve the result, then always release/join the fixture before
-        // asserting so a failed regression cannot leak its blocked worker.
+        // The result is saved, then the fixture is released and joined before
+        // any assertion, so a failing run cannot leak its blocked worker.
         let returned_before_release = done_rx.recv_timeout(proto::testing::WAIT);
         let calls_before_release = calls.load(Ordering::SeqCst);
         drop(release_tx);

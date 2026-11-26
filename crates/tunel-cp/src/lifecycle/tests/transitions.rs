@@ -15,7 +15,7 @@ fn a_harness_message_corrects_every_down_state() {
     }
 }
 
-/// A probe that could not read the unit must move nothing: a momentary
+/// A probe that could not read the unit must move no record: a transient
 /// `systemctl` failure is not evidence about a resident.
 #[test]
 fn an_unreadable_sweep_moves_no_record() {
@@ -33,30 +33,25 @@ fn an_unreadable_sweep_moves_no_record() {
     }
 }
 
-// -- Exhaustive tables -------------------------------------------------
-//
-// Every `next` cell is asserted here by full `Step` value (target state
-// and reason together), and every `verdict` cell by exact `Verdict` value,
-// so a table edit that changes a cell's outcome or its reason fails here.
-// These tables list the states by hand; the two property tests that
-// iterate `ResidentState::ALL` are what notice a new state.
+// The tables below assert `next` cells by full `Step` value (target state and
+// reason together), so a table edit that changes a cell's outcome or its
+// reason fails here. They list by hand the six states other than
+// `Reconfiguring`, whose cells `reconfiguring.rs` asserts. The two property
+// tests above iterate `ResidentState::ALL` and so detect a new state.
 
 #[test]
 fn next_on_harness_spoke_is_exact_for_every_state() {
     let cases = [
         (S::Starting, Step::To(S::Running, None)),
         (S::Running, Step::Stay),
-        // The handoff half of the stop-that-was-undone rule, in the table
-        // itself.
-        //
-        // `HandingOff` is a kill in flight that somebody declared, and a
-        // harness speaking inside that window is the process about to be
-        // killed. Holding there cannot strand a record, because every
-        // exit from `HandingOff` carries its own evidence — a confirmed
-        // kill, a failed one, or a sweep. The other down states keep
-        // their promotion, and deliberately: a connection refused before
-        // its model could be verified writes `Stopped` with no kill at
-        // all, and the shim's reconnect is what rescues it.
+        // The state `HandingOff` is a declared kill in flight, and a harness message
+        // in that window comes from the process about to be killed. Staying
+        // cannot leave a record stuck, because every exit from `HandingOff`
+        // has its own event: a confirmed kill, a failed one, or a sweep.
+        // The other down states move to `Running` deliberately: a
+        // connection refused before its model could be verified writes
+        // `Stopped` with no kill at all, and the shim's reconnect is the
+        // only way back.
         (S::HandingOff, Step::Stay),
         (S::HandedOff, Step::To(S::Running, None)),
         (S::Stopped, Step::To(S::Running, None)),
@@ -71,8 +66,8 @@ fn next_on_harness_spoke_is_exact_for_every_state() {
 fn next_on_launched_is_exact_for_every_state() {
     let cases = [
         (S::Starting, Step::Stay),
-        // A launch only ever comes from a record the verdict cleared, and
-        // must not silently restart one that is already up.
+        // A launch is raised only for a record the verdict permitted, and
+        // must not restart a record that is already running.
         (S::Running, Step::Stay),
         (S::HandingOff, Step::Stay),
         (S::HandedOff, Step::To(S::Starting, None)),
@@ -84,10 +79,9 @@ fn next_on_launched_is_exact_for_every_state() {
     }
 }
 
-/// `HandoffDeclared` is the only producer of `HandingOff`, the state the
-/// whole round of design centered on, and it had no test at all before
-/// this one — every other test that touches `HandingOff` starts a case
-/// from it rather than reaching it through this event.
+/// The `HandoffDeclared` event is the only one that produces `HandingOff`. Every
+/// other test that involves `HandingOff` starts from it rather than reaching
+/// it through this event.
 #[test]
 fn next_on_handoff_declared_is_exact_for_every_state() {
     let cases = [
@@ -127,7 +121,7 @@ fn next_on_kill_confirmed_is_exact_for_every_state() {
         (S::Running, Step::To(S::Stopped, None)),
         // A handoff completes only on a confirmed kill.
         (S::HandingOff, Step::To(S::HandedOff, None)),
-        // Stopping a handed-off record is the phone's exit from it.
+        // A stop from the phone is how a handed-off record reaches `Stopped`.
         (S::HandedOff, Step::To(S::Stopped, None)),
         (S::Stopped, Step::Stay),
         (S::Unreachable, Step::To(S::Stopped, None)),
@@ -137,14 +131,14 @@ fn next_on_kill_confirmed_is_exact_for_every_state() {
     }
 }
 
-/// A resident the machine stopped at one of its ceilings, and the one
-/// sentence the operator gets for it.
+/// A resident stopped at one of its ceilings, and the one sentence the
+/// operator receives for it.
 ///
-/// `Stopped` moves no state, because the record is already where the kill
-/// would put it — but it takes the sentence, because it is the state the
-/// ordinary path arrives in with none. `HandingOff` and `HandedOff` stay
-/// because a session a terminal is taking over is not a session the
-/// machine ended.
+/// From `Stopped` the state does not change, because the record is already
+/// the destination, but the record receives the sentence, because the
+/// ordinary path reaches `Stopped` with no reason. The two handoff states
+/// stay because a session a terminal is taking over was not ended
+/// by the ceiling.
 #[test]
 fn next_on_killed_at_limit_is_exact_for_every_state() {
     let cases = [
@@ -163,8 +157,8 @@ fn next_on_killed_at_limit_is_exact_for_every_state() {
     }
 }
 
-/// The captions the operator approved word for word, read off the
-/// transitions that write them rather than off the constants alone.
+/// The captions the operator approved word for word, read from the
+/// transitions that write them rather than from the constants alone.
 #[test]
 fn the_approved_captions_ride_the_transitions_that_write_them() {
     let unknown = || Liveness::Unknown("systemctl said nothing".into());
@@ -210,10 +204,9 @@ fn the_approved_captions_ride_the_transitions_that_write_them() {
     );
 }
 
-/// The sentence itself, pinned where it is read rather than only where it
-/// is written: it is the whole of what the operator is told about a
-/// resident the machine stopped, and it reaches the activity map and the
-/// trace unchanged.
+/// The sentence is asserted on the transition that writes it as well as on
+/// the constant. It is all the operator is told about a resident stopped at
+/// its ceiling, and it reaches the activity map and the trace unchanged.
 #[test]
 fn a_ceiling_kill_says_so_in_the_operators_own_words() {
     assert_eq!(REASON_MEMORY_LIMIT, "stopped at a memory limit");
@@ -223,19 +216,19 @@ fn a_ceiling_kill_says_so_in_the_operators_own_words() {
     assert_eq!(reason, "stopped at a memory limit");
 }
 
-/// The path the operator actually met, as a sequence rather than a single
-/// transition.
+/// The sequence observed on a live resident, as two transitions rather than
+/// one.
 ///
 /// A ceiling kill empties the cgroup the shim runs in, so the connection
-/// closes and the launcher can already see the unit gone. That reaches
-/// `Stopped` with no reason at all, in the same instant as the kill and
-/// long before any sweep runs. If the sweep's later verdict is then read
-/// as "nothing to say", the row says a session stopped and never says why
-/// — which is what happened on 7 September 2026.
+/// closes and the launcher already reports the unit gone. That reaches
+/// `Stopped` with no reason, at the moment of the kill and long before any
+/// sweep runs. If the sweep's later `KilledAtLimit` then answers `Stay`, the
+/// row says a session stopped and never says why, as observed on
+/// 7 September 2026.
 ///
-/// Asserted through `next` twice in order, because either step alone looks
-/// correct: the first is exactly what a clean stop does, and the second is
-/// only wrong in the state the first leaves behind.
+/// It calls `next` twice in order, because each step alone looks correct:
+/// the first is what a clean stop does, and the second is wrong only in the
+/// state the first leaves.
 #[test]
 fn a_ceiling_kill_that_closed_the_connection_first_still_explains_itself() {
     let first = next(
@@ -275,12 +268,9 @@ fn next_on_kill_failed_is_exact_for_every_state() {
     }
 }
 
-/// The guards this table absorbed from the exit handler, which used to
-/// hold its own copy of them where nothing checked it against here. The
-/// three live-state `Stay`s are the load-bearing cells: generalising them
-/// to "any live state moves to `Stopped`" reverses a guard on purpose and
-/// would have a replacement launch, and both halves of a handoff, written
-/// off by their predecessor's exit.
+/// The three `Stay`s on live states are guards. Generalising them to "any
+/// live state moves to `Stopped`" would let a predecessor's exit mark a
+/// replacement launch, or either handoff state, stopped.
 #[test]
 fn next_on_harness_exited_is_exact_for_every_state() {
     let cases = [
@@ -289,9 +279,9 @@ fn next_on_harness_exited_is_exact_for_every_state() {
         (S::HandingOff, Step::Stay),
         (S::HandedOff, Step::Stay),
         // A second exit notice for a record already `Stopped` writes
-        // nothing — which is also what suppresses a second announcement
-        // of one end, since the handler publishes on what the machine
-        // wrote rather than on a guard of its own.
+        // nothing. That also prevents a second mark for one ending, since
+        // the handler publishes only what the transition wrote and has no
+        // guard of its own.
         (S::Stopped, Step::Stay),
         (S::Unreachable, Step::To(S::Stopped, None)),
     ];
@@ -300,9 +290,9 @@ fn next_on_harness_exited_is_exact_for_every_state() {
     }
 }
 
-/// The reason is asserted by value, not merely by presence: it is the only
-/// account the operator gets of a connection that was refused, and no
-/// event's own reason says it.
+/// The reason is asserted by value, not only by presence: it is the only
+/// account the operator receives of a refused connection, and no other
+/// reason states it.
 #[test]
 fn next_on_connection_refused_is_exact_for_every_state() {
     let cases = [
@@ -328,12 +318,11 @@ fn next_on_shim_lost_is_exact_for_every_state_and_liveness() {
         (S::Starting, Liveness::Alive, Step::Stay),
         (S::Starting, Liveness::Gone, Step::Stay),
         (S::Starting, unknown(), Step::Stay),
-        // A shim that cannot be confirmed dead is `Unreachable`, never
-        // `Stopped`. Writing `Stopped` here is what authorized resume and
-        // removal on a resident that might still have been writing. A
-        // unit that is *visibly* alive is a third case again: it may
-        // reconnect, and calling it unreachable would have the next sweep
-        // flip it straight back.
+        // A lost shim whose unit cannot be confirmed dead is `Unreachable`,
+        // never `Stopped`, because `Stopped` authorizes resume and removal
+        // on a resident that may still be writing. A unit probed alive is a
+        // third case: it may reconnect, and marking it unreachable would
+        // make the next sweep move it straight back to `Running`.
         (S::Running, Liveness::Alive, Step::Stay),
         (S::Running, Liveness::Gone, Step::To(S::Stopped, None)),
         (
@@ -366,7 +355,8 @@ fn next_on_shim_lost_is_exact_for_every_state_and_liveness() {
 fn next_on_startup_deadline_passed_is_exact_for_every_state_and_liveness() {
     let unknown = || Liveness::Unknown("systemctl said nothing".into());
     let cases = [
-        // The startup deadline may not read "cannot tell" as death.
+        // At the startup deadline, an unreadable probe must not be treated
+        // as a stop.
         (S::Starting, Liveness::Alive, Step::Stay),
         (
             S::Starting,
@@ -402,11 +392,8 @@ fn next_on_startup_deadline_passed_is_exact_for_every_state_and_liveness() {
     }
 }
 
-/// Before this test, `Swept { Alive }` was entirely unasserted (three
-/// cells that raise a record back to `Running`), and `Swept { Gone }` was
-/// only checked from `HandingOff`. Deleting the `Starting`/`Running` gone
-/// cells, or the `Unreachable` gone cell, or any of the three alive
-/// cells, left the suite green before this table existed.
+/// Asserts every `Swept` cell, including the three `Swept { Alive }` cells
+/// that move a record back to `Running`.
 #[test]
 fn next_on_swept_is_exact_for_every_state_and_liveness() {
     let unknown = || Liveness::Unknown("unreadable".into());
@@ -425,9 +412,9 @@ fn next_on_swept_is_exact_for_every_state_and_liveness() {
         ),
         (S::Running, Liveness::Alive, Step::Stay),
         (S::Running, unknown(), Step::Stay),
-        // A handoff nothing came back to settles down rather than
-        // sitting there forever, which is what left two records
-        // unreachable by every sweep.
+        // A handoff with no confirmation leaves `HandingOff` on a sweep.
+        // Without this cell a record stays in `HandingOff` and no later
+        // sweep moves it.
         (
             S::HandingOff,
             Liveness::Gone,

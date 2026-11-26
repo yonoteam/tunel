@@ -45,7 +45,7 @@ async fn oversized_frame_is_not_stored_or_broadcast() {
 
     assert_eq!(rx.recv().await.unwrap().seq, 1);
     match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
-        Err(_) => {} // no second frame arrived: oversized frame was never broadcast
+        Err(_) => {} // A timeout confirms that the oversized frame was not broadcast.
         Ok(other) => panic!("unexpected extra frame: {other:?}"),
     }
 
@@ -67,7 +67,7 @@ async fn duplicate_prestamped_frame_is_not_broadcast() {
     hub.ingest(first);
 
     let mut dup = f("trace/a");
-    dup.seq = 3; // control-plane redelivery of the same seq
+    dup.seq = 3;
     hub.ingest(dup);
 
     let mut next = f("trace/a");
@@ -75,7 +75,6 @@ async fn duplicate_prestamped_frame_is_not_broadcast() {
     hub.ingest(next);
 
     assert_eq!(rx.recv().await.unwrap().seq, 3);
-    // the duplicate was rejected by the log, so it must not appear here:
     assert_eq!(rx.recv().await.unwrap().seq, 4);
 }
 
@@ -83,12 +82,8 @@ async fn duplicate_prestamped_frame_is_not_broadcast() {
 async fn every_piece_of_a_split_record_is_broadcast_live() {
     let mut hub = Hub::new(16);
     let mut rx = hub.subscribe_live();
-    // A record too large for one frame arrives as several frames sharing its
-    // sequence, told apart by `part` — exactly as the control plane delivers
-    // them. A dedup gate that infers "is this new" from "did the sequence
-    // advance" sees every piece after the first as a repeat of the first and
-    // never broadcasts it, so a live subscriber would see only part 0 of the
-    // largest thing a resident did.
+    // Split frames share a sequence and differ by `part`. Deduplicating only by sequence
+    // would discard every part after part 0, truncating large records for live subscribers.
     for part in 0..3u32 {
         let mut piece = f("trace/a");
         piece.seq = 1;

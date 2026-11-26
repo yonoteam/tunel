@@ -1,21 +1,21 @@
-/** The order of the model wheel at launch, and the row it opens on. Pure: the
- *  wheel view draws what this returns and decides nothing about order. */
+/** Compute wheel order and opening selection here. The view displays
+ * these choices without applying its own ordering policy. */
 
 import type { LaunchModelsAnswer } from '../wire.js';
 import type { LaunchModelsView, LaunchRow } from '../views/types.js';
 import { refusalReason } from './refusals.js';
 
-/** One row of the wheel. `place` is set for Ollama's models only. */
+/** Only Ollama models supply `place`. */
 export interface WheelEntry {
   id: string;
   label: string;
   place?: 'local' | 'cloud';
 }
 
-/** The offered models used recently first, in the order given (newest first),
- *  then the rest by `label`, compared with plain `<` so the order is the same
- *  on every engine and locale, ties broken by `id`. A recent id that is no
- *  longer offered is left out, and so is a repeat of one already placed. */
+/** The wheel order places offered recents first in their supplied newest-first order,
+ * omitting stale and duplicate recent ids. Sort other models by label
+ * and then id with plain `<` comparisons for engine- and locale-independent
+ * order. */
 export function orderWheel(
   models: readonly WheelEntry[],
   recent: readonly string[],
@@ -40,8 +40,8 @@ function cmp(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** The row the wheel opens on: the newest recent model still offered, else
- *  `fallback` (the harness default) if it is offered, else the first row. */
+/** The opening selection prefers the newest offered recent, then the offered harness default,
+ * then the first row. */
 export function openingId(
   rows: readonly WheelEntry[],
   recent: readonly string[],
@@ -54,23 +54,21 @@ export function openingId(
   return rows[0]?.id;
 }
 
-/** The launch wheel's model list: the ask in flight, if one is, and what is
- *  shown for the row it asked about. `nonce` is `null` once that ask has
- *  settled, or when it could not be sent at all. */
+/** The request retains its nonce until settlement. Null also represents an
+ * unsent request. */
 export interface LaunchModelsAsk {
   readonly nonce: string | null;
   readonly view: LaunchModelsView;
 }
 
-/** A row chosen: its ask replaces any earlier one, whose outcome is then
- *  never shown. With no link to ask on (`nonce` null), the list reads as the
- *  silence it would have become. */
+/** A new row supersedes the previous request so its answer cannot
+ * update the current wheel. An unsent request displays `unreachable`. */
 export function launchModelsAsked(row: LaunchRow, nonce: string | null): LaunchModelsAsk {
   return { nonce, view: nonce === null ? { row, state: 'unreachable' } : { row, state: 'asking' } };
 }
 
-/** An answer, silence or refusal settles the list only when it is for the
- *  newest ask; for any other it hands `ask` back unchanged. */
+/** The transition preserves object identity for outcomes that do not match the newest
+ * request. */
 export function launchModelsSettled(
   ask: LaunchModelsAsk | null,
   settled:
@@ -82,10 +80,8 @@ export function launchModelsSettled(
   return { nonce: null, view: launchModelsView(ask.view.row, settled) };
 }
 
-/** What the launch wheel shows for `row` once its ask is settled: the answer,
- *  a silence, or a refusal. A refusal reads in the sentence the landing uses
- *  for its reason; a reason this app has no sentence for reads as a silence,
- *  which is what the deadline would have made of it anyway. */
+/** The view state uses the landing’s refusal sentence when available. An unknown
+ * refusal reason displays `unreachable`, like an unanswered request. */
 export function launchModelsView(
   row: LaunchRow,
   settled:

@@ -1,99 +1,77 @@
-# tunel control plane config template.
-#
-# `install.sh` renders this into the prefix directory as `cp.toml`,
-# substituting __PREFIX__ via sed. Every field `tunel-cp`'s `load()` reads
-# (crates/tunel-cp/src/bin/tunel-cp.rs) appears here — if that function grows
-# a required field, add it here too.
+# The installer renders `cp.toml` by substituting PREFIX placeholders.
+# Keep the template consistent with `CpConfig::from_toml_str` in
+# `crates/tunel-cp/src/daemon/config.rs`.
 
-# Where the control plane tracks residents (which project, which unit, their
-# state). Lives under state-cp/, which install.sh creates 0700 owned by the
-# OPERATOR — kept separate from tunneld's own state/ so neither side's files
-# are reachable by the other's account.
+# The registry records each resident's project, unit and state.
+# The installer creates `state-cp/` at 0700, owned by OPERATOR, separately
+# from tunneld's `state/` so neither daemon account can read the other's files.
 #
-# Operator-owned rather than owned by a service account because the same files
-# are opened from two directions: by the tunel-cp daemon (a user unit in the
-# operator's own systemd manager) and by the operator CLI — `tunel-cp start /
-# stop / tail / handoff / resume` each construct a Cp and open this registry
-# and store from a terminal. A directory readable only by a nologin service
-# account would fail every one of those commands, and running them under sudo
-# would put residents in root's manager against /root/.claude.
+# The operator's user-unit daemon and terminal commands (`tunel-cp start`,
+# `stop`, `tail`, `handoff`, `resume`) open the same registry and trace store.
+# A service-account-only directory would deny those commands access. Running
+# them through sudo would create residents in root's manager using `/root/.claude`.
 registry_path = "__PREFIX__/state-cp/registry-residents.json"
 
-# Where per-resident traces are stored for `tunel-cp tail`.
+# Per-resident traces read by `tunel-cp tail`.
 store_dir = "__PREFIX__/state-cp/traces"
 
-# Unix socket the resident shim connects to, to stream its trace and receive
-# stop/interrupt commands. The shim runs inside a transient unit in the
-# operator's own systemd manager (see SystemdLauncher in
-# crates/tunel-cp/src/launcher.rs), so it is the same account on both ends and
-# the socket stays 0600.
+# The resident shim streams traces and receives stop/interrupt commands
+# through this socket. Both ends run in the operator's systemd user manager,
+# so the socket remains 0600.
 #
-# This is the one path here a resident must be able to reach. The other three
-# above are made unreachable inside the resident's mount namespace (see
-# `unreachable_paths` in crates/tunel-cp/src/launcher.rs), so this socket has
-# to sit outside them — beside the registry and the trace store, never inside
-# either. A layout that nests it in one of them is refused at launch rather
-# than producing residents that can never report anything.
+# The socket must remain reachable inside the resident's mount namespace.
+# Keep it beside the registry and trace store, outside the paths hidden by
+# `unreachable_paths` in `crates/tunel-cp/src/launcher.rs`. Launch validation
+# rejects a nested socket path to prevent residents that cannot report traces.
 adapter_socket = "__PREFIX__/state-cp/adapter.sock"
 
-# Unix socket tunneld binds and tunel-cp connects to, carrying the phone's
-# messages to and from the control plane. Matches tunneld.toml's own
-# unix_socket path exactly — the two must agree, or neither side is talking
-# to the other.
+# The control plane connects to the socket bound by tunneld for phone
+# messages. This path must equal `unix_socket` in `tunneld.toml` or the
+# daemons cannot connect.
 tunnel_socket = "__PREFIX__/state/cp.sock"
 
-# Unix socket tunneld binds to receive a preview's open file descriptor. The
-# control plane opens the file the phone asked for and passes the descriptor
-# across with SCM_RIGHTS: tunneld runs as its own system user under
-# ProtectHome=true and cannot open a resident's working directory itself.
+# The control plane opens each requested preview file and passes its
+# descriptor to tunneld with SCM_RIGHTS. The tunneld unit uses
+# ProtectHome=true and cannot open residents' working directories itself.
+# This path must equal `preview_socket` in `tunneld.toml`. The installer
+# substitutes one value into both files.
 #
-# Matches tunneld.toml's own preview_socket exactly — install.sh substitutes
-# one value into both files.
-#
-# An override rather than a requirement: left out entirely, the control plane
-# uses the sibling of its own tunnel_socket above — the path tunneld derives
-# the same way from the same socket under its own name — so a server updated
-# only from a phone, which can never receive a config file, still previews.
+# If omitted, the control plane derives `preview.sock` beside `tunnel_socket`,
+# matching tunneld's derivation beside `unix_socket`. This permits previews on
+# servers updated only by phone, because phone bundles cannot carry config files.
 preview_socket = "__PREVIEW_SOCKET__"
 
-# The resident shim binary, launched as a transient unit in the operator's own
-# systemd manager (`systemd-run --user`) for each started resident. That
-# manager already owns the units it creates, so nothing on the launch or stop
-# path is privileged.
+# Each resident shim runs as a transient unit in the operator's systemd user
+# manager (`systemd-run --user`). That manager owns its units, so launching
+# and stopping a resident require no privilege.
 resident_bin = "/usr/local/bin/tunel-resident"
 
-# The underlying harness binary the shim adapts. install.sh rewrites this to
-# an absolute path: a resident runs as a systemd user unit, whose PATH
-# excludes ~/.local/bin and, under lingering, is inherited from no login
-# shell, so a bare command name does not resolve inside one — and the launch
-# succeeds regardless, leaving a resident that dies immediately.
+# The installer resolves Claude Code to an absolute path. A systemd user
+# unit's PATH excludes `~/.local/bin` and, with lingering, is not inherited
+# from a login shell. An unresolved command can produce a successful unit
+# launch followed by the resident's immediate exit.
 claude_bin = "claude"
 
-# The Codex binary, for a resident the phone launches as Codex rather than as
-# Claude Code. The same PATH problem applies — a systemd user unit does not
-# resolve a bare command name — but install.sh rewrites only `claude_bin`, so
-# a deployment that means to run Codex residents must put an absolute path
-# here by hand. Left as the bare name, a Codex launch succeeds and the
-# resident dies immediately.
+# The installer resolves Codex to an absolute path for the same systemd PATH
+# constraint as Claude Code. If Codex is absent, the installer leaves this
+# default and reports that a Codex resident will exit immediately. Set an
+# absolute path here when installing Codex later.
 codex_bin = "codex"
 
-# Tools a resident may use, passed to the harness on the command line. Never
-# written into ~/.claude/settings.json: residents share the operator's
-# configuration, and editing it would change their interactive sessions too.
+# Pass these tools to the harness on its command line. Do not write them into
+# `~/.claude/settings.json`: residents share the operator's configuration,
+# so changing that file would also change interactive sessions.
 allowed_tools = "Bash Edit Read Write Glob Grep"
 
-# How often a running resident's heartbeat is expected, in milliseconds.
+# Expected heartbeat interval for running residents, in milliseconds.
 heartbeat_ms = 5000
 
-# The one directory tree a paired phone may browse and launch a resident into.
+# The directory tree a paired phone may browse and launch residents into.
+# Without this key, `CpConfig::from_toml_str` reads `None` and both `browse`
+# and `launch` requests are refused. The installer enables it when
+# BROWSE_ROOT is set.
 #
-# Commented out by default, and that default matters: with no value here,
-# `load()` reads `None` and both the `browse` and `launch` frame kinds refuse,
-# so a deployment that has not chosen a root cannot be launched into from a
-# phone at all. `install.sh` uncomments this when BROWSE_ROOT is set.
-#
-# Everything below the root is reachable: a resident can be started in any
-# directory under it, and one created under it. The control plane canonicalises
-# every path a device sends and refuses anything resolving outside, so a symlink
-# pointing out is a refusal rather than an escape.
+# The phone can select or create any directory under this root. The control
+# plane canonicalises device-supplied paths and refuses paths, including
+# symlinks, that resolve outside it.
 # browse_root = "/home/you/Programs"

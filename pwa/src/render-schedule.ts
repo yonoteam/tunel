@@ -1,20 +1,10 @@
 /**
- * Coalesces many requests to run `render` into a single call.
- *
- * Replaying a stopped session's trace can mean hundreds to thousands of
- * `frame` events, one per record — and each is delivered as its own
- * WebSocket message, which is its own queued task with a full microtask
- * checkpoint in between. A scheduler built on a microtask alone (`queueMicrotask`,
- * `Promise.resolve().then`) would still flush once per message and buy
- * nothing: the point of deferring is to span *several* of those tasks, not
- * just the current one. `requestAnimationFrame` does that — one callback
- * however many "frame" events landed since the last paint — while still
- * landing well within what reads as immediate for a single message on an
- * otherwise idle connection.
- *
- * Falls back to a zero-delay timer where there is no animation frame to hook
- * (a non-browser test environment, say) rather than requiring every caller to
- * know which environment it is in.
+ * Batch renders across WebSocket messages during trace replay. Each message
+ * is a separate task with a microtask checkpoint, so `queueMicrotask` or
+ * `Promise.resolve().then` would still render once per message.
+ * Use `requestAnimationFrame` to combine messages received before a paint
+ * while keeping single-message rendering responsive. Fall back to a zero-delay
+ * timer when animation frames are unavailable, including non-browser tests.
  */
 export function coalesceRerender(render: () => void, scheduleTick: (cb: () => void) => void = defaultTick): () => void {
   let pending = false;

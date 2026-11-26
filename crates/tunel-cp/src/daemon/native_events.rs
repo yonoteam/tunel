@@ -1,14 +1,16 @@
-//! Native children, as the harness itself announces them. The shim keys each
-//! child from the harness's own stream; this side checks that the owner is
-//! who it says, keeps the durable binding, projects the registry row, and
-//! files each record in the child's conversation or, when no child could be
-//! keyed, in the owner's unidentified channel. Never in the owner's own.
+//! Native children, as the harness announces them in its own output. The shim
+//! derives each child's key from the harness's stream. This module checks
+//! that the event comes from the owner it names, keeps the durable binding,
+//! projects the registry row, and appends each record to the child's
+//! conversation or, when no child key could be derived, to the owner's
+//! unidentified channel. A child's record is never appended to the owner's
+//! own channel.
 
-use super::Cp;
+use super::{Cp, DaemonParts};
 use crate::native::{NativeEventEnvelope, NativeEventKind, NativeKey, NativeLifecycleEvent};
 use proto::payload::NativeState;
 
-/// Child transcripts a pick-up will carry across at most.
+/// The maximum number of child transcripts one pick-up imports.
 const MAX_BACKFILL_CHILDREN: usize = 256;
 
 impl Cp {
@@ -18,7 +20,9 @@ impl Cp {
         record: serde_json::Value,
     ) -> anyhow::Result<serde_json::Value> {
         let item = &record["item"];
-        // Missing identity is not permission to preserve payload in a parent.
+        // A record with no item id still goes through the sanitised path
+        // below. A missing identity never lets the raw payload stay in the
+        // parent's trace.
         let item_id = item["id"].as_str().unwrap_or_default();
         let thread_ids: Vec<String> = match item["type"].as_str() {
             Some("subAgentActivity") => item["agentThreadId"]
@@ -34,7 +38,7 @@ impl Cp {
                 .collect(),
             _ => return Ok(record),
         };
-        let native_store = &self.native_store;
+        let natives = self.daemon().ok().map(DaemonParts::natives);
         let child_ids = self.registry.with(|registry| {
             let Some(parent) = registry.get(owner) else {
                 return Ok(Vec::new());
@@ -48,7 +52,7 @@ impl Cp {
             if record["threadId"].as_str() != Some(session) {
                 return Ok(Vec::new());
             }
-            let Some(store) = native_store else {
+            let Some(store) = natives else {
                 return Ok(Vec::new());
             };
             let store = store
@@ -74,8 +78,8 @@ impl Cp {
             tracing::warn!(owner, %error, "native delegation links unavailable; retaining sanitized lifecycle");
             Vec::new()
         });
-        // An allowlist keeps future payload fields from silently reintroducing
-        // hidden child transcript into the parent's lifecycle link.
+        // An allowlist of fields, so a field a future harness adds cannot
+        // copy hidden child transcript into the parent's lifecycle record.
         let mut lifecycle = serde_json::Map::new();
         for field in [
             "id",
@@ -127,7 +131,7 @@ impl Cp {
     }
 
     pub(super) fn reconcile_metadata_bindings(&self) -> anyhow::Result<()> {
-        let Some(store) = &self.native_store else {
+        let Some(store) = self.daemon().ok().map(DaemonParts::natives) else {
             return Ok(());
         };
         let mut pending: Vec<_> = store
@@ -139,7 +143,9 @@ impl Cp {
             .collect();
         let persisted = self.registry.with(|registry| {
             Ok(registry.batch_native_startup_projection(|registry| {
-                // Parent-first, independent of the order of hashed child keys.
+                // Projects parents before children, whatever the order of the
+                // hashed child keys. A pass that projects nothing ends the
+                // loop.
                 while !pending.is_empty() {
                     let before = pending.len();
                     let mut waiting = Vec::new();
@@ -153,10 +159,11 @@ impl Cp {
                             registry.get(&key.stable_id()).is_some()
                         };
                         if ready {
-                            // A binding that no longer projects (its owner's
-                            // session has since changed, say) is left undrawn
-                            // and logged. It must never stop the daemon: a
-                            // refused start takes the tunnel down with it.
+                            // A binding that no longer projects (for example,
+                            // its owner's session has changed) gets no row and
+                            // is logged. It must never stop the daemon from
+                            // starting, because a refused start takes the
+                            // tunnel down with it.
                             if let Err(error) = Self::project_child_in_registry(registry, &row) {
                                 tracing::warn!(model_id = %row.model_id, %error, "a native binding was not projected at startup");
                             }
@@ -178,6 +185,8 @@ impl Cp {
         if let Err(error) = persisted {
             tracing::warn!(%error, "native startup projection was not persisted");
         }
+        // This pass only reads, so it needs no projection gate. It checks each
+        // native row against its binding and changes neither.
         self.registry.with(|registry| {
             let store = store
                 .lock()
@@ -211,7 +220,7 @@ impl Cp {
         Ok(())
     }
 
-    /// A child appeared, or its state moved.
+    /// Applies a harness report that a child appeared or changed state.
     pub(super) fn on_native_child(
         &self,
         owner: &str,
@@ -227,9 +236,9 @@ impl Cp {
         else {
             anyhow::bail!("not a native child event");
         };
-        let gate = self.stop_gate(owner);
-        let _owner_gate = gate.lock().expect("owner lifecycle gate");
-        let _owner_claim = self.resident_lifecycle_lock(owner)?;
+        let gate = self.lifecycle.gate(owner);
+        let owner_local = gate.lock();
+        let _owner_claim = owner_local.flock(&self.cfg.store_dir)?;
         self.validate_native_envelope(owner, envelope, epoch)?;
         self.registry.with(|registry| {
             let record = registry
@@ -250,15 +259,13 @@ impl Cp {
             native_agent_id: envelope.native_agent_id.clone(),
         };
         let now = proto::frame::now_ms();
-        let _serial = self
-            .native_projection_gate
-            .lock()
-            .expect("native projection gate");
+        let natives = self
+            .daemon()
+            .map_err(|not| not.saying("native store missing"))?
+            .natives();
+        let serial = natives.project();
         let bound = {
-            let store = self
-                .native_store
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("native store missing"))?
+            let store = natives
                 .lock()
                 .map_err(|_| anyhow::anyhow!("native store poisoned"))?;
             let parent_thread = parent
@@ -269,9 +276,11 @@ impl Cp {
                 anyhow::bail!("native child is retired");
             }
             let first_sight = existing.is_none();
-            // Binds on first sight; on a known child it refreshes only the
-            // display fields the harness restated, and refuses a new parent.
+            // Binds a child reported for the first time. For a known child it
+            // refreshes only the display fields the harness restated, and
+            // refuses a different parent.
             let bound = store.bind_child(
+                &serial,
                 key.clone(),
                 &parent_thread,
                 name.clone(),
@@ -280,7 +289,7 @@ impl Cp {
             )?;
             let event = lifecycle_event(bound.state, *state, first_sight);
             if let Some(event) = event {
-                store.apply(&key, bound.generation, event, now)?;
+                store.apply(&serial, &key, bound.generation, event, now)?;
             }
             store
                 .get(&key)
@@ -300,8 +309,9 @@ impl Cp {
         Ok(())
     }
 
-    /// One harness record: the named child's when the key is bound and not
-    /// retired, the owner's unidentified channel's otherwise.
+    /// Appends one harness record to the named child's channel when the key
+    /// is bound and not retired, and to the owner's unidentified channel
+    /// otherwise.
     pub(super) fn on_native_record(
         &self,
         owner: &str,
@@ -313,12 +323,12 @@ impl Cp {
         };
         self.validate_native_envelope(owner, envelope, epoch)?;
         // A Codex sub-agent's aggregated turn diff restates every per-file
-        // change of its turn, and is resent whole after each step; the shim
-        // drops it. A resident keeps the shim binary it started with, so one
-        // running from before that drop existed still sends it here. Every
-        // record on this path is a sub-agent's or unattributed, never the
-        // owner's own, so dropping the method here loses nothing the
-        // per-file records do not already carry.
+        // change of its turn and is resent whole after each step, so the shim
+        // drops it. A resident keeps the shim binary it started with, and a
+        // shim built before that drop was added still sends the diff here.
+        // Every record on this path belongs to a sub-agent or is
+        // unattributed, never the owner's own, so dropping the method here
+        // loses nothing that the per-file records do not already carry.
         if record.get("method").and_then(serde_json::Value::as_str) == Some("turn/diff/updated") {
             return Ok(());
         }
@@ -330,8 +340,9 @@ impl Cp {
                 harness_session_id: envelope.harness_session_id.clone(),
                 native_agent_id: envelope.native_agent_id.clone(),
             };
-            self.native_store
-                .as_ref()
+            self.daemon()
+                .ok()
+                .map(DaemonParts::natives)
                 .and_then(|store| store.lock().ok()?.get(&key))
                 .filter(|row| !row.tombstoned)
                 .filter(|row| {
@@ -367,13 +378,15 @@ impl Cp {
         Ok(())
     }
 
-    /// Claude children this daemon never saw, from the transcripts the harness
-    /// keeps beside the owner's: a pick-up after a session was carried on at a
-    /// keyboard. Each new agent becomes a row below the parent its own
-    /// `.meta.json` names, in the state "unknown" (nothing says how it ended),
-    /// and its words land in its own conversation at the harness's own times.
-    /// An agent already bound is left alone: what it said live is already on
-    /// its channel. Bounded, and silent on anything unreadable.
+    /// Imports the Claude children this daemon never received, from the
+    /// transcripts the harness keeps beside the owner's. This happens on a
+    /// pick-up after the session continued at a keyboard. Each new agent gets
+    /// a row below the parent its `.meta.json` names, in the state "unknown"
+    /// (no record states how it ended), and its messages are appended to its
+    /// own conversation with the harness's timestamps. An agent that already
+    /// has a binding is skipped, because its live records are already on its
+    /// channel. At most `MAX_BACKFILL_CHILDREN` are imported. An unreadable
+    /// file is logged or skipped and never fails the pick-up.
     pub(super) fn backfill_claude_children(
         &self,
         owner: &str,
@@ -410,7 +423,8 @@ impl Cp {
                 meta,
             ));
         }
-        // Parent-first: a grandchild binds only below a parent already bound.
+        // Sorted by spawn depth, so parents are bound first. A grandchild binds
+        // only below a parent that is already bound.
         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         for (_, agent, meta) in found {
             if let Err(error) = self.backfill_one(owner, session, &dir, &agent, &meta) {
@@ -443,11 +457,12 @@ impl Cp {
             .unwrap_or(session)
             .to_owned();
         let description = meta["description"].as_str().map(str::to_owned);
-        // Already bound: what it said is already on its channel.
+        // A bound child is skipped, because its records are already on its
+        // channel.
         if self
-            .native_store
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("native store missing"))?
+            .daemon()
+            .map_err(|not| not.saying("native store missing"))?
+            .natives()
             .lock()
             .map_err(|_| anyhow::anyhow!("native store poisoned"))?
             .get(&key)
@@ -455,9 +470,10 @@ impl Cp {
         {
             return Ok(());
         }
-        // Words first, binding after: a pass that fails part-way leaves no
-        // binding, so the next pick-up carries the child again (a visible
-        // repeat) rather than never carrying the rest of it.
+        // The records are appended before the binding is written. A pass that
+        // fails part-way leaves no binding, so the next pick-up imports the
+        // child again (a visible repeat) rather than never importing the
+        // rest.
         let model_id = key.stable_id();
         let channel = format!("trace/{model_id}");
         let mut last = 0;
@@ -473,7 +489,7 @@ impl Cp {
                 .as_str()
                 .and_then(crate::claude_native::timestamp_ms)
                 .unwrap_or_else(proto::frame::now_ms);
-            // The opening prompt is the task its parent gave it.
+            // The opening prompt is the task the parent gave the child.
             let body = match record["message"]["content"].as_str() {
                 Some(prompt) if record["type"] == "user" && record["parentUuid"].is_null() => {
                     serde_json::json!({
@@ -490,14 +506,12 @@ impl Cp {
             last = last.max(at);
         }
         let bound = {
-            let _serial = self
-                .native_projection_gate
-                .lock()
-                .expect("native projection gate");
-            let store = self
-                .native_store
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("native store missing"))?
+            let natives = self
+                .daemon()
+                .map_err(|not| not.saying("native store missing"))?
+                .natives();
+            let serial = natives.project();
+            let store = natives
                 .lock()
                 .map_err(|_| anyhow::anyhow!("native store poisoned"))?;
             let label = description
@@ -509,8 +523,14 @@ impl Cp {
                     .collect()
             });
             let now = proto::frame::now_ms();
-            let bound = store.bind_child(key.clone(), &parent, name, label, now)?;
-            store.apply(&key, bound.generation, NativeLifecycleEvent::Unknown, now)?;
+            let bound = store.bind_child(&serial, key.clone(), &parent, name, label, now)?;
+            store.apply(
+                &serial,
+                &key,
+                bound.generation,
+                NativeLifecycleEvent::Unknown,
+                now,
+            )?;
             store
                 .get(&key)
                 .ok_or_else(|| anyhow::anyhow!("native binding vanished"))?
@@ -523,8 +543,9 @@ impl Cp {
         Ok(())
     }
 
-    /// The registry row for a durable binding: created below its parent, or
-    /// brought to the binding's state and generation.
+    /// Projects a durable binding into the registry: creates the row below its
+    /// parent, or brings an existing row to the binding's state and
+    /// generation.
     pub(super) fn project_child(
         &self,
         bound: &crate::native::NativeBindingRecord,
@@ -541,8 +562,9 @@ impl Cp {
             .parent_thread_id
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("native binding has no parent"))?;
-        // Behind by more than one generation is a projection that failed
-        // earlier; each adoption moves the row by one, so catch up first.
+        // A row more than one generation behind means an earlier projection
+        // failed. Each adoption advances the row by one generation, so the
+        // loop catches up first.
         while let Some(current) = registry
             .get(&bound.model_id)
             .map(|row| row.execution.native_generation)
@@ -583,16 +605,17 @@ impl Cp {
         if id != bound.model_id || generation != bound.generation {
             anyhow::bail!("native registry generation disagrees with its binding");
         }
-        // The binding is the durable source; startup lands the completed
-        // snapshot once, while live events keep the ordinary immediate save.
+        // The binding is the durable source of the label. At startup the
+        // registry saves the completed snapshot once, and a live event saves
+        // immediately as usual.
         registry.set_native_task_label(&id, bound.native_task_label.clone())?;
         Ok(())
     }
 }
 
-/// What a reported state means for a binding in `current`. A child the
-/// harness reports running again after it settled is a follow-up of the same
-/// conversation: a new generation, not a second child.
+/// Maps a reported state to the lifecycle event for a binding in `current`.
+/// A child the harness reports running again after it settled is a follow-up
+/// in the same conversation, so it gets a new generation, not a second row.
 fn lifecycle_event(
     current: NativeState,
     reported: NativeState,
@@ -613,7 +636,8 @@ fn lifecycle_event(
         NativeState::Completed if !settled => Some(NativeLifecycleEvent::Completed),
         NativeState::Failed if !settled => Some(NativeLifecycleEvent::Failed),
         NativeState::Cancelled if !settled => Some(NativeLifecycleEvent::Cancelled),
-        // Listed after a restart and not running: nothing says how it ended.
+        // A child listed after a restart and not running: no record states how
+        // it ended.
         NativeState::Unknown if !settled => Some(NativeLifecycleEvent::Unknown),
         _ => None,
     }

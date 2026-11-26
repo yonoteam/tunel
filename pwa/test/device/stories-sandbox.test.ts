@@ -1,20 +1,11 @@
-// A server whose sandbox helper is missing or out of date, on the real screen
-// at the Home Screen app's size (414×896, iPhone XR metrics) in real WebKit.
-//
-// The same sentence in every place a launch can be refused for it: a resident
-// launched from the picker, an app opened from the explorer, a stopped
-// session picked up, and a session restarted to take a write grant. Those
-// four turn the failure on through the debug build's own switch
-// (`Stack.refuseSandbox`), never with a record written by hand. The fifth is
-// a render of the write grant's rollback row with its reason, beside a row
-// whose reason is anything else, which keeps its quieter style: no story
-// reaches a rollback, so its record is written into the store, and the
-// control plane's own test proves the record is what it writes.
-//
-// Each story asserts the sentence is wholly on the phone, that nothing runs
-// off its side, and saves the full screen, which is the evidence a person
-// looks at. A pass is `confirmed in simulator (WebKit, iPhone metrics)`, not
-// `confirmed on device`.
+// Measure sandbox-unavailable messages in WebKit at 414×896 Home Screen
+// metrics. Launch, app open, pick-up and write-grant restart use the debug
+// `Stack.refuseSandbox` switch rather than injected records. Rollback
+// rendering uses a stored record because no story reaches rollback. The
+// control-plane test checks production of that record.
+// Check sentence containment and full-screen geometry. Other rollback
+// reasons must retain their quieter evidence style. A pass is `confirmed
+// in simulator (WebKit, iPhone metrics)`, not `confirmed on device`.
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test, expect, afterEach } from 'vitest';
@@ -24,20 +15,18 @@ import { deviceCanRun } from './prerequisites.js';
 afterEach(async () => { await teardownLiveDeviceStory(); });
 const runIf = test.runIf(deviceCanRun(deviceReady(), process.env.TUNEL_REQUIRE_DEVICE === '1'));
 
-/** 414×896: the Home Screen app's size. */
+// Use the 414×896 Home Screen viewport.
 const DEVICE = 'iPhone XR';
 const PHONE = { width: 414, height: 896 };
-/** Written out rather than imported, so a change to the app's copy fails
- *  here too. */
+// Keep an independent expected sentence so changing the app copy fails here too.
 const SANDBOX = 'The sandbox on the server is missing or out of date. Run the installer again at the desk.';
 const APP_FIXTURES = path.join(__dirname, '..', 'walkthrough', 'fixtures', 'apps');
-/** A grant reason that is not the sandbox sentence. */
 const OTHER_REASON = 'the previous authority could not be restored';
 
 type Box = { x: number; y: number; width: number; height: number };
 
-/** The element is wholly inside the phone, its words (`words`) inside their
- *  own box, and the page does not scroll sideways. */
+// Check text containment separately from the element rectangle: text can
+// paint outside an otherwise contained banner.
 async function expectOnPhone(screen: Screen, selector: string, words: string = selector): Promise<Box> {
   expect(screen.page.viewportSize()).toEqual(PHONE);
   const box = await screen.box(selector);
@@ -45,13 +34,12 @@ async function expectOnPhone(screen: Screen, selector: string, words: string = s
   expect(box.x + box.width, `${selector} runs off the right of the phone`).toBeLessThanOrEqual(PHONE.width + 0.5);
   expect(box.y, `${selector} sits above the top of the phone`).toBeGreaterThanOrEqual(-0.5);
   expect(box.y + box.height, `${selector} sits below the bottom of the phone`).toBeLessThanOrEqual(PHONE.height + 0.5);
-  // The words, not the banner: a banner's × sits in its padding by design.
+  // Measure the words because the banner's dismiss control intentionally occupies its padding.
   await screen.assertTextInsideItsBox(words);
   await screen.assertNoOverflow();
   return box;
 }
 
-/** The drawn text style of the first element `selector` matches. */
 async function textStyle(screen: Screen, selector: string): Promise<{ font: string; size: string; color: string }> {
   return screen.page.locator(selector).first().evaluate((e) => {
     const c = getComputedStyle(e);
@@ -59,8 +47,8 @@ async function textStyle(screen: Screen, selector: string): Promise<{ font: stri
   });
 }
 
-/** The store's file for a channel, by the same injective mapping as
- *  `file_for` in `crates/tunel-cp/src/store.rs`. */
+// Match the injective channel-to-filename mapping used by `file_for` in
+// `crates/tunel-cp/src/store.rs`.
 function channelFile(traceDir: string, channel: string): string {
   const flat = [...Buffer.from(channel)].map((b) => {
     const c = String.fromCharCode(b);
@@ -69,8 +57,6 @@ function channelFile(traceDir: string, channel: string): string {
   return path.join(traceDir, `${flat}.jsonl`);
 }
 
-/** Opens the launch picker and fills it for a Claude Code resident in a new
- *  folder. */
 async function fillLaunch(screen: Screen, folder: string): Promise<void> {
   const page = screen.page;
   await page.locator('[data-new-resident]').tap();
@@ -87,12 +73,12 @@ runIf('launch-refused-sandbox-out-of-date: the launch picker says the sandbox is
     await fillLaunch(screen, 'reporter');
     await screen.page.locator('[data-create-launch]').tap();
     const notice = screen.page.locator('[data-browse-notice]');
-    // "starting…" first, then the answer.
+    // Wait past the pending notice to measure the refusal.
     await screen.waitFor(async () => (await notice.count()) > 0 && (await notice.innerText()) !== 'starting…',
       'the launch to be answered', 30_000);
     expect(await notice.innerText()).toBe(SANDBOX);
-    // The picker redraws its notice on every render, so it is measured where
-    // it is drawn (at the top) rather than scrolled to.
+    // Measure the notice at its initial top position. Scrolling to a notice
+    // replaced on every render could race its replacement.
     await expectOnPhone(screen, '[data-browse-notice]');
     console.log(`WebKit screenshot: ${await screen.shot('launch-refused-sandbox-out-of-date', { fullPage: false })}`);
   }, {}, { device: DEVICE });
@@ -178,8 +164,7 @@ runIf('approval-replacement-sandbox-out-of-date: a write grant whose restart is 
     if (!requestId.startsWith('grant-')) throw new Error('the write-grant card has no operation identity');
     const operationId = requestId.slice('grant-'.length);
 
-    // The resident was launched; the restart that takes the grant is what
-    // meets the missing sandbox.
+    // Refuse only the restart that applies the grant, after the initial launch succeeds.
     stack.refuseSandbox(true);
     const approve = page.locator(`[data-approval="${requestId}"] [data-approve]`);
     await approve.scrollIntoViewIfNeeded();
@@ -190,8 +175,8 @@ runIf('approval-replacement-sandbox-out-of-date: a write grant whose restart is 
     const row = page.locator(phase).last();
     const key = await row.getAttribute('data-key');
     if (!key) throw new Error('the grant phase row has no trace record identity');
-    // Capture the selected record, so a redraw preserves the measurement's
-    // identity even when it replaces the DOM node between geometry and style.
+    // Retain the trace record key so geometry and style checks select the same
+    // record even if rendering replaces its DOM node between calls.
     const measured = `${phase}[data-key=${JSON.stringify(key)}]`;
     await page.locator(measured).evaluate((r) => r.scrollIntoView({ block: 'center' }));
     await screen.waitForScrollSettle('[data-tail]:not([hidden])');
@@ -199,8 +184,8 @@ runIf('approval-replacement-sandbox-out-of-date: a write grant whose restart is 
     expect(await page.locator(measured).count()).toBe(1);
     expect(await page.locator(`${measured} [data-grant-reason]`).innerText()).toBe(SANDBOX);
     await expectOnPhone(screen, measured, `${measured} [data-grant-reason]`);
-    // The operator's ruling: the sentence reads in the row's normal text,
-    // like the phase copy above it, not in the grey monospace of evidence.
+    // The sandbox sentence must use the phase row's normal text style rather
+    // than the grey monospace used for diagnostic evidence.
     expect(await textStyle(screen, `${measured} [data-grant-reason]`))
       .toEqual(await textStyle(screen, `${measured} [data-grant-phase-copy]`));
     console.log(`WebKit screenshot: ${await screen.shot('approval-replacement-sandbox-out-of-date', { fullPage: false })}`);
@@ -216,15 +201,14 @@ runIf('approval-rollback-sandbox-out-of-date: the rollback row reads its reason 
       const file = channelFile(traceDir, `trace/${ownerId}`);
       const lines = readFileSync(file, 'utf8').split('\n').filter((l) => l !== '');
       const last = JSON.parse(lines[lines.length - 1]!) as { seq: number; ts: number };
-      // The record `run_grant_rollback` writes when the restart on the old
-      // authority is refused for the sandbox and the grant is still rolling
-      // back.
+      // Match the `rolling-back` record written by `run_grant_rollback` when
+      // restarting with the previous authority fails because the sandbox is unavailable.
       appendFileSync(file, `${JSON.stringify({
         ...last, seq: last.seq + 1, ts: last.ts + 1,
         body: { type: 'tunel', subtype: 'write-grant-phase', operation_id: 'sandbox-rollback',
           phase: 'rolling-back', reason: SANDBOX },
       })}\n`);
-      // Any other reason stays evidence, in the quieter style it always had.
+      // Other reasons retain the quieter diagnostic style.
       appendFileSync(file, `${JSON.stringify({
         ...last, seq: last.seq + 2, ts: last.ts + 2,
         body: { type: 'tunel', subtype: 'write-grant-phase', operation_id: 'other-rollback',

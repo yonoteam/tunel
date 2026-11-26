@@ -1,12 +1,11 @@
-//! Tests for the bundle format: what a hostile or malformed tar stream may
-//! and may not smuggle past `validate_bundle`.
+//! Tests for the bundle format: which hostile or malformed tar streams
+//! `validate_bundle` refuses.
 //!
-//! These build raw tar bytes by hand rather than through `tar::Builder`,
-//! deliberately: `tar::Builder`'s own path validation refuses a `..`
-//! component before it ever reaches the archive, which is exactly the
-//! property `validate_bundle` is supposed to be the one thing checking. A
-//! bundle nobody trusts yet is not assumed to have been built by a
-//! cooperative tool, so the fixtures here are not either.
+//! The fixtures build raw tar bytes by hand instead of through
+//! `tar::Builder`, because `tar::Builder` refuses a `..` component before
+//! writing it, and `validate_bundle` must be the check that refuses it. An
+//! untrusted bundle may come from any tool, so the fixtures do not rely on a
+//! well-behaved writer either.
 
 use std::io::Cursor;
 
@@ -14,8 +13,6 @@ use sha2::{Digest, Sha256};
 
 use proto::update::DeployTarget;
 use tunel_updated::bundle::{validate_bundle, BundleError, MAX_BINARY_BYTES};
-
-// ---------------------------------------------------------- raw tar bytes
 
 fn octal_field(value: u64, width: usize) -> Vec<u8> {
     let digits = width - 1;
@@ -25,9 +22,8 @@ fn octal_field(value: u64, width: usize) -> Vec<u8> {
     out
 }
 
-/// One 512-byte USTAR header, built field-by-field rather than through the
-/// `tar` crate's own writer, so a name this repo's parser must refuse (a
-/// `..` component, for instance) can still be placed in it.
+/// One 512-byte USTAR header, built field by field so that it can hold a name
+/// the parser must refuse, such as one with a `..` component.
 fn tar_header(name: &str, size: u64, typeflag: u8, linkname: &str) -> [u8; 512] {
     let mut h = [0u8; 512];
 
@@ -51,8 +47,8 @@ fn tar_header(name: &str, size: u64, typeflag: u8, linkname: &str) -> [u8; 512] 
     h[329..337].copy_from_slice(&octal_field(0, 8));
     h[337..345].copy_from_slice(&octal_field(0, 8));
 
-    // POSIX: the checksum is computed with the checksum field itself held as
-    // eight spaces, then written back over that field.
+    // POSIX computes the checksum with the checksum field set to eight
+    // spaces, then writes it over that field.
     for b in &mut h[148..156] {
         *b = b' ';
     }
@@ -79,10 +75,9 @@ fn tar_directory(name: &str) -> Vec<u8> {
     tar_header(name, 0, b'5', "").to_vec()
 }
 
-/// Just the entries, concatenated — no end-of-archive marker at all. Broken
-/// out from [`tar_archive`] so a caller can compute exact, non-magic byte
-/// offsets for truncating a real archive at a specific point relative to its
-/// own entries, rather than guessing at a fixed number.
+/// The entries concatenated, with no end-of-archive marker. Separate from
+/// [`tar_archive`] so a truncation test can compute its cut offset from the
+/// entries instead of using a fixed number.
 fn tar_entries_only(entries: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     for entry in entries {
@@ -98,20 +93,18 @@ fn tar_archive(entries: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// Bytes appended after the end-of-archive marker, for exercising
-/// `BundleError::TrailingData`. `tar_archive` always terminates with 1024
-/// zero bytes; this helper builds an archive that carries `extra` after
-/// that point instead of stopping there.
+/// An archive with `extra` appended after its end-of-archive marker, for
+/// testing `BundleError::TrailingData`.
 fn tar_archive_with_trailing(entries: &[Vec<u8>], extra: &[u8]) -> Vec<u8> {
     let mut out = tar_archive(entries);
     out.extend_from_slice(extra);
     out
 }
 
-/// One PAX extended-header record: `"<len> <key>=<value>\n"`, where `len` is
-/// the decimal length of the whole record including its own digits — a
-/// self-referential length computed by iterating to a fixed point, since the
-/// digit count of `len` can itself change the record's length.
+/// One PAX extended-header record, `"<len> <key>=<value>\n"`, where `len` is
+/// the decimal length of the whole record including its own digits. Adding
+/// the digits can change the length, so the loop iterates until the length
+/// stops changing.
 fn pax_record(key: &str, value: &str) -> Vec<u8> {
     let suffix = format!(" {key}={value}\n");
     let mut len = suffix.len() + 1;
@@ -124,10 +117,10 @@ fn pax_record(key: &str, value: &str) -> Vec<u8> {
     }
 }
 
-/// A PAX local-extension entry (typeflag `x`) carrying `records`. Per the
-/// POSIX PAX format, this precedes the real file entry it describes and is
-/// consumed by the tar parser as metadata for the *next* entry, never
-/// surfaced as an entry of its own.
+/// A PAX local-extension entry (typeflag `x`) carrying `records`. In the
+/// POSIX PAX format it precedes the file entry it describes, and the tar
+/// parser applies it as metadata to the *next* entry instead of returning it
+/// as an entry.
 fn tar_pax_header(records: &[(&str, &str)]) -> Vec<u8> {
     let mut content = Vec::new();
     for (key, value) in records {
@@ -140,11 +133,9 @@ fn tar_pax_header(records: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-/// A regular-file entry whose ustar header declares `declared_header_size`
-/// (which may be wrong) but which is physically followed by `content` —
-/// exactly the shape a PAX `size` override (or any other size lie) needs the
-/// declared header field and the real bytes present to be independent of
-/// each other.
+/// A regular-file entry whose ustar header declares `declared_header_size`,
+/// followed by `content` of any length. A PAX `size` override, or any false
+/// size, needs the header field and the bytes present to differ.
 fn tar_regular_with_declared_size(
     name: &str,
     declared_header_size: u64,
@@ -157,12 +148,9 @@ fn tar_regular_with_declared_size(
     out
 }
 
-// -------------------------------------------------------------- fixtures
-
-/// The entries a well-formed test bundle carries, shared by
-/// [`valid_bundle_bytes`] and the truncation tests below — the latter need
-/// the exact same entry set so they can compute cut points relative to it
-/// rather than duplicating the fixture and risking the two drifting apart.
+/// The entries of a well-formed test bundle. [`valid_bundle_bytes`] and the
+/// truncation tests share them, so the truncation tests compute their cut
+/// points from the same entries the complete bundle carries.
 fn valid_bundle_entries() -> Vec<Vec<u8>> {
     let meta = br#"{"commit":"abc123","summary":"a build"}"#;
     vec![
@@ -179,56 +167,41 @@ fn valid_bundle_bytes() -> Vec<u8> {
     tar_archive(&valid_bundle_entries())
 }
 
-// ------------------------------------------------------------------ tests
-
 #[test]
 fn escape_path_is_refused() {
-    // `pwa/../../etc/passwd` is deliberately not `../escape`: its first
-    // component is `pwa`, so it is the one shape of escape that would slip
-    // past a naive "does the path's text start with an allowed prefix"
-    // check — the kind of check a future refactor of `classify_target`
-    // might reach for instead of the component-based one this module uses.
-    // `../escape` doesn't test that: it starts under no prefix at all, so
-    // the allowlist refuses it whether or not the component walk runs (see
-    // the mutation note below — that fixture is refused twice over).
+    // The first component of `pwa/../../etc/passwd` is `pwa`, so this path
+    // passes a check that compares the path text with an allowed prefix
+    // instead of walking components. A path such as `../escape` starts under
+    // no prefix, so the allowlist refuses it whether or not the component
+    // walk runs, and it cannot detect that regression.
     let archive = tar_archive(&[
         tar_regular("bin/tunneld", b"tunneld-binary-bytes"),
         tar_regular("pwa/../../etc/passwd", b"whatever"),
     ]);
 
     let result = validate_bundle(Cursor::new(archive));
-    // The property that must hold regardless of which layer catches it: an
-    // entry naming a path outside the bundle's own tree is never accepted.
+    // Whichever check refuses it, a path outside the bundle's tree is never
+    // accepted.
     assert!(result.is_err(), "expected refusal, got {result:?}");
-    // The specific answer this module gives today.
+    // The component walk in `check_relative_path` refuses it first.
     assert!(
         matches!(result, Err(BundleError::PathEscape(_))),
         "expected PathEscape, got {result:?}"
     );
 }
-// Mutation: in `check_relative_path`, change the component match so any
-// component other than `Component::Normal` is silently accepted (drop the
-// walk's refusal arm) — i.e. make the function always return `Ok(())`. Run:
-// `canonical_str` (crates/tunel-updated/src/bundle.rs) still walks
-// `path.components()` and independently refuses (returns `None` on) the
-// first non-`Normal` component it sees, so this specific mutation is still
-// caught — the error becomes `OutsideAllowlist` rather than `PathEscape`,
-// and `result.is_err()` still holds. That second, redundant check is exactly
-// why `../escape` (the original fixture) could never demonstrate a real
-// bypass under this mutation: two independent layers reject a
-// non-`Normal` component, so removing one still leaves the general
-// `assert!(result.is_err())` above true. This fixture's value is against a
-// *different, more realistic* regression this test does not by itself
-// prove immune to: `classify_target` or `canonical_str` being rewritten to
-// compare against the *raw, unwalked* path text (e.g. `display.starts_with
-// ("pwa/")`) instead of the normalized component sequence — a change this
-// module's tests do not currently mutate for directly, since it would touch
-// two functions' worth of logic at once. What this test does verify today
-// is that the actual, shipped combination of `check_relative_path` and
-// `canonical_str` refuses this exact adversarial path, and it was run
-// against the `check_relative_path`-only mutation above and confirmed to
-// still fail (in the `Err` sense the test expects) rather than passing
-// silently.
+// Mutation: make `check_relative_path` return `Ok(())` for every path. Run:
+// The `PathEscape` assertion fails, but `result.is_err()` still holds, because
+// `canonical_str` in `src/bundle.rs` also walks `path.components()` and
+// returns `None` at the first non-`Normal` component, so the error becomes
+// `OutsideAllowlist`. Two checks reject a non-`Normal` component, and
+// removing one leaves the path refused.
+//
+// The path is chosen against a different regression: `classify_target` or
+// `canonical_str` comparing the raw path text (for example
+// `display.starts_with("pwa/")`) instead of the walked components. No
+// mutation here changes both functions at once, so this test shows only that
+// the current `check_relative_path` and `canonical_str` together refuse the
+// path.
 
 #[test]
 fn symlink_entry_is_refused() {
@@ -241,10 +214,10 @@ fn symlink_entry_is_refused() {
     );
 }
 // Mutation: in `parse_entries`, remove the `tar::EntryType::Symlink =>
-// return Err(BundleError::Symlink(display))` arm so a symlink falls into the
-// generic `_ => NotRegularFile` arm instead. Run: the assertion above (which
-// matches specifically on `BundleError::Symlink`) then fails because the
-// error becomes `NotRegularFile`. Reverted after confirming the failure.
+// return Err(BundleError::Symlink(display))` arm, so a symlink reaches the
+// `_ => NotRegularFile` arm. Run: the error becomes `NotRegularFile` and the
+// assertion fails.
+// Reverted after confirming the failure.
 
 #[test]
 fn valid_bundle_sha256_matches_independent_hash() {
@@ -255,26 +228,22 @@ fn valid_bundle_sha256_matches_independent_hash() {
     assert_eq!(manifest.sha256(), want);
 }
 // Mutation: in `validate_bundle`, delete the `drain_trailing_zeros(&mut
-// hashing)` call that runs after `parse_entries` returns (and finish the
-// digest without it). The digest is then taken only over the bytes the tar
-// parser itself chose to read as entry content and headers, not over the
-// trailing end-of-archive zero blocks — so it diverges from a hash computed
-// independently over the whole byte stream. Run: this test failed with a
-// mismatched hex string, then the drain step was restored. (A different
-// mutation on the same call site — keeping the drain but skipping its
-// zero-byte check — is what `trailing_data_after_end_of_archive_is_refused`
-// exists to catch; that one leaves this test passing, since the digest is
-// still correct even when the drained bytes are never inspected.)
+// hashing)` call after `parse_entries` returns. The digest then covers only
+// the headers and content the tar parser read, not the trailing
+// end-of-archive blocks, and differs from the hash of the whole stream. Run:
+// this test failed with a mismatched hex string, then the drain step was
+// restored. Keeping the drain but skipping its zero-byte check leaves this
+// digest correct. That mutation is caught by
+// `trailing_data_after_end_of_archive_is_refused`.
 
-/// Neither root component can ship itself.
+/// Property: a bundle cannot carry either root component.
 ///
-/// `tunel-updated` installs software as root; `tunel-wg-helper` reconfigures
-/// the network as root. A bundle that could carry either would let a bad
-/// build replace the very thing that is supposed to be able to refuse it, and
-/// a bad updater that installed itself could not be undone by another deploy.
-/// Both are therefore installed by hand at the keyboard and are absent from
-/// the allowlist — which is a property of `ALLOWED_PREFIXES`, and properties
-/// stated only in prose are the ones that quietly stop being true.
+/// `tunel-updated` installs software as root, and `tunel-wg-helper`
+/// reconfigures the network as root. A bundle that could carry either would
+/// let a bad build replace the component that is meant to refuse it, and an
+/// updater that installed a bad copy of itself could not be replaced by
+/// another deploy. Both are installed by hand at the desk and are absent from
+/// `ALLOWED_PREFIXES`. This test checks that absence in code.
 #[test]
 fn neither_root_component_can_be_carried_by_a_bundle() {
     for smuggled in ["bin/tunel-updated", "bin/tunel-wg-helper"] {
@@ -292,8 +261,8 @@ fn neither_root_component_can_be_carried_by_a_bundle() {
 
 #[test]
 fn path_outside_allowlist_is_refused() {
-    // Not one of the four prefixes, and not `meta.json` either: exactly the
-    // shape a smuggled config file would take.
+    // A config file path: under none of the four prefixes and not
+    // `meta.json`.
     let archive = tar_archive(&[tar_regular("etc/tunel-updated.toml", b"listen = true")]);
 
     let result = validate_bundle(Cursor::new(archive));
@@ -302,11 +271,10 @@ fn path_outside_allowlist_is_refused() {
         "expected OutsideAllowlist, got {result:?}"
     );
 }
-// Mutation: in `classify_target`, add a catch-all arm that returns
-// `Some(3)` (the `pwa/` slot) for any path that doesn't match one of the
-// named prefixes, instead of `None`. Run: `etc/tunel-updated.toml` is then
-// silently accepted as if it were a `pwa/` asset and the manifest carries no
-// error — this test's `matches!` then fails because `result` is `Ok`.
+// Mutation: make `classify_target` return `Some(3)` (the `pwa/` slot)
+// instead of `None` for a path under no named prefix.
+// Run: `etc/tunel-updated.toml` is accepted as a `pwa/` asset, `result` is `Ok`,
+// and the `matches!` fails.
 // Reverted after confirming the failure.
 
 #[test]
@@ -319,26 +287,19 @@ fn directory_entry_is_refused() {
         "expected NotRegularFile, got {result:?}"
     );
 }
-// Mutation: change the entry-type match in `parse_entries` from matching
-// only `tar::EntryType::Regular` as the accepted case to also accepting
-// `tar::EntryType::Directory` (add a `| tar::EntryType::Directory` to the
-// first arm). Run: the directory entry (named `pwa/`, with no trailing
-// component) is then accepted by the type check, but its canonical path is
-// `pwa` — one component short of matching the `pwa/` prefix, which requires
-// something after the slash — so it is refused as `OutsideAllowlist` rather
-// than `NotRegularFile`. Either way `result` is not what the assertion
-// expects, so this test's `matches!` fails on the wrong error variant.
+// Mutation: in `parse_entries`, add `| tar::EntryType::Directory` to the
+// `tar::EntryType::Regular` arm. Run: the type check accepts the `pwa/` entry, but
+// its canonical path `pwa` has nothing after the `pwa/` prefix, so it is
+// refused as `OutsideAllowlist` instead of `NotRegularFile`, and the
+// `matches!` fails on the variant.
 // Reverted after confirming the failure.
 
 #[test]
 fn entry_over_binary_cap_is_refused() {
-    // Real content, actually present — not a header that merely declares an
-    // oversized length with nothing behind it. A declared-only fixture can
-    // only ever fail (deleting the cap check would just surface as a
-    // truncated-stream I/O error instead), so it can't tell "the cap
-    // refused this" apart from "the archive was malformed." This fixture's
-    // content genuinely exceeds the cap, so the cap is the only thing that
-    // can be refusing it.
+    // The content bytes are present, not only declared in the header. A
+    // header that declares an oversized length with no bytes behind it fails
+    // with a truncated-stream I/O error even without the cap, so it cannot
+    // show that the cap refused it. Here only the cap can refuse the entry.
     let content = vec![b'A'; (MAX_BINARY_BYTES + 1) as usize];
     let archive = tar_archive(&[tar_regular("bin/tunneld", &content)]);
 
@@ -349,13 +310,10 @@ fn entry_over_binary_cap_is_refused() {
     );
 }
 // Mutation: in `parse_entries`, delete the `if copied > MAX_BINARY_BYTES {
-// return Err(BundleError::EntryTooLarge(display)); }` check that runs after
-// draining a target entry's content. Run: with this fixture's content
-// genuinely present, `validate_bundle` then returns `Ok` — a
-// `MAX_BINARY_BYTES + 1`-byte entry is accepted and reported as a
-// `DeployTarget` of that size. This test's `matches!` fails because `result`
-// is `Ok`, not because of the wrong error variant, which is the point: this
-// fixture can only fail this way, unlike the old declared-size-only one.
+// return Err(BundleError::EntryTooLarge(display)); }` check after a target
+// entry's content is drained. Run: `validate_bundle` returns `Ok` with a
+// `DeployTarget` of `MAX_BINARY_BYTES + 1` bytes, and the `matches!` fails
+// because `result` is `Ok`, not because of another error variant.
 // Reverted after confirming the failure.
 
 #[test]
@@ -364,24 +322,20 @@ fn meta_json_claims_are_captured_as_claims() {
     assert_eq!(manifest.claimed_commit(), Some("abc123"));
     assert_eq!(manifest.claimed_summary(), Some("a build"));
 }
-// Mutation: in `parse_entries`, change the `meta.json` branch so it still
-// recognises and consumes the entry (`continue`s past it, so it is not
-// rejected as `OutsideAllowlist`) but never assigns `claimed_commit` /
-// `claimed_summary` from the parsed `MetaJson` — i.e. drop the two
-// assignment lines after `serde_json::from_slice`. Run: both fields come
-// back `None` and this test's `assert_eq!` calls fail. Reverted after
-// confirming the failure.
+// Mutation: in the `meta.json` branch of `parse_entries`, keep the
+// `continue` but drop the two lines after `serde_json::from_slice` that
+// assign `claimed_commit` and `claimed_summary`. Run: both fields are `None` and
+// the `assert_eq!` calls fail.
+// Reverted after confirming the failure.
 
 #[test]
 fn pax_size_override_is_not_trusted_for_the_reported_target_bytes() {
-    // The ustar header's own size field says 0 — a deliberate lie, matching
-    // review-round evidence of a 65 MiB `bin/tunneld` reported as
-    // `DeployTarget { bytes: 0 }`. A preceding PAX extension record says the
-    // real size is 20, and 20 real bytes actually follow. `tar-rs` prefers
-    // the PAX value for everything it does with this entry's content
-    // (including how far `io::copy` reads); this module must not read
-    // *either* declared value for the cap or the reported size, only the
-    // count of bytes it actually copied.
+    // The ustar header's size field is 0, which is false. A 65 MiB
+    // `bin/tunneld` was once observed reported as `DeployTarget { bytes: 0 }`
+    // this way. A PAX record before the entry gives the size as 20, and 20
+    // bytes follow. `tar-rs` uses the PAX value for reading this entry's
+    // content, including how far `io::copy` reads. The cap and the reported
+    // size must use neither declared value, only the count of bytes copied.
     let content = vec![b'A'; 20];
     let pax = tar_pax_header(&[("size", "20")]);
     let file = tar_regular_with_declared_size("bin/tunneld", 0, &content);
@@ -398,12 +352,11 @@ fn pax_size_override_is_not_trusted_for_the_reported_target_bytes() {
     );
 }
 // Mutation: in `parse_entries`, replace `io::copy(&mut entry, &mut
-// io::sink())?` (and the `copied` it returns) with `entry.header().size()?`
-// — i.e. go back to trusting the raw ustar header field for both the cap
-// check and `target_bytes` accumulation. Run: this fixture's header claims
-// 0, so the accumulated size becomes 0 instead of 20, and this test's
-// `assert_eq!` fails (`DeployTarget { bytes: 0 }` vs the expected `bytes:
-// 20`). Reverted after confirming the failure.
+// io::sink())?` and the `copied` it returns with `entry.header().size()?`,
+// so the cap and `target_bytes` use the ustar header field. Run: the header
+// declares 0, and the `assert_eq!` fails with `bytes: 0` instead of
+// `bytes: 20`.
+// Reverted after confirming the failure.
 
 #[test]
 fn trailing_data_after_end_of_archive_is_refused() {
@@ -418,12 +371,11 @@ fn trailing_data_after_end_of_archive_is_refused() {
         "expected TrailingData, got {result:?}"
     );
 }
-// Mutation: in `validate_bundle`, replace the call to
-// `drain_trailing_zeros(&mut hashing)` with the original
-// `io::copy(&mut hashing, &mut io::sink())` (drain without checking
-// zero-ness). Run: the non-zero trailing bytes are then hashed in silence
-// and `validate_bundle` returns `Ok` — this test's `matches!` fails because
-// `result` is `Ok`. Reverted after confirming the failure.
+// Mutation: in `validate_bundle`, replace `drain_trailing_zeros(&mut
+// hashing)` with `io::copy(&mut hashing, &mut io::sink())`, which drains
+// without checking for zeros. Run: the non-zero trailing bytes are hashed,
+// `validate_bundle` returns `Ok`, and the `matches!` fails.
+// Reverted after confirming the failure.
 
 #[test]
 fn duplicate_path_is_refused() {
@@ -440,12 +392,11 @@ fn duplicate_path_is_refused() {
 }
 // Mutation: in `parse_entries`, remove the `if !seen_paths.insert(canon.
 // clone()) { return Err(BundleError::DuplicateEntry(display)); }` check.
-// Run: the two `bin/tunneld` entries are then both accepted and their sizes
-// summed into one `DeployTarget { name: "bin/tunneld", bytes: 37 }` — a
-// number no installed file will ever have, since only the second entry's
-// bytes are what actually gets installed at that path. `result` comes back
-// `Ok`, so this test's `matches!` fails. Reverted after confirming the
-// failure.
+// Run: both `bin/tunneld` entries are accepted and their sizes summed into
+// `DeployTarget { name: "bin/tunneld", bytes: 37 }`, a size no installed
+// file has, because only the second entry's bytes are installed at that
+// path. `result` is `Ok` and the `matches!` fails.
+// Reverted after confirming the failure.
 
 #[test]
 fn empty_bundle_is_refused() {
@@ -464,38 +415,29 @@ fn empty_bundle_is_refused() {
     );
 }
 // Mutation: in `parse_entries`, remove the `if targets.is_empty() { return
-// Err(BundleError::EmptyBundle); }` check before the final `Ok(BundleManifest
-// { .. })`. Run: both archives above (no entries at all, and a bundle
-// carrying only `meta.json`) then validate as `Ok` with an empty `targets`
-// vector — a card built from either would ask the operator to approve a
-// deploy that installs nothing. Both assertions in this test fail because
-// `result` is `Ok`. Reverted after confirming the failure.
+// Err(BundleError::EmptyBundle); }` check. Run: both archives (no entries, and
+// only `meta.json`) validate as `Ok` with empty `targets`, and a card built
+// from either would ask the operator to approve a deploy that installs
+// nothing. Both assertions fail.
+// Reverted after confirming the failure.
 
-// ---------------------------------------------------- truncation (addendum)
+// Truncation.
 //
-// A stream cut off partway through a tar archive is not always caught as an
-// ordinary read failure. `tar-rs`'s own entry scanner treats "found a real
-// end-of-archive marker" and "the stream has no more bytes at all" as the
-// same signal — it stops looking for entries either way, without error. A
-// complete bundle from this crate's own stager always ends with the
-// standard two all-zero 512-byte blocks; the parser only ever consumes the
-// first of those before concluding "no more entries," so a genuinely
-// complete bundle always has exactly one more full zero block still sitting
-// unread when the entry loop returns. A truncated one does not — whatever
-// is left, if anything, is under one full block. That is the property these
-// tests exercise, at the three shapes a truncation can take: mid-block
-// (already an ordinary I/O failure, included here as the baseline that
-// truncation is not always this bug), and the two block-aligned cuts that
-// used to validate as `Ok`.
+// A stream cut partway through a tar archive does not always produce a read
+// error. The `tar-rs` entry iterator stops without error both at an
+// end-of-archive marker and at the end of the stream. A complete bundle ends
+// with two all-zero 512-byte blocks, and the parser consumes only the first
+// before it stops, so one full zero block remains unread when the entry loop
+// returns. A truncated stream leaves less than one block. The tests below
+// cover the three places a cut can fall: inside a block (a read error, the
+// baseline), and the two block-aligned cuts that `validate_bundle` accepted
+// as `Ok` before the one-block check in `drain_trailing_zeros`.
 
 #[test]
 fn truncated_mid_entry_is_refused() {
-    // Cut inside the very first entry's own header block (offset 300, well
-    // short of the 512 bytes a header needs) — not block-aligned, so this
-    // is the "ordinary" truncation shape: tar-rs's own `try_read_all` gets
-    // some bytes but not a full block and reports a read failure directly,
-    // with no dependence on the fix this file's other two truncation tests
-    // are about.
+    // The cut falls inside the first header block (offset 300 of 512), so
+    // `tar-rs`'s `try_read_all` reads a partial block and reports a read
+    // error. This refusal does not depend on the one-block check.
     let full = valid_bundle_bytes();
     let cut = full[..300].to_vec();
 
@@ -505,13 +447,10 @@ fn truncated_mid_entry_is_refused() {
 
 #[test]
 fn truncated_exactly_after_the_last_entry_is_refused() {
-    // Cut at exactly the byte offset where the real entries end and the
-    // end-of-archive marker would begin — zero terminator bytes present at
-    // all. Every real entry parses fine; the parser then asks for the next
-    // header, gets nothing, and (pre-fix) reported that identically to a
-    // genuinely complete archive. This is the block-aligned cut named in
-    // the addendum: the one place a truncation was invisible to ordinary
-    // I/O failure.
+    // The cut falls where the entries end and the end-of-archive marker
+    // would begin, so no terminator bytes are present. Every entry parses,
+    // and the parser finds no next header. Without the one-block check this
+    // reads exactly like a complete archive.
     let entries = valid_bundle_entries();
     let cut = tar_entries_only(&entries);
     assert_eq!(
@@ -529,16 +468,12 @@ fn truncated_exactly_after_the_last_entry_is_refused() {
 
 #[test]
 fn truncated_after_one_zero_block_is_refused() {
-    // Cut after the *first* of the two standard terminator blocks, before
-    // the second — the shape a stager that only kept half the marker (or an
-    // attacker choosing exactly where a live stream drops) would produce.
-    // The parser reads that first block, recognises it as the marker, stops
-    // — having already consumed it — and (pre-fix) left nothing for the
-    // trailing-bytes check to object to, identical in effect to the
-    // zero-terminator-bytes case above but arrived at differently: this one
-    // exercises that the fix's length threshold is measured against what is
-    // left in the stream *after* the parser's own internal consumption, not
-    // against some naive tally of "was there a zero block anywhere."
+    // The cut falls after the first of the two terminator blocks, as a
+    // stager that wrote half the marker, or an attacker who chose where the
+    // stream ends, would produce. The parser consumes that block as the
+    // marker and stops, leaving zero bytes for `drain_trailing_zeros`. The
+    // test checks that the one-block threshold counts the bytes left after
+    // the parser's consumption, not whether any zero block appeared.
     let entries = valid_bundle_entries();
     let mut cut = tar_entries_only(&entries);
     cut.extend(std::iter::repeat_n(0u8, 512));
@@ -549,37 +484,26 @@ fn truncated_after_one_zero_block_is_refused() {
         "expected Truncated, got {result:?}"
     );
 }
-// Mutation (for both block-aligned tests above): in `drain_trailing_zeros`,
-// remove the `if total < TAR_BLOCK_BYTES { return Err(BundleError::
-// Truncated); }` check, leaving only the zero-byte check. Run: both tests
-// failed — `truncated_exactly_after_the_last_entry_is_refused` because
-// `validate_bundle` returned `Ok` (0 trailing bytes, vacuously "all zero"),
-// and `truncated_after_one_zero_block_is_refused` for the identical reason
-// (also 0 bytes remain after the parser's own internal consumption of the
-// one block it found). Both reverted after confirming the failure; the mutation
-// produced `Ok(BundleManifest { .. })` where the test expects an error.
+// Mutation for both block-aligned tests: in `drain_trailing_zeros`, remove
+// the `if total < TAR_BLOCK_BYTES { return Err(BundleError::Truncated); }`
+// check, leaving only the zero-byte check. Run: both tests failed, because
+// 0 bytes remain after the parser stops, an empty remainder passes the zero-byte
+// check, and `validate_bundle` returned `Ok(BundleManifest { .. })`.
+// Both reverted after confirming the failure.
 
 #[test]
 fn well_formed_bundle_still_validates_after_the_truncation_fix() {
-    // The positive case the truncation fix must not break: a real,
-    // properly terminated multi-entry bundle is still `Ok`. Named and
-    // asserted on its own rather than left implicit in the other tests that
-    // happen to use `valid_bundle_bytes()`, because an over-strict version
-    // of the fix (see the mutation note below) is exactly the kind of
-    // regression a truncation-focused test suite could miss if nothing here
-    // insists a *complete* bundle keeps validating.
+    // A complete, properly terminated bundle still validates. This is a test
+    // of its own, not left to the tests that call `valid_bundle_bytes()`, so
+    // an over-strict threshold (the mutation below) fails a test named for
+    // it.
     let manifest = validate_bundle(Cursor::new(valid_bundle_bytes())).expect("valid bundle parses");
     assert_eq!(manifest.targets().len(), 4);
 }
-// Mutation demonstrating over-strictness, not the fix's own bug: in
-// `drain_trailing_zeros`, change the threshold from `total < TAR_BLOCK_BYTES`
-// to `total < 2 * TAR_BLOCK_BYTES` (requiring a full second *pair* of zero
-// blocks, rather than the one full block that is actually all that is ever
-// left after the parser's own internal consumption of the first). Run:
-// `well_formed_bundle_still_validates_after_the_truncation_fix` failed —
-// `valid_bundle_bytes()`'s own standard two-zero-block terminator leaves
-// exactly one block (512 bytes) for the drain to see, which is short of the
-// mutated 1024-byte threshold, so even a genuinely complete bundle was
-// refused. Reverted after confirming the failure; this is the check that
-// the chosen threshold (one block) is correct and not merely "the larger
-// number felt safer."
+// Mutation for over-strictness: in `drain_trailing_zeros`, change the
+// threshold from `total < TAR_BLOCK_BYTES` to `total < 2 * TAR_BLOCK_BYTES`.
+// Run: the standard two-block terminator leaves one block (512 bytes) after the
+// parser consumes the first, which is below the mutated 1024-byte threshold,
+// so the complete bundle was refused and the test failed. The threshold of one
+// block is therefore the largest one a complete bundle passes.
+// Reverted after confirming the failure.

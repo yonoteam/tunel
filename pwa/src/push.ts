@@ -1,35 +1,21 @@
 /**
- * The push payload — the third protocol between the server and this app, and
- * the smallest of the three.
+ * Push uses its own payload protocol rather than `Frame`. Keep this module
+ * independent of `frame-body.ts`: `sw.ts` imports it into a separate bundle,
+ * so added dependencies also ship in every service worker.
  *
- * It does not ride a `Frame`, so nothing in `frame-body.ts` reaches it and
- * nothing here should reach back: this module is imported by `sw.ts`, which
- * builds as its own bundle, and a dependency added here is code shipped into
- * every service worker for the sake of one field.
+ * The server sends only `kind`, without device or resident content. Push is
+ * decrypted by a worker on the origin that stores extractable private keys
+ * in IndexedDB, so restrict the payload's influence to notification text.
+ * The operator opens the app for details. The server chooses the kind in the
+ * control plane and sends it through `tunneld`. Rendering uses text through
+ * `showNotification`, never markup, and performs no action based on the kind.
  *
- * A wake-up is `{"kind": …}` and nothing else. That is the security property
- * rather than minimalism — the payload is decrypted inside a worker running on
- * this app's origin, where its extractable private keys sit in IndexedDB, so
- * the less a wake-up can say the less one can be made to say. It names what
- * happened and nothing about it; opening the app is how the operator finds out
- * more. Nothing a device or a resident wrote travels on this path, and the
- * only use made of the word here is to display it — `showNotification` renders
- * text, never markup, and nothing below acts on the value.
- *
- * The words are the server's, minted in the control plane and passed through
- * `crates/tunneld/src/push.rs`, which is where the vocabulary is declared.
- * `PUSH_KINDS` below is this language's copy of that declaration and is
- * checked against it by `test/sw.test.ts`, which reads the Rust enum. Before
- * both sides named these words, the only statement of this protocol was that
- * the sender and the reader happened to spell the same three strings — and a
- * test on each side had been carrying a fourth, `approval_pending`, that
- * nothing has ever sent.
+ * The authoritative vocabulary is in `crates/proto/src/push.rs`. The test
+ * `test/sw.test.ts` compares it with `PUSH_KINDS` to detect protocol drift.
  */
 
-/** The kinds the server names, mirroring `PushKind` in
- *  `crates/tunneld/src/push.rs`. Declared rather than used: nothing in this
- *  app branches on which kind arrived, and the list exists so that the two
- *  languages can be compared by a test instead of by eye. */
+/** Mirror Rust's `PushKind` for cross-language conformance tests. Runtime
+ * notification rendering does not branch on these values. */
 export const PUSH_KINDS = [
   'resident_exited',
   'approval_requested',
@@ -40,29 +26,19 @@ export const PUSH_KINDS = [
 
 export type PushKind = (typeof PUSH_KINDS)[number];
 
-/** A wake-up, once it has been read. `kind` is a plain string and not a
- *  `PushKind`: the control plane is a separate binary that need not be the
- *  same age as this app, so a word not in the list above is a newer server and
- *  is carried through. Nothing acts on it, so there is nothing to get wrong by
- *  not recognising it — and a notification withheld is silence, which on this
- *  path cannot be told apart from the server having nothing to say. */
+/** The payload accepts unknown kinds from newer servers as text. Rejecting them would
+ * suppress notifications indistinguishably from no event having occurred. */
 export interface PushPayload {
   kind: string;
 }
 
-/** Reads a decrypted push payload, or `null` if it is not one.
- *
- *  `kind` is required and must be a non-empty string, because it is the whole
- *  payload; a field beside it is tolerated, which is what lets this protocol
- *  grow without a version bump, and a bump is every installed copy of the app
- *  dead until it is force-closed once.
- *
- *  An array is not a payload — it carries no `kind`, so the property check
- *  below turns it away and an `Array.isArray` guard beside it was code no
- *  mutation could make fail. Worth stating anyway, because it is the one place
- *  the two languages could have disagreed for free: `serde`'s derived reader
- *  fills a struct from a JSON sequence positionally, so `["resident_exited"]`
- *  read back as a payload in Rust until that was refused there explicitly. */
+/** The parser requires a non-empty `kind` and tolerates additional fields so installed
+ * apps remain compatible with protocol extensions without a version bump
+ * that would require installed apps to reload. Arrays fail the property
+ * check, and an `Array.isArray` guard beside it was code no
+ * mutation could make fail. The derived `serde` reader
+ * fills a struct from a JSON sequence positionally, so `["resident_exited"]`
+ * read back as a payload in Rust until that was refused there explicitly. */
 export function parsePushPayload(data: unknown): PushPayload | null {
   if (data === null || typeof data !== 'object') return null;
   const kind = (data as { kind?: unknown }).kind;
@@ -70,9 +46,8 @@ export function parsePushPayload(data: unknown): PushPayload | null {
   return { kind };
 }
 
-/** What the worker shows. A payload it cannot read still wakes the phone,
- *  unnamed: the notification is what makes the operator open the app, and an
- *  app opened for a reason it cannot state is still an app opened. */
+/** Unreadable payloads still produce an unnamed notification so the operator
+ * can open the app to inspect the event. */
 export function notificationFromPush(data: unknown): { title: string; body: string } {
   const payload = parsePushPayload(data);
   return { title: 'tunel', body: payload ? `wake: ${payload.kind}` : 'wake' };

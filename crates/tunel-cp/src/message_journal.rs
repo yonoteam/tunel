@@ -1,8 +1,9 @@
-//! Durable, append-by-transition journal for coordinator messages.
+//! Durable journal of coordinator messages, appended to at each outcome
+//! transition.
 //!
-//! A pending entry is replaced on disk before `append_pending` returns its
-//! dispatch identity. Recovery can therefore reconcile its outcome without
-//! treating stored text as permission to send it again.
+//! A pending entry is written to disk before `append_pending` returns its
+//! dispatch identity. Recovery can therefore settle the entry's outcome without
+//! treating the stored text as permission to send it again.
 
 use crate::lockfile;
 use anyhow::{bail, Context};
@@ -52,16 +53,16 @@ pub enum MessageOutcome {
     Pending,
     TransportAccepted,
     HarnessAccepted,
-    /// The recipient's harness was handed the text, and that harness has no
-    /// way to say it took it. Terminal: nothing further is coming.
+    /// The text was written to the recipient's harness, which has no way to
+    /// acknowledge it. Terminal: no later outcome is reported.
     Delivered,
     Refused,
     Unknown,
 }
 
 impl MessageOutcome {
-    /// Exhaustive on purpose: a new outcome cannot be added without deciding
-    /// here whether a sender stops waiting on it.
+    /// The match is exhaustive on purpose, so a new outcome cannot be added
+    /// without deciding here whether a sender stops waiting on it.
     pub fn terminal(self) -> bool {
         match self {
             Self::Pending | Self::TransportAccepted => false,
@@ -93,8 +94,9 @@ pub enum OutcomeTransitionResult {
     LateIgnored,
 }
 
-/// Recovery information deliberately contains no message text or dispatch
-/// token. It can resolve an outcome but cannot authorize replaying input.
+/// Recovery information. It deliberately contains no message text or dispatch
+/// token, so it can settle an outcome but cannot be used to send the input
+/// again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutcomeReconciliation {
     pub message_id: String,
@@ -103,8 +105,9 @@ pub struct OutcomeReconciliation {
     pub created_at_ms: u64,
 }
 
-/// One missing participant/stage projection. It is derived from durable
-/// journal history and receipts, never from scanning a trace file.
+/// One trace record that a participant is missing for one outcome stage. It
+/// is derived from the journal's history and receipts, never from scanning a
+/// trace file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageProjection {
     pub participant_id: String,
@@ -121,9 +124,9 @@ pub struct MessageProjection {
     pub stage: MessageOutcome,
 }
 
-/// Proof that a retired resident's trace may be deleted because every
-/// surviving participant has a durable receipt for all affected stages.
-/// Only [`MessageJournal::trace_deletion_ready`] can mint this token.
+/// A token stating that a retired resident's trace may be deleted, because
+/// every surviving participant has a durable receipt for every affected stage.
+/// Only [`MessageJournal::trace_deletion_ready`] can construct it.
 ///
 /// ```compile_fail
 /// let _ = tunel_cp::message_journal::TraceDeletionReady {
@@ -266,10 +269,10 @@ impl MessageJournal {
             Err(error) => return Err(error.into()),
         };
         if file.version == PREVIOUS_FILE_VERSION {
-            // Older receipts trusted a structural trace marker. Drop them and
-            // regenerate every secret before the v2 journal is made visible;
-            // recovery will append authenticated projection ids rather than
-            // treating any preexisting trace text as authoritative.
+            // Version 1 receipts relied on a structural marker in the trace.
+            // They are dropped and every secret is regenerated before the
+            // version 2 journal is saved. Recovery then appends authenticated
+            // projection ids instead of trusting any existing trace text.
             file.version = FILE_VERSION;
             for message in &mut file.messages {
                 message.projection_secret = fresh_projection_secret();
@@ -353,8 +356,9 @@ impl MessageJournal {
         .len()
     }
 
-    /// Read-only tombstone check for admission paths. This does not mint or
-    /// alter message authority; `append_pending` remains the sealed writer.
+    /// A read-only tombstone check for admission paths. It creates and changes
+    /// no message entry. `append_pending` remains the only writer of new
+    /// entries.
     pub fn participant_is_retired(&self, participant_id: &str) -> anyhow::Result<bool> {
         Ok(self
             .file
@@ -434,9 +438,9 @@ impl MessageJournal {
         Ok(OutcomeTransitionResult::Applied)
     }
 
-    /// Settles expired attempts to `unknown` and returns only correlation data
-    /// for attempts still awaiting a correlated harness outcome. The returned
-    /// type has no text field and does not represent a dispatch operation.
+    /// Settles expired attempts to `unknown` and returns correlation data for
+    /// the attempts still waiting for a harness outcome. The returned type has
+    /// no text field and cannot be used to dispatch a message.
     pub fn reconciliation_work(
         &mut self,
         now_ms: u64,
@@ -473,8 +477,8 @@ impl MessageJournal {
             .collect())
     }
 
-    /// Returns missing projections for each participant and each durable
-    /// outcome stage. A forgotten participant is never projected again.
+    /// Returns the trace records each participant is missing for each durable
+    /// outcome stage. Nothing is projected to a forgotten participant.
     pub fn projection_work(&self) -> anyhow::Result<Vec<MessageProjection>> {
         let file = self.file.lock().expect("message journal");
         let retired: HashSet<&str> = file
@@ -519,7 +523,8 @@ impl MessageJournal {
     }
 
     /// Marks one trace write complete. The receipt is stored per participant
-    /// and outcome stage, so one side's receipt never covers the other side.
+    /// and outcome stage, so the sender's receipt never counts for the
+    /// recipient, or the reverse.
     pub fn record_projection_receipt(
         &mut self,
         message_id: &str,
@@ -661,9 +666,10 @@ impl MessageJournal {
         Ok(())
     }
 
-    /// Checks that the retirement tombstone and any required Unknown stages
-    /// fit before the control plane crosses its irreversible retirement
-    /// boundary. The later mutation repeats this validation when writing.
+    /// Checks that the retirement tombstone and any required `Unknown` stages
+    /// fit within the journal's limits, before the control plane writes the
+    /// irreversible `Retiring` tombstone. `retire_participant` repeats the check
+    /// when it writes.
     pub fn ensure_retirement_capacity(
         &self,
         participant_id: &str,
@@ -733,9 +739,9 @@ impl MessageJournal {
         validate_candidate(&candidate, self.limits)
     }
 
-    /// Mints sealed evidence only after the retirement tombstone and every
-    /// projection needed by surviving participants are durable. The revision
-    /// binds the evidence to the affected message histories and receipts.
+    /// Returns a `TraceDeletionReady` token only after the retirement tombstone
+    /// and every trace record needed by surviving participants are durable. Its
+    /// revision is computed over the affected message histories and receipts.
     pub fn trace_deletion_ready(
         &self,
         participant_id: &str,

@@ -5,8 +5,8 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 use tunel_cp::adapter::ShimToCp;
 
-/// The shim is driven against a fake harness so the test is deterministic and
-/// costs nothing: the fixture emits the same record shapes Claude Code emits.
+/// The test uses a fake harness emitting Claude Code record shapes for
+/// deterministic coverage without paid model turns.
 #[test]
 fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
     let dir = tempfile::tempdir().unwrap();
@@ -34,9 +34,8 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
     let mut writer = stream;
     let mut traces: Vec<serde_json::Value> = Vec::new();
 
-    // The shim announces itself before the harness has said anything, so that
-    // a connection is bound to this model — and messages to it deliverable —
-    // from the moment it opens rather than from the harness's first record.
+    // Announce the resident id before harness output so inbound messages
+    // can be routed even while the harness is silent.
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     match serde_json::from_str::<ShimToCp>(&line).unwrap() {
@@ -58,15 +57,9 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
         other => panic!("expected session_started first, got {other:?}"),
     }
 
-    // One init record is three messages, and this is the second: the models
-    // this harness offers, and the one it says it is running. It rides the
-    // init because that is the only record naming a model, and the phone reads
-    // the answer off the session's row rather than out of the transcript.
-    //
-    // `harness_model` is `None` here because the fixture's init names no model
-    // — which is a real shape, not a gap in the fixture: a harness that does
-    // not say is a different fact from one that says nothing is loaded, and
-    // the screen has a sentence for each.
+    // The init projects session registration, model state and its original
+    // trace record. Model state belongs on the activity row. This fixture omits
+    // a reported model, which must remain distinct from reporting no loaded model.
     line.clear();
     reader.read_line(&mut line).unwrap();
     match serde_json::from_str::<ShimToCp>(&line).unwrap() {
@@ -84,8 +77,7 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
         other => panic!("expected the harness model state, got {other:?}"),
     }
 
-    // The init record itself is still traced verbatim: SessionStarted is a
-    // supplementary event for the registry, not a replacement for tracing it.
+    // Session registration supplements the init trace rather than replacing it.
     line.clear();
     reader.read_line(&mut line).unwrap();
     match serde_json::from_str::<ShimToCp>(&line).unwrap() {
@@ -97,8 +89,7 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
         other => panic!("expected a trace of the init record, got {other:?}"),
     }
 
-    // A line that isn't valid JSON is still forwarded as a trace record that
-    // preserves the raw text, not silently dropped.
+    // Preserve invalid JSON as an `unparsed` trace record instead of dropping it.
     line.clear();
     reader.read_line(&mut line).unwrap();
     match serde_json::from_str::<ShimToCp>(&line).unwrap() {
@@ -110,7 +101,7 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
         other => panic!("expected a trace of the unparsed line, got {other:?}"),
     }
 
-    // The prompt reaches the harness: the fixture echoes what it read on stdin.
+    // The fixture echoes stdin to verify prompt delivery.
     line.clear();
     reader.read_line(&mut line).unwrap();
     match serde_json::from_str::<ShimToCp>(&line).unwrap() {
@@ -122,7 +113,6 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
         other => panic!("expected a trace record, got {other:?}"),
     }
 
-    // A user message from the control plane is delivered to the harness.
     writeln!(
         writer,
         "{}",
@@ -142,9 +132,8 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
         other => panic!("expected the second turn's trace, got {other:?}"),
     }
 
-    // The harness's result record — its final output, cost, and duration —
-    // must reach the trace too; only the process exit code is a separate,
-    // later event.
+    // Trace the result's final output, cost and duration. The later process
+    // exit event contains only the exit code.
     line.clear();
     reader.read_line(&mut line).unwrap();
     match serde_json::from_str::<ShimToCp>(&line).unwrap() {
@@ -155,11 +144,9 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
         other => panic!("expected a trace of the result record, got {other:?}"),
     }
 
-    // The harness closes its stdin as it exits. The input writer races that
-    // exit and may truthfully report the closed pipe before the process waiter
-    // reports `Exited`; neither event may hide the other. Accept that one
-    // documented trace in either scheduling, while still rejecting any other
-    // unexpected record between the result and the exit.
+    // The stdin writer can report `harness_input_unavailable` before the
+    // process waiter reports `Exited`. Accept either scheduling without hiding
+    // either event, and reject other unexpected intervening records.
     let mut saw_input_unavailable = false;
     loop {
         line.clear();
@@ -198,20 +185,15 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
         );
     }
 
-    // No harness record is silently dropped: the result record in particular
-    // carries the turn's final output, cost, and duration, none of which
-    // exists anywhere else in the trace.
+    // The result is the trace's only source of final output, cost and duration.
     assert!(
         traces.iter().any(|record| record["type"] == "result"),
         "expected a traced record with type == \"result\", got {traces:?}"
     );
 }
 
-/// Kills the shim however the test ends, including on a panic.
-///
-/// `cargo test` reads the test binary's output to EOF, and a descendant that
-/// inherited it holds it open — so a shim left behind by a failing assertion
-/// does not fail the run, it hangs it, which is a far worse way to find out.
+/// Kill and reap on panic too. A descendant inheriting captured stdout can
+/// keep the test runner waiting for EOF after an assertion fails.
 struct Shim(std::process::Child);
 
 impl Drop for Shim {
@@ -221,9 +203,8 @@ impl Drop for Shim {
     }
 }
 
-/// Accepts one connection from the shim — a real process, so bounded by
-/// `PROCESS_START` — or fails the test. A plain `accept()` blocks forever,
-/// which is exactly the failure this test is looking for.
+/// The helper bounds accept by `PROCESS_START` so a shim that never connects
+/// fails the test instead of blocking indefinitely.
 fn accept_within(listener: &UnixListener, what: &str) -> UnixStream {
     listener.set_nonblocking(true).unwrap();
     let stream = wait_past(PROCESS_START, what, || match listener.accept() {
@@ -245,11 +226,9 @@ fn read_line_within(reader: &mut BufReader<UnixStream>) -> Option<String> {
     }
 }
 
-/// A resident between turns is the case the redial exists for, and the one no
-/// test covered: it is producing nothing, so nothing it does discovers that the
-/// control plane went away and came back. Every deploy restarts the control
-/// plane, so a resident that cannot be reached afterwards is unreachable until
-/// it happens to speak on its own — which, waiting for its user, it never does.
+/// Redial must recover idle residents after a control-plane restart. With
+/// no harness output between turns, write failures alone cannot discover
+/// the lost connection, and waiting for output would prevent user messages.
 #[test]
 fn an_idle_shim_is_reachable_again_after_the_control_plane_restarts() {
     let dir = tempfile::tempdir().unwrap();
@@ -268,9 +247,8 @@ fn an_idle_shim_is_reachable_again_after_the_control_plane_restarts() {
             .expect("spawn shim"),
     );
 
-    // The first control plane: connect, take the announcement, then go away —
-    // both the connection and the socket, which is what a restart looks like
-    // from the resident's side.
+    // Drop both the accepted connection and listener to model a control-plane
+    // restart from the shim's perspective.
     {
         let stream = accept_within(&listener, "the shim to connect");
         let mut reader = BufReader::new(stream);
@@ -280,10 +258,8 @@ fn an_idle_shim_is_reachable_again_after_the_control_plane_restarts() {
     drop(listener);
     std::fs::remove_file(&sock).unwrap();
 
-    // The resident is left alone for long enough that anything it had to say
-    // is long since said. Nothing below is prompted by a record: the shim has
-    // to notice on its own that it is holding a connection to a control plane
-    // that is not there any more.
+    // Leave the harness idle during the outage so reconnect cannot depend
+    // on new harness output.
     window(Duration::from_millis(600), "the shim notices alone");
 
     let listener = UnixListener::bind(&sock).unwrap();
@@ -299,7 +275,7 @@ fn an_idle_shim_is_reachable_again_after_the_control_plane_restarts() {
         "expected the shim to re-announce itself, got {hello:?}"
     );
 
-    // And the connection is worth having: a message on it reaches the harness.
+    // Verify message delivery on the replacement connection.
     writeln!(
         writer,
         "{}",
@@ -335,8 +311,8 @@ fn the_user_message_line_is_the_shape_the_harness_reads() {
     assert_eq!(v["message"]["content"][0]["text"], "hello");
 }
 
-/// The trace marker that says a `user` record is the operator's own must
-/// never reach the harness's stdin — only the trace store's copy.
+/// The shim keeps the operator-origin annotation in the trace copy only. It
+/// must not change the message sent to harness stdin.
 #[test]
 fn the_marker_reaches_the_trace_and_never_the_harness() {
     let line = tunel_cp::adapter::user_message_line("hello");
@@ -347,27 +323,24 @@ fn the_marker_reaches_the_trace_and_never_the_harness() {
 
     let record = tunel_cp::adapter::user_message_trace_value("hello");
     assert_eq!(record["tunel_origin"], "operator");
-    // Same message either way, so the trace cannot disagree with what was sent.
+    // Require identical message contents in the trace and stdin copies.
     assert_eq!(
         record["message"],
         tunel_cp::adapter::user_message_value("hello")["message"]
     );
 }
 
-/// The control plane identifies a connection by inspecting the process behind
-/// it, and it does that when the connection's first message is read — which
-/// can be after a fast harness has finished. A shim that exited as soon as its
-/// writes returned would already be gone, and everything it sent would be
-/// refused: including, in the case below, the record saying why the harness
-/// could not run at all.
+/// The shim remains alive after its last write so the control plane can inspect
+/// its peer process when reading the first message. An early exit would reject
+/// even the trace explaining why a short-lived harness failed.
 #[test]
 fn a_shim_outlives_its_own_last_write() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("adapter.sock");
     let listener = UnixListener::bind(&sock).unwrap();
 
-    // A harness path that cannot be executed: the shortest-lived resident
-    // there is, and the one whose trace is most worth having.
+    // An unexecutable harness exercises the short-lived failure path whose
+    // reason must still be traced.
     let mut child = Shim(
         std::process::Command::new(env!("CARGO_BIN_EXE_tunel-resident"))
             .args(["--model-id", "m1"])
@@ -379,20 +352,18 @@ fn a_shim_outlives_its_own_last_write() {
             .expect("spawn shim"),
     );
 
-    // Accept, then deliberately read nothing for a while — standing in for a
-    // control plane that has not yet got to this connection's first message.
+    // Delay the first read to model a control plane that has not yet
+    // verified the connecting process.
     let (stream, _) = listener.accept().unwrap();
     window(Duration::from_millis(120), "nobody reads the connection");
 
-    // The sending process must still exist. This is the whole point: its
-    // identity is about to be checked, and a process that has exited has none.
+    // The peer process must still exist when verification begins.
     assert!(
         child.0.try_wait().unwrap().is_none(),
         "the shim exited before the control plane read anything, so its records \
          would be refused and the reason the harness failed would be lost"
     );
 
-    // And what it was holding is intact once somebody does read.
     let mut reader = BufReader::new(stream);
     let mut saw_reason = false;
     for _ in 0..6 {
@@ -412,10 +383,8 @@ fn a_shim_outlives_its_own_last_write() {
     let _ = child.0.wait();
 }
 
-// ---------------------------------------------------------------------------
-// Readiness: the shim is what tells the manager a resident is up.
-
-/// A notify socket a test can read, with the sender's pid on every message.
+/// The socket includes sender credentials to verify readiness comes from the
+/// shim pid.
 struct NotifySocket {
     sock: std::os::unix::net::UnixDatagram,
 }
@@ -440,7 +409,6 @@ impl NotifySocket {
         Self { sock }
     }
 
-    /// The next message already queued, with its sender's pid, or `None`.
     fn queued(&self) -> Option<(String, i32)> {
         use std::os::fd::AsRawFd as _;
         let mut buf = [0u8; 256];
@@ -478,7 +446,6 @@ impl NotifySocket {
     }
 }
 
-/// A harness that records the notify socket it inherited, then ends.
 fn notify_recording_harness(dir: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let out = dir.join("harness-notify");
@@ -513,10 +480,10 @@ fn shim_with_notify(
         .expect("spawn shim")
 }
 
-/// The unit is acknowledged by the shim itself, from its own pid — the
-/// unit's main pid, which the sandbox becomes — once the opening prompt is
-/// in hand, and the harness it starts never sees the socket that could
-/// report the unit's state on its behalf.
+/// The shim reports readiness from its own pid, which remains the unit's main
+/// pid after sandbox exec. It reads the prompt first and hides the notify
+/// socket from the harness so the harness cannot report readiness or change
+/// unit state.
 #[test]
 fn the_shim_reports_ready_from_its_own_pid_and_hides_the_socket_from_its_harness() {
     let dir = tempfile::tempdir().unwrap();
@@ -538,22 +505,22 @@ fn the_shim_reports_ready_from_its_own_pid_and_hides_the_socket_from_its_harness
         PROCESS_START,
         "the harness recorded its environment",
         || {
-            // Not before it holds a word: the redirect creates the file
-            // before the write lands.
+            // Redirection creates the file before writing it. Wait for nonempty
+            // contents before checking the inherited environment.
             Ok(std::fs::read_to_string(dir.path().join("harness-notify"))
                 .ok()
                 .filter(|t| !t.is_empty()))
         },
     );
     assert_eq!(seen, "unset", "the harness inherited the notify socket");
-    // Ready was sent before the harness started, so it is already queued.
+    // Readiness precedes harness startup, so the datagram must already be queued.
     let (message, sender) = notify.queued().expect("the shim never reported ready");
     assert_eq!(message, "READY=1");
     assert_eq!(sender, pid, "ready came from another process than the shim");
 }
 
-/// A prompt the shim cannot read is a launch that must not be acknowledged:
-/// the shim ends without a word to the manager, which then fails the start.
+/// The shim does not acknowledge a launch whose prompt cannot be read. Omitting
+/// readiness lets the manager classify that start as failed.
 #[test]
 fn a_shim_that_cannot_read_its_prompt_never_reports_ready() {
     let dir = tempfile::tempdir().unwrap();
@@ -580,7 +547,7 @@ fn a_shim_that_cannot_read_its_prompt_never_reports_ready() {
     );
 }
 
-/// Preserve captured negative diagnostics if an earlier assertion panics.
+/// Print captured diagnostics when an earlier assertion panics.
 struct DiagnosticsOnFailure(std::path::PathBuf);
 impl Drop for DiagnosticsOnFailure {
     fn drop(&mut self) {

@@ -154,9 +154,8 @@ fn the_ids_answer_fits_one_frame_at_the_byte_bound() {
         .all(|entry| entry.absent));
     assert!(encoded(&answer).len() <= MAX_FRAME_BYTES);
 
-    // Find the exact full-row size that fits as a payload but not as a
-    // complete frame. The production budget must include that envelope and
-    // therefore send this row slim.
+    // Include the frame envelope in the budget: a full row that fits only as a payload must
+    // use its slim representation.
     let mut rows = tree(1);
     let generation = rows[0].finished_generation.clone().unwrap();
     let nonce = "\u{1}".repeat(MAX_FINISHED_CHILD_NONCE_BYTES);
@@ -463,9 +462,8 @@ fn refusals(messages: &[CpToTun]) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// A request that does not read as either form, but whose nonce does, is
-/// answered to the asking device by that nonce, so the phone ends the read
-/// now rather than at its deadline.
+/// A recoverable nonce lets the asking device settle a malformed request immediately instead
+/// of waiting for its deadline.
 #[test]
 fn an_unreadable_request_is_refused() {
     let cp = CpBuilder::new_temp_collecting();
@@ -488,9 +486,8 @@ fn an_unreadable_request_is_refused() {
     assert_eq!(messages.len(), 1, "link messages: {messages:?}");
 }
 
-/// A request that reads but whose answer could not be built — here the
-/// registry it is read from will not load — is refused by the request's own
-/// nonce, to the device that asked.
+/// If the registry cannot load, refuse using the request nonce so only the asking device
+/// settles its read.
 #[test]
 fn a_failed_read_is_refused() {
     let cp = CpBuilder::new_temp_collecting();

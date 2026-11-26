@@ -8,9 +8,8 @@ fake_bin="$test_root/bin"
 command_log="$test_root/commands.log"
 real_node=$(command -v node)
 
-# The three Vitest gates share this host with Rust and browser workloads. Keep
-# their file-worker topology bounded in the package scripts themselves, so the
-# same cap applies whether the gate or a developer invokes the named script.
+# Bound Vitest workers in package scripts because Rust and browser workloads
+# share the host. Direct script invocations must get the same cap as the gate.
 "$real_node" - "$repo_root/pwa/package.json" <<'EOF'
 const { readFileSync } = require('node:fs');
 const pkg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
@@ -26,8 +25,7 @@ EOF
 rm -rf "$test_root"
 mkdir -p "$fake_bin"
 
-# The fake cargo builds "fresh" daemons on any command that builds test
-# binaries, so the PWA fake below can tell a run that booted stale ones.
+# Mark fake daemon builds so the npm fixture can detect stale binaries.
 cat >"$fake_bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 set -eu
@@ -86,9 +84,8 @@ set -eu
 printf 'micromamba||%s\n' "$*" >>"$TUNEL_CHECK_COMMAND_LOG"
 EOF
 
-# The adapter substitution is scoped to the advisories script by name: a
-# stand-in that execs it for every `node` gate would fail them all whenever
-# the cargo-audit scenario is selected.
+# Substitute only the advisories adapter. Executing it for every node gate
+# would make the cargo-audit failure scenario fail unrelated gates too.
 cat >"$fake_bin/node" <<'EOF'
 #!/usr/bin/env bash
 set -eu
@@ -100,9 +97,7 @@ EOF
 
 chmod +x "$fake_bin/cargo" "$fake_bin/npm" "$fake_bin/node" "$fake_bin/micromamba"
 
-# A fixture repository on `main` holding the gate, the runner the Makefile
-# calls, the Makefile and a stub test-check, with stale daemons where a
-# careless gate would find them.
+# Leave stale daemons in target/debug to detect gates ignoring CARGO_TARGET_DIR.
 make_repo() {
     local repo=$1
     mkdir -p "$repo/scripts" "$repo/target/debug"
@@ -121,12 +116,10 @@ make_repo() {
     git -C "$repo" -c user.name=t -c user.email=t@t commit -qm fixture
 }
 
-# Every fixture gate runs outside any enclosing scripts/run.sh: this script is
-# itself a gate, and a fixture writing to the enclosing run's manifest would
-# record its gates as the real run's. $gate_manifest, when set, is the one
-# manifest a fixture gate is given. Output and errors go to one file, except
-# for --list-selected, whose stdout is the gate names alone: its errors go to
-# <output>.err.
+# Isolate fixture runs from the enclosing runner so fake gate results cannot
+# enter the real manifest. Pass only `gate_manifest` when set.
+# Merge stdout and stderr into the output file except for --list-selected:
+# write its stderr to <output>.err so stdout contains only gate names.
 gate_manifest=''
 run_gate() {
     local repo=$1 output=$2 failure=$3 errors=$2
@@ -150,7 +143,7 @@ run_gate() {
     ) >"$output" 2>&1
 }
 
-# The manifest with each gate's wall time removed, after checking it is there.
+# Require wall times before stripping them for deterministic comparisons.
 manifest_from() {
     local manifest
     manifest=$(sed -n '/^QUALITY GATE MANIFEST$/,/^QUALITY GATE \(PASSED\|FAILED\)$/p' "$1")
@@ -178,11 +171,9 @@ assert_contains() {
     fi
 }
 
-# In run order: static, build, tests, app, browser, external.
+# Expected gate order: static, build, tests, app, browser, external.
 all_gates='cargo-fmt cargo-clippy cargo-clippy-default pwa-typecheck model-purity registry-closures test-waits unit-claims test-check stack-build pwa-build cargo-test asr-unit pwa-unit pwa-walkthrough pwa-targets pwa-device npm-audit cargo-audit'
 
-# The manifest for --everything, where each gate in $failing reads FAIL and
-# each in $not_run reads NOT-RUN for $3.
 everything_manifest() {
     local failing=" $1 " not_run=" ${2:-} " reason=${3:-} status=PASS
     printf 'QUALITY GATE MANIFEST\n'
@@ -197,8 +188,8 @@ everything_manifest() {
 repo="$test_root/everything"
 make_repo "$repo"
 
-# Every gate, in order, as the fakes see it. The middle field is
-# TUNEL_REQUIRE_WALKTHROUGH, which only pwa-walkthrough sets.
+# The middle log field is TUNEL_REQUIRE_WALKTHROUGH. Only pwa-walkthrough
+# sets it, so the log checks the scope of that environment variable.
 expected_commands=$(cat <<'EOF'
 cargo||fmt --check
 cargo||clippy --workspace --all-targets -- -D warnings
@@ -225,8 +216,8 @@ node||scripts/check-rust-advisories.mjs
 EOF
 )
 
-# Every ordinary fixture gate below runs with an enclosing manifest exported;
-# none of them may write to it.
+# A fixture gate writing to this sentinel path must fail the enclosing
+# manifest assertion.
 outer_manifest_set=${TUNEL_RUN_MANIFEST+set} outer_manifest=${TUNEL_RUN_MANIFEST-}
 export TUNEL_RUN_MANIFEST="$test_root/enclosing-manifest"
 printf 'sentinel\n' >"$TUNEL_RUN_MANIFEST"
@@ -236,8 +227,8 @@ run_gate "$repo" "$out" '' --everything || { cat "$out" >&2; exit 1; }
 assert_equal "everything command log" "$expected_commands" "$(cat "$command_log")"
 assert_equal "everything manifest" "$(everything_manifest '')" "$(manifest_from "$out")"
 
-# The fake cargo fails on `$1 == clippy`, which takes both clippy gates down.
-# A static failure stops nothing in an everything run.
+# Both clippy gates fail because the fake matches `$1 == clippy`.
+# An everything run must continue after a static failure.
 out="$test_root/failure.out"
 if run_gate "$repo" "$out" cargo-clippy+pwa-walkthrough --everything; then
     printf 'failing gate unexpectedly succeeded\n' >&2
@@ -267,7 +258,8 @@ fi
 assert_equal "no-nextest manifest" "$(everything_manifest cargo-test)" "$(manifest_from "$out")"
 assert_contains "no-nextest install line" 'cargo install cargo-nextest --locked' "$out"
 
-# A build failure stops what depends on the build, and only that.
+# A build failure skips only dependent gates, which would test stale artifacts.
+# Independent gates must still run.
 out="$test_root/build-failure.out"
 if run_gate "$repo" "$out" stack-build --everything; then
     printf 'a failed build unexpectedly passed\n' >&2
@@ -282,8 +274,8 @@ if grep -Fq 'test:unit' "$command_log"; then
     exit 1
 fi
 
-# The live manifest: the selection first, then each decided gate as it is
-# decided, exactly as the printed manifest has them.
+# The live manifest must record the selection before gate results, in the
+# same order as the printed manifest.
 live="$test_root/live-manifest"
 out="$test_root/live.out"
 gate_manifest=$live
@@ -297,7 +289,7 @@ assert_equal "live manifest gates" \
     "$(sed -n '/^QUALITY GATE MANIFEST$/,/^QUALITY GATE FAILED$/p' "$out" | grep -E '^(PASS|FAIL|NOT-RUN) ')" \
     "$(tail -n +2 "$live")"
 
-# Bare `make check` names both targets and fails, through the runner.
+# Bare `make check` must fail through the runner and name both targets.
 out="$test_root/bare.out"
 if (cd "$repo" && env -u TUNEL_RUN_MANIFEST -u TUNEL_RUN_HOLDER make --no-print-directory check) >"$out" 2>&1; then
     printf 'bare make check unexpectedly succeeded\n' >&2
@@ -306,13 +298,13 @@ fi
 assert_contains "bare check" 'make check-everything' "$out"
 assert_contains "bare check" 'make check-affected' "$out"
 
-# The Rust-and-PWA-unit shortcut is gone: the loop is check-affected.
+# Require check-affected rather than a fixed Rust-and-PWA-unit shortcut.
 if (cd "$repo" && make -n --no-print-directory check-fast) >"$test_root/check-fast.out" 2>&1; then
     printf 'make check-fast still exists\n' >&2
     exit 1
 fi
 
-# An empty change set is a refusal, not a pass.
+# An empty change set must exit non-zero.
 out="$test_root/empty.out"
 if run_gate "$repo" "$out" '' --affected; then
     printf 'an empty change set unexpectedly passed\n' >&2
@@ -320,8 +312,7 @@ if run_gate "$repo" "$out" '' --affected; then
 fi
 assert_contains "empty change set" 'nothing changed against' "$out"
 
-# --affected: each changed path against the gates it must select (sorted).
-# The Rust row leaves the device suite to the full gate.
+# Rust changes leave the device suite to the full gate.
 rust='cargo-clippy cargo-clippy-default cargo-fmt cargo-test pwa-unit pwa-walkthrough registry-closures test-waits'
 pwa='pwa-build pwa-device pwa-targets pwa-typecheck pwa-unit pwa-walkthrough test-waits'
 all=$(tr ' ' '\n' <<<"$all_gates" | sort | xargs)
@@ -373,6 +364,7 @@ cases=(
     'README.md scripts/check-units.mjs'       'unit-claims'
     'crates/tunel-cp/tests/chat.rs'           'cargo-clippy cargo-fmt cargo-test test-waits'
     'crates/proto/tests/vectors/a.json'       "$rust"
+    'crates/tunel-cp/tests/constants.json'    "$rust"
     'crates/tunel-cp/tests/fixtures/fake-claude.sh' "$rust"
     'crates/tunel-cp/tests/fixtures/subagents/a.jsonl' 'cargo-clippy cargo-fmt cargo-test test-waits'
     'crates/tunel-cp/src/lifecycle/tests/marks.rs' "$rust"
@@ -392,9 +384,8 @@ cases=(
     'pwa/test/device/screen.ts'               "$pwa stack-build"
     'pwa/test/helpers/test-window.ts'         "$pwa stack-build"
 )
-# A path is changed by appending to it, except `git-rm:<path>`, a committed
-# file deleted, and `git-mv:<from>:<to>`, a committed file renamed: a gate that
-# saw only the surviving name would miss what the old one selects.
+# Deletions and renames must select gates for the old path too. Checking only
+# surviving names would miss gates selected by removed paths.
 for ((i = 0; i < ${#cases[@]}; i += 2)); do
     repo="$test_root/affected-$((i / 2))"
     make_repo "$repo"
@@ -429,7 +420,7 @@ for ((i = 0; i < ${#cases[@]}; i += 2)); do
     [[ ${cases[$i]} != pwa/src/app.ts ]] || pwa_out=$out
 done
 
-# The loop says what it left to the full gate, and only when it did.
+# Report deferred device coverage only when pwa-device was not selected.
 device_note='pwa-device was not selected: the full gate runs WebKit before a merge.'
 assert_contains "device note for a Rust path" "$device_note" "$rust_out"
 if grep -Fq "$device_note" "$pwa_out"; then
@@ -437,8 +428,8 @@ if grep -Fq "$device_note" "$pwa_out"; then
     exit 1
 fi
 
-# The loop stops at the first stage with a failure: every static gate still
-# runs, and nothing after them does.
+# An affected run finishes the first failing stage and skips all later stages.
+# This fixture fails the static stage.
 out="$test_root/loop-stops.out"
 if run_gate "$rust_repo" "$out" cargo-clippy+pwa-walkthrough --affected; then
     printf 'a failing affected run unexpectedly passed\n' >&2
@@ -448,8 +439,8 @@ assert_equal "loop-stops last command" 'node||scripts/check-test-waits.mjs' "$(t
 assert_contains "loop-stops manifest" 'NOT-RUN cargo-test (stage static failed)' "$out"
 assert_contains "loop-stops manifest" 'NOT-RUN pwa-walkthrough (stage static failed)' "$out"
 
-# --list-selected names the gates and runs nothing; --paths judges the paths
-# it is given against the current table.
+# Gate selection must not execute gates. The --paths input uses the current
+# dependency table.
 out="$test_root/list-paths.out"
 run_gate "$rust_repo" "$out" '' --list-selected --paths <<<'crates/proto/src/frame.rs' || { cat "$out" >&2; exit 1; }
 assert_equal "list-selected --paths" "$(tr ' ' '\n' <<<"$rust")" "$(sort "$out")"
@@ -461,12 +452,11 @@ out="$test_root/list-everything.out"
 run_gate "$rust_repo" "$out" '' --list-selected --everything || { cat "$out" >&2; exit 1; }
 assert_equal "list-selected --everything" "$(tr ' ' '\n' <<<"$all_gates")" "$(cat "$out")"
 
-# A docs-only change runs nothing and says so for every gate.
+# A docs-only change must skip every gate and report each skip.
 assert_equal "docs-only manifest" \
     "$(printf 'QUALITY GATE MANIFEST\n'; for g in $all_gates; do printf 'SKIP %s (no changed path selects it)\n' "$g"; done; printf 'QUALITY GATE PASSED\n')" \
     "$(manifest_from "$docs_only_out")"
 
-# No fixture gate above wrote to the enclosing manifest.
 assert_equal "enclosing manifest" 'sentinel' "$(cat "$TUNEL_RUN_MANIFEST")"
 if [[ $outer_manifest_set == set ]]; then
     export TUNEL_RUN_MANIFEST=$outer_manifest
@@ -474,7 +464,7 @@ else
     unset TUNEL_RUN_MANIFEST
 fi
 
-# check-test-waits.mjs on a fixture tree: the flagged lines, and nothing else.
+# Compare exact lint locations to catch both missed and spurious findings.
 lint="$test_root/lint"
 clean="$test_root/lint-clean"
 mkdir -p "$lint/crates/a/tests/nested" "$lint/crates/tunel-cp/src/bin" "$lint/crates/proto/src" "$lint/pwa/test/walkthrough"
@@ -511,9 +501,8 @@ await page.waitForTimeout(200);
 await screen.page.waitForTimeout(150);
 const timer = setTimeout(() => child.kill('SIGKILL'), 1000);
 EOF
-# The wait cores: testWindow's body and until's tick are exempt, and nothing
-# beside them -- a second sleeping function in the helper file, or a call to
-# the tick outside `until`, is flagged. The clean tree holds them alone.
+# Exempt only testWindow's body and until's polling tick. A second sleeping
+# helper or a tick called outside `until` must still fail the lint.
 mkdir -p "$lint/pwa/test/helpers" "$clean/pwa/test/helpers" "$clean/pwa/test/walkthrough"
 cat >"$clean/pwa/test/helpers/test-window.ts" <<'EOF'
 export async function testWindow(ms: number, why: string): Promise<void> {
@@ -541,9 +530,9 @@ export async function settle(): Promise<void> {
   await sleep(100);
 }
 EOF
-# Reaching the real system manager: a process-wide PATH and a named
-# /usr/bin/systemctl are flagged in tests and in-source test modules; a
-# child-scoped environment, a comparison and a comment are not.
+# Process-wide PATH changes and absolute systemctl paths can bypass fixture
+# isolation. Flag them in tests, including in-source modules, while allowing
+# child-scoped environments, comparisons and comments.
 cat >"$lint/crates/a/tests/path.rs" <<'EOF'
 std::env::set_var("PATH", fake);
 env::set_var( "PATH", fake);
@@ -586,10 +575,9 @@ mod tests {
     fn u() { std::thread::sleep(D); }
 }
 EOF
-# In-source test modules are found by walking each crate's modules from its
-# root: `#[cfg(test)] mod x;` reaches x's file and every `mod child;` below it,
-# and an inline test module is one under any name. A module declared without
-# `#[cfg(test)]` is product code and is not scanned.
+# Traverse from crate roots into `#[cfg(test)]` modules and all their children,
+# including inline modules under any name. Modules outside a test route are
+# product code and must not be scanned as tests.
 mkdir -p "$lint/crates/b/src/engine/tests" "$lint/crates/b/src/plain"
 printf '#[cfg(test)]\nmod tests;\nmod engine;\nmod other;\nmod plain;\n' >"$lint/crates/b/src/lib.rs"
 printf 'fn t() { std::env::set_var("PATH", fake); }\n' >"$lint/crates/b/src/tests.rs"
@@ -604,32 +592,29 @@ mod named_tests {
 EOF
 printf 'mod helpers;\n' >"$lint/crates/b/src/plain.rs"
 printf 'fn p() { std::env::set_var("PATH", "/opt"); }\n' >"$lint/crates/b/src/plain/helpers.rs"
-# A file loaded through `#[path]` keeps its child modules beside it, as rustc
-# has it, whichever of the two files the scan reaches first: here the loaded
-# file declares a test module of its own.
+# Follow rustc's child-module resolution beside a file loaded through `#[path]`,
+# independently of which file the scanner visits first.
 mkdir -p "$lint/crates/c/src"
 printf '#[cfg(test)]\n#[path = "suite.rs"]\nmod tests;\n' >"$lint/crates/c/src/lib.rs"
 printf '#[cfg(test)]\nmod child;\n' >"$lint/crates/c/src/suite.rs"
 printf 'fn t() { std::env::set_var("PATH", fake); }\n' >"$lint/crates/c/src/child.rs"
-# One file included both ways has two sets of children: under its own name
-# they are in the directory named after it, and through `#[path]` beside it.
+# One file loaded by name and by `#[path]` has two child-module directories.
+# Both routes must be scanned.
 mkdir -p "$lint/crates/d/src/suite"
 printf '#[cfg(test)]\nmod suite;\n#[cfg(test)]\n#[path = "suite.rs"]\nmod alternate;\n' >"$lint/crates/d/src/lib.rs"
 printf 'mod child;\n' >"$lint/crates/d/src/suite.rs"
 printf 'fn t() { std::env::set_var("PATH", fake); }\n' >"$lint/crates/d/src/child.rs"
 printf 'fn quiet() {}\nfn t() { std::env::set_var("PATH", fake); }\n' >"$lint/crates/d/src/suite/child.rs"
-# The same holds when the file included both ways is product code that
-# declares the test module itself.
+# Both resolution routes also apply when product code declares the test module.
 mkdir -p "$lint/crates/e/src/prod"
 printf 'mod prod;\n#[path = "prod.rs"]\nmod alternate;\n' >"$lint/crates/e/src/lib.rs"
 printf '#[cfg(test)]\nmod tests;\n' >"$lint/crates/e/src/prod.rs"
 printf 'fn t() { std::env::set_var("PATH", fake); }\n' >"$lint/crates/e/src/tests.rs"
 printf 'fn quiet() {}\nfn t() { std::env::set_var("PATH", fake); }\n' >"$lint/crates/e/src/prod/tests.rs"
-# A file is a test only by a route that exists. Here `suite.rs` is included
-# through `#[path]` alone, so its test module is `child.rs` beside it; the
-# `suite/child.rs` that an inline module declares is product code and may name
-# what a test may not. A module declared inside an inline test module is in
-# the directory that module names.
+# Classify files using declared routes. Loading `suite.rs` through `#[path]`
+# resolves its test child beside it. The inline product module's `suite/child.rs`
+# must remain outside the test scan. Children of inline test modules resolve
+# under the directory named for that inline module.
 mkdir -p "$lint/crates/f/src/suite" "$lint/crates/f/src/inline_tests"
 cat >"$lint/crates/f/src/lib.rs" <<'EOF'
 #[cfg(test)]
@@ -695,8 +680,8 @@ if "$real_node" "$repo_root/scripts/check-test-waits.mjs" "$lint" >"$out" 2>&1; 
 fi
 assert_equal "test-waits findings" "$(sort <<<"$expected_lint")" "$(grep -oE '^[^ ]+:[0-9]+' "$out" | sort)"
 
-# The shim's test module moved into files of its own keeps the sleep and
-# deadline rules: `#[path]` is followed, and so is each child module.
+# Splitting the shim's test module across files must not exempt sleeps or
+# deadlines: follow `#[path]` and child-module declarations.
 lint_ext="$test_root/lint-ext"
 mkdir -p "$lint_ext/crates/tunel-cp/src/bin/tunel-resident/tests"
 printf 'fn product() {}\n#[cfg(test)]\n#[path = "tunel-resident/tests/mod.rs"]\nmod tests;\n' \
@@ -713,8 +698,7 @@ fi
 assert_equal "test-waits findings in external test modules" \
     "crates/tunel-cp/src/bin/tunel-resident/tests/contract.rs:2" "$(grep -oE '^[^ ]+:[0-9]+' "$out" | sort)"
 
-# A test module whose file cannot be found fails the gate: its tests would
-# otherwise go unscanned without a word.
+# A missing test-module file must fail the gate rather than skip its tests.
 lint_gone="$test_root/lint-gone"
 mkdir -p "$lint_gone/crates/a/src"
 printf '#[cfg(test)]\nmod gone;\n' >"$lint_gone/crates/a/src/lib.rs"
@@ -733,7 +717,7 @@ printf "const r = spawnSync('x', [], { env: { ...process.env, PATH: dir } });\n"
 out="$test_root/lint-clean.out"
 "$real_node" "$repo_root/scripts/check-test-waits.mjs" "$clean" >"$out" 2>&1 || { cat "$out" >&2; exit 1; }
 
-# A tree whose only fault is a process-wide PATH still fails the gate.
+# A PATH violation alone must fail the lint independently of sleep findings.
 path_only="$test_root/lint-path-only"
 mkdir -p "$path_only/crates/a/tests"
 printf 'fn a() { std::env::set_var("PATH", fake); }\n' >"$path_only/crates/a/tests/t.rs"

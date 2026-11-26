@@ -1,11 +1,7 @@
 // @vitest-environment jsdom
-//
-// The one session screen. It was two — a live chat and a stopped session —
-// keyed on two different shell attributes, so the routing between them found
-// nothing it recognised and rebuilt the screen from scratch at exactly the
-// moment a stop or a resume landed. The first three tests here are about that
-// shell; the rest are what the two screens each guaranteed, which the merge
-// has to keep guaranteeing.
+// Running and stopped sessions share one shell. Different shell keys
+// would rebuild the screen on stop or resume and lose the composer.
+// Check shell identity as well as each mode's behavior.
 import { readFileSync } from 'node:fs';
 import { test, expect, vi, beforeEach } from 'vitest';
 import {
@@ -26,10 +22,8 @@ import { slide, tapKnob } from '../gesture.js';
 import { initialLifecycle, stopEvent, resumeEvent } from '../../src/model/lifecycle.js';
 import type { ConnEvent } from '../../src/conn.js';
 
-/** Send and Stop are slid, not tapped — so a test that wants one to fire has
- *  to perform the gesture, and `unavailable()` reads the attribute that
- *  carries their state now that neither is a `<button>` with a `disabled`
- *  property to set. */
+// Send and Stop require a slide. Read `aria-disabled` because the sliders
+// are not native buttons with a `disabled` property.
 const unavailable = (c: Element | null): boolean => c?.getAttribute('aria-disabled') === 'true';
 
 const h = {
@@ -59,18 +53,15 @@ const running = (over: Partial<SessionState> = {}): SessionState => ({
 const stopped = (over: Partial<SessionState> = {}): SessionState =>
   ({ ...running(over), mode: 'stopped', stateWord: over.stateWord ?? 'stopped' });
 
-// A 'user'-typed record renders as the operator's own bubble only carrying
-// the marker `deliver_chat` writes — see trace.ts's `'user'` arm — so this
-// fixture, which stands for something the operator actually sent, carries it
-// too whenever it builds a user-role record.
+// Operator bubbles require `tunel_origin: 'operator'`, the marker
+// written by `deliver_chat`. Include it in user fixtures to avoid
+// rendering operator messages as harness context.
 const text = (t: string, role = 'assistant') => ({
   type: role,
   ...(role === 'user' ? { tunel_origin: 'operator' } : {}),
   message: { content: [{ type: 'text', text: t }] },
 });
 const bash = { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'cargo test' } }] } };
-
-// ---------- the shell ----------
 
 test('the flip from running to stopped keeps the shell and what is in it', () => {
   const root = document.createElement('div');
@@ -82,8 +73,7 @@ test('the flip from running to stopped keeps the shell and what is in it', () =>
 
   renderSession(root, 'm1', stopped({ stoppedAt: 1_700_000_000_000 }), h);
 
-  // The same DOM node, not a rebuilt one: identity is the assertion, because
-  // an equal-looking replacement is exactly the defect.
+  // Check identity because a visually equal replacement is the failure.
   expect(root.firstElementChild).toBe(shellBefore);
   expect((root.querySelector('[data-chat]') as HTMLInputElement).value).toBe('half a thought');
   expect(root.firstElementChild?.getAttribute('data-mode')).toBe('stopped');
@@ -190,12 +180,49 @@ test('Spawned Edit shares the stable top-right action cluster immediately before
   expect(root.querySelector('[data-spawned-pane] [data-bulk-done]')).toBeNull();
 });
 
+test('the_back_and_forward_brackets_are_the_same_size', () => {
+  const root = document.createElement('div');
+  renderSession(root, 'm1', running(), { ...h, lastFile: 'notes/plan.md', onOpenLastFile: vi.fn() } as never);
+  const left = root.querySelector('[data-back] svg') as SVGElement;
+  const right = root.querySelector('[data-open-last-file] svg') as SVGElement;
+  for (const svg of [left, right]) {
+    expect(svg.getAttribute('width')).toBe('10');
+    expect(svg.getAttribute('height')).toBe('20');
+    expect(svg.getAttribute('viewBox')).toBe('0 0 10 20');
+    expect(svg.getAttribute('stroke-width')).toBe('1.42');
+    expect(svg.getAttribute('aria-hidden')).toBe('true');
+  }
+  expect(left.querySelector('path')?.getAttribute('d')).toBe('M9 1L1 10l8 9');
+  expect(right.querySelector('path')?.getAttribute('d')).toBe('M1 1l8 9-8 9');
+  expect((left as unknown as HTMLElement).style.marginRight).toBe('7px');
+});
+
+test('the_forward_bracket_appears_after_a_file_is_opened', () => {
+  const root = document.createElement('div');
+  const onOpenLastFile = vi.fn();
+  renderSession(root, 'm1', running(), h as never);
+  expect(root.querySelector('[data-open-last-file]')).toBeNull();
+  renderSession(root, 'm1', running(), { ...h, lastFile: 'notes/plan.md' } as never);
+  expect(root.querySelector('[data-open-last-file]')).toBeNull();
+  renderSession(root, 'm1', running(), { ...h, lastFile: 'notes/plan.md', onOpenLastFile } as never);
+  const fwd = root.querySelector('[data-open-last-file]') as HTMLButtonElement;
+  expect(fwd.getAttribute('aria-label')).toBe('Open plan.md again');
+  expect(fwd.previousElementSibling).toBe(root.querySelector('[data-open-files]'));
+  fwd.click();
+  expect(onOpenLastFile).toHaveBeenCalledWith('m1');
+  renderSession(root, 'm1', running(), { ...h, lastFile: 'a/b.txt', onOpenLastFile } as never);
+  expect(root.querySelector('[data-open-last-file]')?.getAttribute('aria-label')).toBe('Open b.txt again');
+  renderSession(root, 'm1', running(), h as never);
+  expect(root.querySelector('[data-open-last-file]')).toBeNull();
+});
+
 test('Back names the actual child-pane destination instead of the root workspace history', () => {
   const root = document.createElement('div');
   renderSession(root, 'child-1', running({ backTarget: 'spawned' }) as never, h);
-  expect(root.querySelector('[data-back]')?.textContent).toBe('‹ Spawned');
+  expect(root.querySelector('[data-back]')?.textContent).toBe('Spawned');
+  expect(root.querySelector('[data-back] [data-back-bracket="left"]')).not.toBeNull();
   renderSession(root, 'child-1', running({ backTarget: 'conversation' }) as never, h);
-  expect(root.querySelector('[data-back]')?.textContent).toBe('‹ Conversation');
+  expect(root.querySelector('[data-back]')?.textContent).toBe('Conversation');
 });
 
 test('owner and fallback resolution markers stay out of conversation rows', () => {
@@ -216,8 +243,8 @@ test('owner and fallback resolution markers stay out of conversation rows', () =
 
 test('child-side native resolutions render the raw assistant and tool record exactly once', () => {
   const root = document.createElement('div');
-  // The control plane's own child-side envelope: no `resolved_to` — that
-  // field belongs to the owner-side marker, which is a different record.
+  // Use the child-side envelope without `resolved_to`. That field
+  // identifies an owner-side resolution marker.
   const resolution = (seq: number, raw: unknown): Frame => ({
     ...frame(seq, { event_id: `resolved-${seq}`, folds_fallback: false, raw, diagnostic: null }),
     channel: 'trace/child-1', type: 'native_resolution',
@@ -579,9 +606,8 @@ test('remote native owner Stop stays separate from pending cancellation and make
   expect(h.onStop).toHaveBeenCalledWith('owner-1');
 });
 
-// The header is where the folder and the model live now — the harness's own
-// per-turn init record used to put them in the conversation instead, which
-// is why it repeated on every message.
+// Keep folder and model context in the header rather than repeating
+// per-turn initialization records in the conversation.
 test('shows the folder and the model in the header, not in the conversation', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ dir: '/home/op/work', harnessModel: 'claude-opus-5' }), h);
@@ -590,10 +616,8 @@ test('shows the folder and the model in the header, not in the conversation', ()
   expect(header?.textContent).toContain('claude-opus-5');
 });
 
-// An absolute path is one unbreakable token and ran straight off the side of
-// the screen, taking the model name with it. The end of the path is what
-// orients someone already inside the session, so the end is what is kept; the
-// whole of it stays reachable, but not on the line.
+// Long absolute paths can overflow and hide the model name. Preserve
+// the informative final components on the line and the full path in a title.
 test('the header names the end of a long path, not the whole of it', () => {
   const root = document.createElement('div');
   const dir = '/home/op/Programs/my_projects/tunel';
@@ -604,8 +628,8 @@ test('the header names the end of a long path, not the whole of it', () => {
   expect(header?.getAttribute('title')).toBe(dir);
 });
 
-// The model is not known until the harness has answered a first message —
-// the header must still show the folder rather than waiting on both.
+// The folder is available before the harness reports a model.
+// Do not delay the folder while waiting for model context.
 test('the header names the folder before the model is known', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ dir: '/home/op/work' }), h);
@@ -613,10 +637,8 @@ test('the header names the folder before the model is known', () => {
   expect(header?.textContent).toContain('op/work');
 });
 
-// A refreshed slot, not a rebuilt one: `renderSession` reuses its shell so
-// that typing (and, on iOS, the keyboard) survives a re-render, and the same
-// has to hold for the node the model name lands in once the harness answers
-// after the shell already exists.
+// Patch the existing context node when model information arrives.
+// Reusing the shell must continue to preserve typed text and iOS focus.
 test('the header node is refreshed in place, not rebuilt, when the model becomes known', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ dir: '/home/op/work' }), h);
@@ -629,10 +651,9 @@ test('the header node is refreshed in place, not rebuilt, when the model becomes
   expect(after?.textContent).toContain('claude-opus-5');
 });
 
-// The back button and the id live in a bar of their own at the top of a
-// column that never scrolls (`.session-column` in app.css), so the way out is
-// on screen from anywhere in a long conversation. jsdom cannot measure that —
-// the device layer's keyboard story is what pins the geometry.
+// Keep Back and id in the non-scrolling `.session-column` bar so
+// Back remains reachable through a long conversation. jsdom checks
+// structure only. The device keyboard story measures the geometry.
 test('the way out sits in its own bar at the top of the shell', () => {
   const root = document.createElement('div');
   renderSession(root, 'tunel-f0dc', running(), h);
@@ -646,11 +667,11 @@ test('session Back follows route context and refreshes on the stable shell', () 
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ backTarget: 'spawned' } as SessionState), h);
   const back = root.querySelector('[data-back]') as HTMLButtonElement;
-  expect(back.textContent).toBe('‹ Spawned');
+  expect(back.textContent).toBe('Spawned');
 
   renderSession(root, 'm1', running({ backTarget: 'workspaces' } as SessionState), h);
   expect(root.querySelector('[data-back]')).toBe(back);
-  expect(back.textContent).toBe('‹ Workspaces');
+  expect(back.textContent).toBe('Workspaces');
 });
 
 test('a directly removable session uses the accessible header action and existing forget confirmation', () => {
@@ -809,8 +830,8 @@ test('direct conversation removal names the selected resident when folders are s
     .toBe('Removed Release reviewer. Its folder is untouched.');
 });
 
-// The red refusal on the stopped session's own screen takes the same × as the
-// landing's, keyed by its ask; the grey "Removing…" before it takes none.
+// Scope refusal dismissal to its removal request as on the landing.
+// Pending removal must have no dismiss control.
 test('a refused removal on the session screen can be dismissed, and its pending line cannot', () => {
   const root = document.createElement('div');
   const resident = {
@@ -882,16 +903,10 @@ test('stopped mode offers Pick up and running mode offers Stop', () => {
   expect(h.onResume).toHaveBeenCalledWith('m1', undefined);
 });
 
-// `handing-off` and `unreachable` are new words the app previously had no
-// name for at all; before this, anything outside {running, starting} fell
-// into the same bucket as `stopped` and was offered Pick up — a control the
-// server refuses for both, and neither state ever got a Stop to fall back
-// on. `mode` is deliberately set to the wrong answer here (`stopped`, which
-// alone would draw Pick up) so this only passes if the action slot is really
-// reading `stateWord` rather than the three-way mode that collapses these
-// states together. Two cases in one test, deliberately: a loop over one
-// `test()` throws on the first failure and would hide whichever of the two
-// broke.
+// The `handing-off` and `unreachable` states require Stop. The server
+// refuses Pick up for both. Supply contradictory stopped mode to prove
+// the action reads `stateWord`, whose distinctions the mode loses.
+// Use separate cases so one failure cannot skip the other state.
 test.each(['handing-off', 'unreachable'] as const)(
   'a %s session offers Stop, not the Pick up the server would refuse',
   (stateWord) => {
@@ -902,14 +917,10 @@ test.each(['handing-off', 'unreachable'] as const)(
   },
 );
 
-// The state that had no exit at all: the server accepts a pick-up on a
-// completed handoff (it asks for evidence rather than refusing), so this is
-// the one row that must show Pick up and never Stop. `mode` is set to
-// `running` here, the wrong answer on its own, for the same reason as above.
-// Tapped and asserted, not just found: this is the row that most needs the
-// exit proven to work, not merely present. Stop's own slide-to-confirm
-// cannot be tapped this way — jsdom has no pointer capture — but Pick up is
-// a plain button and can be.
+// A completed handoff permits evidence-checked Pick up and offers no Stop.
+// Supply contradictory running mode to prove the action reads `stateWord`,
+// then invoke Pick up to verify routing. Pick up is a plain button.
+// Stop requires a slide gesture through jsdom's document fallback.
 test('a handed-off session offers Pick up, not Stop, and tapping it resumes', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', { ...running(), mode: 'running', stateWord: 'handed-off' }, h);
@@ -920,11 +931,8 @@ test('a handed-off session offers Pick up, not Stop, and tapping it resumes', ()
   expect(h.onResume).toHaveBeenCalledWith('m1', undefined);
 });
 
-// `stopped()` forces `mode` regardless of what `over` says — that is its
-// whole point, a shorthand for "the stopped screen" — but `stateWord` must
-// still take an explicit override, or a future `stopped({ stateWord:
-// 'handed-off' })` would silently draw a plain `stopped` pill and be none
-// the wiser.
+// The stopped helper forces mode but must retain an explicit `stateWord`.
+// Otherwise a handed-off fixture would silently render as stopped.
 test('stopped() honours an explicit stateWord override', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', stopped({ stateWord: 'handed-off' }), h);
@@ -933,10 +941,8 @@ test('stopped() honours an explicit stateWord override', () => {
   expect(pill?.getAttribute('data-state')).toBe('handed-off');
 });
 
-// `starting` and `running` both offer Stop, so a transition between them must
-// not touch the action slot at all — the same guarantee the shell-identity
-// test above proves for the whole screen, here for the control under the
-// operator's thumb specifically.
+// Both starting and running offer Stop. Preserve the action node
+// through that transition so an in-progress gesture remains attached.
 test('the action slot keeps its own node across a state word that still offers the same control', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', { ...running(), stateWord: 'starting' }, h);
@@ -947,8 +953,8 @@ test('the action slot keeps its own node across a state word that still offers t
   expect(root.querySelector('.action-slot')!.firstElementChild).toBe(before);
 });
 
-// The action slot already tells live from down; `running` and `stopped` read
-// correctly from it alone and need no second label repeating the same fact.
+// Stop and Pick up already distinguish plain running and stopped modes.
+// Avoid repeating their state in a pill.
 test.each(['running', 'stopped'] as const)(
   'the state pill stays silent for a plain %s session',
   (stateWord) => {
@@ -958,10 +964,9 @@ test.each(['running', 'stopped'] as const)(
   },
 );
 
-// The four words the action slot's live/down split cannot tell apart on its
-// own — this is the pill's whole reason to exist, and each one gets its own
-// case rather than a loop so a failure on one cannot hide a failure on
-// another.
+// The pill distinguishes starting, handing-off, handed-off and unreachable,
+// which Stop versus Pick up cannot distinguish. Test each independently
+// so failure on one does not skip the rest.
 test.each(['starting', 'handing-off', 'handed-off', 'unreachable'] as const)(
   'the state pill names a %s session in its own word',
   (stateWord) => {
@@ -972,10 +977,8 @@ test.each(['starting', 'handing-off', 'handed-off', 'unreachable'] as const)(
   },
 );
 
-// The composer is the node the flip must not rebuild, so which handler Send
-// calls cannot be captured when it is built — it is read at the tap. The
-// half-typed message the operator had when the stop landed becomes the prompt
-// the session is picked up with.
+// Resolve the Send handler at gesture time because the composer persists
+// across mode changes. A draft typed before Stop becomes the resume prompt.
 test('Send follows the mode: chat while running, a resume prompt once stopped', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running(), h);
@@ -988,19 +991,16 @@ test('Send follows the mode: chat while running, a resume prompt once stopped', 
   expect(h.onSend).toHaveBeenCalledWith('m1', 'are you there');
 
   renderSession(root, 'm1', stopped(), h);
-  expect(root.querySelector('[data-send]')).toBe(send);      // the same control
+  expect(root.querySelector('[data-send]')).toBe(send);
   input.value = 'carry on with the resolver';
   input.dispatchEvent(new Event('input'));
   slide(send);
   expect(h.onResume).toHaveBeenCalledWith('m1', 'carry on with the resolver');
-  expect(h.onSend).toHaveBeenCalledTimes(1);                 // and not a chat
+  expect(h.onSend).toHaveBeenCalledTimes(1);
 });
 
-// The control's underlying action does change with the mode (see "Send
-// follows the mode" above), but its name does not: a stopped session already
-// carries a Pick up button directly below the slider, naming that mode's
-// action. Renaming the slider too would say the same thing twice, and the
-// slider's own job — send this text — has not changed.
+// Keep the slider labeled Send in either mode. The separate Pick up
+// button already names the stopped mode's action.
 test('the slider keeps saying Send whether or not the session is stopped', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running(), h);
@@ -1012,19 +1012,15 @@ test('the slider keeps saying Send whether or not the session is stopped', () =>
   expect(send.querySelector('.slider-label')?.textContent).toBe('Send');
   expect(send.getAttribute('aria-label')).toContain('Send');
   const pickUp = root.querySelector('[data-pick-up]');
-  expect(pickUp).toBeTruthy();          // the mode's action is named there instead
-
-  // And back, confirming this was never mode-conditional in either direction.
+  expect(pickUp).toBeTruthy();          // The Pick up button names the mode-specific action.
+  // Check the label when returning to running mode too.
   renderSession(root, 'm1', running(), h);
   expect(send.querySelector('.slider-label')?.textContent).toBe('Send');
 });
 
-// The trace says whether it is still moving — that lives on a node that
-// outlives the flip, so it has to be re-set rather than rebuilt, and set back
-// again on the way to running, which a one-way toggle would leave stuck. The
-// composer prompt is not part of that flip: it names typing here, which is
-// always a message, whether it is read live or picked up by the Pick up
-// button below.
+// Update settled trace styling in both directions on the reused node.
+// Keep the composer prompt stable because its text is a message whether
+// sent live or passed as a resume prompt.
 test('the mode changes the trace emphasis but not the composer prompt, both ways', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ frames: [frame(1, text('hello'))] }), h);
@@ -1042,8 +1038,8 @@ test('the mode changes the trace emphasis but not the composer prompt, both ways
   expect(tail.className).not.toContain('trace-tail--settled');
 });
 
-// A re-render for an incoming frame must leave the halt control the thumb is
-// over exactly where it is; only a real mode change rebuilds that bar.
+// Unrelated trace updates must not replace the halt control during
+// a gesture. Rebuild the action bar only when its action changes.
 test('an incoming frame does not rebuild the halt control under the thumb', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ frames: [frame(1, text('one'))] }), h);
@@ -1052,8 +1048,6 @@ test('an incoming frame does not rebuild the halt control under the thumb', () =
   expect(root.querySelector('[data-stop]')).toBe(stopBtn);
 });
 
-// ---------- a running session ----------
-
 test('there is exactly one halt control, and it is Stop', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running(), h);
@@ -1061,8 +1055,7 @@ test('there is exactly one halt control, and it is Stop', () => {
   const stop = root.querySelector('[data-stop]') as HTMLElement;
   expect(stop).toBeTruthy();
   expect(stop.textContent).toContain('Stop');
-  // A brush of the screen must not end a resident's work: the same control
-  // refuses a tap and obeys a slide.
+  // A stationary tap must not stop work accidentally. Require a slide.
   tapKnob(stop);
   expect(h.onStop).not.toHaveBeenCalled();
   stop.click();
@@ -1071,9 +1064,9 @@ test('there is exactly one halt control, and it is Stop', () => {
   expect(h.onStop).toHaveBeenCalledWith('m1');
 });
 
-// The same guarantee for the other unretractable one. A half-typed line in a
-// working resident's stdin cannot be taken back either, and Send used to be a
-// 48px disc a thumb reaching for the text box could catch on its way past.
+// Sending stdin cannot be undone. A tap near the composer must not
+// submit a partial message accidentally.
+// A tap-only 48px Send disc can intercept a thumb reaching for the text box.
 test('Send refuses a tap and obeys a slide', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running(), h);
@@ -1086,15 +1079,14 @@ test('Send refuses a tap and obeys a slide', () => {
   expect(h.onSend).not.toHaveBeenCalled();
   send.click();
   expect(h.onSend).not.toHaveBeenCalled();
-  expect(input.value).toBe('half a thou');   // and the message is still there
+  expect(input.value).toBe('half a thou');
 
   slide(send);
   expect(h.onSend).toHaveBeenCalledWith('m1', 'half a thou');
 });
 
-// The 4th instance of this project's signature defect: a control that
-// silently does nothing observable. Send must show, from the very first
-// paint, that there is nothing to send yet.
+// Show Send as disabled from first paint when no message exists,
+// instead of offering an action that silently does nothing.
 test('Send starts disabled with nothing typed, and an empty message does not fire onSend', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running(), h);
@@ -1102,8 +1094,7 @@ test('Send starts disabled with nothing typed, and an empty message does not fir
   const send = root.querySelector('[data-send]') as HTMLElement;
   expect(unavailable(send)).toBe(true);
 
-  // Typing enables it and clearing disables it again, via the same 'input'
-  // event a real keystroke fires either way.
+  // Use the input event for typing and clearing, as a real field does.
   input.value = 'a start';
   input.dispatchEvent(new Event('input'));
   expect(unavailable(send)).toBe(false);
@@ -1111,9 +1102,8 @@ test('Send starts disabled with nothing typed, and an empty message does not fir
   input.dispatchEvent(new Event('input'));
   expect(unavailable(send)).toBe(true);
 
-  // The full gesture, not a tap: a control that refused the tap regardless
-  // would pass a weaker version of this while still sending an empty message
-  // to anyone who actually slid it.
+  // Attempt a full slide. A tap-only check would also pass a slider
+  // that still sends empty messages after a completed gesture.
   slide(send);
   expect(h.onSend).not.toHaveBeenCalled();
   expect(unavailable(send)).toBe(true);
@@ -1131,11 +1121,9 @@ test('Send fires onSend with the typed message and clears the field', () => {
   expect(input.value).toBe('');
 });
 
-// What replaced render scraping the draft out of this node. The composer is
-// the only thing that knows what is in it between renders, so it is the
-// composer that says — and it has to say it on every way the value can change,
-// not only on a keystroke, or the app's copy silently stops matching the
-// screen and the divergence is invisible until a shell is next built.
+// Report every composer value change to the app, including programmatic
+// clears and restores. Reporting keystrokes alone would leave its draft
+// stale until the next shell build exposes the mismatch.
 test('the composer reports what is typed into it', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running(), h);
@@ -1152,9 +1140,8 @@ test('the composer reports itself empty once Send has taken the message', () => 
   input.value = 'check the resolver';
   input.dispatchEvent(new Event('input'));
   slide(root.querySelector('[data-send]') as HTMLElement);
-  // Not merely "the field is empty": the text has to stop being a draft in the
-  // app's own state too, or it comes back into the field the next time this
-  // session's shell is built.
+  // Clear the model draft too or the sent text would reappear when
+  // the session shell is rebuilt.
   expect(h.onDraftChanged).toHaveBeenLastCalledWith('m1', '');
 });
 
@@ -1179,10 +1166,9 @@ test('words given back after a failed delivery are reported as the draft they no
   expect(h.onDraftChanged).toHaveBeenLastCalledWith('m1', 'are you there?');
 });
 
-// A send with no link is marked undelivered inside the Send gesture itself:
-// the app redraws before `onSend` returns, not later as an ack would. The
-// words must still end in the field and in the draft, exactly as they do when
-// an undelivered ack lands after the field was emptied.
+// Without a link, Send marks delivery failed and redraws before
+// `onSend` returns. Preserve the restored field and draft through
+// that reentrant redraw, as for a later undelivered acknowledgement.
 test('a send marked undelivered before onSend returns leaves the words in the field and the draft', () => {
   const root = document.createElement('div');
   const markedAtOnce = {
@@ -1201,14 +1187,13 @@ test('a send marked undelivered before onSend returns leaves the words in the fi
   expect(h.onDraftChanged).toHaveBeenLastCalledWith('m1', 'are you there?');
 });
 
-// The whole point of the slice: a composer built fresh — which is what opening
-// a session does — starts from what *that* session was holding, handed to it,
-// rather than from whatever textarea happened to still be mounted.
+// Initialize a new shell from that session's draft rather than text
+// in the previously mounted textarea.
 test('a freshly built composer starts from the draft it is given', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ draft: 'half a thou' }), h);
   expect((root.querySelector('[data-chat]') as HTMLTextAreaElement).value).toBe('half a thou');
-  // And a different session's shell starts from its own, not from this one's.
+  // A different session must not inherit the previous session's draft.
   renderSession(root, 'm2', running(), h);
   expect((root.querySelector('[data-chat]') as HTMLTextAreaElement).value).toBe('');
 });
@@ -1223,18 +1208,14 @@ test('re-rendering for a new frame preserves the chat input element and its valu
   input.focus();
   renderSession(root, 'm1', running({ frames: [f(1), f(2)] }), h);
   const after = root.querySelector('[data-chat]') as HTMLInputElement;
-  expect(after).toBe(input);                    // the same node, not a replacement
+  expect(after).toBe(input);
   expect(after.value).toBe('half-typed message');
-  expect(document.activeElement).toBe(after);   // on iOS, losing this dismisses the keyboard
-  expect(root.textContent).toContain('step 2'); // and the tail still updated
+  expect(document.activeElement).toBe(after);   // Losing focus dismisses the iOS keyboard.
+  expect(root.textContent).toContain('step 2');
 });
 
-// ---------- a composer that can hold more than one line ----------
-
-// The composer used to be an <input>: single-line by definition, scrolling
-// sideways rather than wrapping. Anything past the phone's width was typed
-// blind. A <textarea> wraps, and starts at the same one-line height an
-// <input> had so it does not claim screen it does not need yet.
+// Use a wrapping textarea so text beyond the phone width stays visible.
+// Start at one row to avoid occupying unnecessary space.
 test('the composer is a field that can hold more than one line', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running(), h);
@@ -1243,8 +1224,8 @@ test('the composer is a field that can hold more than one line', () => {
   expect((field as HTMLTextAreaElement).rows).toBe(1);
 });
 
-// It grows with what is typed, and stops at COMPOSER_MAX_ROWS rather than
-// swallowing the whole screen — past that it scrolls within itself instead.
+// Limit growth to `COMPOSER_MAX_ROWS`, then scroll internally
+// to keep the composer from occupying the screen.
 test('the composer grows with the text and then stops', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running(), h);
@@ -1259,11 +1240,10 @@ test('the composer grows with the text and then stops', () => {
   expect(field.rows).toBe(COMPOSER_MAX_ROWS);
 });
 
-// Operator, verbatim: "the text box to chat with the agents only shows two
-// lines, we have to expand it to 4" — and, choosing: "Grows to 4, then
-// scrolls". The quantity is visible text lines. jsdom measures nothing, so
-// this pins the typed-newline half; the wrapped half is the device story
-// 'the message box grows to four lines'.
+// The chat composer showed only two lines. It must grow to four, then scroll internally.
+// The composer grows to four visible lines and then scrolls. jsdom
+// checks explicit newlines. The device story for a four-line message box
+// measures wrapping.
 test('six typed lines show four lines of the message box, and the rest scrolls', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running(), h);
@@ -1280,40 +1260,35 @@ test('a stop in flight is visible, and so is each way it can end', () => {
     return root;
   };
 
-  // Pending: the user pressed Stop and the server has not answered yet.
   const pending = withStop({ state: 'pending', mode: 'stop' });
   expect(pending.querySelector('[data-stop-status]')?.getAttribute('data-stop-status')).toBe('pending');
   expect(pending.textContent?.toLowerCase()).toContain('stopping');
 
-  // Confirmed: the control plane checked the resident is gone before saying so.
+  // A confirmed stop means the control plane checked that the resident exited.
   const done = withStop({ state: 'acknowledged', mode: 'stop', result: 'stopped' });
   expect(done.querySelector('[data-stop-status]')?.getAttribute('data-stop-status')).toBe('acknowledged');
   expect(done.textContent?.toLowerCase()).toContain('stopped');
 
-  // Failed: the kill could not be confirmed, so the model may still be running.
+  // A failed kill is unconfirmed, so the model may still be running.
   const failed = withStop({ state: 'acknowledged', mode: 'stop', result: 'failed' });
   expect(failed.textContent?.toLowerCase()).toContain('may still be running');
   expect(failed.querySelector('[data-stop-status]')?.getAttribute('data-stop-result')).toBe('failed');
 
-  // Not found: there was nothing there to stop.
   const missing = withStop({ state: 'acknowledged', mode: 'stop', result: 'not-found' });
   expect(missing.textContent?.toLowerCase()).toContain('nothing');
   expect(missing.querySelector('[data-stop-status]')?.getAttribute('data-stop-result')).toBe('not-found');
 
-  // Never acknowledged: the absence of an ack is the kill switch being down,
-  // and it must read as that rather than as a spinner that never ends.
+  // An unanswered Stop cannot confirm exit. Show that uncertainty
+  // instead of leaving pending status indefinitely.
   const silent = withStop({ state: 'unacknowledged', mode: 'stop' });
   expect(silent.querySelector('[data-stop-status]')?.getAttribute('data-stop-status')).toBe('unacknowledged');
   expect(silent.textContent?.toLowerCase()).toContain('no answer — it may still be running');
 
-  // With no stop in play the screen says nothing about one.
   expect(withStop(null).querySelector('[data-stop-status]')).toBeNull();
 });
 
-// State is never carried by colour alone anywhere else in this app (the
-// session list's filled dot vs. hollow ring is the same rule) — a failed
-// stop and a confirmed one must differ by more than the CSS class a
-// colour-blind reader, or a screenshot in black and white, cannot see.
+// Distinguish stop outcomes by icons as well as color, for readers
+// who cannot distinguish the colors and for monochrome screenshots.
 test('different stop outcomes render different icons, not merely different text', () => {
   const icon = (stop: StopStatus) => {
     const r = document.createElement('div');
@@ -1326,10 +1301,8 @@ test('different stop outcomes render different icons, not merely different text'
     icon({ state: 'unacknowledged', mode: 'stop' }),
     icon({ state: 'pending', mode: 'stop' }),
   ];
-  expect(new Set(marks).size).toBe(4); // four outcomes, four distinct marks
+  expect(new Set(marks).size).toBe(4);
 });
-
-// ---------- a stopped session ----------
 
 test('it says plainly that nothing is running', () => {
   const root = document.createElement('div');
@@ -1345,7 +1318,7 @@ test('the composer stays live, and sending picks the session back up', () => {
   expect(input.disabled).toBe(false);
   expect(input.placeholder.toLowerCase()).toContain('message the model');
   input.value = 'carry on with the resolver';
-  // A real keystroke fires 'input'; a plain assignment from a test does not.
+  // Assigning `.value` does not emit the input event a keystroke emits.
   input.dispatchEvent(new Event('input'));
   slide(root.querySelector('[data-send]') as HTMLElement);
   expect(h.onResume).toHaveBeenCalledWith('m1', 'carry on with the resolver');
@@ -1370,9 +1343,8 @@ test('Send starts disabled with nothing typed, and an empty message does not fir
   expect(unavailable(send)).toBe(true);
 });
 
-// The most repeated defect in this codebase: a control that silently does
-// nothing observable. Pick up must say something the moment it is tapped,
-// not just once an eventual success arrives.
+// Pending Pick up must show immediate feedback rather than appearing
+// inert until the eventual result.
 test('picking it up shows "picking it up" immediately, before any answer', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', stopped({ resume: { state: 'pending' } }), h);
@@ -1380,9 +1352,8 @@ test('picking it up shows "picking it up" immediately, before any answer', () =>
   expect(banner.textContent).toContain('Picking it up');
 });
 
-// Every outcome the control plane can send must read as its own sentence,
-// not a generic status word — handing-off, in-use and unreachable in
-// particular are different, actionable facts.
+// Give each resume outcome its own actionable explanation, especially
+// handing-off, in-use and unreachable.
 test('each resume outcome is spelled out, not collapsed into one message', () => {
   const outcomes: Record<string, string> = {
     resumed: 'Resumed.',
@@ -1421,9 +1392,7 @@ test('the resume banner carries a distinct icon per outcome, not colour alone', 
   expect(icons.size).toBe(4);
 });
 
-// "Resumed" arrives while the screen is still the stopped one — that is where
-// the operator is looking, and it used to vanish with the screen that asked
-// for it.
+// Keep resume confirmation visible on the stopped screen that requested it.
 test('a successful resume is confirmed on the screen that asked for it', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', stopped({ resume: { state: 'acknowledged', result: 'resumed' } }), h);
@@ -1434,8 +1403,8 @@ test('a successful resume is confirmed on the screen that asked for it', () => {
 
 test('a successful resume stays visible while activity still says starting', () => {
   const root = document.createElement('div');
-  // The app maps `starting` to the interactive running shell mode, but the
-  // server's state word has not yet confirmed that the harness is running.
+  // Starting uses running shell mode without confirming the harness
+  // is already running.
   renderSession(root, 'm1', running({
     stateWord: 'starting',
     resume: { state: 'acknowledged', result: 'resumed' },
@@ -1443,19 +1412,17 @@ test('a successful resume stays visible while activity still says starting', () 
   expect(root.querySelector('[data-resume-result="resumed"]')).toBeTruthy();
 });
 
-// The view receives an ack event and activity independently, so a current
-// Running row may predate the ack. The model retires the receipt only when a
-// later valid models snapshot arrives; the view faithfully draws what it is
-// handed in either state.
+// Activity and acknowledgement arrive independently. A running row may
+// predate the receipt. Only a later valid models snapshot retires it
+// in the model, so render the receipt while supplied in either mode.
 test('a successful resume stays shown when the current row already says running', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ resume: { state: 'acknowledged', result: 'resumed' } }), h);
   expect(root.querySelector('[data-resume-result="resumed"]')).toBeTruthy();
 });
 
-// The renderer does not infer receipt retirement from a state word. If an
-// acknowledged result is still held by the app model, draw it even while the
-// row is unreachable; the next valid snapshot owns retirement.
+// The model owns receipt retirement on a valid snapshot. Draw a held
+// acknowledgement even when the row now says unreachable.
 test('a held successful resume status is rendered in unreachable mode', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', stopped({ resume: { state: 'acknowledged', result: 'resumed' } }), h);
@@ -1468,9 +1435,8 @@ test('a held successful resume status is rendered in unreachable mode', () => {
   expect(root.querySelector('[data-resume-status]')).toBeTruthy();
 });
 
-// Retiring the successful case must not retire the ones the operator still has
-// to wait on or act on — a resume in flight, one the server never answered,
-// and every refusal — whichever mode the screen happens to be in.
+// Retiring successful resume status must not hide pending, unanswered
+// or refused requests the operator still needs to wait on or address.
 test('a resume still in flight or refused is shown in either mode', () => {
   const unfinished: ResumeStatus[] = [
     { state: 'pending' },
@@ -1494,8 +1460,8 @@ test('a resume still in flight or refused is shown in either mode', () => {
   }
 });
 
-// A double-tap must not mint two nonces and send two signed frames: both
-// ways of asking for a resume are disabled while one is in flight.
+// Disable both resume paths while pending to avoid minting duplicate
+// nonces and sending duplicate signed requests.
 test('Pick up and Send are disabled while a resume is pending', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', stopped({ resume: { state: 'pending' } }), h);
@@ -1508,22 +1474,19 @@ test('Pick up and Send are disabled while a resume is pending', () => {
   pickUp.click();
   expect(h.onResume).not.toHaveBeenCalled();
 
-  // With something typed, Send would otherwise be available — the resume in
-  // flight is the reason it is not, and a full gesture is what proves the
-  // refusal reaches the path that fires.
+  // Type a draft to isolate pending resume as the reason Send is disabled,
+  // then complete a slide to exercise the actual submit path.
   input.value = 'and again';
   input.dispatchEvent(new Event('input'));
   expect(unavailable(send)).toBe(true);
   slide(send);
   expect(h.onResume).not.toHaveBeenCalled();
 
-  // Settled: re-enabled.
   renderSession(root, 'm1', stopped({ resume: { state: 'acknowledged', result: 'failed' } }), h);
   expect((root.querySelector('[data-pick-up]') as HTMLButtonElement).disabled).toBe(false);
 });
 
-// Pick up must clear the field the same way Send already does — text just
-// handed to onResume must not linger as if it were never sent.
+// Clear submitted resume text so the composer cannot imply it remains unsent.
 test('Pick up clears the composer after it fires', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', stopped(), h);
@@ -1535,11 +1498,8 @@ test('Pick up clears the composer after it fires', () => {
   expect(input.value).toBe('');
 });
 
-// Send already collapses a grown box back to one row when it clears the
-// field (session.ts's send handler calls growToFit after clearing); Pick up
-// clears the same field the same way, so it must do the same collapse — a
-// box left tall and empty until the next keystroke is the regression this
-// guards against.
+// After clearing a resume prompt, run `growToFit` as Send does.
+// Otherwise the empty composer stays expanded until the next keystroke.
 test('Pick up collapses a grown composer back to one row, the same way Send does', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', stopped(), h);
@@ -1554,36 +1514,30 @@ test('Pick up collapses a grown composer back to one row, the same way Send does
   expect(input.rows).toBe(1);
 });
 
-// A draft handed in at the moment app.ts opens this model — read off whatever
-// composer was on screen a moment ago — must appear in the freshly built one.
+// Restore the draft supplied by `app.ts` when a new session shell opens.
 test('an initial draft appears in a freshly built composer', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', stopped({ draft: 'half a thou' }), h);
   expect((root.querySelector('[data-chat]') as HTMLInputElement).value).toBe('half a thou');
 });
 
-// The defect the operator's phone would actually hit: launch a session, type
-// straight away, and a chat sent before the resident's shim has dialled back
-// in comes back refused. Before this, the composer had already cleared the
-// text at the moment of sending — so the refusal took the operator's words
-// with it, and the only surviving copy sat in the undelivered bubble, not
-// somewhere they could act on it.
+// A message sent before the resident shim connects is refused after
+// the composer clears. Restore the editable draft, not only the failed
+// bubble, so the operator can retry or revise the words.
 test('an undelivered send restores the text to the composer, not just the failed-delivery bubble', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running(), h);
   const input = root.querySelector('[data-chat]') as HTMLTextAreaElement;
-  expect(input.value).toBe(''); // the ordinary post-send state this bug starts from
+  expect(input.value).toBe(''); // Start from the cleared post-send field.
 
   renderSession(root, 'm1', running({ chat: { text: 'are you there?', reason: 'resident m1 is not connected', nonce: 'n1' } }), h);
   expect(input.value).toBe('are you there?');
-  // Restored the same way a keystroke would leave it: available to send again.
+  // Restore Send availability along with the draft.
   expect(root.querySelector('[data-send]')?.getAttribute('aria-disabled')).toBe('false');
 });
 
-// Restored once, not on every render this same failure is still sitting in
-// state: a field the operator has since emptied on purpose — to type nothing,
-// or something else — must not be refilled behind their thumb by a status
-// that has not actually changed.
+// Restore a failed draft once per failure. Repeated redraws must not
+// refill a field the operator has since cleared or begun replacing.
 test('a restored draft is not refilled after the operator empties it again', () => {
   const root = document.createElement('div');
   const chat = { text: 'are you there?', reason: 'resident m1 is not connected', nonce: 'n1' };
@@ -1593,12 +1547,11 @@ test('a restored draft is not refilled after the operator empties it again', () 
 
   input.value = '';
   input.dispatchEvent(new Event('input'));
-  renderSession(root, 'm1', running({ chat }), h); // same failure, another render
+  renderSession(root, 'm1', running({ chat }), h); // Simulate an unrelated redraw with the same failure.
   expect(input.value).toBe('');
 });
 
-// A draft already in progress for a different message must not be clobbered
-// by an older refusal's text landing after the operator has moved on.
+// A late refusal for an older message must not overwrite a new draft.
 test('a restored draft never overwrites text the operator is already typing', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running(), h);
@@ -1610,11 +1563,9 @@ test('a restored draft never overwrites text the operator is already typing', ()
   expect(input.value).toBe('something else entirely');
 });
 
-// The bug: a freshly opened stopped model has no cached frames yet (its
-// subscription's history has not arrived), and "stopped here · just now"
-// fabricated a timestamp from the render's own clock rather than saying
-// anything true about the model. last_activity — the row's own field,
-// already known to app.ts — is the truthful fallback.
+// Before history arrives, use the activity row's `last_activity` as
+// the stopped-time fallback. The render clock would invent a just-now
+// stop for an older session.
 test('"stopped here" uses the row\'s own time, not a fabricated "now", when there is no trace yet', () => {
   const NOW = 1_700_000_000_000;
   const root = document.createElement('div');
@@ -1625,15 +1576,15 @@ test('"stopped here" uses the row\'s own time, not a fabricated "now", when ther
   expect(divider.textContent).not.toContain('just now');
 });
 
-// With no trace and no last_activity at all, there is nothing true to say
-// about when — so nothing is said, rather than falling back to "just now".
+// Without a trace or row time, omit the divider rather than invent
+// a just-now stop.
 test('there is no "stopped here" divider at all when neither a trace nor a row time is known', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', stopped(), h);
   expect((root.querySelector('.trace-tail') as HTMLElement).querySelector('.eyebrow')).toBeNull();
 });
 
-// A running session is not settled history, whatever the row last said.
+// A running session must not display a settled-history divider.
 test('a running session shows no "stopped here" divider', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ stoppedAt: 1_700_000_000_000 }), h, 1_700_000_000_000);
@@ -1647,13 +1598,11 @@ test('a rerender does not yank the scroll position away from settled history', (
   const tail = root.querySelector('.trace-tail') as HTMLElement;
   Object.defineProperty(tail, 'scrollHeight', { value: 900, configurable: true });
   Object.defineProperty(tail, 'clientHeight', { value: 300, configurable: true });
-  tail.scrollTop = 100; // scrolled well away from the bottom (900-100-300=500 > 8)
+  tail.scrollTop = 100; // Keep 500px from the bottom, beyond the 8px following threshold.
 
   renderSession(root, 'm1', stopped({ frames: [f(1), f(2), f(3)] }), h);
   expect(tail.scrollTop).toBe(100);
 });
-
-// ---------- the trace, in either mode ----------
 
 test('a user message and a model message are distinguishable', () => {
   const root = document.createElement('div');
@@ -1665,13 +1614,12 @@ test('a user message and a model message are distinguishable', () => {
   const model = root.querySelector('[data-role="assistant"]') as HTMLElement;
   expect(user).toBeTruthy();
   expect(model).toBeTruthy();
-  // Distinguished by structure, not only by a colour a screenshot would show.
+  // Use structural styling to distinguish roles as well as color.
   expect(user.className).not.toBe(model.className);
 });
 
-// The timestamp is built from local wall-clock components rather than an
-// epoch constant, so the round trip through clockTime() is exact regardless
-// of which zone the runner is in.
+// Construct the timestamp from local components so `clockTime()`
+// has the same expected output in every runner time zone.
 test('a message row shows its time of day', () => {
   const root = document.createElement('div');
   const ts = new Date(2026, 0, 1, 9, 38).getTime();
@@ -1690,15 +1638,10 @@ test('a tool use renders as a summary line whose detail is behind a disclosure',
   expect(d.querySelector('pre')!.textContent).toContain('cargo test');
 });
 
-// What has to survive any change to the card: an operator deciding whether
-// to grant authority must be able to read what is actually being asked, not
-// just that something is pending. A row that shows only the tool name and
-// hides the command is the same failure a blank tool call once was.
-//
-// The card's own behaviour is tested in test/views/approval.test.ts, against
-// the function that builds it. What is tested here is everything the trace
-// around it decides: whose session it is on, whether that session can still
-// receive an answer, and whether the trace already carries an outcome for it.
+// Approval must display the requested command, not only a tool name.
+// The card behavior is tested in `test/views/approval.test.ts`. These
+// session tests check routing, whether the resident can receive a decision,
+// and whether another trace record has already resolved the request.
 const approvalRequest = {
   type: 'tunel', subtype: 'approval_request', request_id: 'req-1', tool_name: 'Bash',
   display_name: 'Bash', description: 'Say hi', reason: 'rule',
@@ -1710,9 +1653,8 @@ test('a pending approval request shows the tool and what it would run', () => {
   renderSession(root, 'm1', running({ frames: [frame(1, approvalRequest)] }), h);
   const d = root.querySelector('[data-approval="req-1"]') as HTMLDetailsElement;
   expect(d).toBeTruthy();
-  // The visible summary line, not the disclosure's hidden detail — a
-  // fixture whose only string field happened to leak through the raw JSON
-  // dump would pass this test for the wrong reason.
+  // Check the visible summary. A command found only in the hidden raw
+  // JSON would pass a whole-card text check without informing the operator.
   const summary = d.querySelector('summary')!.textContent!;
   expect(summary).toContain('Bash');
   expect(summary).toContain('echo hi');
@@ -1752,10 +1694,9 @@ test('a card in the trace answers for the session it is drawn on', () => {
   expect(h.onApproval).toHaveBeenCalledWith('m1', 'req-1', { decision: 'allow' });
 });
 
-// `drop_pending_approvals` removes a dead resident's requests without writing
-// an outcome for them, so this card stays pending on the phone forever. Live
-// controls on it would be wired to a request the control plane has already
-// forgotten.
+// The `drop_pending_approvals` operation removes dead residents' requests
+// without resolution records. Hide controls for requests that no longer
+// exist even though their stored cards remain unresolved.
 test('a card whose session is no longer running offers nothing to tap', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', stopped({ frames: [frame(1, approvalRequest)] }), h);
@@ -1764,8 +1705,8 @@ test('a card whose session is no longer running offers nothing to tap', () => {
   expect(root.querySelector('[data-approval-closed]')).toBeTruthy();
 });
 
-// The outcome record arrives *after* the card in the same trace, so the row
-// cannot be drawn from its own item alone.
+// Resolution follows the card in the trace, so drawing the request
+// requires information from later records too.
 test('an outcome further down the trace retires the card that asked', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ frames: [frame(1, approvalRequest), frame(2, approvalResolved)] }), h);
@@ -1774,12 +1715,9 @@ test('an outcome further down the trace retires the card that asked', () => {
   expect(root.querySelector('[data-approval-resolved="req-1"]')).toBeTruthy();
 });
 
-// Whether a rule was on offer is a fact about the *card*, not about the
-// outcome: `suggestion_applied: false` is the same bytes for an allow whose
-// rule the server dropped and for a plain Allow on a card that never offered
-// one. So the tail has to read the request to know, and these two go through
-// `renderSession` rather than the row builder for exactly that reason — the
-// wiring between them is the thing that can be inert.
+// Both a dropped rule and a plain Allow record `suggestion_applied: false`.
+// Consult the request to distinguish them. Rendering through `renderSession`
+// checks that the request's offer reaches the outcome row.
 const offeringRequest = {
   ...approvalRequest,
   suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'echo:*' }] }],
@@ -1798,10 +1736,9 @@ test('an allow that dropped the rule the card offered says so in the trace', () 
     .toBe('the rule was not saved');
 });
 
-// The common case, and the reason the card has to be consulted: both permission
-// requests this project has seen from a real harness on a phone carried no
-// offers, and a plain Allow on one of those records the same `false`. A line
-// here would be on nearly every allowed card, naming a rule nobody asked for.
+// Both real phone permission requests observed had no offers, and plain
+// Allow also records false. Do not imply a failed rule save when
+// no rule was offered.
 test('an allow on a card that offered no rule says nothing about rules', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1',
@@ -1811,12 +1748,9 @@ test('an allow on a card that offered no rule says nothing about rules', () => {
   expect(row.textContent).not.toMatch(/rule/i);
 });
 
-// The same thing, arriving rather than already there — the only way it ever
-// actually happens, and the one record that changes a row further up the tail
-// instead of only adding one at the bottom. A record arriving normally appends
-// its own row and leaves everything above it standing, which for this record
-// would leave the card that asked still offering buttons for a request the
-// harness has already resolved.
+// An arriving resolution must update the earlier card as well as add
+// its own row. Ordinary suffix appending would leave controls active
+// for a request the harness already resolved.
 test('an outcome arriving retires the card above it, which was already drawn', () => {
   const root = document.createElement('div');
   const asked = frame(1, approvalRequest);
@@ -1838,24 +1772,15 @@ test('what the server said about a decision shows on the card it answered', () =
   }), h);
   const banner = root.querySelector('[data-approval="req-1"] [data-approval-status]') as HTMLElement;
   expect(banner.getAttribute('data-approval-result')).toBe('undelivered');
-  // Still answerable: undelivered means the harness did not take it, not that
-  // there is nothing left to take it.
+  // An undelivered decision is retryable because the harness did not receive it.
   expect((root.querySelector('[data-approve]') as HTMLButtonElement).disabled).toBe(false);
 });
 
-// A choice held only on the DOM node it was made on is destroyed whenever the
-// tail is drawn in full — the same class of defect as a redraw eating what the
-// user is typing. Choosing several options takes several taps over several
-// seconds, which is plenty of time for one of those redraws.
-//
-// Triggered with a gap opening, which is one. A record arriving is *not*: it
-// appends its row and leaves this card's node alone, so it cannot reach the
-// rescue this test is about — and asserting through it would be asserting
-// nothing, since an untouched button keeps its own `aria-pressed` whether the
-// rescue works or not. The frames array is shared for the same reason: a fresh
-// `Frame` object for a sequence already drawn is something `TraceCache` cannot
-// hand the view, and reaching a redraw that way would be reaching it through a
-// trigger production does not have.
+// A full tail rebuild discards DOM-only selections. Open a gap to
+// exercise restoration: ordinary records append without replacing the card.
+// Share frame objects because `TraceCache` cannot supply a new object
+// for a stored sequence. Otherwise the test would rebuild through
+// a trigger production does not produce.
 test('a multi-select choice survives the tail being drawn in full under it', () => {
   const root = document.createElement('div');
   const frames = [frame(1, questionRequest)];
@@ -1882,10 +1807,9 @@ const twoQuestionRequest = {
   suggestions: [],
 };
 
-// The rescue reads `data-option-key`, not the visible label. Two questions on
-// one card can offer the same words, and a choice put back under the wrong
-// question is an answer the operator never gave. Reached through a gap
-// opening, for the reasons on the test above.
+// Restore from `data-option-key`, including question position, because
+// labels may repeat across questions. Open a gap to exercise rebuilding
+// rather than appending beside the unchanged card.
 test('a rescued choice comes back under the question it was made under', () => {
   const root = document.createElement('div');
   const frames = [frame(1, twoQuestionRequest)];
@@ -1900,19 +1824,11 @@ test('a rescued choice comes back under the question it was made under', () => {
   expect(h.onApproval).toHaveBeenCalledWith('m1', 'req-2q', { decision: 'answer', reply: 'Yes' });
 });
 
-// ---------- the tail is drawn only when what it draws has moved ----------
-//
-// A single question taking a single answer submits on the tap itself: there is
-// no select-then-confirm step, so a rebuild landing between the finger going
-// down and the click firing takes the button out from under it and the answer
-// is lost with no feedback at all. That happened on a phone, to an activity
-// map that arrived four seconds after the card.
-//
-// jsdom has no pointer capture, so no test here can hold a gesture open across
-// a render. Node identity is the honest proxy: the button the finger is on has
-// to still be the same object. Every one of these renders passes a *fresh
-// array over the same frame objects*, which is what the app does — the trace
-// cache hands out `.slice()` of a ring whose frames it never mutates.
+// Rebuilding between pointerdown and click loses a single-select answer
+// without a confirm step to retry. On a phone an activity map four seconds
+// after card arrival caused that loss. jsdom cannot hold a captured gesture
+// through redraw, so check button identity. Supply fresh arrays over
+// unchanged frame objects, matching the cache's immutable ring slices.
 const singleQuestionRequest = {
   type: 'tunel', subtype: 'approval_request', request_id: 'req-1q', tool_name: 'AskUserQuestion',
   display_name: 'Question',
@@ -1926,8 +1842,8 @@ const singleQuestionRequest = {
   suggestions: [],
 };
 const cardFrames: Frame[] = [frame(1, singleQuestionRequest)];
-/** The row the activity map moves, and nothing the trace draws: the folder and
- *  the resident's last_activity. */
+// Activity updates folder and `last_activity`, neither of which changes
+// the trace rows in this running-session fixture.
 const mapped = (over: Partial<SessionState> = {}): SessionState =>
   running({ frames: cardFrames.slice(), dir: '/home/op/work', stoppedAt: 1_000, ...over });
 
@@ -1936,8 +1852,7 @@ test('an activity map leaves the option button it lands on the same node, still 
   renderSession(root, 'm1', mapped(), h);
   const before = root.querySelector('[data-option="Spaces"]') as HTMLButtonElement;
 
-  // What a `models` frame changes on this screen: the state pill and the
-  // action bar read it, the trace does not.
+  // Update activity-derived state while leaving trace inputs unchanged.
   renderSession(root, 'm1', mapped({ stoppedAt: 4_000 }), h);
 
   expect(root.querySelector('[data-option="Spaces"]')).toBe(before);
@@ -1945,16 +1860,9 @@ test('an activity map leaves the option button it lands on the same node, still 
   expect(h.onApproval).toHaveBeenCalledWith('m1', 'req-1q', { decision: 'answer', reply: 'Spaces' });
 });
 
-// The other half, and the one that stops the first from being satisfied by a
-// tail that never redraws at all: everything the tail does draw still has to
-// put a new row on the screen.
-//
-// This used to assert the opposite of the identity check below — that the
-// option button was a *different* node afterwards — because a record arriving
-// rebuilt every row, and the replacement was the only observable proof that
-// the tail had redrawn at all. A record now appends its own row and leaves the
-// rest alone, so the row count is what says the redraw happened, and node
-// identity says the cost of it did not fall on rows nobody changed.
+// Check added rows as well as retained identity so a view that never
+// updates cannot pass. Appending should change row count without
+// rebuilding an earlier approval card.
 test('a record arriving on the trace adds its row and leaves the rows above it standing', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', mapped(), h);
@@ -1966,26 +1874,16 @@ test('a record arriving on the trace adds its row and leaves the rows above it s
   expect(root.textContent).toContain('still going');
   expect(root.querySelectorAll('[data-tail] > [data-key]').length).toBe(rowsBefore + 1);
 
-  // Not merely still present: still the same node, and still wired. A card
-  // rebuilt underneath a finger already down on it takes the tap with it, and
-  // a single-select question submits on that tap with no confirm step to
-  // retry from.
+  // Verify identity and handler behavior: replacing a single-select button
+  // during a tap loses the answer without a confirmation step to retry.
   expect(root.querySelector('[data-option="Spaces"]')).toBe(before);
   before.click();
   expect(h.onApproval).toHaveBeenCalledWith('m1', 'req-1q', { decision: 'answer', reply: 'Spaces' });
 });
 
-// The trace cache is a ring with a capacity, and a full one evicts from the
-// front as it appends to the back — so the count can stay put while every row
-// under it moves. That is not a rare shape: it is what every arriving record
-// looks like once a live session has filled the ring, which is any
-// conversation long enough to be worth scrolling back through.
-//
-// This used to assert that the surviving card was a *different* node
-// afterwards, pinning a full rebuild as the answer to an eviction. Paying the
-// whole conversation once per record was the defect, not the mechanism: the
-// row that fell off the front and the row that arrived at the back are the two
-// that moved, and the rows between them are the ones the reader is looking at.
+// A full ring evicts from the front while appending, so count alone
+// cannot identify retained frames. Update the two ends while preserving
+// the middle rows the operator may be reading.
 test('a frame evicted from the front costs the two ends and leaves the rest standing', () => {
   const root = document.createElement('div');
   const oldest = frame(1, text('the oldest thing here'));
@@ -1998,19 +1896,15 @@ test('a frame evicted from the front costs the two ends and leaves the rest stan
 
   expect(root.textContent).not.toContain('the oldest thing here');
   expect(root.textContent).toContain('the newest thing here');
-  // Both ends moved and the middle did not — asserted through node identity
-  // and then through the handler, because a card can survive as a node and
-  // still have been rebuilt into something inert.
+  // Check both node identity and its handler so an inert surviving card
+  // cannot pass.
   expect(root.querySelector('[data-option="Spaces"]')).toBe(before);
   before.click();
   expect(h.onApproval).toHaveBeenCalledWith('m1', 'req-1q', { decision: 'answer', reply: 'Spaces' });
 });
 
-// The other end of the same question. Backfill splices a record into the
-// *middle*, so the frames that survive no longer sit in the order they were
-// drawn — and a splice of the two ends would leave the trace reading out of
-// order with nothing on screen saying so. This is the case the full rebuild is
-// kept for.
+// Middle backfill cannot be expressed by removing a prefix and appending
+// a suffix. Rebuild fully or the conversation order would be incorrect.
 test('a record backfilled into the middle draws the tail in full', () => {
   const root = document.createElement('div');
   const oldest = frame(1, text('the oldest thing here'));
@@ -2073,8 +1967,8 @@ test('a message coming back undelivered rebuilds the tail', () => {
   expect(root.querySelector('[data-chat-status="undelivered"]')!.textContent).toContain('ship it');
 });
 
-// The one row in the tail that goes stale on its own, with nothing arriving to
-// say so: "stopped here · 8 minutes ago" is written from the render's clock.
+// The stopped divider's relative time changes with the render clock
+// even if no new record arrives.
 test('the stopped divider is redrawn as its relative time moves on', () => {
   const root = document.createElement('div');
   const t0 = 1_700_000_000_000;
@@ -2087,11 +1981,9 @@ test('the stopped divider is redrawn as its relative time moves on', () => {
   expect(root.querySelector('.trace-tail .eyebrow')!.textContent).toBe('stopped here · 1 minute ago');
 });
 
-// `unreachable` is the state where answering is not merely useless but
-// actively wrong — the request is still pending and a decision sent into a
-// missing shim is recorded as resolved without reaching the harness. The
-// session screen has to pass the word through for the card to say so; a
-// boolean cannot carry the difference.
+// Pass the full `unreachable` word to approval cards. Requests remain
+// pending, but a decision without a connected shim would resolve without
+// reaching the harness. A running boolean loses that distinction.
 test('an unreachable session offers no decision and does not claim the question is gone', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({
@@ -2103,14 +1995,9 @@ test('an unreachable session offers no decision and does not claim the question 
   expect(said).not.toMatch(/ended/i);
 });
 
-// The same transition as it actually happens: the shim goes while the trace is
-// still moving, so the word changes on the render that also delivers a record.
-// A record arriving normally appends its own row and leaves everything above it
-// standing, and every card above reads this word — so a card would go on
-// offering a decision that is now recorded as resolved without reaching the
-// harness. `unreachable` rather than `stopped` deliberately: `stopped` also
-// draws the "stopped here" divider, so it would be caught by the divider
-// changing whether or not the word itself was ever looked at.
+// A state change arriving with a record must close earlier controls too.
+// Use `unreachable`: stopped mode would also change the divider and
+// trigger rebuilding even if state-word comparison were broken.
 test('a session going unreachable under a new record retires the card above it', () => {
   const root = document.createElement('div');
   const asked = frame(1, approvalRequest);
@@ -2127,9 +2014,8 @@ test('a session going unreachable under a new record retires the card above it',
     .toBe('Session unreachable. Stop it to cancel this question.');
 });
 
-// The server's answer about a decision this device sent lands as a banner on
-// the card, which is a row further up than whatever record arrives with it —
-// and the resident answering is exactly what produces both at once.
+// A decision acknowledgement and a trace record can arrive together.
+// Update the earlier card's banner rather than only appending the record.
 test('the server\'s word on a decision reaches the card even as a record arrives', () => {
   const root = document.createElement('div');
   const asked = frame(1, approvalRequest);
@@ -2145,9 +2031,8 @@ test('the server\'s word on a decision reaches the card even as a record arrives
   expect(root.querySelector('[data-approval="req-1"] [data-approval-status]')).toBeTruthy();
 });
 
-// The divider closes the tail and carries a relative clock, so it re-words
-// itself as time passes — under a record arriving in the same render, it has
-// to be redrawn rather than left saying what it said a minute ago.
+// Refresh the relative stopped time when a record also arrives,
+// rather than retaining the divider's previous clock text.
 test('the stopped-here divider is redrawn when a record arrives beside it', () => {
   const root = document.createElement('div');
   const held = [frame(1, text('first'), 1_000)];
@@ -2160,10 +2045,9 @@ test('the stopped-here divider is redrawn when a record arrives beside it', () =
   expect(root.querySelector('.gapmark .eyebrow')!.textContent).toContain('1 hour ago');
 });
 
-// A card opens expanded, so carrying only the open state across a full draw
-// would spring a card the reader folded back open. Reached through a gap
-// opening: a record arriving appends and leaves this node alone, so it cannot
-// reach the carry at all.
+// Preserve both open and closed card states on a full rebuild or folded
+// cards reopen by default. Use a gap trigger: an append would not
+// replace the node and cannot test restoration.
 test('a folded card stays folded when the tail is drawn in full under it', () => {
   const root = document.createElement('div');
   const frames = [frame(1, approvalRequest)];
@@ -2177,12 +2061,9 @@ test('a folded card stays folded when the tail is drawn in full under it', () =>
   expect((root.querySelector('[data-approval="req-1"]') as HTMLDetailsElement).open).toBe(false);
 });
 
-// The other half, and the one a live session actually runs: the record simply
-// arrives. The frames array is shared, because that is what the cache hands the
-// view — `TraceCache.append` returns early on a sequence it already holds, so
-// the frame already drawn is the same object next time. The card is then never
-// touched, and a fold is kept by nothing having happened to it rather than by
-// being carried.
+// Share immutable frame objects as `TraceCache.append` does for existing
+// sequences. An ordinary append must preserve the folded card by retaining
+// its node, without needing to restore disclosure state.
 test('a folded card stays folded when the next record arrives', () => {
   const root = document.createElement('div');
   const frames = [frame(1, approvalRequest)];
@@ -2197,12 +2078,9 @@ test('a folded card stays folded when the next record arrives', () => {
   expect(card.open).toBe(false);
 });
 
-// On a live session, records arrive continuously — without this, a tool
-// disclosure could never be held open long enough to read. It used to be that
-// every incoming record rebuilt the tail and the open state had to be carried;
-// now the record appends and the node is left alone. Shared frames, so this is
-// the path a live session takes rather than a redraw reached through a frame
-// object the cache cannot produce.
+// Retain tool disclosures during live appends so they stay readable.
+// Share cached frame objects to exercise that append path rather than
+// force a rebuild with replacements the cache would not produce.
 test('an expanded tool disclosure survives a new record arriving', () => {
   const root = document.createElement('div');
   const frames = [frame(1, bash)];
@@ -2220,11 +2098,8 @@ test('an expanded tool disclosure survives a new record arriving', () => {
 const toolFrame = (n: number, name: string): Frame =>
   frame(n, { type: 'assistant', message: { content: [{ type: 'tool_use', name, input: { command: 'ls' } }] } });
 
-// Two independent cases, not a loop over one `test()`: a loop throws on the
-// first failing iteration, so a `running` failure would silently skip
-// `stopped` in that run — the same defect this codebase's own comments warn
-// about for a shared mock across loop iterations, just for control flow
-// instead of mock state.
+// Test modes independently so the first failure cannot skip the
+// other mode as it would inside a single test loop.
 test.each(['running', 'stopped'] as const)(
   'an expanded tool disclosure survives the tail being drawn in full, in %s mode',
   (mode) => {
@@ -2233,9 +2108,8 @@ test.each(['running', 'stopped'] as const)(
     renderSession(root, 'm1', { ...running(), mode, frames }, h);
     (root.querySelector('[data-tool="Bash"]') as HTMLDetailsElement).open = true;
 
-    // A gap opening, which redraws every row in either mode — not a record
-    // arriving, which appends and would leave the disclosure untouched, and so
-    // would assert nothing about the carry this test is named for.
+    // Open a gap to force a full rebuild. Appending a record leaves the
+    // disclosure untouched and cannot check restoration.
     renderSession(root, 'm1', { ...running(), mode, frames, gap: { count: 18 } }, h);
     expect((root.querySelector('[data-tool="Bash"]') as HTMLDetailsElement).open).toBe(true);
   },
@@ -2247,8 +2121,8 @@ test('a gap marker appearing does not move which disclosure is open', () => {
   renderSession(root, 'm1', running({ frames }), h);
   (root.querySelector('[data-tool="Read"]') as HTMLDetailsElement).open = true;
 
-  // The marker is prepended to the tail, so every positional index shifts by
-  // one — which is exactly how the wrong row used to be restored.
+  // Prepending a gap shifts every positional index. Restore disclosure
+  // state by record key to avoid opening the wrong row.
   renderSession(root, 'm1', running({ frames, gap: { count: 18 } }), h);
   expect((root.querySelector('[data-tool="Read"]') as HTMLDetailsElement).open).toBe(true);
   expect((root.querySelector('[data-tool="Bash"]') as HTMLDetailsElement).open).toBe(false);
@@ -2290,12 +2164,11 @@ test('a record too large to send renders as a marked note at its own position', 
   const lines = [...root.querySelectorAll('[data-line]')] as HTMLElement[];
   expect(lines.length).toBe(3);
   const [first, note, last] = lines as [HTMLElement, HTMLElement, HTMLElement];
-  // In position: the user can see *where* the trace is incomplete.
+  // Keep the omission note at its record's position to locate missing content.
   expect(note.getAttribute('data-omitted-bytes')).toBe('204830');
   expect(note.className).toContain('is-note');
   expect(note.textContent).toContain('too large to send');
   expect(note.textContent).toContain('204830');
-  // Its neighbours are ordinary trace lines, not notes.
   expect(first.className).not.toContain('is-note');
   expect(last.className).not.toContain('is-note');
 });
@@ -2305,13 +2178,11 @@ test('a withheld record with no text of its own still says what happened', () =>
   renderSession(root, 'm1', running({ frames: [frame(1, { omitted_bytes: 99000 })] }), h);
   const line = root.querySelector('.tline.is-note') as HTMLElement;
   expect(line.textContent).toContain('99000');
-  // Not the raw JSON of a shape the view did not understand.
   expect(line.textContent).not.toContain('{');
 });
 
-// The events a gap names belong to whichever trace is open, live or settled —
-// carrying the marker on only one of them made them unreachable the instant a
-// stop landed.
+// Gap controls must remain available in stopped mode so a stop
+// does not make the missing history unreachable.
 test('the gap marker is a real control that asks for the missing events, in either mode', () => {
   for (const state of [running({ gap: { count: 18 } }), stopped({ gap: { count: 18 } })]) {
     const root = document.createElement('div');
@@ -2319,10 +2190,8 @@ test('the gap marker is a real control that asks for the missing events, in eith
     const marker = root.querySelector('.gapmark button') as HTMLElement;
     expect(marker.textContent).toContain('18');
     expect(root.querySelector('.gapmark')!.getAttribute('data-missing')).toBe('18');
-    // Cleared per mode rather than once per test. Sharing one mock across
-    // both iterations means a stopped-mode marker wired to nothing at all
-    // still passes on the running iteration's call — present, wired, and
-    // inert, which is the failure this codebase keeps meeting.
+    // Clear the mock per mode or the running-mode call could make
+    // an inert stopped-mode handler pass.
     h.onExpandGap.mockClear();
     marker.click();
     expect(h.onExpandGap).toHaveBeenCalledTimes(1);
@@ -2330,10 +2199,9 @@ test('the gap marker is a real control that asks for the missing events, in eith
   }
 });
 
-// One control could only ever mean one of the two things a reader wants. A
-// tap meaning "a bit more" must not pull a thousand records through the
-// tunnel, and someone who does want the whole conversation must not have to
-// tap ten times for it.
+// Offer both bounded history loading and the entire gap so a small
+// request does not fetch thousands of records, and full history
+// does not require repeated page taps.
 test('a long gap offers a page and the whole of it, each asking for what it says', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ gap: { count: 1180 } }), h);
@@ -2342,7 +2210,7 @@ test('a long gap offers a page and the whole of it, each asking for what it says
   const all = root.querySelector('[data-expand-all]') as HTMLElement;
   expect(some).toBeTruthy();
   expect(all).toBeTruthy();
-  // Both counts are real: how many one tap brings, and how many there are.
+  // Show both the page size and total missing count.
   expect(some.textContent).toContain('100');
   expect(all.textContent).toContain('1180');
   expect(root.querySelector('.gapmark')!.getAttribute('data-missing')).toBe('1180');
@@ -2355,13 +2223,13 @@ test('a long gap offers a page and the whole of it, each asking for what it says
   h.onExpandGap.mockClear();
   all.click();
   expect(h.onExpandGap).toHaveBeenCalledTimes(1);
-  // No limit at all, rather than a large one: the connection walks the span
-  // to its end.
+  // Omit the limit to fetch the entire missing range, rather than
+  // substituting a large finite limit.
   expect(h.onExpandGap).toHaveBeenCalledWith('trace/m1');
 });
 
-// A choice between "100 more" and "all 40" is not a choice. Below a page there
-// is one thing to do, and the marker says it once.
+// Below a page, bounded and complete loads are identical. Offer
+// one control instead of two equivalent actions.
 test('a gap smaller than one page offers a single control that loads all of it', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ gap: { count: 40 } }), h);
@@ -2376,8 +2244,6 @@ test('a gap smaller than one page offers a single control that loads all of it',
   expect(h.onExpandGap).toHaveBeenCalledWith('trace/m1');
 });
 
-// ---------- the way back ----------
-
 test('the session offers a way back to the list', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ frames: [frame(1, { type: 'result', subtype: 'success', result: 'step 1' })] }), h);
@@ -2387,8 +2253,8 @@ test('the session offers a way back to the list', () => {
   expect(h.onBack).toHaveBeenCalled();
 });
 
-// The back control lives in the reused shell, so neither a new frame nor a
-// stop landing may drop it.
+// Back belongs to the reused shell and must remain available
+// through trace updates and stops.
 test('the way back survives a rerender and a mode flip', () => {
   const root = document.createElement('div');
   const f = (n: number): Frame => frame(n, { type: 'result', subtype: 'success', result: `step ${n}` });
@@ -2399,8 +2265,7 @@ test('the way back survives a rerender and a mode flip', () => {
   expect(root.querySelector('[data-back]')).toBeTruthy();
 });
 
-/** The vertices of a path built from an absolute move and relative lines,
- *  which is the shape every icon in this app is drawn as. */
+// Interpret the icon's absolute move followed by relative lines.
 function vertices(d: string): { x: number; y: number }[] {
   const nums = (d.match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number);
   let x = nums[0] ?? 0;
@@ -2414,10 +2279,8 @@ function vertices(d: string): { x: number; y: number }[] {
   return points;
 }
 
-// Which way it points is the entire content of this glyph, and it is the one
-// thing "the button renders a send icon" cannot check. The shape is a plane
-// with a single apex and a notch opposite it: read the apex off the geometry
-// and require it to be on the side the message travels towards.
+// Check the plane's apex and opposite notch geometry. Merely finding
+// an icon would not prove that it points in the sending direction.
 test('the send icon points the way the message goes', () => {
   const d = sendIcon().querySelector('path')!.getAttribute('d')!;
   const points = vertices(d);
@@ -2425,8 +2288,7 @@ test('the send icon points the way the message goes', () => {
   const apex = points.reduce((far, p) => (Math.abs(p.x - meanX) > Math.abs(far.x - meanX) ? p : far));
 
   expect(apex.x).toBeGreaterThan(meanX);
-  // And level with the middle of the box: an apex that is highest or lowest
-  // rather than furthest along is some other shape entirely.
+  // Require the apex on the horizontal centerline, not above or below it.
   expect(apex.y).toBe(12);
 });
 
@@ -2439,30 +2301,22 @@ it('a message keeps its line breaks', () => {
 it('the text of a multi-line message reaches the DOM whole', () => {
   const NOW = 1_700_000_000_000;
   const root = document.createElement('div');
-  // Plain, so the words are compared as they arrived: a formatted bubble draws
-  // the two paragraphs as two elements and is pinned in trace.test.ts.
+  // Use plain display to compare exact line breaks. Formatted display
+  // separates paragraphs and is covered in `trace.test.ts`.
   renderSession(root, 'm1', running({
     frames: [frame(1, text('one\n\ntwo'))], display: { formatMessages: false, thinkingAnimation: true },
   }), h, NOW);
   expect((root.querySelector('.tbubble') as HTMLElement).textContent).toBe('one\n\ntwo');
 });
 
-// ---------- the stop/resume supersession rules land in `model/lifecycle.ts` ----------
-//
-// These two rules were `resume-clearing.ts`'s whole reason to exist,
-// mutating the two Maps `app.ts` held for stop/resume bookkeeping in place;
-// `model/lifecycle.ts`'s `stopEvent`/`resumeEvent` are the pure, immutable
-// replacement, and most of its own tests (`test/model/lifecycle.test.ts`)
-// assert the map transitions directly with no DOM at all. These two are
-// moved here rather than there because they render the full stack — the
-// events applied, then the resulting state drawn — and that needs jsdom,
-// which a model test deliberately does not carry.
+// Render the results of `model/lifecycle.ts` stop and resume events
+// through the full view. Pure transition tests in `test/model/lifecycle.test.ts`
+// do not use jsdom and cannot verify the displayed banners.
 function stopClearingEvent(nonce: string, result: string): Extract<ConnEvent, { kind: 'stop' }> {
   return { kind: 'stop', modelId: 'm1', nonce, mode: 'stop', state: 'acknowledged', result };
 }
-/** A stop answered as the connection delivers one: `pending` when it is sent,
- *  then the answer, refused only when the model's entry holds a different
- *  ask; an answer that finds no entry applies. */
+// Apply the pending stop before its answer. The model rejects only
+// a different pending nonce. An answer with no entry still applies.
 function stoppedClearing(s: typeof initialLifecycle, nonce: string): typeof initialLifecycle {
   s = stopEvent(s, { kind: 'stop', modelId: 'm1', nonce, mode: 'stop', state: 'pending' });
   return stopEvent(s, stopClearingEvent(nonce, 'stopped'));
@@ -2471,10 +2325,9 @@ function resumeClearingEvent(nonce: string, state: 'pending' | 'acknowledged' | 
   return { kind: 'resume', modelId: 'm1', nonce, state, result };
 }
 
-// A stop and a Pick up out at once, answered in each order. The two asks clear
-// each other's entries, so the answer of the one cleared first finds no entry
-// of its own. It must still apply, or a `resumed` that lands after the stop's
-// answer leaves "Stopped." on a session that is running again.
+// Concurrent Stop and Pick up clear each other's entries. An answer that
+// finds no entry must still apply. Otherwise a `resumed` answer arriving
+// after the Stop answer leaves a stopped banner on a running session.
 function stopAsk(nonce: string, state: 'pending' | 'acknowledged'): Extract<ConnEvent, { kind: 'stop' }> {
   return { kind: 'stop', modelId: 'm1', nonce, mode: 'stop', state, ...(state === 'acknowledged' ? { result: 'stopped' } : {}) };
 }
@@ -2518,18 +2371,15 @@ test('Pick up asked, stop asked, stop answered, then resumed: the running sessio
   expect(root.querySelector('[data-resume-result="resumed"]')).not.toBeNull();
 });
 
-// The full cycle, rendered: stop, pick it up (resumed), stop again — the
-// stopped view for this later, independent cycle must show only the current
-// stop banner, not a stale resume banner left over from the earlier one.
+// A later stop cycle must replace the earlier successful resume banner.
 test('stop -> resume -> stop again: the stopped view shows only the current stop banner', () => {
-  // Cycle 1: stopped.
   let s = stoppedClearing(initialLifecycle, 'n1');
-  // Picked up, and it succeeded — this is what `resumes` holds afterwards.
+  // Supply the successful receipt held after the first resume.
   const resumes = new Map(s.resumes);
   resumes.set('m1', { state: 'acknowledged', result: 'resumed' });
   s = { ...s, resumes };
 
-  // Cycle 2: the model runs a while, and is stopped again, independently.
+  // Start an independent second stop cycle.
   s = stoppedClearing(s, 'n2');
 
   const root = document.createElement('div');
@@ -2540,9 +2390,8 @@ test('stop -> resume -> stop again: the stopped view shows only the current stop
   expect(root.querySelector('[data-resume-status]')).toBeNull();
 });
 
-// The full cycle, rendered: stop, then a successful Pick up — the running
-// session the mode flips back to must show no stop banner at all, not the
-// stale "Stopped" sentence about a resident that is running again.
+// After successful Pick up, remove the stop banner so it cannot
+// claim the resumed resident is stopped.
 test('stop -> resume: a session running again shows no stop banner', () => {
   let s = stoppedClearing(initialLifecycle, 'n1');
   s = resumeEvent(s, resumeClearingEvent('n2', 'pending'));
@@ -2554,8 +2403,6 @@ test('stop -> resume: a session running again shows no stop banner', () => {
   expect(root.querySelector('[data-stop-status]')).toBeNull();
   expect(root.textContent).not.toContain('Stopped.');
 });
-
-// ---------- the Spawned pane, corrected from a phone ----------
 
 const spawnedChild = (id: string, over: Partial<ActivityRow> = {}): ActivityRow => ({
   id, name: id, state: 'running', last_activity: 1, harness: 'codex',
@@ -2631,8 +2478,8 @@ test('the_end_row_offers_more_while_more_remain', () => {
   expect(h.onListFinishedChildren).toHaveBeenCalledWith('owner-1', 'owner-1', '1:first');
 });
 
-// Operator, verbatim: "The spawned agents should be ordered by recency because
-// to identify them quickly."
+// Recent spawned agents must appear first so they are quick to identify.
+// Order spawned residents by recency so the latest work is easy to find.
 test('the Spawned list draws immediate children newest first whatever order they arrived in', () => {
   const root = document.createElement('div');
   const children = [
@@ -2648,9 +2495,10 @@ test('the Spawned list draws immediate children newest first whatever order they
   expect(drawn).toEqual(['newest', 'middle', 'older']);
 });
 
-// Operator, verbatim: "when tapping spawned and going back to 'Conversation',
-// sometimes I was moved to the top of the conversation, but I care more about
-// the latest messages". The quantity is the tail's scroll offset on the return.
+// Returning from Spawned sometimes moved the conversation to the top, hiding the
+// latest messages that should be shown on return.
+// Return from Spawned to the latest conversation messages. The reported
+// failure returned to the top. Check the tail's scroll position.
 test('returning to Conversation from Spawned lands on the latest messages, not the top', () => {
   const root = document.createElement('div');
   const f = (n: number) => frame(n, text(`message ${n}`));
@@ -2662,8 +2510,8 @@ test('returning to Conversation from Spawned lands on the latest messages, not t
   const tail = root.querySelector('.trace-tail') as HTMLElement;
   Object.defineProperty(tail, 'scrollHeight', { value: 900, configurable: true });
   Object.defineProperty(tail, 'clientHeight', { value: 300, configurable: true });
-  // The reader had scrolled back; the pane switch then hides the tail, which
-  // is where a real engine forgets the offset.
+  // Simulate an engine losing scroll position when the tail is hidden
+  // after the reader has scrolled back.
   tail.scrollTop = 100;
   renderSession(root, 'owner-1', { ...state, pane: 'spawned' }, h);
   tail.scrollTop = 0;
@@ -2671,7 +2519,7 @@ test('returning to Conversation from Spawned lands on the latest messages, not t
   expect(tail.hidden).toBe(false);
   expect(tail.scrollTop).toBe(900);
 
-  // An ordinary refresh while reading still keeps the reader's place.
+  // An ordinary conversation refresh must preserve the scrollback position.
   tail.scrollTop = 100;
   renderSession(root, 'owner-1', { ...state, pane: 'conversation', frames: [f(1), f(2), f(3), f(4)] }, h);
   expect(tail.scrollTop).toBe(100);
@@ -2684,7 +2532,7 @@ test('a conversation first drawn behind the Spawned pane opens at the bottom whe
     frames: [f(1), f(2)], spawnedPaneAvailable: true,
     spawnedPane: { children: [spawnedChild('c1')], unidentified: false, gap: null },
   });
-  // Back from a child rebuilds the parent's shell with Spawned selected.
+  // Returning from a child rebuilds the parent shell with Spawned selected.
   renderSession(root, 'owner-1', { ...state, pane: 'spawned' }, h);
   const tail = root.querySelector('.trace-tail') as HTMLElement;
   Object.defineProperty(tail, 'scrollHeight', { value: 900, configurable: true });
@@ -2694,9 +2542,10 @@ test('a conversation first drawn behind the Spawned pane opens at the bottom whe
   expect(tail.scrollTop).toBe(900);
 });
 
-// Operator, verbatim: "at the bottom of the spawned agents there are several
-// 'unattributed native activity' that is just bizarre to see there. What is its
-// purpose? Why have it unfolded there?"
+// Several unattributed native activity sections appeared expanded at the bottom of
+// the Spawned list without explaining their purpose.
+// Show unidentified activity only when present, without an expanded
+// diagnostic section obscuring the Spawned list.
 test('the Spawned pane shows no unidentified row when nothing is unidentified', () => {
   const root = document.createElement('div');
   renderSession(root, 'owner-1', running({
@@ -2724,10 +2573,10 @@ test('the unidentified row is one ordinary row below the children, read-only and
   expect(pane.querySelector('details')).toBeNull();
 });
 
-// Operator, verbatim: "in the conversation there were 2 'Spawned' buttons.
-// Tapping one of the 'Spawned' that appears in the conversation, sends me to
-// the 'Spawned' view with the list of all sub-agents while the other one sends
-// me to the one that counted from 1 to 10 in one go"
+// Two conversation buttons were both labelled Spawned: one opened the list of all
+// sub-agents, the other the child that counted from 1 to 10 in one response.
+// Name child links for their target and generic links for the Spawned
+// list so identical labels cannot conceal different destinations.
 test('a typed link to one child is named for that child and a generic event says it opens the list', () => {
   const root = document.createElement('div');
   const delegation = (itemId: string, childIds: string[]) => ({
@@ -2763,9 +2612,9 @@ test('a spawn outcome link is named for the child it opens', () => {
   expect(link.getAttribute('aria-label')).toBe('Open Delegated');
 });
 
-// Operator, verbatim: "the sub-agent messages still flood the main
-// conversation. They shouldn't." Whatever the cache holds, a record from
-// another resident's channel is never drawn into this conversation.
+// Sub-agent messages appeared repeatedly in the main conversation and must be excluded.
+// Keep child messages out of the parent's conversation even if
+// the supplied cache array includes another channel's frames.
 test('a child transcript receipt carried on another channel is never drawn as this conversation\'s bubble', () => {
   const root = document.createElement('div');
   const receipt = {
@@ -2783,8 +2632,7 @@ test('a child transcript receipt carried on another channel is never drawn as th
   const tail = root.querySelector('.trace-tail')!;
   expect(tail.textContent).toContain('parent words');
   expect(tail.textContent).not.toContain('child words');
-  // The same receipt on its own channel, in the native child's own pane, is
-  // the child's conversation, drawn.
+  // The native child's pane must still draw the receipt from its own channel.
   const child = document.createElement('div');
   renderSession(child, 'child-1', running({ frames: [foreign], native: {
     nativeGeneration: 1, executionScope: 'owner-unit', cooperativeCancelMeasured: false,
@@ -2794,8 +2642,6 @@ test('a child transcript receipt carried on another channel is never drawn as th
   } }), h);
   expect(child.querySelector('.trace-tail')?.textContent).toContain('child words');
 });
-
-// ---------- the Spawned pane and the conversation, after cross-review ----------
 
 const childReceipt = (seq: number, method: string, params: Record<string, unknown>, channel = 'trace/m1'): Frame => ({
   ...frame(seq, { event_id: `receipt-${seq}`, raw: { method, params }, folds_fallback: false, diagnostic: null }),
@@ -2939,8 +2785,7 @@ test('consecutive delegation links to one child fold into one Open action carryi
   const models = [spawnedChild('child-1', { name: 'Counter' })];
   const base = { allModels: models, spawnedPaneAvailable: true,
     spawnedPane: { children: models, unidentified: false, gap: null } };
-  // Built once: the tail tells a record by its object identity, so the same
-  // frames are handed back on every render, as the cache does.
+  // Reuse frame objects as the cache does because the tail compares identity.
   const all = [
     delegationFrame(1, ['child-1'], 'started'),
     delegationFrame(2, ['child-1'], 'running'),
@@ -2956,7 +2801,7 @@ test('consecutive delegation links to one child fold into one Open action carryi
   renderSession(root, 'owner-1', running({ ...base, frames: all.slice(0, 7) }), h);
   const tail = root.querySelector('.trace-tail')!;
   const links = Array.from(tail.querySelectorAll('[data-open-spawned-child="child-1"]')) as HTMLButtonElement[];
-  // Three in a row become one; the one after the parent's words stays separate.
+  // Coalesce only consecutive links. Parent text separates runs.
   expect(links).toHaveLength(2);
   const first = links[0]!.closest('[data-native-delegation]')!;
   expect(first.getAttribute('data-delegation-count')).toBe('3');
@@ -2966,15 +2811,14 @@ test('consecutive delegation links to one child fold into one Open action carryi
   expect(links[0]!.textContent).toBe('Open Counter');
   links[0]!.click();
   expect(h.onOpenSpawnedChild).toHaveBeenCalledWith('owner-1', 'child-1');
-  // Generic list links keep their own semantics and are not folded.
+  // Generic list links are separate actions and must not coalesce.
   expect(tail.querySelectorAll('[data-native-spawned-link]:not([data-open-spawned-child])')).toHaveLength(2);
   expect(tail.querySelectorAll('[data-native-delegation]')).toHaveLength(4);
 
-  // Frame 9 follows the generic links, so it is a new run of its own.
+  // A generic link separates the next child-specific run.
   renderSession(root, 'owner-1', running({ ...base, frames: all.slice(0, 9) }), h);
   expect(tail.querySelectorAll('[data-open-spawned-child="child-1"]')).toHaveLength(3);
-  // A further receipt arriving live folds into the row already on screen,
-  // through the splice path and not a rebuild.
+  // A live receipt must coalesce through splicing without a full rebuild.
   renderSession(root, 'owner-1', running({ ...base, frames: all }), h);
   const after = Array.from(tail.querySelectorAll('[data-open-spawned-child="child-1"]')) as HTMLButtonElement[];
   expect(after).toHaveLength(3);
@@ -2984,8 +2828,6 @@ test('consecutive delegation links to one child fold into one Open action carryi
   expect(tail.getAttribute('data-tail-rebuilds')).toBe('0');
 });
 
-
-// ---------- after Astra's final review ----------
 
 const foldedDetail = (seq: number, channel = 'trace/child-1', over: Record<string, unknown> = {}): Frame => ({
   ...frame(seq, {
@@ -3009,8 +2851,8 @@ test('a child-channel native_resolution in the exact CP envelope draws its folde
   expect(tail.querySelector('[data-raw]')).toBeNull();
   expect(tail.querySelector('[data-native-activity] button')).toBeNull();
 
-  // The same fold is hidden in a parent (non-native) conversation, on a
-  // foreign channel, and an owner-side marker never draws anywhere.
+  // Hide child detail in parent and foreign-channel views.
+  // Owner-side resolution markers must never draw conversation rows.
   for (const [name, state, frames] of [
     ['parent', running({ frames: [{ ...foldedDetail(1), channel: 'trace/m1' }] }), 'm1'],
     ['foreign channel', nativeChildState({ frames: [foldedDetail(1, 'trace/other')] }), 'child-1'],
@@ -3040,9 +2882,8 @@ test('a coalesced delegation row keeps the count a fresh draw would give as the 
   const words = tail.querySelector('[data-role="assistant"]')!;
   expect(tail.querySelector('[data-delegation-child="child-1"]')?.getAttribute('data-delegation-count')).toBe('3');
 
-  // The ring evicts the oldest record: the row on screen is trimmed, nothing
-  // else is touched, and the result is what a fresh draw of the same frames
-  // gives.
+  // On front eviction, trim the coalesced row to match a fresh draw
+  // without replacing unrelated rows.
   renderSession(root, 'owner-1', running({ ...base, frames: all.slice(1) }), h);
   expect(tail.getAttribute('data-tail-rebuilds')).toBe('0');
   expect(tail.querySelector('[data-role="assistant"]')).toBe(words);
@@ -3072,10 +2913,8 @@ test('receipts that arrived before the row said native are drawn once the classi
   expect(tail.querySelector('[data-native-activity="early"]')).not.toBeNull();
 });
 
-// Operator, verbatim: "Can we add an indicator to the spawned sub-agents?
-// (Small green or red circle to the left) to indicate which spawned agents
-// are active?" The dot comes before the name, says nothing visible, and
-// tells a reader who cannot see it the same thing in words.
+// Place a small status circle to the left of each spawned child, green for active
+// and red for inactive, so active agents can be identified.
 test('native task labels lead, nicknames disambiguate duplicates, and actions keep stable IDs', () => {
   const root = document.createElement('div');
   const children = ['Hume', 'Newton'].map((name, i) => spawnedChild(`native-${i}`, {
@@ -3108,6 +2947,8 @@ test('native task labels lead, nicknames disambiguate duplicates, and actions ke
   }
 });
 
+// Place a status dot before each spawned name and expose equivalent
+// words to screen readers without adding visible status text.
 test('every Spawned row starts with a three-state status dot that is spoken, not written', () => {
   const root = document.createElement('div');
   const children = [
@@ -3134,8 +2975,7 @@ test('every Spawned row starts with a three-state status dot that is spoken, not
     expect(spoken?.textContent).toBe(phrase);
     expect(dot.textContent).toBe(phrase);
     expect(item.getAttribute('aria-label')).toBe(`${expected[id]![1]}: ${children.find((c) => c.id === id)!.name}`);
-    // The visible row text never carries the word; the phrase is the
-    // visually-hidden span and nothing else.
+    // Keep the spoken status in the visually hidden span only.
     const visible = Array.from(item.querySelectorAll(':scope *:not(.vh)'))
       .filter((node) => node.children.length === 0).map((node) => node.textContent ?? '');
     expect(visible.join(' ')).not.toMatch(/Active|Inactive|Status unknown/);
@@ -3158,7 +2998,7 @@ test('a read-only sub-agent offers to ask its parent to relay, and says whom it 
   button.click();
   expect(onAskParentRelay).toHaveBeenCalledWith('owner-1', 'child-1');
   expect(button.getAttribute('aria-label')).toBe('Ask Parent to relay a message');
-  // Patched, never rebuilt: the same node survives a refresh under the thumb.
+  // Preserve the relay control during redraw so a tap cannot lose its target.
   renderSession(root, 'child-1', state() as never, { ...h, onAskParentRelay } as never);
   expect(root.querySelector('[data-ask-parent-relay]')).toBe(button);
 });
@@ -3173,11 +3013,9 @@ test('the unidentified view loads earlier records from its own channel', () => {
   expect(onExpandGap.mock.calls[0]?.[0]).toBe('native-unattributed/owner-1');
 });
 
-// ---------- putting a red line away ----------
-//
-// Every red or yellow message on this screen carries the same 44px ×. A tap
-// hides that message for that event only: the key is the request's nonce, so
-// the next stop, pick-up or send that fails shows its line again.
+// Red and yellow outcomes use the common 44px dismiss control.
+// Key by request nonce so dismissal lasts for that event and a later
+// failed Stop, Pick up or Send still appears.
 
 test('a failed stop can be dismissed, stays dismissed for that stop, and the next one shows', () => {
   const root = document.createElement('div');
@@ -3234,11 +3072,11 @@ test('an undelivered message is dismissed whole, from the × in its red line', (
   expect(row.querySelector('.chat-fail')?.textContent).toBe('Not delivered — session not connected. Try again.');
   const close = row.querySelector('.chat-fail [data-dismiss]') as HTMLButtonElement;
   close.click();
-  // The bubble goes with its mark: left alone it would read as delivered.
+  // Remove the failed bubble with its status or it would imply delivery.
   expect(root.querySelector('[data-chat-status="undelivered"]')).toBeNull();
   expect(root.textContent).not.toContain('are you there?');
 
-  // Any later redraw of the same failure keeps it away; a new failure shows.
+  // Preserve dismissal across redraws without hiding a new failure.
   renderSession(root, 'm1', running({ chat, gap: { count: 2 } }), h);
   expect(root.querySelector('[data-chat-status="undelivered"]')).toBeNull();
   renderSession(root, 'm1', running({ chat: { ...chat, nonce: 'dismiss-chat-2' } }), h);
@@ -3258,9 +3096,9 @@ test('a native cancel nobody answered says it may still be running', () => {
   expect(root.querySelector('[data-native-cancel-status]')?.textContent).toBe('No answer — may still be running.');
 });
 
-// A word this build does not know is not a confirmed stop, so the line says
-// the session may still be running, in red, with the ×. A pick-up's unknown
-// word is red too: it is a failure, not something to wait on.
+// Unknown stop outcomes do not confirm exit. Show the possible running
+// state as a dismissible failure. Unknown pick-up outcomes also require
+// failure styling rather than pending status.
 test('a stop answered with an unknown word is red, dismissible, and says it may still be running', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({
@@ -3292,11 +3130,9 @@ test('the spawned pane offers its missing records in the same words as the conve
   expect(root.querySelector('[data-expand-native-gap]')?.textContent).toBe('Show 7 earlier');
 });
 
-// ---------- the thinking gears ----------
-//
-// Operator, verbatim: "change those messages to a little animation of two
-// engines rotating in just above the text-box on the right." On the look:
-// "Approve, mesh the gears".
+// Replace content-free thinking messages with two rotating, meshed gears just above
+// the composer's right side.
+// Show interlocking thinking gears above the right side of the composer.
 
 const thinkingTokens = { type: 'system', subtype: 'thinking_tokens', estimated_tokens: 50, estimated_tokens_delta: 50 };
 const gears = (root: HTMLElement) => root.querySelector('.composer [data-thinking]') as HTMLElement | null;
@@ -3333,8 +3169,6 @@ it('a stopped session shows no gears whatever its last record', () => {
   expect(gears(root)?.hidden).toBe(true);
 });
 
-// ---------- a Claude Code found running inside a resident ----------
-
 const foundRow = (over: Partial<ActivityRow> = {}): ActivityRow => ({
   id: 'found/owner-1/4242-987654321', name: 'experiments', state: 'running', last_activity: 5,
   harness: 'claude-code', workspace_id: 'ws', workspace_label: 'repo', parent_id: 'owner-1',
@@ -3357,9 +3191,9 @@ const stoppedChild: ActivityRow = {
   },
 };
 
-// Operator, 2026-10-27: found sessions show "under their resident",
-// read-only. Quantity: the words on the row, the control it opens with, and
-// the selection boxes present while the pane is in edit mode.
+// List found sessions under the resident that owns them.
+// Found sessions belong under their owner and are read-only.
+// Check the row text, open handler and absence of selection controls.
 test('a found row under its resident shows the label, its name and the hint, and no selection control in edit mode', () => {
   const root = document.createElement('div');
   const found = foundRow();
@@ -3376,7 +3210,7 @@ test('a found row under its resident shows the label, its name and the hint, and
   expect(open.querySelector('.spawned-task-label')?.textContent).toBe(FOUND_LABEL);
   expect(open.querySelector('.spawned-nickname')?.textContent).toBe('experiments');
   expect(item.querySelector('.hint')?.textContent).toBe(FOUND_HINT);
-  // No sentence about its stop scope or its kind: it is not a native task.
+  // A found process is not a native task. Do not attach native stop-scope wording.
   expect(item.textContent).not.toContain('Native task');
   expect(item.textContent).not.toContain('stop');
   open.click();
@@ -3415,8 +3249,8 @@ test('a bulk removal never names a found row', () => {
     ...stoppedChild, id: 'owner-1', name: 'Owner', parent_id: undefined, origin: 'operator',
     execution_owner_id: 'owner-1', authority_owner_id: 'owner-1',
   };
-  // A stopped owner whose found row has not yet left the map: the found row
-  // neither blocks the owner nor rides along in its removal.
+  // A stale found row may remain after its owner stops. It must neither
+  // block owner removal nor be included in the removal request.
   const rows = [owner, stoppedChild, foundRow()];
   expect(removalClosure(rows, 'owner-1').map((r) => r.id)).toEqual(['owner-1', 'child-1']);
   expect(closureBlocker(rows, owner)).toBeUndefined();

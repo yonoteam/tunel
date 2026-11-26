@@ -51,8 +51,6 @@ fn device(name: &str, req: &Request) -> Device {
     }
 }
 
-/// An open session for `peer()` and the generation a request arriving now
-/// would carry.
 fn opened(now: Instant) -> (PairingSessions, String, Option<u64>) {
     let s = PairingSessions::default();
     let id = s.open(peer(), "iPad", TTL, SUBNET, now).unwrap();
@@ -79,7 +77,8 @@ fn approve(s: &PairingSessions, id: &str, code: &str) -> ApproveOutcome {
     })
 }
 
-/// Polls the decision without waiting: the sender has already run or not.
+/// Poll once without waiting because the test has already executed the decision-producing
+/// operation.
 fn decided(ticket: &mut Ticket) -> Option<Decision> {
     futures_now(ticket.decision())
 }
@@ -128,7 +127,8 @@ fn a_host_process_is_refused_wrong_peer_without_the_test_seam() {
             "{host} was taken for the session's peer"
         );
     }
-    // The seam: only loopback counts, and only when asked.
+    // The explicit test override accepts loopback, but never the server’s own tunnel
+    // address.
     assert_eq!(
         s.submit(g, ip("10.7.0.1"), true, request("482913"), Instant::now())
             .err(),
@@ -225,7 +225,6 @@ fn an_approval_is_used_once_and_the_waiter_is_told() {
     }
     assert_eq!(approve(&s, &id, "482913"), ApproveOutcome::NoSession);
     assert_eq!(enrolments, 1);
-    // And a paired session takes no more requests.
     assert_eq!(
         submit(&s, g, peer(), other_request("123456")).err(),
         Some(PairRefusal::Expired)
@@ -276,7 +275,7 @@ fn a_closed_connection_withdraws_its_request_so_a_reload_can_submit() {
 
 #[test]
 fn close_and_approve_each_report_the_outcome_that_won() {
-    // Approval first: the close keeps the device.
+    // Closing after approval returns `CloseOutcome::AlreadyPaired` and preserves enrolment.
     let (s, id, g) = opened(Instant::now());
     let _t = submit(&s, g, peer(), request("482913")).unwrap();
     assert!(matches!(
@@ -289,10 +288,10 @@ fn close_and_approve_each_report_the_outcome_that_won() {
             device_id: "ab".repeat(32)
         }
     );
-    // Asked again, after the session is gone, still the same answer.
     assert!(matches!(s.close(&id), CloseOutcome::AlreadyPaired { .. }));
 
-    // Close first: the approval finds nothing, and the waiter is told.
+    // Approving after closure returns `ApproveOutcome::NoSession` without enrolment, and
+    // the waiter receives `PairRefusal::Expired`.
     let (s, id, g) = opened(Instant::now());
     let mut ticket = submit(&s, g, peer(), request("482913")).unwrap();
     assert_eq!(s.close(&id), CloseOutcome::Cancelled);
@@ -374,13 +373,13 @@ fn one_session_at_a_time_and_open_checks_what_it_is_given() {
         s.open(peer(), "x", Duration::ZERO, SUBNET, now).err(),
         Some(OpenRefusal::BadTtl)
     );
-    // A session that ran out does not hold the next one off.
+    // An expired session must release capacity for the next open.
     s.open(peer(), "x", TTL, SUBNET, now).unwrap();
     assert!(s.open(peer(), "y", TTL, SUBNET, now + TTL).is_ok());
 }
 
-/// An approval that lands as the phone's wait runs out is not lost: the
-/// withdrawal finds the decision already sent.
+/// If approval precedes withdrawal at the phone’s deadline, return the already-sent
+/// `Decision::Paired` rather than losing the completed enrolment.
 #[test]
 fn a_withdrawal_after_an_approval_still_yields_paired() {
     let (s, id, g) = opened(Instant::now());
@@ -395,8 +394,8 @@ fn a_withdrawal_after_an_approval_still_yields_paired() {
     }
 }
 
-/// With no decision sent, a withdrawal answers nothing and frees the slot,
-/// and a later approval finds nothing to enrol.
+/// Withdrawal before a decision frees the request slot. A subsequent approval must return
+/// `ApproveOutcome::NoRequest`.
 #[test]
 fn a_withdrawal_before_any_decision_frees_the_request() {
     let (s, id, g) = opened(Instant::now());
@@ -406,8 +405,8 @@ fn a_withdrawal_before_any_decision_frees_the_request() {
     assert_eq!(approve(&s, &id, "482913"), ApproveOutcome::NoRequest);
 }
 
-/// The backstop: the phone this session paired asks again with the same keys
-/// and is told it paired. Different keys, or another peer, are not.
+/// A retry from the session peer with the paired keys returns `Submitted::AlreadyPaired`.
+/// Different keys or a different peer must not recover that enrolment.
 #[test]
 fn the_paired_keys_asking_again_from_the_peer_are_told_paired() {
     let now = Instant::now();
@@ -439,8 +438,9 @@ fn the_paired_keys_asking_again_from_the_peer_are_told_paired() {
     );
 }
 
-/// The peer comes first: an address other than the session's reads
-/// `wrong_peer` whether its request is late, unbound or after a pairing.
+/// Validate the peer before session generation or pairing state. A different address must
+/// receive `PairRefusal::WrongPeer` even after approval or with a stale or absent
+/// generation.
 #[test]
 fn a_non_peer_reads_wrong_peer_whatever_state_the_session_is_in() {
     let now = Instant::now();
@@ -461,8 +461,9 @@ fn a_non_peer_reads_wrong_peer_whatever_state_the_session_is_in() {
     );
 }
 
-/// The backstop ends with the session's original lifetime, even though the
-/// paired session itself waits for the desk to close it.
+/// The session allows `Submitted::AlreadyPaired` retries only within the original
+/// session lifetime, even while completed session state remains available for desk
+/// closure.
 #[test]
 fn the_backstop_ends_at_the_sessions_deadline() {
     let now = Instant::now();

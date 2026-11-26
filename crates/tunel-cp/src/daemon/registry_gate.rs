@@ -1,45 +1,43 @@
 //! The registry's local ordering gate, kept apart from the rest of `Cp`.
 //!
-//! `Registry::load_or_create` takes an OS-level file lock (`lockfile.rs`)
-//! that is what actually coordinates the daemon and one-shot CLIs across
-//! processes; see its own doc comment. `RegistryGate`'s `Mutex<()>` only
-//! orders this process's own threads ahead of that file lock, so concurrent
-//! local writers queue instead of retrying the file open. Neither lock is
-//! about the shims.
+//! `Registry::load_or_create` takes an OS-level file lock (`lockfile.rs`),
+//! which serialises the daemon and one-shot CLIs across processes (see its
+//! doc comment). `RegistryGate`'s `Mutex<()>` only serialises this process's
+//! own threads before they take that file lock, so concurrent local writers
+//! queue on the mutex instead of retrying the file open. Neither lock covers
+//! the shim connections.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+#[cfg(debug_assertions)]
+use super::lock_order::{Held, Rank};
 use crate::registry::Registry;
 
 /// Reopens the locked registry for every transaction.
 ///
-/// Deliberately holds nothing of `Cp`: `daemon/mod.rs` documents a lock order
-/// in four places — registry before shims, never the reverse, and the
-/// pending-approvals map (`daemon/approvals.rs`'s `Approvals`) never held
-/// across a registry call. This type cannot itself reach `Cp::shims` or
-/// `Cp::approvals`, because it holds only a path and its own ordering mutex
-/// — unlike the `with_registry` method this replaced, which lived on `Cp`
-/// and so could have been extended to reach them without so much as
-/// changing its signature.
+/// The type deliberately holds nothing of `Cp`, only the registry path and its
+/// own ordering mutex, so it cannot reach `Cp::shims` or `Cp::approvals`. A
+/// method on `Cp` could be extended to lock them without a change to its
+/// signature, and this type cannot. The lock order, including the rule for
+/// the `Shims` connection table, is in `lock_order.rs`. The pending-approvals
+/// map (`Approvals` in `daemon/approvals.rs`) is never held across a registry
+/// call.
 ///
-/// This does not, by itself, stop a caller's closure from separately
-/// capturing `self: &Cp` at a call site inside `impl Cp` and reaching the
-/// shims that way. `Cp`'s fields are all interior-mutable (`Mutex`,
-/// `AtomicU64`, ...), so a closure that locks `self.shims` inside
-/// `self.registry.with(...)` borrow-checks fine: both are shared borrows of
-/// disjoint fields, and shared borrows never conflict, no matter how many of
-/// them are live at once. **One caller does exactly that**, on purpose:
-/// `Cp::promote_if_fresh` reads `self.shims` inside the transaction, because
-/// the question it asks — is this connection older than the state it is about
-/// to overwrite? — is only answerable against the write it is ordered with,
-/// and reading the answer before entering the transaction is check-then-act
-/// against the very lock that orders the race. It takes the locks in the
-/// documented order, registry then shims. What this type buys is therefore
-/// narrower than "nobody reaches the shims", and still real: reaching them is
-/// a visible act at a call site inside `impl Cp` rather than something a
-/// registry helper could acquire by accident, and the type such a helper would
-/// naturally be written against cannot see `Cp` at all.
+/// The type does not stop a closure written inside `impl Cp` from capturing
+/// `self: &Cp` and locking `self.shims` inside `self.registry.with(...)`.
+/// `Cp`'s fields are all interior-mutable (`Mutex`, `AtomicU64`, ...), so
+/// both are shared borrows of disjoint fields, and shared borrows never
+/// conflict. **One caller does this on purpose.** `Cp::promote_if_fresh`
+/// reads `self.shims` inside the transaction, because its question (is this
+/// connection older than the state the transaction is about to overwrite?)
+/// has a correct answer only while the registry write it is ordered with is
+/// held. Reading the answer before the transaction would be a check-then-act
+/// race against the lock that serialises the two. That caller takes the locks
+/// in the order `lock_order.rs` gives. The guarantee is therefore narrower
+/// than "no registry transaction reaches the shims": reaching them is a
+/// visible act at a call site inside `impl Cp`, and a registry helper written
+/// against this type cannot acquire them by accident.
 pub(crate) struct RegistryGate {
     lock: Mutex<()>,
     path: PathBuf,
@@ -53,29 +51,44 @@ impl RegistryGate {
         }
     }
 
-    /// Blocking registry transaction. The file and its lock, not this
-    /// process's mutex, coordinate daemon and one-shot CLIs.
+    /// Runs `f` in a registry transaction, waiting for the local mutex and
+    /// then the file lock. The file lock, not this process's mutex,
+    /// serialises the daemon with one-shot CLIs.
     pub(crate) fn with<T>(
         &self,
         f: impl FnOnce(&mut Registry) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        #[cfg(debug_assertions)]
+        let _order = Held::enter(Rank::Registry, &self.lock, None);
         let _guard = self.lock.lock().expect("registry lock");
         let mut registry = Registry::load_or_create(&self.path)?;
         f(&mut registry)
     }
 
-    /// Nonblocking registry transaction, for a caller that must not wait
-    /// behind another writer. The heartbeat's activity map is what needs it:
-    /// a tick that queues is a heartbeat that arrives late, and a late
-    /// heartbeat is the phone telling the operator the kill switch may be
-    /// down. It retries on the next tick, so nothing is lost by declining.
+    /// Runs `f` in a registry transaction only when neither the local mutex
+    /// nor the file lock is held by another writer, and returns `Ok(None)`
+    /// otherwise. The heartbeat's activity map calls it: a tick that waits
+    /// behind another writer sends its heartbeat late, and on a late heartbeat
+    /// the phone tells the operator the kill switch may be down. The heartbeat
+    /// retries on its next tick, so declining loses nothing.
     pub(crate) fn try_with<T>(
         &self,
         f: impl FnOnce(&mut Registry) -> anyhow::Result<T>,
     ) -> anyhow::Result<Option<T>> {
+        // A polled acquisition cannot hang, so the check before it skips the
+        // same-lock rule. Once acquired, the lock is checked and recorded like
+        // a blocking acquisition.
+        #[cfg(debug_assertions)]
+        super::lock_order::before_poll(
+            Rank::Registry,
+            super::lock_order::identity(&self.lock),
+            None,
+        );
         let Ok(_guard) = self.lock.try_lock() else {
             return Ok(None);
         };
+        #[cfg(debug_assertions)]
+        let _order = Held::enter(Rank::Registry, &self.lock, None);
         let Some(mut registry) = Registry::try_load_or_create(&self.path)? else {
             return Ok(None);
         };
@@ -92,12 +105,11 @@ mod tests {
 
     use super::RegistryGate;
 
-    /// The heartbeat's whole guarantee is that a tick never queues behind a
-    /// writer: `try_with` must answer `Ok(None)` instead of waiting while
-    /// another transaction is in flight. This pins that by holding `with`
-    /// open on one thread and reading `try_with`'s result through a channel
-    /// with a bound, so a regression to blocking fails the assertion instead
-    /// of hanging the suite.
+    /// A heartbeat tick must never wait behind a writer, so `try_with` must
+    /// return `Ok(None)` while another transaction is in progress. The test
+    /// holds `with` open on one thread and receives `try_with`'s result
+    /// through a channel with a timeout, so a regression to blocking fails the
+    /// assertion instead of hanging the suite.
     #[test]
     fn a_parked_transaction_makes_try_with_decline_rather_than_wait() {
         let tmp = tempfile::tempdir().unwrap();
@@ -140,10 +152,10 @@ mod tests {
         holder.join().unwrap();
     }
 
-    /// The missing "concurrent registry transactions through one shared `Cp`"
-    /// exercise, pinned at the type that actually owns the ordering: two
-    /// threads driving the same gate must never both be inside a transaction
-    /// at once.
+    /// Two threads running transactions through one gate are never inside a
+    /// transaction at the same time. The test runs against `RegistryGate`, the
+    /// type that serialises the transactions, rather than through a shared
+    /// `Cp`.
     #[test]
     fn concurrent_transactions_through_one_gate_are_exclusive() {
         let tmp = tempfile::tempdir().unwrap();

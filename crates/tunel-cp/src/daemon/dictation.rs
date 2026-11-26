@@ -1,6 +1,8 @@
-//! Ephemeral dictation bridge. One supervisor owns every session on one
-//! ingress connection; service readers/writers own no Cp or control-link lock.
-//! Only the supervisor selects recipients and wins terminal transitions.
+//! The dictation bridge between the ingress link and the speech service. It
+//! stores nothing on disk. One supervisor thread manages every session on one
+//! ingress connection, and the service reader and writer threads take no `Cp`
+//! or control-link lock. Only the supervisor chooses a result's recipient and
+//! applies a session's terminal transition.
 
 use super::{commands, frame, Cp};
 use crate::registry::{Registry, ResidentRecord};
@@ -41,8 +43,9 @@ pub(crate) struct Bridge {
 }
 
 impl Bridge {
-    /// Wake the ingress reader without closing the write half needed for
-    /// per-request Terminal acknowledgements during supervisor cleanup.
+    /// Unblocks the ingress reader by shutting down only the read half. The
+    /// write half stays open for the per-request Terminal acknowledgements
+    /// sent during supervisor cleanup.
     pub(crate) fn stop_reading(&self) {
         if let Some(stream) = self.ingress.lock().expect("dictation ingress").as_ref() {
             let _ = stream.shutdown(Shutdown::Read);
@@ -57,7 +60,8 @@ impl Bridge {
     }
 }
 
-/// Priority-ordered, UTF-8 bounded prompt terms. No source contents are logged.
+/// Prompt terms in priority order, bounded in UTF-8 bytes. The contents of the
+/// sources they come from are never logged.
 pub struct Vocabulary(pub Vec<String>);
 
 impl Vocabulary {
@@ -82,8 +86,9 @@ impl Vocabulary {
                 vocabulary.0.push(term.to_owned());
             }
         };
-        // NONBLOCK keeps a misconfigured FIFO from wedging the bridge. Only a
-        // regular file contributes terms; take bounds allocation and reading.
+        // `O_NONBLOCK` keeps a misconfigured FIFO from blocking the bridge.
+        // Only a regular file contributes terms, and `take` bounds both the
+        // allocation and the read.
         if let Ok(file) = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -96,9 +101,9 @@ impl Vocabulary {
                     .read_to_end(&mut text)
                     .is_ok()
                 {
-                    // Never turn an incomplete last line at the read ceiling
-                    // into a different vocabulary term. Invalid UTF-8 skips
-                    // only its own line.
+                    // A last line cut off at the read ceiling is dropped, not
+                    // added as a truncated term. Invalid UTF-8 skips only its
+                    // own line.
                     let mut lines = text.split(|b| *b == b'\n').peekable();
                     while let Some(line) = lines.next() {
                         if metadata.len() > OPERATOR_FILE_MAX_BYTES && lines.peek().is_none() {
@@ -127,8 +132,9 @@ impl Vocabulary {
                 add(&name);
             }
         }
-        // The schema already bounds production contexts. Bound this helper's
-        // explicit inputs too, skipping a term cut at the input ceiling.
+        // The wire schema already bounds the contexts received from a phone.
+        // This helper bounds its explicit inputs too, skipping a term cut at
+        // the input ceiling.
         for context in [left, right] {
             let mut end = context.len().min(DICTATION_CONTEXT_MAX_BYTES);
             while !context.is_char_boundary(end) {
@@ -148,8 +154,9 @@ impl Vocabulary {
     }
 }
 
-/// A non-waiting connect: a full Unix accept backlog must not hold shutdown
-/// or another session's deadline. EAGAIN is an unavailable admission.
+/// Connects without waiting, so a full Unix accept backlog cannot delay
+/// shutdown or another session's deadline. `EAGAIN` is reported as admission
+/// unavailable.
 fn connect(path: &Path) -> io::Result<UnixStream> {
     let bytes = path.as_os_str().as_bytes();
     // SAFETY: zero is valid initialization for sockaddr_un; all used fields
@@ -291,8 +298,9 @@ impl Session {
             audio_through_ms: 0,
             final_deadline: None,
         };
-        // Start is the first command on a new bounded writer. Even descriptor
-        // or worker failure returns only fixed metadata, never the prompt.
+        // Start is the first command queued on the new bounded writer. A
+        // descriptor or worker failure returns only fixed metadata, never the
+        // prompt.
         if session.queue(start.0, start.1).is_err() {
             return Err(io::Error::other("dictation writer unavailable"));
         }
@@ -320,8 +328,9 @@ impl Session {
     }
 
     fn close(&mut self) {
-        // Close every cloned descriptor before joining either blocked worker.
-        // Drop the sender next; a writer parked on recv must unblock too.
+        // Shuts down every cloned descriptor before joining either blocked
+        // worker, then drops the sender so a writer blocked on `recv` returns
+        // too.
         let _ = self.stream.shutdown(Shutdown::Both);
         self.writer.take();
         if let Some(reader) = self.reader.take() {
@@ -330,7 +339,7 @@ impl Session {
         if let Some(writer) = self.writer_thread.take() {
             let _ = writer.join();
         }
-        // Queued PCM belongs to the joined writer and is now dropped.
+        // PCM queued for the joined writer was dropped with it.
         while self.events.try_recv().is_ok() {}
         self.pcm_bytes = 0;
     }
@@ -343,7 +352,7 @@ impl Drop for Session {
 }
 
 fn direct<T: Serialize>(cp: &Cp, binding: &Binding, kind: &str, payload: T) {
-    if cp.stopping() {
+    if cp.shutdown.stopping() {
         return;
     }
     #[cfg(feature = "testing")]
@@ -391,9 +400,10 @@ fn failed(
 
 struct Relay {
     stream: UnixStream,
-    // An already-terminal session can still have packets in the two bounded
-    // ingress queues. Remember more ids than those queues can carry, without
-    // retaining an unbounded history over a long-lived daemon connection.
+    // A session that has already ended can still have packets in the two
+    // bounded ingress queues. This holds more ids than those queues can carry,
+    // without keeping an unbounded history over a long-lived daemon
+    // connection.
     retired: VecDeque<String>,
 }
 
@@ -609,7 +619,8 @@ fn ingress(
             }
         }
         DictationIngress::Cancel { .. } => {
-            // Best effort notification, followed by authoritative socket close.
+            // The cancel command is best effort. Closing the socket is what
+            // ends the session at the service.
             let _ = session.queue(AsrCommand::Cancel { ingress_id: id }, Vec::new());
             return end(cp, relay, session, None);
         }
@@ -716,8 +727,9 @@ fn poll_service(
                 DictationFailureReason::Timeout,
             ));
         } else {
-            // Drain queued events before interpreting EOF: Final followed by
-            // service close must still be Final, never a spurious failure.
+            // Queued events are drained before EOF is interpreted, so a Final
+            // followed by the service closing its socket still ends as Final,
+            // not as a failure.
             for _ in 0..DICTATION_RELAY_CAPACITY {
                 let Ok(event) = session.events.try_recv() else {
                     break;
@@ -737,8 +749,9 @@ fn poll_service(
                     {
                         outcome = Some((stage, reason));
                     } else if ingress_id == id && stage == session.stage() {
-                        // Service failures use a closed typed vocabulary and
-                        // can never supply text or an alternate recipient.
+                        // A service failure is one of a closed set of typed
+                        // reasons, so it can never carry text or name another
+                        // recipient.
                         outcome = Some((stage, reason));
                     } else {
                         outcome = Some((session.stage(), DictationFailureReason::Unavailable));
@@ -799,7 +812,7 @@ fn serve(cp: &Arc<Cp>, relay: UnixStream) -> io::Result<()> {
     let epoch = Instant::now();
     let mut malformed = false;
     let result = (|| {
-        while !cp.stopping() {
+        while !cp.shutdown.stopping() {
             match ingress_packets.recv_timeout(TICK) {
                 Ok(Ok((header, body))) => ingress(
                     cp,
@@ -820,7 +833,8 @@ fn serve(cp: &Arc<Cp>, relay: UnixStream) -> io::Result<()> {
         }
         Ok(())
     })();
-    // EOF and daemon shutdown are cancellation, never transcript production.
+    // EOF and daemon shutdown cancel the open sessions and never produce a
+    // transcript.
     for (_, session) in sessions.drain() {
         let outcome = malformed.then_some((
             DictationFailureStage::Upload,
@@ -836,11 +850,11 @@ fn serve(cp: &Arc<Cp>, relay: UnixStream) -> io::Result<()> {
 
 pub(crate) fn dial_loop(cp: &Arc<Cp>) {
     let path = dictation_ingress_socket_beside(&cp.cfg.tunnel_socket);
-    while !cp.stopping() {
+    while !cp.shutdown.stopping() {
         if let Ok(stream) = connect(&path) {
             if let Ok(clone) = stream.try_clone() {
                 *cp.dictation.ingress.lock().expect("dictation ingress") = Some(clone);
-                if !cp.stopping() {
+                if !cp.shutdown.stopping() {
                     let _ = serve(cp, stream);
                 }
                 cp.dictation
@@ -850,7 +864,7 @@ pub(crate) fn dial_loop(cp: &Arc<Cp>) {
                     .take();
             }
         }
-        cp.park(REDIAL);
+        cp.shutdown.park(REDIAL);
     }
 }
 
@@ -869,8 +883,9 @@ mod tests {
                 .set_read_timeout(Some(proto::testing::WAIT))
                 .unwrap();
             let (writer, receiver) = mpsc::sync_channel::<ServicePacket>(DICTATION_RELAY_CAPACITY);
-            // The real writer's receiver is gone before dispatch, precisely
-            // the race where its failure flag has not yet been polled.
+            // The receiver is dropped before dispatch, reproducing the race in
+            // which the real writer has exited but its failure flag has not yet
+            // been polled.
             std::thread::spawn(move || drop(receiver)).join().unwrap();
             let (_events, events) = mpsc::sync_channel(DICTATION_RELAY_CAPACITY);
             let session = Session {

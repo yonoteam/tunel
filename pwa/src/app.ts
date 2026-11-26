@@ -18,7 +18,19 @@ import { renderBrowser } from './views/browse.js';
 import { renderWorkspaces } from './views/workspaces.js';
 import { opensAsApp, renderFiles } from './views/files.js';
 import { renderPreview } from './views/preview.js';
+import { releaseDetachedPdfFrames } from './views/pdf-frame.js';
 import { renderAppFrame } from './views/app-frame.js';
+import {
+  clearEditor, editorCaughtUp, editorIn, editorSaved, hasRenderedView, linkSpellings, linkTargets, renderEditorScreen,
+  type EditorModule, type EditorScreenView,
+} from './views/editor-screen.js';
+import { pathCandidates } from './views/markdown.js';
+import { residentDisplayName } from './views/parts.js';
+import { fitsWithWorstCase, prepareSave, sha256Hex } from './upload.js';
+import { EDIT_MAX_BYTES } from './model/editor-limits.js';
+import { isMarkdown, switchable, texPdfSibling, utf8Bytes } from './model/editor-doc.js';
+import type { PreparedSave } from './model/editor-save.js';
+import type { EditorDoc } from './model/types.js';
 import { FoundFollow, renderFoundConversation } from './views/found-conversation.js';
 import type { WindowHeight } from './views/reader-span.js';
 import type {
@@ -39,12 +51,14 @@ import {
   conversationChannel, descendants, groupWorkspaces, nativeControls, unidentifiedOwnerOf,
 } from './model/workspaces.js';
 import { projectSession } from './model/session-projection.js';
-import { PathMessageCache, nextCandidates, pathRequestAllowed, performPathEffect } from './model/path-links.js';
 import {
-  closeBrowser, clearBrowseError, openFiles, closeFiles, listDir, readFile, openPath, openPathLink, readerIdle,
+  PathMessageCache, nextCandidates, nextFileBatch, pathRequestAllowed, performPathEffect,
+} from './model/path-links.js';
+import {
+  closeBrowser, clearBrowseError, openFiles, closeFiles, listDir, openPath, openPathLink, readerIdle,
   openCompact, closeCompact, openModelPicker, closeModelPicker,
   openPreview, closePreview,
-  openApp, reopenApp, closeApp, openAppSource, closeAppSource,
+  openApp, reopenApp, closeApp, closeReader, NOT_EDITED, type EditedReport,
 } from './model/navigation.js';
 import { expandGap } from './model/trace.js';
 import { send as sendChat, recordSent, notSent, draftChanged } from './model/chat.js';
@@ -68,26 +82,24 @@ import {
   initialCommitWatch, commitConnected, commitSaw, moveToCandidate, type CommitStep, type CandidateEnv,
 } from './model/deploy.js';
 import type { AppState, Effect } from './model/types.js';
-import { DictationController } from './dictation.js';
+import { DictationController, type DictationSurface } from './dictation.js';
 import { rowsUnion } from './model/finished.js';
 
-// Substituted at build time with the same name the service worker gives its
-// shell cache — derived from the bytes of every asset shipped, so it moves
-// whenever any of them does. Declared rather than imported: the value has to be
-// baked into these bytes to identify them.
+// Embed the worker's content-derived shell cache name in the bundle at
+// build time. It must identify these executing bytes, rather than be read
+// from an external module or cache.
 declare const __BUILD_ID__: string;
 declare const __APP_VERSION__: string;
 declare const __APP_RELEASED__: boolean;
 
-/** The `/ws` address of the origin this page was loaded from. A code pairing
- *  has no printed bundle to name one, and the app ships under
- *  `connect-src 'self'`, so this origin is the only one it could dial. */
+/** Code pairing has no printed bundle URL. Connect to this page's origin,
+ * which is also the only origin allowed by `connect-src 'self'`. */
 function wsUrlHere(): string {
   return `${location.protocol === 'http:' ? 'ws:' : 'wss:'}//${location.host}/ws`;
 }
 
-/** The server's Noise key, from the origin this page already trusts. A 404 is
- *  a server older than the route, which pairs only by pasted text. */
+/** Fetch the Noise key from this page's trusted origin. A 404 indicates
+ * a server without code pairing, which supports pasted bundles only. */
 async function fetchServerKey(): Promise<string | 'old-server'> {
   const res = await fetch('/server-key', { cache: 'no-store' });
   if (res.status === 404) return 'old-server';
@@ -103,7 +115,6 @@ export function wsTransport(url: string): Transport {
   ws.binaryType = 'arraybuffer';
   const bin: ((b: Uint8Array) => void)[] = [];
   const closeCbs: (() => void)[] = [];
-  // Only binary protocol payloads enter the connection decoder.
   ws.addEventListener('message', (ev) => {
     if (ev.data instanceof ArrayBuffer) for (const cb of bin) cb(new Uint8Array(ev.data));
   });
@@ -118,14 +129,24 @@ export function wsTransport(url: string): Transport {
   };
 }
 
-/** The key, in this tab's `sessionStorage`, naming the candidate build the
- *  page last reloaded itself for. It is not commit state — nothing decides a
- *  commit by it — only what stops a page that reloads and is still on the
- *  old build from reloading again, which an in-memory flag cannot do because
- *  the reload discards it. */
+/** The key names storage for the candidate build last attempted by this tab's reload. This
+ * prevents another reload if the page still loads the old build. Use
+ * `sessionStorage` because an in-memory flag is lost on reload. This key
+ * does not decide whether to send a deploy commit. */
 const RELOADED_FOR_KEY = 'tunel-reloaded-for-build';
 
-/** The page as `moveToCandidate` needs it. */
+/** Set by `run` while it runs: save the open editor's changes in place,
+ * settling once that save has its answer or its deadline. */
+let saveBeforeReload: (() => Promise<void>) | null = null;
+
+/** Reload the page once the open editor's changes are saved. Edits are held
+ * only in memory, so a deploy reload would otherwise take them with it. */
+function reloadAfterSaving(reload: () => void = () => location.reload()): void {
+  const save = saveBeforeReload;
+  if (!save) { reload(); return; }
+  void save().then(reload, reload);
+}
+
 const candidateEnv: CandidateEnv = {
   hasController: () => 'serviceWorker' in navigator && navigator.serviceWorker.controller !== null,
   update: async () => {
@@ -133,19 +154,18 @@ const candidateEnv: CandidateEnv = {
     if (!reg) throw new Error('no service-worker registration');
     await reg.update();
   },
-  reload: () => location.reload(),
+  reload: () => reloadAfterSaving(),
   reloadedFor: () => {
     try { return sessionStorage.getItem(RELOADED_FOR_KEY); } catch { return null; }
   },
   markReloaded: (build) => {
-    try { sessionStorage.setItem(RELOADED_FOR_KEY, build); } catch { /* storage refused: reload anyway */ }
+    try { sessionStorage.setItem(RELOADED_FOR_KEY, build); } catch { /* Attempt reload even when storage is unavailable. */ }
   },
 };
 
-/** The key, in `localStorage`, holding the request ids whose "Update
- *  installed" result has been drawn once (a JSON array, newest last). It is
- *  `localStorage` and not `sessionStorage` because the point is that a reload
- *  or a later visit does not show the result again. */
+/** Persist installed-result request ids as a newest-last JSON array.
+ * Use `localStorage` so reloads and later visits do not show those results
+ * again, including visits after this tab closes. */
 const INSTALLED_SEEN_KEY = 'tunel-installed-seen';
 
 function loadInstalledSeen(): string[] {
@@ -155,8 +175,8 @@ function loadInstalledSeen(): string[] {
   } catch { return []; }
 }
 
-/** The key, in `localStorage`, holding the root requests whose result this
- *  device has shown to the end (`RootState.done`), for the same reason. */
+/** Persist root requests shown to completion (`RootState.done`) across
+ * reloads and later visits so their results do not reappear. */
 const ROOT_DONE_KEY = 'tunel-root-done';
 
 function loadRootDone(): string[] {
@@ -167,19 +187,17 @@ function loadRootDone(): string[] {
 }
 
 function saveRootDone(ids: readonly string[]): void {
-  try { localStorage.setItem(ROOT_DONE_KEY, JSON.stringify(ids)); } catch { /* storage refused: it may show again */ }
+  try { localStorage.setItem(ROOT_DONE_KEY, JSON.stringify(ids)); } catch { /* Without storage, this result can reappear on a later visit. */ }
 }
 
 function saveInstalledSeen(ids: readonly string[]): void {
-  try { localStorage.setItem(INSTALLED_SEEN_KEY, JSON.stringify(ids)); } catch { /* storage refused: it may show again */ }
+  try { localStorage.setItem(INSTALLED_SEEN_KEY, JSON.stringify(ids)); } catch { /* Without storage, this result can reappear on a later visit. */ }
 }
 
-/** A deploy result with no card in memory, drawn as a status line in the
- *  landing's deploy slot — the common case after the app reloads onto a new
- *  build, when the stage was consumed and the replay carries only a result.
- *  The slot is the view's; while a card is held the view fills it and this
- *  stays out of the way (`result` is passed as null). A line the operator
- *  dismissed stays dismissed: `renderDeployStatus` answers null for it. */
+/** The renderer shows standalone deploy results in the landing's deploy slot, commonly
+ * after reload when replay contains a result but no card. Pass null while
+ * the view displays a card, since that view owns the slot then. A dismissed
+ * result produces no node from `renderDeployStatus` and stays dismissed. */
 function drawDeployStatus(root: HTMLElement, result: Parameters<typeof renderDeployStatus>[0] | null): void {
   const slot = root.querySelector('[data-home-deploy]');
   if (!slot) return;
@@ -190,16 +208,16 @@ function drawDeployStatus(root: HTMLElement, result: Parameters<typeof renderDep
   else old?.remove();
 }
 
-/** Reloads when an existing service-worker controller is replaced so the page
- *  uses the replacement's cached bundle immediately. Requiring an existing
- *  controller avoids a first-install reload, and `reloading` prevents a loop. */
+/** Reload once when an existing worker controller changes, so the page
+ * uses its new bundle immediately. Requiring an existing controller
+ * avoids a reload on first installation. */
 function reloadWhenTheWorkerChanges(): void {
   if (!('serviceWorker' in navigator) || !navigator.serviceWorker.controller) return;
   let reloading = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (reloading) return;
     reloading = true;
-    location.reload();
+    reloadAfterSaving();
   });
 }
 
@@ -219,7 +237,7 @@ async function main(): Promise<void> {
     let codeConn: Conn | null = null;
     const enter = async (paired: PairedState, conn: Conn | null) => {
       await savePairedState(paired);
-      conn?.dispose(); // close the pairing transport before run() opens the resume socket
+      conn?.dispose(); // Close pairing before `run()` opens the resume connection.
       location.hash = '';
       await run(paired, keys, cache, root);
     };
@@ -259,97 +277,91 @@ async function main(): Promise<void> {
   await run(state, keys, cache, root);
 }
 
-// Direct consumers can own and await the connected app lifecycle independently
-// of the import-time pairing path. The returned handle's `stop()` disposes the
-// `Conn` this function builds and never otherwise hands back — the only way a
-// caller that does not own the connection can close it and its reconnect
-// timer, rather than leaving it retrying a dead server for the life of the
-// process.
-/** The start of a message asking a parent to pass words to one of its
- *  sub-agents, in that harness's own tool name. The sub-agent is named by its
- *  task, which is how the parent asked for it. */
+/** Draft a relay through the parent's harness-specific messaging tool.
+ * Identify the child by its task label, which the parent used to launch it. */
 export function relayDraft(child: { harness?: string; native_task_label?: string; name: string }): string {
   const tool = child.harness === 'codex' ? 'send_message' : 'SendMessage';
   return `Use ${tool} to send your sub-agent "${child.native_task_label ?? child.name}" this message: `;
 }
 
-/** The stored display preferences, asked for when the module loads rather
- *  than inside `run`: by the time `run` awaits it the read is long settled,
- *  so the wait is one resolved promise and not a fresh IndexedDB round trip.
- *  A store that cannot be read draws the defaults. */
+/** Start the preferences read at module load so the first `run` usually
+ * awaits an already settled promise rather than a new IndexedDB task.
+ * Use defaults if storage cannot be read. */
 async function readDisplayPrefs(): Promise<DisplayPrefs> {
   try { return await loadDisplayPrefs(); } catch { return DEFAULT_DISPLAY_PREFS; }
 }
-/** What the store last answered, kept so a later `run` has something to
- *  draw from at once. */
+/** The latest preferences let subsequent `run` calls render immediately. */
 let displayPrefsLastRead: DisplayPrefs = DEFAULT_DISPLAY_PREFS;
-/** Used once, by the page's first `run`. A second `run` in the same page (a
- *  test reopening the app, say) draws from the last answer and asks the store
- *  again without waiting on it: an IndexedDB read waits on a real task, and a
- *  second `run` blocked on one hangs wherever the clock is not real. */
+/** Await this read only for the page's first `run`. Later calls render
+ * from the last answer and refresh asynchronously. Blocking those calls
+ * on an IndexedDB task can hang tests whose clock is fake. */
 let displayPrefsAtStart: Promise<DisplayPrefs> | null = readDisplayPrefs().then((p) => (displayPrefsLastRead = p));
 
-export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPairedState>>>, keys: Awaited<ReturnType<typeof loadOrCreateDeviceKeys>>, cache: TraceCache, root: HTMLElement, opts: { installedVisibleMs?: number } = {}): Promise<{ stop(): void }> {
-  // A page carrying no touch listeners at all leaves every touch to the
-  // engine's own gesture arbitration. On iOS the first tap after a text-editing
-  // session ends is then claimed natively and never reaches the page, so a
-  // control needs a second tap. Registering one document-wide touch listener
-  // gives the page a touch-event region and routes the tap as a DOM event.
-  // The handler is deliberately empty: registration is the whole mechanism, and
-  // passive+capture keeps it out of the way of scrolling and of every other
-  // listener.
+// The returned `stop()` handle closes this function's private connection
+// and reconnect timer. Direct consumers can await startup and close the app
+// without access to that connection.
+export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPairedState>>>, keys: Awaited<ReturnType<typeof loadOrCreateDeviceKeys>>, cache: TraceCache, root: HTMLElement, opts: {
+  installedVisibleMs?: number;
+  /** Loads the editor bundle, once, when a file is first opened. */
+  loadEditor?: () => Promise<EditorModule>;
+  /** Reloads the page for a new build. */
+  reload?: () => void;
+} = {}): Promise<{ stop(): void }> {
+  // Register a touch-event region for iOS. Without any touch listeners,
+  // native gesture arbitration can consume the first tap after text editing,
+  // requiring a second tap to activate a control. Registration is sufficient:
+  // the empty passive capture handler preserves scrolling and other listeners.
   document.addEventListener('touchstart', () => {}, { capture: true, passive: true });
-  // Everything this app knows, as one value: ten slices, each owned by a
-  // module under `model/` that only ever touches its own. `model/app-model.ts`
-  // routes an event to its owner and is the only place a rule spanning two of
-  // them lives — a lost link disarming the removal mode, a launch reaching
-  // navigation, trace, activity and lifecycle at once. What is left here is
-  // the shell: the DOM, the connection, and performing the effects a
-  // transition asks for.
+  // Each model module updates its own state slice. The `apply` function
+  // in model/app-model.ts coordinates rules across slices, such as link
+  // loss closing removal mode and launch updates across navigation, trace,
+  // activity and lifecycle. This shell owns DOM, connection and effect execution.
   let appState: AppState = {
     ...initialState,
     deploy: { ...initialState.deploy, installedSeen: loadInstalledSeen() },
     root: { ...initialState.root, done: loadRootDone() },
   };
   const currentRows = () => rowsUnion(appState.activity.models, appState.finished);
-  /** Applies a root transition that may finish a result, saving what is
-   *  remembered when it moved. */
+  /** Persist completed root-result ids only when the transition changes them. */
   const settleRoot = (next: AppState['root']): void => {
     const before = appState.root.done;
     appState = { ...appState, root: next };
     if (next.done !== before) saveRootDone(next.done);
   };
-  // How this phone draws a conversation. Awaited before the first render, so
-  // the first screen is drawn the way the operator left it rather than
-  // flipping after a frame.
+  // Load display preferences before first paint to avoid changing the
+  // conversation's presentation after a visible frame.
   const firstRead = displayPrefsAtStart;
   displayPrefsAtStart = null;
   let displayPrefs: DisplayPrefs = firstRead !== null ? await firstRead : displayPrefsLastRead;
-  // Whether the operator flipped a switch here before a re-read answered; a
-  // late answer must not undo their tap.
+  // A late preferences read must not overwrite a switch changed in this app.
   let displayPrefsChosen = false;
-  // Which bundle this is, carried in the bundle's own bytes. Substituted at
-  // build time with the same content-derived name the service worker gives its
-  // shell cache, so the header states what is *executing* rather than what has
-  // been downloaded. It was read from `caches.keys()` before: the worker fills
-  // the new cache during `install`, which happens before any page has reloaded
-  // onto the new bundle, so the header could name a build that was not
-  // running — on the one indicator used to tell a fix that did not work from a
-  // fix that never arrived.
-  //
-  // No fallback, for the reason the worker has none: a build that fails to
-  // substitute it leaves a free identifier and fails loudly, rather than
-  // shipping a name that is quietly always the same.
+  // Report the executing bundle's embedded id, matching the worker's shell
+  // cache name. Reading `caches.keys()` can report a newly installed cache
+  // before this page reloads, falsely identifying the running build.
+  // Leave no fallback: failed build-time substitution must fail on the free
+  // identifier rather than ship a constant build name.
   const buildId: string = __BUILD_ID__;
   const settingsBuildLabel = versionLabel(__APP_VERSION__, __APP_RELEASED__, buildId);
   const conn = new Conn({ keys, cache, connect: () => wsTransport(state.wsUrl) });
-  // What each drawn message has learned about its paths. Written by the
-  // session view while it draws, which cannot dispatch into the model, and by
-  // the two path effects; the requests themselves are `appState.pathLinks`.
+  // Keep rendered-message path results outside the model. The view cannot
+  // dispatch while rendering, so it and path effects update this cache.
+  // Request identity remains in `appState.pathLinks`.
   const pathMessages = new PathMessageCache();
   const resolveNextPaths = (modelId: string): void => {
     const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
     if (!pathRequestAllowed(appState.pathLinks, modelId, nonce)) return;
+    // The open file's link batches go first: the file is on screen and the
+    // chat is behind it. They share the resident's one request.
+    const fileBatch = nextFileBatch(appState.pathLinks, modelId);
+    if (fileBatch) {
+      dispatch({ kind: 'file-path-request', modelId, nonce });
+      try {
+        if (!conn.sendResolvePaths(modelId, fileBatch.candidates, nonce)) dispatch({ kind: 'path-request-unsent', nonce });
+      } catch {
+        dispatch({ kind: 'path-request-unsent', nonce });
+      }
+      return;
+    }
     const batch = nextCandidates(pathMessages, modelId);
     if (!batch) return;
     dispatch({ kind: 'path-request', modelId, nonce, candidates: batch.candidates, messages: batch.messages });
@@ -359,45 +371,152 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       dispatch({ kind: 'path-request-unsent', nonce });
     }
   };
-  // Whether this app confirms a deploy, per connection (`commitSaw`). Kept
-  // outside `appState` because nothing on screen reads it, and never stored:
-  // a reload re-derives it from the replay.
+  // Track deploy confirmation per connection through `commitSaw`. No view
+  // reads this state, so keep it outside `appState` and reconstruct it from
+  // replay after reload instead of persisting it.
   let commitWatch = initialCommitWatch;
   const performCommitStep = (step: CommitStep): void => {
     if (step.kind === 'send-deploy-commit') conn.sendDeployCommit(step.request_id);
-    else void moveToCandidate(step.build, candidateEnv);
+    else void moveToCandidate(step.build, { ...candidateEnv, reload: () => reloadAfterSaving(opts.reload) });
   };
   const dictation = new DictationController({ conn });
 
-  // Performs the effects a transition asks for. One switch over every
-  // `Effect` kind, with a `default` arm that assigns the unhandled value to a
-  // `never` binding — that is what actually makes a member added without a
-  // matching arm a compile error. A `switch` with no `default` over a union,
-  // inside a function returning `void`, compiles clean either way; TypeScript
-  // does not require it to be exhaustive there, so without this arm a new
-  // `Effect` kind could be added, forgotten here, and silently dropped at
-  // runtime with the build still green. This is the whole of the shell's
-  // side of the boundary: `model/app-model.ts` decides what to ask for, and
-  // nothing below reads or writes state.
-  //
-  // `conn.sendChat` and `conn.sendLaunch` mint their nonce and hand it back
-  // synchronously, and a transition cannot know it ahead of that call — so
-  // those two are the effects this returns anything for. The two-signature
-  // type below is what keeps that honest: called with an effect statically
-  // known to be one of them (a literal, or an `if (effect.kind ===
-  // 'send-chat')` narrowing) it types as returning `string`; called with
-  // anything else, or with an un-narrowed `Effect`, it types as `void`. A
-  // caller cannot get a nonce out of, say, `send-browse` without the compiler
-  // seeing exactly that effect's kind first.
-  //
-  // `subscribe-push` gets its own overload rather than folding into either of
-  // the two above: it is `Promise<boolean>`, not `string` and not `void`, and
-  // keeping it distinct is what stops a caller mistaking a pending
-  // subscription for a chat nonce or for nothing at all. It is also the one
-  // effect in this app whose outcome is asynchronous — the composition point
-  // awaits it and applies the answer through `pushResult` (`model/alerts.ts`)
-  // once it settles, rather than this function or the effect itself writing
-  // state from inside the promise.
+  // The editor bundle loads once, when a file is first opened, so the app
+  // itself stays small. A failed load is tried again at the next draw.
+  let editorModule: EditorModule | null = null;
+  let editorLoad: Promise<void> | null = null;
+  // A name, not a literal: `/editor.js` is a separate bundle on the server,
+  // never resolved or inlined at build time.
+  const editorUrl = '/editor.js';
+  const loadEditor = opts.loadEditor ?? (() => import(/* @vite-ignore */ editorUrl) as Promise<EditorModule>);
+  const ensureEditor = (): void => {
+    if (editorModule !== null || editorLoad !== null) return;
+    editorLoad = loadEditor().then((m) => {
+      if (stopped) return;
+      editorModule = m;
+      rerender();
+    }, () => { editorLoad = null; });
+  };
+  // A kept draft waits here until its file is in the editor whole.
+  let pendingRestore: Extract<Effect, { kind: 'restore-editor-text' }> | null = null;
+  const applyRestore = (): void => {
+    const r = pendingRestore;
+    if (!r) return;
+    const ed = appState.navigation.editor;
+    if (!ed || ed.modelId !== r.modelId || ed.path !== r.path) { pendingRestore = null; return; }
+    if (appState.navigation.rendered || !editorCaughtUp(root, ed)) return;
+    const handle = editorIn(root, ed.modelId, ed.path);
+    if (!handle) return;
+    pendingRestore = null;
+    handle.restore(r.text);
+  };
+  // Markdown link candidates, read once per loaded text.
+  let candidatesFor: { text: string; candidates: string[] } | null = null;
+  const markdownCandidates = (ed: EditorDoc): string[] => {
+    if (!ed.complete || !isMarkdown(ed.path)) return [];
+    if (candidatesFor?.text !== ed.loaded) {
+      candidatesFor = { text: ed.loaded, candidates: [...new Set(pathCandidates(ed.loaded).map((c) => c.candidate))] };
+    }
+    return candidatesFor.candidates;
+  };
+  const prepare = (ed: EditorDoc, text: string, base: string): PreparedSave => prepareSave(text,
+    fitsWithWorstCase((p) => conn.writeFits(p),
+      { modelId: ed.modelId, path: ed.path, uploadId: '0'.repeat(32), baseSha256: base }));
+  /** What the editor holds at the moment of a leave, read once. Undefined
+   * when no editor is on screen (the rendered view), so the model treats
+   * the leave as one nothing could have been typed in. */
+  const editorReport = (): EditedReport | undefined => {
+    // Every leave reads the editor here. A recording into it ends first, and
+    // its unchecked words are taken out, so they never reach the file.
+    dictation.leaveEditor();
+    const ed = appState.navigation.editor;
+    if (!ed || appState.navigation.rendered) return undefined;
+    const handle = editorIn(root, ed.modelId, ed.path);
+    if (!handle) return NOT_EDITED;
+    const dirty = handle.isDirty();
+    const text = handle.text();
+    const base = ed.writeBase ?? ed.baseSha256;
+    const save = dirty && ed.complete && ed.stuck === undefined && base !== undefined
+      && utf8Bytes(text) <= EDIT_MAX_BYTES ? prepare(ed, text, base) : null;
+    return { dirty, text, save };
+  };
+  // Hiding the app or reloading it is a leave that stays on the file: the
+  // page may not come back, and edits are held only in memory. The save
+  // starts at once, and the editor stays open on the file.
+  const saveWaiters: Array<() => void> = [];
+  const settleSaveWaiters = (): void => {
+    if (appState.navigation.editor?.saving !== undefined) return;
+    for (const settle of saveWaiters.splice(0)) settle();
+  };
+  const saveInPlace = (): Promise<void> => {
+    const ed = appState.navigation.editor;
+    if (ed && ed.saving === undefined && ed.conflict === undefined) {
+      const before = appState.navigation;
+      dispatch({ kind: 'ui-leave-editor', to: { kind: 'stay' }, edited: editorReport() });
+      if (appState.navigation !== before) rerender();
+    }
+    if (stopped || appState.navigation.editor?.saving === undefined) return Promise.resolve();
+    return new Promise((settle) => { saveWaiters.push(settle); });
+  };
+  saveBeforeReload = saveInPlace;
+  const residentName = (modelId: string): string => {
+    const row = currentRows().find((m) => m.id === modelId);
+    return row ? residentDisplayName(row) : modelId;
+  };
+  const editorBack = (ed: EditorDoc): string => {
+    switch (ed.from.kind) {
+      case 'listing': return 'Files';
+      case 'chat': return 'Chat';
+      case 'file': return ed.from.path.slice(ed.from.path.lastIndexOf('/') + 1);
+      case 'app': return 'Back';
+    }
+  };
+  const editorView = (ed: EditorDoc): EditorScreenView => ({
+    modelId: ed.modelId, path: ed.path, resident: residentName(ed.modelId), back: editorBack(ed),
+    doc: ed, rendered: appState.navigation.rendered, switchable: switchable(ed),
+    module: editorModule, links: linkTargets(ed.path, markdownCandidates(ed), ed.resolved),
+  });
+  /** After each draw: load the bundle, hand a waiting draft over, hash a
+   * file that has arrived whole, and ask for its links. */
+  const syncEditor = (): void => {
+    const ed = appState.navigation.editor;
+    if (!ed) { pendingRestore = null; return; }
+    ensureEditor();
+    applyRestore();
+    const before = appState;
+    // Hash once the editor holds every byte, so a draft restored by the
+    // answer lands in an editor that has the whole file.
+    if (ed.complete && ed.stuck === undefined && ed.baseSha256 === undefined
+      && (appState.navigation.rendered || editorCaughtUp(root, ed))) {
+      dispatch({ kind: 'editor-hashed', modelId: ed.modelId, path: ed.path, sha256: sha256Hex(ed.loaded) });
+    }
+    const wanted = markdownCandidates(ed).flatMap((c) => linkSpellings(ed.path, c));
+    // A `.tex` file's PDF is asked once, at exactly its sibling path.
+    const pdf = texPdfSibling(ed.path);
+    if (pdf !== null && ed.resolved?.[pdf] === undefined && ed.pdfMissing === undefined) wanted.push(pdf);
+    if (wanted.length > 0) {
+      dispatch({ kind: 'ui-file-resolve-wanted', modelId: ed.modelId, path: ed.path, candidates: wanted });
+    }
+    // Sending changes no screen, and a send that fails re-queues its batch,
+    // so it must not ask for another draw: that would retry in a loop.
+    const changed = appState !== before;
+    const shown = appState.navigation;
+    resolveNextPaths(ed.modelId);
+    // A send that failed draws nothing, except a `.tex` file that was
+    // waiting on it for its PDF and is now shown in the editor (once).
+    if (changed || appState.navigation !== shown) rerender();
+  };
+
+  // Keep effect execution in the shell and transition decisions in
+  // model/app-model.ts. The default `never` assignment makes a missing
+  // `Effect` branch fail compilation. A void-returning switch without that
+  // check can silently omit a new union member.
+  // Overloads expose synchronous nonces for chat, launch and app open,
+  // including null when chat cannot send. Other effects return void.
+  // Narrow the effect kind before using a nonce. Push subscription has a
+  // separate `Promise<boolean>` overload. Its caller awaits the result and
+  // applies `pushResult`, rather than allowing subscription code to mutate
+  // model state inside its promise.
   function perform(effect: Extract<Effect, { kind: 'subscribe-push' }>): Promise<boolean>;
   function perform(effect: Extract<Effect, { kind: 'send-chat' }>): string | null;
   function perform(effect: Extract<Effect, { kind: 'send-launch' }>): string;
@@ -409,10 +528,9 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         conn.subscribe(effect.channel, effect.mode);
         break;
       case 'report-error':
-        // Installed apps may have no accessible console, so a frame failure
-        // also sets visible state (the `frameError` flag `errors.raise`
-        // returns alongside this effect); this is what still gets the
-        // message to developer tools.
+        // Installed apps may have no accessible console, so `errors.raise` also
+        // sets visible `frameError` state. Preserve this console report for
+        // developer tools.
         console.error(effect.message);
         break;
       case 'send-browse':
@@ -426,37 +544,45 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         break;
       case 'send-read':
       case 'send-read-window':
-        // The nonce `conn.sendRead` mints and returns is not used here: what
-        // becomes of a read arrives back as a `file-listing`, a `file-window`
-        // or the deadline's `read-unanswered`, each of which names the session
-        // rather than the nonce.
-        //
-        // Nor is the `null` it answers with when the ask was **queued** rather
-        // than sent — behind a read already in flight for the same file, which
-        // is what the reader does when it reaches for the next window while
-        // the last one is still coming. A queued read goes out by itself when
-        // that answer lands and says so with `read-queue-released`, so there
-        // is nothing to do here and nothing has failed. A read for a
-        // *different* file supersedes instead of queueing: the operator has
-        // left, and the window they left behind is no longer worth the link.
+        // Read outcomes use session-named `file-listing`, `file-window` and
+        // `read-unanswered` events, so the return nonce is unused. Null can mean
+        // queued behind a read of the same file, not failure. That queued read
+        // sends automatically and emits `read-queue-released`. A different-file
+        // read supersedes the old read because the operator has navigated away.
         conn.sendRead(effect.modelId, effect.path, effect.offset);
         break;
+      case 'send-write-part': {
+        // A send that throws (offline, or a part over one frame) ends the
+        // save as an unanswered part, so the draft is kept.
+        const { kind: _k, ...part } = effect;
+        try {
+          conn.sendWritePart(part);
+        } catch {
+          dispatch({ kind: 'write-unanswered', modelId: part.modelId, path: part.path, uploadId: part.uploadId, part: part.part });
+        }
+        break;
+      }
+      case 'mark-editor-saved': {
+        const ed = appState.navigation.editor;
+        if (ed && ed.modelId === effect.modelId && ed.path === effect.path) editorSaved(root, ed);
+        break;
+      }
+      case 'restore-editor-text':
+        // The editor may not be on screen yet (the switch was just turned
+        // off). Keep the text until it is, and holds the whole file.
+        pendingRestore = effect;
+        applyRestore();
+        break;
       case 'send-preview':
-        // The nonce `conn.sendPreview` mints and returns is not used here, for
-        // `send-read`'s reason: what becomes of a preview arrives back as
-        // `preview-ready` or as the deadline's `preview-unanswered`, each
-        // naming the session rather than the nonce. At most one preview is
-        // outstanding on the connection and a second supersedes the first, so
-        // there is no queue here to reason about either.
+        // Preview outcomes use session-named `preview-ready` or
+        // `preview-unanswered` events, so the return nonce is unused. Only one
+        // preview is pending, and a new preview supersedes it without queueing.
         conn.sendPreview(effect.modelId, effect.path);
         break;
       case 'send-open-app': {
-        // Its nonce is reported back to the model here rather than at each
-        // call site: an open is raised from a tap, from a return
-        // to the page and from the link coming back — three different paths
-        // through this function — and the answer is matched against the
-        // newest send's nonce alone, so a path that forgot to record it would
-        // leave the screen waiting on an answer it then ignores.
+        // Record the nonce here for opens triggered by taps, page visibility
+        // and reconnection. Answers match only the newest nonce. Omitting this
+        // in any path would leave the screen waiting while ignoring its answer.
         const nonce = conn.sendOpenApp(effect.modelId, effect.path, effect.screen);
         dispatch({ kind: 'app-open-sent', screen: effect.screen, nonce });
         return nonce;
@@ -465,10 +591,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         conn.sendCloseApp(effect.modelId, effect.path, effect.screen);
         break;
       case 'save-explorer-location':
-        // Not awaited, and nothing on screen waits for it: this is a note for
-        // the next time the explorer is opened, and a write that fails costs
-        // one reopen at the session root rather than anything in front of the
-        // operator now.
+        // Persist location without delaying the screen. A failed write only
+        // means a later explorer open starts at the session root.
         void saveExplorerLocation(effect.modelId, effect.path);
         break;
       case 'forget-explorer-location':
@@ -483,11 +607,9 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       case 'send-chat':
         return conn.sendChat(effect.modelId, effect.text, effect.nativeGeneration);
       case 'send-launch':
-        // Dispatches its own `pending` event synchronously, before returning.
-        // The nonce it returns is what `ui-launch` records, so the pending
-        // event replayed from there is the one that matches — the first,
-        // self-dispatched one arrives while nothing is pending yet and is
-        // correctly ignored.
+        // The send emits pending synchronously before returning its nonce.
+        // The model cannot match that first event yet. The `ui-launch` event
+        // records the nonce and replays pending with a matching identity.
         return conn.sendLaunch(effect.path, effect.create, effect.harness, effect.name, effect.coordinator, effect.on);
       case 'send-stop':
         conn.sendStop(effect.modelId);
@@ -496,24 +618,21 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         conn.sendResume(effect.modelId, effect.prompt);
         break;
       case 'send-approval':
-        // The nonce `conn.sendApproval` mints and returns is not used today —
-        // approval progress and completion arrive back through the `approval`
-        // `ConnEvent` it emits synchronously, not from this return value. See
-        // `send` in `model/approvals.ts`.
+        // Ignore the return nonce. Approval progress and completion use the
+        // synchronous `approval` connection event, as consumed by model/approvals.ts.
         conn.sendApproval(effect.modelId, effect.requestId, effect.decision, effect.targetKind);
         break;
       case 'send-forget':
-        // The nonce `conn.sendForget` mints and returns is not used today —
-        // progress and completion arrive back through the `forget` `ConnEvent`
-        // it emits synchronously. See `requestForget` in `model/removal.ts`.
+        // Ignore the return nonce. Removal progress and completion use the
+        // synchronous `forget` connection event consumed by model/removal.ts.
         conn.sendForget(effect.modelId);
         break;
       case 'send-forget-many':
         conn.sendForgetMany(effect.modelIds);
         break;
       case 'send-notify':
-        // The routing outcome arrives back through the `notify_state` frame
-        // (`applyNotifyState` in `model/alerts.ts`), not from this call.
+        // Notify outcomes arrive in `notify_state` frames for `applyNotifyState`,
+        // rather than in the send's return value.
         conn.sendNotify(effect.modelId, effect.on);
         break;
       case 'subscribe-push':
@@ -530,16 +649,15 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       case 'forget-deploy-key':
         void forgetDeployKey(effect.publicHex).catch(() => {});
         break;
-      // The root card's green and grey lines, on the deploy line's clock and
-      // its test override.
+      // Use the deploy-result duration and test override for green and grey
+      // root-result lines as well.
       case 'expire-root-result':
         installedTimers.add(setTimeout(() => {
           settleRoot(rootResultExpired(appState.root, effect.request_id));
           rerender();
         }, opts.installedVisibleMs ?? effect.after_ms));
         break;
-      // A root card's own deadline, on the wall clock its `expires_at` is
-      // written in.
+      // Interpret the root card's `expires_at` against the wall clock.
       case 'expire-root-card':
         installedTimers.add(setTimeout(() => {
           const t = rootCardExpired(appState.root, effect.request_id);
@@ -549,8 +667,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         }, Math.max(0, effect.expires_at - Date.now())));
         break;
       case 'expire-deploy-card': {
-        // A delay past what a timer can hold would fire at once and take a
-        // live card away, so such a card is simply left to its updater.
+        // An overflowing timer delay fires immediately and would remove a live
+        // card. Leave expiry of such cards to the updater.
         if (effect.lifetime_ms > MAX_TIMER_MS) break;
         installedTimers.add(setTimeout(() => {
           const d = deployCardExpired(appState.deploy, effect.request_id);
@@ -560,8 +678,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         }, Math.max(0, effect.lifetime_ms)));
         break;
       }
-      // A chat's receipt deadline. One per message sent, so the timer leaves
-      // the set when it fires rather than accumulating for the app's life.
+      // Remove receipt timers from the set when they fire, or one timer per
+      // sent message would accumulate for the lifetime of the app.
       case 'expire-chat-receipt': {
         const timer = setTimeout(() => {
           installedTimers.delete(timer);
@@ -572,10 +690,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         installedTimers.add(timer);
         break;
       }
-      // An enrolment attempt's key, sent: `deploy_enroll` goes out, or the
-      // link cannot carry it. `Conn.sendDeployEnroll` throws when there is
-      // no transport. The key is saved either way, so both that and a later
-      // silence leave it offered for sending again.
+      // Sending `deploy_enroll` throws if no transport exists. Preserve the
+      // saved key on send failure or an unanswered send so it can be resent.
       case 'send-deploy-enroll': {
         let nonce: string;
         try {
@@ -587,9 +703,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         drawIfChanged({ kind: 'enroll-sent', attempt: effect.attempt, nonce });
         break;
       }
-      // The wait for that key's echo. One per send, so the timer leaves the
-      // set when it fires; the model ignores it unless its attempt is still
-      // the one waiting.
+      // Remove each enrolment deadline from the timer set when it fires.
+      // The model applies it only to the current waiting attempt.
       case 'expire-enroll': {
         const timer = setTimeout(() => {
           installedTimers.delete(timer);
@@ -598,8 +713,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         installedTimers.add(timer);
         break;
       }
-      // Settings' two asks. Only a send that says it went nowhere (`false`
-      // or `null`) is owed; the status arm asks again on the next `live`.
+      // Mark Settings requests for retry only when send returns false or null.
+      // The status handler retries those unsent requests on the next live link.
       case 'send-list-devices':
         dispatch({ kind: 'devices-ask-sent', sent: conn.sendListDevices() !== false });
         break;
@@ -612,13 +727,13 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
           rerender();
         }, opts.installedVisibleMs ?? effect.after_ms));
         break;
-      // The drawn-message cache learns a path request's outcome.
+      // Apply path outcomes to the rendered-message cache outside model state.
       case 'apply-path-results':
       case 'release-path-messages':
         performPathEffect(pathMessages, effect);
         break;
-      // The found screen's own ask settled, or a history ask is due: the
-      // model has already decided it is this screen's.
+      // The model has already matched these transcript events to the current
+      // found-conversation screen.
       case 'found-page':
         found?.page(effect.answer);
         break;
@@ -635,24 +750,23 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     }
   };
 
-  /** The longest delay `setTimeout` takes; a larger one fires at once. */
+  /** Delays greater than this `setTimeout` bound fire immediately. */
   const MAX_TIMER_MS = 2 ** 31 - 1;
   const installedTimers = new Set<ReturnType<typeof setTimeout>>();
-  // Set by `stop()`. The startup reads `run()` does not await check it, so a
-  // read that settles after the app stopped draws nothing.
+  // Unawaited startup reads check this flag so results arriving after
+  // `stop()` do not redraw a stopped app.
   let stopped = false;
-  // The one timer that keeps "Checked … ago" true while Settings is open.
+  // Refresh the age label only while Settings is visible.
   let limitsTick: ReturnType<typeof setTimeout> | null = null;
   const armLimitsTick = (ms: number) => {
     if (limitsTick) clearTimeout(limitsTick);
     limitsTick = setTimeout(() => { limitsTick = null; rerender(); }, ms);
   };
 
-  // The found conversation on screen, if one is: it keeps its pages and its
-  // refresh timer, so it lives here beside the connection; which ask is out
-  // is the model's (`AppState.foundAsk`). Made when the route opens one and
-  // closed when the route leaves it, and the model's ask state with it, so an
-  // answer to an earlier open of the same row never lands in a later one.
+  // Keep found-conversation pages and refresh timers beside the connection.
+  // Pending request identity belongs to `AppState.foundAsk`. Close both
+  // when leaving the route so replies from an earlier open of the same row
+  // cannot update a later open.
   let found: FoundFollow | null = null;
   const syncFound = (): void => {
     const route = appState.navigation.found;
@@ -662,7 +776,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       dispatch({ kind: 'found-closed' });
     }
     if (route !== null && found === null) {
-      // Before the constructor, which sends the first ask: opened after it, the model would drop that ask's record and then refuse its answer.
+      // Open model state before the constructor sends its first request, or
+      // the model drops the request event and rejects its answer.
       dispatch({ kind: 'found-opened', foundId: route.foundId });
       found = new FoundFollow(route.foundId, route.ownerId, {
         ask: (foundId, kind, cursor) => {
@@ -683,16 +798,28 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     const { activity, link, navigation, trace, chat, lifecycle, approvals, removal, alerts, errors, refusals, deploy, root: rootState, devices, bulkRemoval, limits } = appState;
     const rows = currentRows();
     const { openModel, browsing, files, preview } = navigation;
-    // Cancel before a render replaces or hides the target composer. Ordinary
-    // trace/status redraws of the same conversation preserve the controller
-    // and its pointer listener; every route away retires it first.
+    // Cancel dictation before navigation hides or replaces its composer.
+    // Ordinary redraws of the same conversation preserve the controller
+    // and pointer listener.
     const composerModel = openModel !== null && !files && !preview && !navigation.app && !navigation.found
+      && !navigation.editor
       && navigation.conversationPane !== 'spawned' ? openModel : null;
-    if (!dictation.belongsTo(composerModel)) dictation.cancelForNavigation();
+    // The editor's microphone belongs to the editor on screen. Another file,
+    // or the rendered view, has none.
+    const shownEditor = navigation.editor;
+    const editorShown = shownEditor !== undefined && !navigation.rendered
+      && (navigation.app ? shownEditor.from.kind === 'app' : shownEditor.from.kind !== 'app');
+    const dictationSurface: DictationSurface | null = composerModel !== null
+      ? { kind: 'composer', modelId: composerModel }
+      : editorShown
+        ? { kind: 'editor', modelId: shownEditor.modelId,
+            editor: editorIn(root, shownEditor.modelId, shownEditor.path) }
+        : null;
+    if (!dictation.belongsTo(dictationSurface)) dictation.cancelForNavigation();
     const homeList: ListView = {
       editing: removal.editing, confirming: removal.confirming, notify: new Set(alerts.notify),
-      // A tree kept only for a removal still out belongs to its own root; a
-      // sheet opened for anyone else must not carry its count.
+      // A retained pending-removal tree belongs to its root. A sheet for
+      // another resident must not display that tree's count.
       finishedRemovalCount: removal.tree.tree?.roots[0] === removal.confirming
         ? removal.tree.finishedCount : undefined,
       canReceiveAlerts: alerts.pushed, forget: removal.forget, frameError: errors.frameError,
@@ -707,8 +834,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
           checking: deploy.checking === deploy.card.request_id,
         }
       : undefined;
-    // The root card, or the result that replaced it. The title names the
-    // asking session when the activity map still lists it.
+    // Name a root command's requesting session while its row is available.
     const rootName = rootState.card?.model_id !== undefined
       ? rows.find((m) => m.id === rootState.card!.model_id)?.name : undefined;
     const rootView: RootOverlayView | undefined = rootState.card || rootState.result
@@ -725,27 +851,35 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         }
       : undefined;
     const now = Date.now();
-    // A preview sits over the explorer exactly as the explorer sits over the
-    // conversation, so it is drawn first and the folder it was opened from
-    // stays loaded underneath: going back is a return rather than a request.
-    // An app sits over the screen it was opened from — the explorer, or a
-    // preview — which stays loaded underneath, so Back is a return.
+    // App and preview routes take priority over their source screen. Keep
+    // the source route loaded so Back returns without requesting it again.
+    const ed = navigation.editor;
+    const appSource = ed !== undefined && navigation.app !== undefined && ed.from.kind === 'app';
+    const editorScreen = ed !== undefined && !navigation.app && ed.from.kind !== 'app';
+    if (!appSource && !editorScreen) clearEditor(root);
     if (navigation.app) {
-      renderAppFrame(root, navigation.app, handlers);
+      renderAppFrame(root, navigation.app, handlers, location.href,
+        appSource && !navigation.rendered ? editorView(ed!) : undefined);
+    }
+    else if (editorScreen) {
+      renderEditorScreen(root, editorView(ed!), handlers);
     }
     else if (preview) {
       renderPreview(root, preview, handlers);
     }
-    // The explorer is opened from inside a conversation and sits over it, so
-    // it is drawn first and the session it belongs to stays open underneath —
-    // closing it is a return rather than a navigation, and the trace is still
-    // there when it happens.
+    // Keep the conversation route open beneath its explorer, preserving
+    // the trace for return when Files closes.
     else if (files) {
-      renderFiles(root, files, handlers);
+      // Back from a file the editor would not take says where it goes.
+      const ret = files.file ? files.readerReturn?.from : undefined;
+      const readerBack = ret === undefined ? undefined
+        : ret.kind === 'chat' ? 'Chat' : ret.kind === 'file' ? ret.path.slice(ret.path.lastIndexOf('/') + 1)
+          : ret.kind === 'app' ? 'Back' : 'Files';
+      renderFiles(root, readerBack !== undefined ? { ...files, readerBack } : files, handlers);
     }
-    // Over its owner's Spawned pane, which stays open underneath: going back
-    // is a return. When the row leaves the activity map the process has
-    // exited, and the screen keeps what it drew and says so.
+    // Keep the owner's Spawned pane open for Back. If the found process
+    // leaves the activity map, preserve its displayed transcript and mark
+    // the process as exited.
     else if (navigation.found && found) {
       const row = rows.find((m) => m.id === navigation.found!.foundId);
       if (!row) found.rowGone();
@@ -754,14 +888,13 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         ...found.state, display: displayPrefs, ...(row ? { row } : {}),
       }, handlers);
     }
-    // Over the list and under everything opened from a session: settings is
-    // reached only from the list, and every other opener clears it, so this
-    // sits below the three that belong to a conversation and above the list.
+    // Settings opens only from the list and other openers clear it. Give
+    // conversation routes priority while retaining Settings above the list.
     else if (navigation.settings) {
       renderSettings(root, {
         ...(buildId !== undefined && buildId !== '' ? { buildId: settingsBuildLabel } : {}),
-        // The page's own origin, so what is shown cannot disagree with where
-        // the frames are actually going.
+        // Show this page's origin so the displayed host agrees with the
+        // connection destination.
         server: window.location.host,
         deployEnroll: {
           hasKey: deploy.hasKey, busy: deploy.enrollBusy, resending: deploy.enrollResend, progress: deploy.enrollProgress,
@@ -772,22 +905,17 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         ...(limits.view ? { limits: limits.view } : {}),
         now,
       }, handlers);
-      // "Checked 3 min ago" is a claim about the clock, so it is redrawn as
-      // the clock moves past the next minute — and only while it is on the
-      // screen. The redraw patches in place, as every redraw of this screen
-      // does, so it cannot disturb a PIN being typed.
+      // Refresh answered ages at the next minute boundary while Settings is
+      // visible. Patch in place so updates cannot disturb a partially typed PIN.
       if (limits.view?.state === 'answered') {
         const age = Math.max(0, now - limits.view.at);
         armLimitsTick(60_000 - (age % 60_000) + 50);
       }
     }
     else if (browsing) {
-      // Which resident holds the folder being shown, if this app can say. The
-      // server sends only a count, and it is the count that decides whether a
-      // launch here is refused; naming the session is what turns "you cannot
-      // launch here" into somewhere to go. Matched on the directory the rows
-      // already carry, so a listing whose path the two spell differently
-      // leaves it absent rather than pointing at the wrong session.
+      // The listing reports only an occupied-session count. Link to an
+      // occupying live independent resident only on an exact directory match.
+      // If path spellings differ, omit the link rather than open the wrong session.
       const occupant = (browsing.here_sessions ?? 0) > 0
         ? rows.find((m) => m.dir === browsing?.path && m.parent_id === undefined && isLive(m.state))?.id
         : undefined;
@@ -802,7 +930,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     }
     else if (openModel) {
       const channel = conversationChannel(openModel);
-      // The cache owns frame identity; observe it here and pass the same array through.
+      // Read cache frames once and preserve their object identities through
+      // the pure session projection.
       const session = projectSession({
         state: appState, modelId: openModel, display: displayPrefs,
         frames: cache.frames(channel), removal: homeList,
@@ -820,7 +949,9 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         onCompact: nativePolicy.compaction ? handlers.onCompact : undefined,
         onOpenFiles: nativePolicy.fileRoot ? handlers.onOpenFiles : undefined,
       } : handlers;
-      renderSession(root, openModel, { ...session, pathMessages }, sessionHandlers);
+      const lastFile = navigation.lastFile[openModel];
+      renderSession(root, openModel, { ...session, pathMessages },
+        lastFile !== undefined ? { ...sessionHandlers, lastFile } : sessionHandlers);
       resolveNextPaths(openModel);
     } else {
       renderWorkspaces(root, groupWorkspaces(rows), handlers, {
@@ -828,15 +959,15 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         bulkRemoval, allModels: rows, canCommitBulk: link.connState === 'live',
       });
       drawDeployStatus(root, deploy.card ? null : visibleResult(deploy));
-      // The clock and the memory start only when the line is really there to
-      // be read: on the landing, in a page that is visible.
+      // Start result expiry and persistence only when the installed line is
+      // rendered on a visible landing page.
       if (deploy.installedPending !== null && document.visibilityState !== 'hidden'
         && root.querySelector('[data-deploy-result="installed"]')) {
         const t = installedDrawn(appState.deploy);
         appState = { ...appState, deploy: t.state };
         for (const eff of t.effects) perform(eff);
       }
-      // The same rule for a root result that clears itself.
+      // Start root-result expiry only after it is rendered on a visible page.
       if (appState.root.timed !== null && !appState.root.timed.started && document.visibilityState !== 'hidden'
         && root.querySelector('[data-root-result]')) {
         const t = rootResultDrawn(appState.root);
@@ -844,26 +975,29 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         for (const eff of t.effects) perform(eff);
       }
     }
+    // A screen replaced by this draw took its PDF frame off the page
+    // without disposing it.
+    releaseDetachedPdfFrames();
+    syncEditor();
   };
-  // Frame bursts are coalesced; interaction, status, and action-outcome renders
-  // remain synchronous.
+  // Coalesce frame bursts while keeping interaction, status and action
+  // outcome renders synchronous.
   const scheduleRerender = coalesceRerender(rerender);
-  // Every handler that touches more than one slice goes through here — taking
-  // the same route the connection's events do, so every cross-slice rule stays
-  // in one module — along with the reader's two asks, which are a pair whose
-  // difference is only legible where both are declared (see `UiEvent`). A
-  // handler that touches one slice only still calls its owner directly, just
-  // below. Rendering is left to the caller, which knows whether it has more to
-  // do in the same turn.
+  // Route cross-slice handlers and connection events through `apply` so
+  // their shared rules remain in one place. Reader requests also use this
+  // path. Single-slice handlers call their model module directly.
+  // Launch clears navigation errors, sends, then dispatches `ui-launch`
+  // with the returned nonce. Do not render here: callers render after
+  // finishing their own updates.
   const dispatch = (e: AppEvent): void => {
     const { state: next, effects } = apply(appState, e);
     appState = next;
     for (const eff of effects) perform(eff);
+    settleSaveWaiters();
   };
-  // For a step the shell reports on its own, outside any handler or
-  // connection event: drawn only when the model took it, and drawn before its
-  // effects run, so each step of the enrolment ceremony is on screen in the
-  // order it happened.
+  // For shell events outside handlers and connection delivery, render
+  // accepted state changes before running effects so enrolment steps appear
+  // in transition order.
   const drawIfChanged = (e: AppEvent): void => {
     const { state: next, effects } = apply(appState, e);
     const changed = next !== appState;
@@ -872,9 +1006,15 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     for (const eff of effects) perform(eff);
   };
   const handlers = {
-    // Leaves the list, clears the gap belonging to the route being left, and
-    // retires the removal feedback that belonged to the list visit.
-    onOpenModel: (id: string) => { dispatch({ kind: 'ui-open-session', modelId: id }); rerender(); },
+    // Opening a session clears the previous route's gap and list-visit
+    // removal feedback across model slices.
+    onOpenModel: (id: string) => {
+      // From a file on screen, opening a session is a leave, so it saves.
+      if (appState.navigation.editor && !appState.navigation.app) {
+        dispatch({ kind: 'ui-leave-editor', to: { kind: 'resident', modelId: id }, edited: editorReport() });
+      } else dispatch({ kind: 'ui-open-session', modelId: id });
+      rerender();
+    },
     onOpenSpawnedPane: (ownerId: string) => {
       dispatch({ kind: 'ui-open-spawned-pane', ownerId });
       rerender();
@@ -898,18 +1038,15 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     },
     onFoundEarlier: (foundId: string) => { if (found?.foundId === foundId) found.earlier(); },
     onFoundLatest: (foundId: string) => { if (found?.foundId === foundId) found.latest(); },
-    // The gap belongs to the trace route being left and must not survive
-    // navigation away from it — two slices, so it routes through the
-    // composition point like the other cross-slice handlers.
+    // Clear the departed trace route's gap through `apply`, since Back
+    // updates both navigation and trace state.
     onBack: () => { dispatch({ kind: 'ui-back' }); rerender(); },
     onSend: (modelId: string, text: string, nativeGeneration?: number) => {
       const t = sendChat(appState.chat, modelId, text, nativeGeneration);
       appState = { ...appState, chat: t.state };
-      // `perform`'s `send-chat` arm calls `conn.sendChat` and returns its
-      // nonce synchronously; `recordSent` applies in this same turn, before
-      // an acknowledgement can arrive for it. With no link it returns `null`
-      // and the message is marked undelivered at once, under an identity of
-      // its own minted here, since no wire nonce exists for it.
+      // Record the synchronous send nonce before an acknowledgement can
+      // arrive. If there is no link, use a locally generated identity to mark
+      // the unsent message undelivered because it has no wire nonce.
       for (const eff of t.effects) {
         if (eff.kind === 'send-chat') {
           const nonce = perform(eff);
@@ -931,35 +1068,31 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       // delivery result needs an explicit render.
       rerender();
     },
-    // What the composer is holding, as the composer says it — one slice, so it
-    // calls its owner directly, and deliberately no render: this fires on
-    // every keystroke, and drawing on each one would rebuild the trace tail
-    // under the reader while they type. Nothing on screen depends on it until
-    // a session's shell is next built from scratch, which is exactly when
-    // `rerender` reads it back.
+    // Update drafts without rendering on each keystroke, which would rebuild
+    // the trace during typing. The draft is needed when rebuilding the
+    // session shell, and `rerender` reads it then.
     onDraftChanged: (modelId: string, text: string) => {
       appState = { ...appState, chat: draftChanged(appState.chat, modelId, text) };
     },
-    onDictationPointerDown: (
+    onDictationTap: (
       modelId: string,
-      target: Parameters<DictationController['pointerDown']>[1],
+      target: Parameters<DictationController['tap']>[1],
       event: PointerEvent,
-    ) => dictation.pointerDown(modelId, target, event),
+    ) => dictation.tap(modelId, target, event),
     onAskParentRelay: (ownerId: string, childId: string) => {
       const child = currentRows().find((m) => m.id === childId);
       if (!child) return;
-      // Whatever the operator had half-typed to the parent stays, after it.
+      // Preserve any existing parent draft after the relay prefix.
       const typed = appState.chat.drafts.get(ownerId);
       const draft = typed ? `${relayDraft(child)}${typed}` : relayDraft(child);
       appState = { ...appState, chat: draftChanged(appState.chat, ownerId, draft) };
-      // The owner's own conversation, opened afresh: Back from a grandchild
-      // would land on its parent child, which cannot relay. The draft waits in
-      // the owner's composer, which is built fresh for that conversation.
+      // Open the owner's conversation directly. Back from a grandchild can
+      // return to an intermediate child that cannot relay. A fresh owner
+      // composer loads the prepared draft.
       dispatch({ kind: 'ui-open-session', modelId: ownerId });
       rerender();
     },
-    // Stop progress and completion arrive through connection events; this app
-    // requests stop mode only.
+    // Request stop mode here. Connection events supply progress and completion.
     onStop: (modelId: string) => {
       const t = requestStop(appState.lifecycle, modelId);
       appState = { ...appState, lifecycle: t.state };
@@ -975,38 +1108,35 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         || (current?.nativeGeneration === nativeGeneration && current.state === 'pending')) return;
       conn.sendCancelNative(modelId, nativeGeneration);
     },
-    // Resume emits pending synchronously; later events update the same
-    // per-session state.
+    // Resume emits pending synchronously, then updates that session through
+    // later connection events.
     onResume: (modelId: string, prompt?: string) => {
       const t = requestResume(appState.lifecycle, modelId, prompt);
       appState = { ...appState, lifecycle: t.state };
       for (const eff of t.effects) perform(eff);
     },
-    // The connection walks the gap in pages — one reply cannot carry an
-    // arbitrary span of history — and reports what is still missing as it
-    // goes, so this only has to start it. `expandGap` (`model/trace.ts`) is
-    // what fixes the two effects' order: room has to be reserved before the
-    // walk is asked for, not after.
+    // The connection paginates gaps and reports the remaining range. The
+    // model's `expandGap` orders cache reservation before fetching. Reserving
+    // after replies arrive would allow fetched history to be evicted.
     onExpandGap: (channel: string, limit?: number) => {
       const t = expandGap(appState.trace, channel, limit);
       appState = { ...appState, trace: t.state };
       for (const eff of t.effects) perform(eff);
     },
-    // Leaving removal mode closes its confirmation and retires its outcome.
+    // Leaving removal mode also clears its confirmation and outcome.
     onToggleEdit: () => {
       appState = { ...appState, removal: toggleEdit(appState.removal).state };
       rerender();
     },
-    // Opening the sheet may start a walk of the resident's tree, and the
-    // tree removal's request, its ids and the sheet span three slices.
+    // Opening confirmation can begin tree enumeration, coordinating
+    // removal request state, ids and the sheet across three slices.
     onConfirmForget: (modelId: string | null) => {
       dispatch({ kind: 'ui-confirm-forget', modelId });
       rerender();
     },
-    // Forget events report progress, while the activity map remains
-    // authoritative for removing the session row. A single forget's pending
-    // nonce lives in the connection alone, so this asks it and passes the
-    // answer along; the model guards the tree and bulk removals itself.
+    // Activity frames decide row removal. Forget events report progress.
+    // Query the connection for a single removal's pending identity, while
+    // the model guards tree and bulk removals itself.
     onForget: (modelId: string) => {
       dispatch({ kind: 'ui-forget', modelId, forgetPending: conn.hasPendingForget(modelId) });
       rerender();
@@ -1029,8 +1159,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     },
     onBulkConfirm: () => {
       const bulk = appState.bulkRemoval;
-      // A Spawned pane selects only leaves (`isBulkRemovalEligible`), so
-      // there is no tree to walk and every selected row has a parent.
+      // Child-pane eligibility selects only leaves, all with parents, so
+      // confirmation needs no tree enumeration.
       if (bulk.scope?.kind === 'children') {
         appState = { ...appState, bulkRemoval: confirmBulkSelection(bulk) };
         rerender();
@@ -1058,11 +1188,10 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       let bulk = appState.bulkRemoval;
       if (appState.link.connState !== 'live' || !bulk.active || !bulk.confirming
         || bulk.selected.size === 0 || bulk.request?.state === 'pending') return;
-      // The one confirmation is one removal, sent as however many signed
-      // requests it takes; deepest first, so a batch never names a parent
-      // whose children are still waiting in a later one. Conn emits a
-      // nonce-bearing pending event synchronously, which captures this exact
-      // selection before a later view can change it.
+      // Send one confirmed removal in as many signed batches as needed, deepest
+      // children first so a parent never precedes children in a later batch.
+      // The synchronous pending event records this selection before a later
+      // view can change it.
       const rows = currentRows();
       const prepared = bulk.tree && bulk.scope
         ? prepareTreeRemovalSend(bulk, rows,
@@ -1076,32 +1205,28 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       const ids = prepared.modelIds;
       if (ids.length === 0) return;
       conn.sendForgetMany(ids);
-      // Confirming is the last step on the landing: the
-      // selection goes at once, and the rows leave with the next activity map.
-      // Only after the send — its pending event is what captured the request,
-      // and that needs the confirmation still open. The request survives the
-      // leaving, so a refusal or a silence is still reported, once, on the
-      // landing. A Spawned pane reports in place, so it stays selecting.
+      // Leave landing selection only after send: its synchronous pending
+      // event requires the open confirmation to capture the request. The
+      // request remains active so refusal or timeout still reports once on
+      // the landing, and activity updates remove rows. Child panes report
+      // in place and stay in selection mode.
       if (bulk.scope?.kind !== 'children') {
         appState = { ...appState, bulkRemoval: leaveBulkSelection(appState.bulkRemoval) };
         rerender();
       }
     },
-    // Bell state changes only when the server returns its `notify_state`.
-    // Enabling a bell also supplies the user gesture needed to establish a
-    // missing device-level push subscription; existing subscriptions are reused.
+    // Change bell state only on `notify_state`. Enabling notifications also
+    // provides a user gesture for a missing device push subscription. Reuse
+    // any existing subscription.
     onSetNotify: (modelId: string, on: boolean) => {
       const t = setNotify(appState.alerts, modelId, on);
       appState = { ...appState, alerts: t.state };
       for (const eff of t.effects) {
         if (eff.kind === 'subscribe-push') {
-          // `subscribe-push` is the one effect whose outcome does not arrive
-          // through a `ConnEvent` — nothing on the wire answers it — so this
-          // is the one place that awaits `perform`'s return and applies it
-          // through `pushResult` (`model/alerts.ts`) once it settles, rather
-          // than the effect itself writing `pushed`. Rerender when it
-          // settles so the resulting capability is shown; a failed retry may
-          // leave `pushed` unchanged.
+          // Push subscription completes locally, without a `ConnEvent`. Await
+          // its result here and apply `pushResult` through the model rather than
+          // letting the effect write `pushed`. Redraw even if a failed retry leaves
+          // that flag unchanged.
           void perform(eff).then((ok) => {
             appState = { ...appState, alerts: pushResult(appState.alerts, ok) };
             rerender();
@@ -1111,40 +1236,34 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         }
       }
     },
-    // Approval progress and completion arrive through connection events, which
-    // is where the card's own status comes from; nothing is recorded here
-    // optimistically, because the request stays pending until the control
-    // plane says otherwise.
+    // Use connection events for approval progress and completion. Do not
+    // optimistically finish a request before the control plane settles it.
     onApproval: (modelId: string, requestId: string, decision: ApprovalDecision, targetKind?: 'write_grant') => {
       const t = sendApproval(appState.approvals, modelId, requestId, decision, targetKind);
       appState = { ...appState, approvals: t.state };
       for (const eff of t.effects) perform(eff);
     },
-    // Opening the browser also drops the launch notice over the list and the
-    // removal feedback that belonged to that list visit.
+    // Opening the browser clears the launch notice and removal feedback
+    // for the previous list visit.
     onOpenBrowser: () => { dispatch({ kind: 'ui-open-browser' }); rerender(); },
     onBrowse: (path: string) => { perform({ kind: 'send-browse', path }); },
     onLaunch: (path: string, create: boolean, harness: Harness, name: string, coordinator: boolean, on?: LaunchOn) => {
-      // Whatever the last attempt from this screen could not do is not what
-      // this one is doing, so its error goes first.
+      // Clear the previous attempt's error before sending the new launch.
       appState = { ...appState, navigation: clearBrowseError(appState.navigation).state };
-      // `conn.sendLaunch` dispatches its own pending event synchronously and
-      // returns the nonce, so — exactly as `onSend` does for a chat — the
-      // nonce has to be recorded in the same turn, before any acknowledgement
-      // can arrive to match it. `ui-launch` records it and replays that
-      // pending event through the launch fan-out, which is the point at which
-      // it is this device's own launch rather than an unrecognized one.
+      // Record the nonce in the send's turn before an acknowledgement can
+      // arrive. The send's first synchronous pending event has no matching
+      // model identity yet. The `ui-launch` event records it and replays pending
+      // through all affected slices as this device's launch.
       const nonce = perform({ kind: 'send-launch', path, create, harness, name, coordinator, ...(on ? { on } : {}) });
-      // What a refusal or a silence will call this resident: the name typed,
-      // or for an empty field the one the server is expected to give it.
+      // Name refusal or timeout feedback with the typed name, or predict
+      // the server's default when the field is blank.
       const typed = name.trim();
       const goesBy = typed !== '' ? typed : predictLaunchName(path, currentRows()) ?? null;
       dispatch({ kind: 'ui-launch', nonce, name: goesBy });
       rerender();
     },
-    // Asked afresh every time a row is chosen, so a model pulled or used since
-    // the last ask is on the list. With no link to ask on, the answer is the
-    // one a silence gets.
+    // Refresh offers on every row selection so newly pulled or used models
+    // are included. With no link, use the unanswered-request outcome.
     onAskLaunchModels: (row: LaunchRow) => {
       dispatch({ kind: 'launch-models-asked', row, nonce: conn.askLaunchModels(row) });
       rerender();
@@ -1153,24 +1272,9 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       appState = { ...appState, navigation: closeBrowser(appState.navigation).state };
       rerender();
     },
-    // The way into a session's files, and the whole of why the folder button
-    // in the session header is drawn at all: `onOpenFiles` is optional on
-    // `Handlers` and `renderSession` draws nothing where it is absent, so a
-    // build that does not wire it here has no way in and every unit test
-    // stays green.
-    //
-    // Asynchronous, and it opens only once the answer is in. Where the
-    // operator was last is in IndexedDB, which is a read this side must do
-    // before it can say what to ask the server for; opening at the root first
-    // and correcting afterwards would show them a folder they did not choose
-    // and spend a round trip on it. A store that cannot be read opens at the
-    // root rather than not opening at all — the button must never do nothing.
-    // One slice, so it calls its owner directly rather than earning a
-    // `UiEvent` — that union is for handlers that fan out across two.
-    // Settings asks for the device listing and the weekly limits on the way
-    // in, every time (`ui-open-settings`). Neither answer is published or
-    // kept, so what the screen last held is as old as the last visit; nothing
-    // asks in the background — the operator chose "When Settings opens".
+    // Fetch devices and weekly limits each time Settings opens. Neither
+    // answer is published or retained as current between visits, so refresh
+    // on entry rather than through background requests.
     onOpenSettings: () => {
       dispatch({ kind: 'ui-open-settings' });
       rerender();
@@ -1179,24 +1283,21 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       dispatch({ kind: 'ui-check-limits' });
       rerender();
     },
-    // The slide that takes another phone's access away. The nonce is minted by
-    // the send and recorded against the row here rather than arriving as an
-    // event, so the row it belongs to starts waiting in the same tick the
-    // frame goes out — a spinner that appeared one round trip later would
-    // leave the control live long enough to be slid twice.
-    // A name for the device in hand. The view has already trimmed it and
-    // checked it against the two refusals; the server checks again and
-    // answers with the listing or a refusal.
+    // The view trims and validates the device name before this handler.
+    // The server validates again and returns a listing or refusal.
     onRenameDevice: (name: string) => {
       if (!conn.sendRenameDevice(name)) return false;
       appState = { ...appState, devices: renameAsked(appState.devices).state };
       rerender();
       return true;
     },
+    // Record the returned nonce in the same turn as send so the row becomes
+    // pending before another gesture can revoke it again. Waiting for an
+    // answer would leave the control enabled for a full round trip.
     onRevoke: (deviceId: string) => {
       const nonce = conn.sendRevoke(deviceId);
-      // Not sent: the row is left as it was, with no spinner waiting on an
-      // answer that cannot come.
+      // Leave an unsent revoke idle rather than showing a spinner for an
+      // answer that cannot arrive.
       if (nonce === null) { rerender(); return; }
       dispatch({ kind: 'revoke-sent', deviceId, nonce });
       rerender();
@@ -1204,8 +1305,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     onSetDisplayPref: (key: keyof DisplayPrefs, on: boolean) => {
       displayPrefsChosen = true;
       displayPrefs = { ...displayPrefs, [key]: on };
-      // What a later `run` in this page starts from, so it opens on the
-      // operator's choice rather than on the store's older answer.
+      // A later `run` in this page must use this choice rather than an
+      // older storage answer.
       displayPrefsLastRead = displayPrefs;
       rerender();
       void saveDisplayPrefs(displayPrefs).catch(() => {});
@@ -1222,10 +1323,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       appState = { ...appState, navigation: closeCompact(appState.navigation).state };
       rerender();
     },
-    // The tap that actually asks. Separate from opening the sheet: the sheet is
-    // the confirmation and this is the act, and a control wired to the former
-    // and not the latter is the present-wired-inert failure this app has found
-    // the hard way more than once.
+    // Send compaction only after confirmation, separately from opening
+    // the sheet. Wiring only the opener would display an inert control.
     onCompact: (modelId: string) => {
       conn.sendCompact(modelId);
       rerender();
@@ -1238,26 +1337,25 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       appState = { ...appState, navigation: closeModelPicker(appState.navigation).state };
       rerender();
     },
-    // The tap that picks is the tap that asks — there is no confirm step, the
-    // way the harness chooser launches on the tap that names a harness.
-    //
-    // The sheet is closed *before* the send, and the state write below reads
-    // the live `appState` binding rather than one captured beforehand: the
-    // send emits its `pending` event synchronously, which this app applies —
-    // capturing what the resident was reported to be running at that instant,
-    // which is the value the arrow later clears against. A snapshot taken
-    // before the send and assigned after it would discard exactly that.
+    // Selecting a model sends immediately without confirmation. Close the
+    // sheet before send, which applies a synchronous pending event capturing
+    // the resident's reported model for later arrow clearing. Read current
+    // `appState` after send: assigning a pre-send snapshot would discard
+    // that pending state.
     onSetHarnessModel: (modelId: string, harnessModel: string) => {
       appState = { ...appState, navigation: closeModelPicker(appState.navigation).state };
       conn.sendSetHarnessModel(modelId, harnessModel);
       rerender();
     },
+    // Wire this optional handler so `renderSession` exposes Files. Unit view
+    // tests alone do not detect an omitted application handler. Read the saved
+    // explorer location before opening, avoiding a root-folder flash and an
+    // unnecessary request. On storage failure open the root instead of leaving
+    // the button inert. Only navigation changes, so call its owner directly.
     onOpenFiles: (modelId: string) => {
       const open = (path: string | null) => {
-        // The store read is asynchronous, so the operator can be somewhere
-        // else by the time it answers — back on the list, or in another
-        // conversation. The explorer belongs to one session and would
-        // otherwise open over whichever screen they went to.
+        // Ignore a storage answer after navigation to another session or the
+        // list, or Files would open over an unrelated screen.
         if (appState.navigation.openModel !== modelId) return;
         const t = openFiles(appState.navigation, modelId, path ?? '');
         appState = { ...appState, navigation: t.state };
@@ -1266,15 +1364,21 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       };
       void loadExplorerLocation(modelId).then(open, () => open(null));
     },
-    // A path in a reply. A page or an app manifest — the names a row tap
-    // opens as an app (`opensAsApp`) — opens as the app, by the row tap's own
-    // route, with its switch on. The operator: "the better experience is to
-    // open the app first with the toggle on." Anything else: the explorer for
-    // that resident, then the path asked for. The control plane decides
-    // whether it exists and is inside.
+    // Open page and app-manifest links through the same route as listing
+    // rows, showing the app first with the App switch on. Other links open
+    // the resident's explorer at that path. The control plane checks
+    // existence and path confinement.
     onOpenPathLink: (modelId: string, path: string) => {
-      if (opensAsApp(path.slice(path.lastIndexOf('/') + 1))) {
+      const name = path.slice(path.lastIndexOf('/') + 1);
+      if (opensAsApp(name)) {
         handlers.onOpenApp(modelId, path);
+        return;
+      }
+      // A text file opens in the editor, and Back returns to the chat. A
+      // PDF still goes through the explorer.
+      if (!name.toLowerCase().endsWith('.pdf')) {
+        dispatch({ kind: 'ui-open-file', modelId, path, from: { kind: 'chat' }, rendered: hasRenderedView(path) });
+        rerender();
         return;
       }
       const t = openPathLink(appState.navigation, modelId, path);
@@ -1282,42 +1386,100 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       for (const eff of t.effects) perform(eff);
       rerender();
     },
-    // The three asks the explorer makes, each one slice, each calling its
-    // owner directly. What separates them is only what they say about
-    // `offset` — see `send-read` in `model/types.ts`; the control plane
-    // decides what the answer is, and none of them decides it here.
+    // Listing, opening and reading differ by offset semantics, described
+    // by `send-read` in model/types.ts. They update only navigation. The
+    // control plane determines the returned content.
     onListDir: (modelId: string, path: string) => {
       const t = listDir(appState.navigation, modelId, path);
       appState = { ...appState, navigation: t.state };
       for (const eff of t.effects) perform(eff);
       rerender();
     },
-    onReadFile: (modelId: string, path: string, offset: number) => {
-      const t = readFile(appState.navigation, modelId, path, offset);
+    // A listing row opens the file in the editor, on its rendered view
+    // when it has one. Back returns to this folder.
+    onOpenFile: (modelId: string, path: string) => {
+      const folder = appState.navigation.files?.path ?? '';
+      dispatch({ kind: 'ui-open-file', modelId, path, from: { kind: 'listing', folder }, rendered: hasRenderedView(path) });
+      rerender();
+    },
+    onReaderBack: () => {
+      const t = closeReader(appState.navigation);
       appState = { ...appState, navigation: t.state };
       for (const eff of t.effects) perform(eff);
       rerender();
     },
-    // The rail, carried and let go. A jump and not another read: it names an
-    // offset the operator chose, which joins on to nothing the reader is
-    // holding, so the span is emptied at the ask and the answer lands in a
-    // fresh one. Left as an ordinary read, the answer would abut nothing,
-    // `admit` would discard it, and the rail would move the ball and no text.
+    // The forward bracket reopens the resident's last file. A page opens as
+    // its app, as a tap on it does.
+    onOpenLastFile: (modelId: string) => {
+      const path = appState.navigation.lastFile[modelId];
+      if (path === undefined) return;
+      if (opensAsApp(path.slice(path.lastIndexOf('/') + 1))) {
+        handlers.onOpenApp(modelId, path);
+        return;
+      }
+      dispatch({ kind: 'ui-forward', modelId, rendered: hasRenderedView(path) });
+      rerender();
+    },
+    // Every way out of a shown editor carries the editor's report.
+    onEditorBack: () => {
+      dispatch({ kind: 'ui-back', edited: editorReport() });
+      rerender();
+    },
+    onEditorSwitch: (on: boolean) => {
+      dispatch(on ? { kind: 'ui-show-rendered', on: true, edited: editorReport() } : { kind: 'ui-show-rendered', on: false });
+      rerender();
+    },
+    onEditorDirty: (dirty: boolean) => {
+      const before = appState;
+      dispatch({ kind: 'ui-editor-dirty', dirty });
+      if (appState !== before) rerender();
+    },
+    onEditorPath: (path: string) => {
+      dispatch({ kind: 'ui-leave-editor', to: { kind: 'path', path }, edited: editorReport() });
+      rerender();
+    },
+    // A link in the rendered view. A page or an app opens as its app, over
+    // this file, and Back from the app returns here.
+    onEditorLink: (path: string) => {
+      const ed = appState.navigation.editor;
+      if (!ed) return;
+      if (opensAsApp(path.slice(path.lastIndexOf('/') + 1))) {
+        handlers.onOpenApp(ed.modelId, path);
+        return;
+      }
+      dispatch({ kind: 'ui-leave-editor', to: { kind: 'file', path, rendered: hasRenderedView(path) }, edited: editorReport() });
+      rerender();
+    },
+    onEditorRetry: () => {
+      dispatch({ kind: 'ui-editor-retry' });
+      rerender();
+    },
+    onEditorConflict: (choice: 'mine' | 'disk' | 'compare') => {
+      const ed = appState.navigation.editor;
+      const c = ed?.conflict;
+      if (!ed || !c) return;
+      // "Save my version" saves the same text again, over the version on disk.
+      const resend = choice === 'mine' && !c.diskTooLarge && !c.diskUnknown
+        ? prepare(ed, c.save.text, c.diskSha256) : undefined;
+      dispatch({ kind: 'ui-resolve-conflict', choice, ...(resend ? { resend } : {}) });
+      rerender();
+    },
+    // A rail jump may not adjoin any held window, so clear the span before
+    // requesting it. An ordinary read would be discarded by `admit` as
+    // nonadjacent, moving the rail ball without changing the text.
     onJumpTo: (modelId: string, path: string, offset: number) => {
       dispatch({ kind: 'read-jump', modelId, path, offset });
       rerender();
     },
-    // Scrolling, which is the whole of how an ordinary file is read: the next
-    // window, the one above, or one inside the span whose text was dropped.
-    // A `read-window` and not a `read-jump` — the answer abuts what is held and
-    // joins on to it, where a jump throws the span away to receive one.
+    // Scrolling fetches neighbouring or evicted windows into the current
+    // span. Use `read-window` to retain that span, unlike `read-jump`, which
+    // clears it before accepting a new location.
     onReadWindow: (modelId: string, path: string, offset: number) => {
       dispatch({ kind: 'read-window', modelId, path, offset });
       rerender();
     },
-    // The reader has come to rest. One slice, so it calls its owner directly —
-    // and only when something actually changed, since a reader below the window
-    // cap reports its stillness and has nothing taken away.
+    // Evict reader text only after scrolling is idle. Below the window cap
+    // the idle transition changes nothing and requires no redraw.
     onReaderIdle: (
       modelId: string, path: string, keepNear: 'top' | 'bottom',
       heights: readonly WindowHeight[],
@@ -1337,25 +1499,25 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       appState = { ...appState, navigation: closeFiles(appState.navigation).state };
       rerender();
     },
-    // A PDF, shown as the document it is. The size travels from the
-    // row that was tapped because the screen needs it before any answer
-    // arrives — and because a file over the server's own ceiling is refused
-    // here rather than asked for: that refusal has no shape on the wire, so
-    // asking would buy a ten-second silence instead of a sentence naming the
-    // size.
+    // Carry the tapped row's size so the preview can display it before a
+    // reply. Reject files above the server's ceiling locally: the wire
+    // refusal has no size-specific explanation for the operator. A size
+    // rejection logged without a reply would reach `previewAnswerTimeoutMs`
+    // before displaying the generic unanswered message instead of the size.
     onPreview: (modelId: string, path: string, total: number) => {
       const t = openPreview(appState.navigation, modelId, path, total);
       appState = { ...appState, navigation: t.state };
       for (const eff of t.effects) perform(eff);
       rerender();
     },
+    // Called from the viewer's message, outside any handler that draws.
+    onPdfFailed: (token: string) => drawIfChanged({ kind: 'ui-pdf-failed', token }),
     onClosePreview: () => {
       appState = { ...appState, navigation: closePreview(appState.navigation).state };
       rerender();
     },
-    // A folder, or a page, opened as an app on a fresh screen. The screen id
-    // is minted here because the model may not touch `crypto`: 128 random
-    // bits, kept by every automatic reopen of this screen and by its close.
+    // Generate the 128-bit screen id in the shell because the pure model
+    // cannot call `crypto`. Preserve it across automatic reopens and close.
     onOpenApp: (modelId: string, path: string) => {
       const screen = hex(crypto.getRandomValues(new Uint8Array(16)));
       const t = openApp(appState.navigation, modelId, path, screen);
@@ -1363,60 +1525,46 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       for (const eff of t.effects) perform(eff);
       rerender();
     },
-    // Back: the screen it was opened from, and the app stopped.
+    // Back returns to the source screen and stops the app. With the app's
+    // file in the editor, Back is a leave: it saves first.
     onCloseApp: () => {
+      const ed = appState.navigation.editor;
+      if (ed && ed.from.kind === 'app' && !appState.navigation.rendered) {
+        dispatch({ kind: 'ui-leave-editor', to: { kind: 'close-app' }, edited: editorReport() });
+        rerender();
+        return;
+      }
       const t = closeApp(appState.navigation);
       appState = { ...appState, navigation: t.state };
       for (const eff of t.effects) perform(eff);
       rerender();
     },
-    // The App switch off: the tapped file's text over the app, which stays
-    // framed and running underneath. Its read is an ordinary one, and every
-    // answer to it lands in the app screen's own reader state, never in the
-    // listing.
-    onOpenAppSource: () => {
-      const t = openAppSource(appState.navigation);
-      appState = { ...appState, navigation: t.state };
-      for (const eff of t.effects) perform(eff);
-      rerender();
-    },
-    // The App switch on again: the app, exactly as it was left.
-    onCloseAppSource: () => {
-      appState = { ...appState, navigation: closeAppSource(appState.navigation).state };
-      rerender();
-    },
-    // Unlike every other handler above, what this does is not a pure
-    // transition through `apply`: unwrapping the deploy key under a PIN is
-    // local, asynchronous Argon2id work with no frame going out on the
-    // failing path, so there is no `ConnEvent` for a transition to react to.
-    // `conn.sendDeployResponse` does the whole thing — unwrap, sign, send —
-    // and this only bookends it: mark verifying before, and once it settles,
-    // apply whichever of `approved`/`pinFailed` its answer means.
+    // PIN unwrapping is local asynchronous Argon2id work, not a pure
+    // transition. Failed unwrapping sends no frame or `ConnEvent`. Mark
+    // verifying before `sendDeployResponse` unwraps, signs and sends, then
+    // apply `approved` or `pinFailed` from its return value.
     onDeployApprove: (requestId: string, pin: string) => {
       appState = { ...appState, deploy: approving(appState.deploy) };
       rerender();
       void conn.sendDeployResponse(requestId, pin).then((nonce) => {
-        // The operator may have moved on to a newer card while the PIN was
-        // being unwrapped — Argon2id is deliberately slow. An answer for a
-        // request that is no longer the one on screen must not resurrect
-        // verifying/pinError over a card nobody is looking at any more.
+        // Argon2id may finish after a newer card arrives. Apply its result only
+        // to the original request so it cannot restore verifying or PIN-error
+        // state on an unrelated card.
         if (appState.deploy.card?.request_id !== requestId) return;
         appState = { ...appState, deploy: (nonce !== null ? approved : pinFailed)(appState.deploy) };
         rerender();
       });
     },
-    // The root card's approve, bookended the way the deploy card's is: the
-    // unwrap is local and slow, and nothing goes out when the PIN is wrong.
+    // Root approval also brackets a slow local unwrap. A wrong PIN sends
+    // nothing, so completion must be applied locally.
     onRootApprove: (command: RootCommand, pin: string) => {
       const requestId = command.request_id;
       appState = { ...appState, root: rootApproving(appState.root) };
       rerender();
       void conn.answerRoot(command, 'approve', pin).then((sent) => {
         if (appState.root.card?.request_id !== requestId) return;
-        // Only a PIN that did not unwrap the key reads as a wrong PIN. A card
-        // that changed under the unwrap has already been cleared or rebuilt,
-        // so nothing is said about the PIN. A device with no deploy key gets
-        // the Settings screen's sentence for that, not a PIN line.
+        // Report a wrong PIN only for unwrap failure. A changed card reports
+        // send failure, while a missing key uses the Settings no-key explanation.
         const next = 'nonce' in sent ? rootSent
           : sent.notSent === 'changed' ? rootSendFailed
             : sent.notSent === 'no-key' ? rootNoKey
@@ -1440,21 +1588,13 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         rerender();
       });
     },
-    // The enrolment ceremony: generate a fresh deploy keypair, wrap it under
-    // the PIN the operator just chose (and typed a second time — the view's
-    // job, not this handler's), save it, and send it. `pin` reaches here
-    // already confirmed against its own second entry by
-    // `views/deploy-enroll.ts`; nothing here re-checks that, the same
-    // division `onDeployApprove` draws between what the view validates and
-    // what this handler does with local crypto and the wire.
-    //
-    // Guarded against re-entrancy by the model, in front of any DOM control
-    // that might also guard it: `ui-deploy-enroll` is refused while one
-    // attempt is already wrapping or awaiting its fingerprint, and the
-    // handler then starts no second key, rather than superseding the first
-    // `deploy_enroll` mid-ceremony and orphaning whatever it was doing. Each
-    // step it reports names its attempt, and the model takes only the
-    // current attempt's.
+    // The view confirms both PIN entries before this handler generates,
+    // wraps, saves and sends the deploy key. Keep PIN-entry validation in
+    // views/deploy-enroll.ts and crypto/transport work here.
+    // The model rejects `ui-deploy-enroll` while an attempt is wrapping or
+    // awaiting a fingerprint, independently of DOM disabling. Do not create
+    // a second key or supersede the first request. Every progress event names
+    // its attempt, and only the current attempt applies.
     onDeployEnroll: (pin: string) => {
       const before = appState.deploy.enrollAttempt;
       dispatch({ kind: 'ui-deploy-enroll' });
@@ -1462,28 +1602,19 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       const attempt = appState.deploy.enrollAttempt;
       rerender();
       void (async () => {
-        // Generating, wrapping, and saving the key is one failure domain:
-        // any of the three failing means no key exists to send, and
-        // `hasKey` must stay whatever it already was.
-        //
-        // Every step after an `await` returns at once once the app has
-        // stopped: a stopped app saves nothing, sends nothing and draws
-        // nothing, however late its wrap or its save completes.
+        // Generation, wrapping and saving must all succeed before a key can
+        // be sent. On failure preserve the previous `hasKey` state.
+        // Check `stopped` after awaits so a late continuation starts no further
+        // save, send or render after shutdown.
         let pair: ReturnType<typeof generateDeployKey>;
         try {
           pair = generateDeployKey();
-          // `scheduleRerender` (not a direct `rerender()`) because a real
-          // wrap calls this up to 10000 times — but see
-          // `test/app-deploy-enroll.test.ts`'s "onProgress callback is
-          // genuinely invoked" for a finding worth knowing before assuming
-          // this paints live: the vendored Argon2id's own yield
-          // (`nextTick` in `argon2.js`) is microtask-only, which starves
-          // the macrotask `requestAnimationFrame` sits on for the whole
-          // computation, so no *scheduled* tick from mid-wrap has a real
-          // chance to run before the wrap itself finishes. The callback is
-          // still invoked with real values throughout — the last one,
-          // fraction `1`, lands synchronously and survives into
-          // `enroll-key-saved`'s own direct render just below.
+          // Coalesce progress renders because wrapping can invoke this callback
+          // up to 10000 times. The onProgress test in test/app-deploy-enroll.test.ts
+          // records that vendored Argon2id yields only microtasks through `nextTick`
+          // in argon2.js, preventing `requestAnimationFrame` from running mid-wrap.
+          // Callbacks still receive real progress. The final synchronous fraction 1
+          // is retained for the direct `enroll-key-saved` render after wrapping.
           const wrapped = await wrapDeployKey(pair.signPriv, pin, (fraction) => {
             if (stopped) return;
             const was = appState;
@@ -1491,8 +1622,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
             if (appState !== was) scheduleRerender();
           });
           if (stopped) return;
-          // The public half is kept beside the sealed secret, marked not yet
-          // sent, so a reload at any point can send this same key again.
+          // Save the public key with the wrapped secret as unsent so a reload
+          // can resend the same key at any enrolment step.
           await saveDeployKey({ ...wrapped, public_hex: hex(pair.signPub), sent: false, done: false });
         } catch {
           if (stopped) return;
@@ -1500,17 +1631,16 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
           return;
         }
         if (stopped) return;
-        // The key is genuinely saved from here on, independent of whatever
-        // the send that follows does or does not manage: a send failure must
-        // not read as "no key was ever created."
+        // Saving succeeded independently of send. A later send failure must
+        // not report that key creation failed.
         drawIfChanged({
           kind: 'enroll-key-saved', attempt,
           publicHex: hex(pair.signPub), fingerprint: deployFingerprint(pair.signPub),
         });
       })();
     },
-    // The stored key, sent once more after a reload or a silence. The same
-    // public key: nothing is generated, and no PIN is asked for.
+    // Resend the stored public key after reload or timeout without
+    // generating another key or requesting its PIN.
     onDeployResend: () => {
       const before = appState.deploy.enrollAttempt;
       dispatch({ kind: 'ui-deploy-resend' });
@@ -1524,69 +1654,9 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     },
   };
 
-  // The document this view has already been sent to, or tried to be. See the
-  // one-shot check in `handOffDocument`.
-  let navigatedFor: string | null = null;
-
-  /** Sends the operator to the PDF they tapped, in this same view.
-   *
-   *  **A PDF is not shown in the app, and not opened beside it either.** On the
-   *  operator's phone a framed PDF is its first page and nothing more — no
-   *  scroll, no zoom — so it goes to the engine's own viewer, which does both.
-   *  An earlier version opened a context of its own; tunel is launched from the
-   *  home screen, so it runs with no browser chrome, and the view that appeared
-   *  had no way back to the app at all. The operator chose this: one view, so
-   *  that the ordinary edge-swipe returns them to where they were.
-   *
-   *  `assign` and never `replace`: the entry this app is sitting on is exactly
-   *  what the way back has to land on, and replacing it is what would leave
-   *  them with nowhere to go.
-   *
-   *  **The screen is closed and drawn before the navigation, and that ordering
-   *  is the whole of what makes the return useful.** A document restored from
-   *  the engine's page cache comes back as it was left; left as the preview
-   *  screen, the way back would land on a screen for a document they have just
-   *  finished reading, rather than on the folder they opened it from.
-   *
-   *  Returns whether it navigated. A refusal leaves the preview screen up, and
-   *  its own PDF branch draws the one control that finishes the job by hand. */
-  const handOffDocument = (): boolean => {
-    const p = appState.navigation.preview;
-    if (!p || p.refused !== undefined || p.unanswered === true) return false;
-    if (p.kind !== 'pdf' || p.token === undefined || p.token === '') return false;
-    const url = `/preview/${p.token}`;
-    // **Tried once per token, and that is not belt and braces.** This runs on
-    // every event the link delivers. A successful navigation ends the document
-    // so re-entry never arises — but a *refused* one puts the screen back with
-    // the token still on it, and without this every trace frame and heartbeat
-    // that followed would tear that screen down, try again and rebuild it. A
-    // control rebuilt under a finger can be missed mid-tap, and a token that
-    // expires between attempts turns a retry into a navigation to a refusal
-    // nobody asked for.
-    if (navigatedFor === url) return false;
-    navigatedFor = url;
-    // Closed and drawn first, so the document the engine caches on the way out
-    // is the folder — then put back if the navigation is refused, because a
-    // screen dismissed for a document that never arrived leaves the operator
-    // on a folder wondering what their tap did.
-    const before = appState;
-    appState = { ...appState, navigation: closePreview(appState.navigation).state };
-    rerender();
-    try {
-      window.location.assign(url);
-    } catch {
-      // An engine that will not navigate is not a failure to report: the
-      // screen carries the one control that does the same thing by hand.
-      appState = before;
-      rerender();
-      return false;
-    }
-    return true;
-  };
-
   conn.on((e: ConnEvent) => {
-    // Before the model sees the event, so a commit is decided on what this
-    // connection has carried and nothing the screen is doing can delay it.
+    // Evaluate deploy confirmation before model transitions, based on this
+    // connection's received frames without waiting for screen work.
     if (e.kind === 'status' && e.state === 'live') commitWatch = commitConnected(commitWatch);
     if (e.kind === 'frame') {
       const t = commitSaw(commitWatch, e.frame, buildId);
@@ -1597,69 +1667,59 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     // model deliberately treats them as no-ops so transcript text never
     // becomes persisted model state outside the ordinary draft callback.
     dictation.accept(e);
-    // A silence or a busy answer changes no visible text, so nothing is
-    // redrawn. A later draw may retry; this event itself must not spin up
-    // another request.
+    // Unanswered and busy path results change no visible text. A later
+    // render can retry, but redrawing here would immediately send another
+    // request and create a retry loop.
     if (e.kind === 'resolve-paths-unanswered' || (e.kind === 'resolve-paths' && 'busy' in e.answer)) {
+      const shown = appState.navigation;
       dispatch(e);
+      // The one exception: a `.tex` file waiting on this answer for its PDF
+      // is shown in the editor instead. That happens once per opening, so
+      // it cannot become a loop.
+      if (appState.navigation !== shown) rerender();
       return;
     }
-    // The trace cache stays outside the model — a bounded ring with its own
-    // eviction, which render reads directly — so replayed frames are appended
-    // here rather than by a transition.
-    // What an append pushes off the front is handed back to the connection,
-    // whose marker has to go on counting it.
+    // Keep the bounded trace cache outside pure model state. Append history
+    // here and return evicted frames to the connection so its gap count
+    // continues to include them.
     if (e.kind === 'history') for (const f of e.frames) conn.noteEvicted(f.channel, cache.append(f));
     const { state: next, effects } = apply(appState, e);
-    // Four events' renders are conditional, and it was so before this became
-    // one `apply` call: a late listing cannot reopen a browser the user has
-    // closed, and the explorer's three answers cannot reopen an explorer they
-    // have left or land on a session that is not the one they are in — so each
-    // hands the same state back by reference and nothing is redrawn. Named
-    // explicitly rather than left to `next !== appState` alone, because
-    // reference identity is not the rule — `launch` for a nonce this device
-    // does not recognize also returns its argument unchanged, and it still
-    // redrew before, so a bare identity check would silently drop that render
-    // and any future arm's.
+    // Suppress unchanged listing, reader and found-transcript replies so
+    // late answers cannot redraw a closed route or an unrelated session.
+    // Name these event families explicitly. Other events, such as an
+    // unrecognised launch nonce, still require their established redraw even
+    // when `apply` returns the same state reference.
     const quiet = e.kind === 'listing' || e.kind === 'file-listing'
       || e.kind === 'file-window' || e.kind === 'read-unanswered'
       || e.kind === 'found-transcript' || e.kind === 'found-transcript-unanswered';
     const changed = next !== appState;
     appState = next;
-    // Before the render, so a screen that is about to be handed off is never
-    // drawn: the operator taps a PDF and arrives in a viewer, not in a frame
-    // that flickers on its way out.
-    // Renders and navigates when it succeeds, so `changed` — computed above,
-    // before that — cannot be what decides the render below.
-    const handedOff = handOffDocument();
     for (const f of effects) perform(f);
-    // An answer that decided its candidates frees the resident for the next
-    // batch, asked once the cache has learned this one.
+    settleSaveWaiters();
+    // After applying resolved path results to the cache, request the next
+    // candidate batch for the resident.
     if (e.kind === 'resolve-paths') resolveNextPaths(e.modelId);
-    // Frames coalesce into one paint of the newest accumulated state, and a
-    // heartbeat frame draws nothing at all: there is no `else` on this path.
-    // Anything that redraws on a timer destroys what the user is typing and
-    // dismisses the iOS keyboard. Everything that is not a frame renders
-    // synchronously.
-    // A marker moved by the cache dropping a record arrives with every live
-    // record once a busy session has filled the cache, so it is coalesced the
-    // way the record itself is.
+    // Coalesce content frames into a paint of the newest state. Do not
+    // render heartbeat frames: timer-driven tail rebuilds can destroy input
+    // and dismiss the iOS keyboard. Coalesce eviction gap events too, since
+    // a full cache emits one for every live record. Other events render
+    // synchronously, subject to the unchanged-reply checks.
     if (e.kind === 'frame' || (e.kind === 'gap' && e.evicted)) {
       if (e.kind === 'gap' || frameAffectsView(e.frame)) scheduleRerender();
     }
-    else if (!quiet || changed || handedOff) rerender();
+    else if (!quiet || changed) rerender();
   });
 
-  // A return to the page reopens an app on screen, keeping its screen: the
-  // app may have been stopped while the phone was pocketed, and the answer's
-  // `started` decides whether the frame reloads. Through the model, never a
-  // send of its own, so the nonce is recorded like any other open's.
-  //
-  // Only while the link is up. A phone pocketed long enough for the socket to
-  // drop is back on the page before the link is, and the reopen then belongs
-  // to the link's return (the `status` arm in `app-model.ts`), which sends it
-  // once the link can carry it.
+  // On returning to a visible page, reopen the current app with its
+  // existing screen id: it may have stopped while the phone was hidden.
+  // The reply's `started` flag determines whether to reload the frame.
+  // Use model effects so nonce recording matches other opens.
+  // If the link is still down after visibility returns, let app-model.ts's
+  // live-status transition reopen it once the connection can send.
+  // The app's listener is added before any recording's own, so the leave
+  // takes a recording's unchecked words out before the recording stops.
   const onVisible = (): void => {
+    if (document.visibilityState === 'hidden') { void saveInPlace(); return; }
     if (document.visibilityState === 'visible' && appState.deploy.installedPending !== null) rerender();
     if (document.visibilityState !== 'visible' || !appState.navigation.app) return;
     const down = appState.link.connState === 'connecting' || appState.link.connState === 'reconnecting'
@@ -1674,45 +1734,30 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
 
   await conn.resume(state);
   conn.subscribe('control', 'live');
-  // The deploy overlay's own channel, `after_seq: 0, tail: 0` — answered from
-  // `tunneld`'s ring rather than from `tunel-cp`'s trace store, which the
-  // deploy loop never reaches (`Conn.subscribe`'s own doc comment on
-  // `'backlog'`). Subscribed unconditionally at startup, the same as
-  // `control`, and not from a per-screen effect: the card is drawn over the
-  // session list whichever screen the app opens on, so it has to be known
-  // before any screen decides what to draw.
+  // Subscribe to deploy state at startup, independently of the current
+  // screen, so landing cards are available when rendering. Backlog mode
+  // uses `after_seq: 0, tail: 0` and replays `tunneld`'s ring, since the
+  // deploy loop does not write to the control plane trace store.
   conn.subscribe('update', 'backlog');
-  // Awaited into a binding *before* the object literal, never inside it. A
-  // literal evaluates its properties in order, so `...appState` there would
-  // snapshot all ten slices and then suspend for as long as registering a
-  // service worker, reading an existing subscription, fetching the VAPID key
-  // and subscribing take — hundreds of milliseconds to seconds on a real
-  // phone. `control` was subscribed live one line above, so the first `models`
-  // snapshot and `notify_state` frame land inside exactly that window, and the
-  // stale spread would overwrite them: an empty session list that never fills,
-  // because the activity map is published only when it changes.
+  // Await push setup before spreading current `appState`. Awaiting inside
+  // the object literal would capture old slices, then suspend across worker
+  // registration, subscription and VAPID fetch. Initial `models` and
+  // `notify_state` frames can arrive during that delay. A stale spread
+  // would overwrite them and leave an empty list indefinitely, because
+  // the server publishes activity only when it changes.
   const pushed = await perform({ kind: 'subscribe-push' });
   appState = { ...appState, alerts: pushResult(appState.alerts, pushed) };
   rerender();
 
-  // Whether this device already holds a wrapped deploy key — read
-  // independently of the render above, deliberately *not* awaited before
-  // `run()` returns: an IndexedDB read is local and usually fast, but there
-  // is no reason to let it gate the very first paint or this function's own
-  // completion, and `run()` returning is a promise several existing test
-  // harnesses key their own timer mode off. The header simply shows "no key
-  // yet" (the initial state's own default) for the brief window before this
-  // settles, and redraws once it does — the same class of harmless startup
-  // transient `pushed` above already accepts.
-  //
-  // A key stored with its public half also carries how far its setup got, so
-  // a reload lands on the same step: a key the server never echoed is offered
-  // for sending again, and an echoed key whose fingerprint the operator has
-  // not finished typing shows that fingerprint again. A key stored by an
-  // older build carries neither and reads as set up, as it did before.
+  // Load the wrapped deploy key without delaying first paint or `run`
+  // completion. Tests choose their timer mode after that completion.
+  // The initial no-key state is temporary and redraws when storage answers.
+  // Restore saved enrolment progress: unconfirmed keys are offered for
+  // resend, echoed keys retain the fingerprint until setup is completed,
+  // and older keys without progress fields are treated as already set up.
   void loadDeployKey().then((wrapped) => {
-    // A read that settles after `stop()` belongs to an app that is gone: its
-    // document may be gone with it.
+    // Ignore late storage answers after shutdown because the app's
+    // document may already be gone.
     if (stopped) return;
     const stored = wrapped === null ? null : wrapped.public_hex === undefined ? {} : {
       public_hex: wrapped.public_hex, fingerprint: deployFingerprintOfHex(wrapped.public_hex),
@@ -1736,23 +1781,25 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
   return {
     stop: () => {
       stopped = true;
+      if (saveBeforeReload === saveInPlace) saveBeforeReload = null;
+      for (const settle of saveWaiters.splice(0)) settle();
       for (const t of installedTimers) clearTimeout(t);
       if (limitsTick) { clearTimeout(limitsTick); limitsTick = null; }
       document.removeEventListener('visibilitychange', onVisible);
-      // Its refresh timer would otherwise outlive the app that owned it.
+      // Close the refresh timer so it cannot outlive this app.
       found?.close();
       found = null;
       dispatch({ kind: 'found-closed' });
       dictation.dispose();
+      clearEditor(root);
       conn.dispose();
     },
   };
 }
 
-/** Establishes the device-level push transport. Per-session notify state
- *  ordinarily selects which sessions may send alerts, while trace-store
- *  failure is server-wide and reaches every subscribed device. Failure is
- *  returned as `false` for the caller to render as unavailable capability. */
+/** Establish device-level push. Session notify state selects ordinary
+ * alerts, but trace-store failure alerts every subscribed device.
+ * Return false on failure so the caller can show unavailable capability. */
 async function subscribePush(conn: Conn): Promise<boolean> {
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) return false;
   try {
@@ -1767,12 +1814,11 @@ async function subscribePush(conn: Conn): Promise<boolean> {
 }
 
 async function vapidKey(): Promise<Uint8Array> {
-  // Fetch and base64url-decode the provisioned public VAPID key.
   const b64u = (await (await fetch('/vapid-pub.txt')).text()).trim();
   const b64 = b64u.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64u.length + 3) % 4);
   return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 }
 
-// Own import-time startup as an exported promise so direct consumers can await
-// pending DOM and IndexedDB work before tearing down their environment.
+// Expose import-time startup so consumers can await pending DOM and
+// IndexedDB work before tearing down their environment.
 export const initialStartup = main();

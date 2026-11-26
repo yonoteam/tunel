@@ -1,6 +1,5 @@
-// Folding every ordering of a small, explicit event set through the pure model.
-// No generator and no randomness: the sequences are enumerated, so a failure
-// names its sequence and reproduces by itself.
+// Enumerate event orderings without randomness so a failing sequence can be
+// identified and reproduced independently.
 import { apply, type AppEvent } from '../../src/model/app-model.js';
 import type { AppState, Effect } from '../../src/model/types.js';
 
@@ -15,8 +14,8 @@ export function orderings<T>(items: readonly T[], length: number): T[][] {
   return out;
 }
 
-/** Folds events through `apply`, calling `check` across each step. Effects are
- *  handed to `check` and never executed; no event is supplied in answer. */
+/** Effects are passed to `check` without execution. No response events are
+ *  generated from them. */
 export function foldChecked(
   start: AppState,
   events: readonly AppEvent[],

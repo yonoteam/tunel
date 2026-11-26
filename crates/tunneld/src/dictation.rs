@@ -1,5 +1,7 @@
-//! Non-durable bearer admission. The only audio held here is the last accepted
-//! chunk per session, for an exact retry after a lost HTTP acknowledgement.
+//! The dictation store keeps bearer admission in memory. It retains each
+//! session's last accepted chunk to recognize an exact retry after a lost HTTP
+//! acknowledgement. Separate limits bound buffered HTTP bodies and queued relay
+//! packets.
 
 use axum::body::{to_bytes, Body};
 use axum::http::StatusCode;
@@ -48,8 +50,8 @@ struct State {
     generation: u64,
 }
 
-/// A short synchronous lock serializes admission/sequence decisions with
-/// try_send. Neither socket I/O nor waiting for queue capacity holds it.
+/// Serialize admission and sequence checks with `try_send` under a short
+/// synchronous lock. Never hold it during socket I/O or capacity waits.
 #[derive(Clone)]
 pub struct DictationIngressStore {
     state: Arc<Mutex<State>>,
@@ -82,9 +84,9 @@ impl DictationIngressStore {
         self.state.lock().unwrap().expire(now);
     }
 
-    /// Caller must have verified the signature, freshness and nonce through
-    /// Session's DictateBegin Effect. Parse those same signed bytes again;
-    /// never obtain a resident or request binding from the outer frame.
+    /// The caller must verify signature, freshness and nonce through
+    /// `Effect::DictateBegin`. Reparse those signed bytes, and never derive
+    /// a resident or request binding from the outer frame.
     pub fn begin(&self, device_id: &str, frame: Frame) -> BeginOutcome {
         let Some(SignedAction::DictateBegin(begin)) = frame
             .body
@@ -125,8 +127,8 @@ impl DictationIngressStore {
             request_id: begin.request_id.clone(),
             frame: Box::new(frame),
         };
-        // Validate the serialized size before admission, including any outer
-        // frame fields. The relay must never accept a Start it cannot encode.
+        // Include outer frame fields in the size check before admission, so
+        // the relay never accepts a `Start` packet it cannot encode.
         if write_packet(&mut std::io::sink(), &header, &[]).is_err() {
             return BeginOutcome::Failed(DictationFailureReason::TooLarge);
         }
@@ -383,8 +385,8 @@ impl State {
         }
     }
 
-    /// Queue failure is terminal: closing the duplex link makes CP discard
-    /// every session on it, including one whose Cancel could not be queued.
+    /// Close the duplex link on queue failure so the control plane discards
+    /// every session, including one whose `Cancel` could not be queued.
     fn send(&mut self, packet: RelayPacket) -> bool {
         if self
             .writer
@@ -422,8 +424,9 @@ impl State {
     }
 }
 
-/// Dropping a connection future (including daemon abort) also tears down its
-/// store. A stale connection's guard cannot clear a newer connection's work.
+/// Dropping the connection future, including daemon abort, clears its
+/// sessions. Check the generation so an old guard cannot clear a newer
+/// connection's sessions.
 pub struct Relay {
     pub rx: mpsc::Receiver<RelayPacket>,
     pub closed: oneshot::Receiver<()>,

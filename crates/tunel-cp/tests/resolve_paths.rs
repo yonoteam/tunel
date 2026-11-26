@@ -62,7 +62,7 @@ fn absolute_outside_root_is_outside_and_not_suffix_searched() {
 #[test]
 fn relative_to_root_resolves() {
     let (_temp, root) = fixture();
-    // Bare names deliberately cannot be rescued by suffix searching.
+    // Bare words do not qualify for suffix searching.
     file(&root, "Makefile");
     found(&root, "Makefile", "Makefile");
 }
@@ -75,11 +75,11 @@ fn relative_to_git_root_above_resolves_only_inside_root() {
     file(root.parent().unwrap(), "outside/secret.pdf");
     found(&root, "work/docs/notes.pdf", "docs/notes.pdf");
     assert_eq!(one(&root, "outside/secret.pdf").0, None);
-    // An outside git-root file is not a rule-c hit. An in-root suffix can
-    // still satisfy rule d, unlike an outside absolute request.
+    // A relative git-root path outside the resident root may still match an
+    // in-root suffix. An outside absolute path must never use suffix searching.
     file(&root, "copy/outside/secret.pdf");
     found(&root, "outside/secret.pdf", "copy/outside/secret.pdf");
-    // The nearest marker wins, including a worktree-style .git file.
+    // The nearest git marker takes precedence, including a worktree `.git` file.
     std::fs::write(root.join(".git"), "gitdir: elsewhere").unwrap();
     assert_eq!(
         one(&root, "work/docs/notes.pdf"),
@@ -193,7 +193,7 @@ fn dotdot_climbing_out_is_none() {
     assert_eq!(one(&root, "../notes.pdf").0, None);
     assert_eq!(one(&root, "a/../../notes.pdf").0, None);
     let above = format!("{}/../work/notes.pdf", root.display());
-    // Lexically this is back inside the root, so it is the root's own file.
+    // Lexical normalization returns this absolute path to the resident root.
     found(&root, &above, "notes.pdf");
     let outside = format!("{}/../outside.pdf", root.display());
     assert_eq!(one(&root, &outside), (None, ResolveReason::Outside));
@@ -212,7 +212,6 @@ fn dot_and_dotdot_are_normalised_before_the_interpreter() {
         root.join("scripts/../notes.pdf").to_str().unwrap(),
         "notes.pdf",
     );
-    // A normalised spelling still takes part in the suffix search.
     file(&root, "deep/inner/only.pdf");
     found(&root, "./inner/only.pdf", "deep/inner/only.pdf");
 }
@@ -242,7 +241,7 @@ fn skip_dirs_are_not_walked() {
         file(&root, &format!("{skip}/hidden.pdf"));
     }
     assert_eq!(one(&root, "hidden.pdf"), (None, ResolveReason::Absent));
-    // Skips limit only suffix searching; an exact name remains readable.
+    // Skipped directories exclude only suffix matches, not exact file access.
     found(&root, "target/hidden.pdf", "target/hidden.pdf");
 }
 
@@ -414,7 +413,6 @@ fn malformed_resolve_requests_do_not_touch_the_disk_or_answer() {
     assert_eq!(control_log(&cp), "");
 }
 
-/// Every `request_refused` the link carried, as `(device, command, nonce)`.
 fn refusals(messages: &[CpToTun]) -> Vec<(String, String, String)> {
     messages
         .iter()
@@ -430,9 +428,8 @@ fn refusals(messages: &[CpToTun]) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// A request whose body does not read as a `resolve_paths`, but whose nonce
-/// does, is answered to the asking device by that nonce, so the phone ends
-/// the request now rather than at its deadline. Nothing is resolved.
+/// A readable nonce permits an immediate correlated refusal even when the
+/// request body cannot be parsed, avoiding the app's request deadline.
 #[test]
 fn an_unreadable_request_with_a_readable_nonce_is_refused() {
     let cp = CpBuilder::new_temp_collecting();
@@ -453,9 +450,8 @@ fn an_unreadable_request_with_a_readable_nonce_is_refused() {
     assert_eq!(control_log(&cp), "");
 }
 
-/// A nonce that could not have come from this app — wider than any nonce is
-/// held to, empty, or not a string — correlates with nothing, so nothing is
-/// sent for it.
+/// Empty, oversized or non-string nonces cannot correlate a request, so
+/// malformed requests with those nonces receive no answer.
 #[test]
 fn an_unreadable_nonce_is_not_answered() {
     for nonce in [
@@ -477,8 +473,8 @@ fn a_native_child_resolves_against_its_owner_file_root() {
     use proto::payload::{NativeCapabilities, NativeExecutionScope, NativeState};
     use tunel_cp::registry::{NativeAdmission, NativeObservation, Registry};
     let temp = scratch_dir("resolve-native-");
-    // Socket syscalls need the short relative spelling even when tempfile
-    // returns an absolute path in a deep worktree.
+    // Use a relative socket path to stay within Unix socket path limits
+    // in deep worktrees.
     let relative =
         Path::new("../../tmp/multi-resident-workspaces").join(temp.path().file_name().unwrap());
     let builder = CpBuilder::new(&relative);

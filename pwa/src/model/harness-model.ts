@@ -1,27 +1,15 @@
-/**
- * Which model a resident is running, and whether a switch is still owed.
- *
- * Two rules live here because both have been got wrong in the design review
- * before they were ever written, and both are read from more than one place —
- * the banner's title, the eyebrow's arrow, and the composition point that
- * records what was on screen at the moment of a tap.
- */
+/** The module shares reported-model precedence and switch-change detection between
+ * the banner title, pending arrow and send-time baseline capture. */
 import type { HarnessModelSwitch } from './types.js';
 import type { ModelRow } from '../views/types.js';
 
-/** The one source for what a resident reported it is running.
+/** The function prefers the activity row to the trace capture everywhere. Row updates
+ * pass through the shim, daemon slot and activity publication, whereas
+ * Claude `init` records reach the trace capture directly. Their latencies
+ * differ, so mixing sources could clear an arrow beside a stale title.
  *
- *  The row first, and the trace capture only as a fallback. They are not two
- *  equal answers: the row's value travels shim → daemon slot → the next map
- *  publish, while a Claude `init` record reaches `noteHarnessModel` as the
- *  frame passes, so the two have different latencies and can disagree with
- *  both present. Reading the title from one and the arrow from the other puts
- *  an arrow-cleared-but-old-model frame on the operator's screen.
- *
- *  The fallback exists for exactly one case — a resident whose shim predates
- *  the field, which is precisely what an absent row value looks like — and
- *  for the other harness it is no answer at all, since only Claude states its
- *  model in a record this app reads. */
+ * Use trace capture only when an older shim omits the row field. This app
+ * reads model reports from Claude records only, so Codex has no trace fallback. */
 export function reportedHarnessModel(
   row: ModelRow | undefined,
   captured: ReadonlyMap<string, string>,
@@ -30,26 +18,14 @@ export function reportedHarnessModel(
   return row?.harness_model ?? captured.get(modelId);
 }
 
-/** The model a pending switch is waiting for, or `null` when nothing is owed.
+/** The function clears the pending arrow on a change from the send-time baseline,
+ * not equality with the requested name. Claude accepts aliases such as
+ * `sonnet` but reports ids such as `claude-sonnet-5`, which would never
+ * compare equal. Two absent reports count as unchanged.
  *
- *  **Change detection, never equality.** The string that was asked for is an
- *  alias on one harness (`sonnet`) while the string that comes back is a full
- *  id (`claude-sonnet-5`), so `reported === asked` never becomes true there and
- *  an arrow written that way would sit on screen until the session was closed.
- *  What is compared instead is the reported value against the one captured at
- *  the moment of the tap: the harness naming *anything else* is the harness
- *  having moved.
- *
- *  Absent on both sides counts as unchanged, which is the honest reading: a
- *  resident that reported nothing before the tap and reports nothing now has
- *  said nothing either way, and the arrow is what says a switch is outstanding.
- *
- *  Only a switch the server has taken is drawn — `pending`, or an
- *  `accepted` — because the other outcomes are facts about a switch that is no
- *  longer coming: a refusal moved nothing, `busy` attempted nothing, and a
- *  silence has an answer of its own that the sheet gives in words. Those are
- *  different facts from "stored, applies next turn", and drawing them with the
- *  same arrow would say the model is about to change when it is not. */
+ * Show the arrow only for `pending` or acknowledged `accepted` switches.
+ * Refusal, busy and timeout have separate sheet feedback and must not
+ * imply that a model change is still pending. */
 export function pendingHarnessModel(
   sw: HarnessModelSwitch | undefined,
   reported: string | undefined,

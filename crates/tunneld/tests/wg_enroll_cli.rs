@@ -3,7 +3,6 @@ mod installer_fixture;
 
 use std::process::Command;
 
-/// Renders a tunneld.toml into `dir` via the installer's dry run.
 fn render_config(dir: &std::path::Path) {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let status = Command::new("bash")
@@ -24,10 +23,6 @@ fn render_config(dir: &std::path::Path) {
     assert!(status.success());
 }
 
-/// Renders a real tunneld.toml via the installer's dry-run, then runs
-/// `wg-enroll --dry-run` against a wg0.conf that already holds the server (.1)
-/// and one peer (.2): the next address must be .3, the client config must be
-/// printed, and the on-disk wg0.conf must be left untouched.
 #[test]
 fn wg_enroll_dry_run_allocates_next_ip_and_prints_client_config() {
     let dir = installer_fixture::scratch().unwrap();
@@ -68,7 +63,6 @@ fn wg_enroll_dry_run_allocates_next_ip_and_prints_client_config() {
         "endpoint missing: {stdout}"
     );
 
-    // dry-run must not touch wg0.conf
     let after = std::fs::read_to_string(&wg_conf).unwrap();
     assert!(
         !after.contains("10.7.0.3"),
@@ -76,11 +70,9 @@ fn wg_enroll_dry_run_allocates_next_ip_and_prints_client_config() {
     );
 }
 
-/// A real (non-dry-run) enroll into a wg0.conf that has no `[Interface]`
-/// section must be refused before anything is written. Appending a `[Peer]`
-/// block to such a file yields a config `wg-quick` cannot bring up, and
-/// `install.sh` only writes the `[Interface]` block when wg0.conf is absent —
-/// so it would never be repaired.
+/// Refuse enrolment before writing when `[Interface]` is absent. Appending only a peer
+/// creates an unusable `wg-quick` config, and ordinary installation preserves existing
+/// config files rather than repairing them.
 #[test]
 fn wg_enroll_refuses_a_conf_without_an_interface_section() {
     let dir = installer_fixture::scratch().unwrap();
@@ -115,17 +107,14 @@ fn wg_enroll_refuses_a_conf_without_an_interface_section() {
     );
 }
 
-/// Failing to spawn `wg` at all (wireguard-tools not installed) must roll the
-/// appended peer block back exactly like a non-zero `wg set` exit does: the
-/// peer's private key is only ever printed *after* the interface is
-/// programmed, so a block left behind would burn that tunnel address on a
-/// keypair nobody holds.
+/// Roll back the appended block on spawn failure as on a failed `wg set`. The private key
+/// prints only after interface setup, so retaining the block would reserve an address for
+/// keys never delivered to the operator.
 #[test]
 fn wg_enroll_rolls_back_the_append_when_wg_cannot_be_spawned() {
     let dir = installer_fixture::scratch().unwrap();
     render_config(dir.path());
-    // An empty dir as the whole PATH: `wg` cannot be found, so spawning it
-    // fails before it can exit non-zero.
+    // Use an empty `PATH` to force spawn failure rather than a nonzero exit from `wg`.
     let empty_path = dir.path().join("no-bins");
     std::fs::create_dir_all(&empty_path).unwrap();
 
@@ -157,15 +146,13 @@ fn wg_enroll_rolls_back_the_append_when_wg_cannot_be_spawned() {
         before,
         "the peer block must be rolled back when `wg` cannot be spawned"
     );
-    // Nothing was printed that the operator could mistake for a usable config.
+    // Avoid printing a client config the operator could mistake for a usable peer.
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("[Peer]"), "stdout: {stdout}");
 }
 
-/// `wg-revoke --dry-run` says what it would do and does none of it — and it
-/// says it without `wg` existing at all, because naming a peer by key needs no
-/// lookup. That is what makes the dry run usable for checking an instruction
-/// before running it on a live interface.
+/// Key-based dry-run removal needs no `wg` lookup. It must describe the operation without
+/// modifying the config or requiring the tool to exist.
 #[test]
 fn wg_revoke_dry_run_names_the_peer_and_the_file_and_touches_neither() {
     let dir = installer_fixture::scratch().unwrap();
@@ -211,10 +198,8 @@ fn wg_revoke_dry_run_names_the_peer_and_the_file_and_touches_neither() {
     );
 }
 
-/// A key the file never named. The interface still has to be told, and the
-/// operator still has to be told the file will not change — otherwise they
-/// look for an edit that never comes and read a working command as a failed
-/// one.
+/// The command reports interface removal even when no config block exists. Explain the
+/// unchanged file so the operator does not mistake it for a failed command.
 #[test]
 fn wg_revoke_dry_run_says_when_the_file_names_no_block() {
     let dir = installer_fixture::scratch().unwrap();
@@ -243,7 +228,6 @@ fn wg_revoke_dry_run_says_when_the_file_names_no_block() {
     );
 }
 
-/// A stub `wg` that records every invocation, one line each, and succeeds.
 fn write_recording_wg(dir: &std::path::Path) -> std::path::PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -262,15 +246,9 @@ fn write_recording_wg(dir: &std::path::Path) -> std::path::PathBuf {
     stub
 }
 
-/// Everything a real `wg-enroll` prints and writes, byte for byte.
-///
-/// The body of this command is shared with `add-device`, and the refactor that
-/// made it shared must not change a byte of what the existing command prints:
-/// the QR of exactly the client config, the config itself, the one stderr
-/// line, the peer block appended to `wg0.conf`, and the one `wg set` root is
-/// asked to run. The keys are random, so the expectation is rebuilt from the
-/// private key the command printed and the public key it handed to `wg`,
-/// through the same renderers the command uses — each piece compared whole.
+/// Shared enrolment logic must preserve QR, client config, stderr, appended peer block and
+/// `wg set` arguments. Rebuild expectations from the random private key printed and public
+/// key passed to `wg`, using the production renderers, then compare each output in full.
 fn assert_enrolment_bytes(
     dir: &std::path::Path,
     wg_conf: &std::path::Path,
@@ -326,8 +304,8 @@ fn assert_enrolment_bytes(
     );
 }
 
-/// The command's output is pinned with `wg` found on `PATH`, which is how it
-/// ran before `--wg-command` existed and how it runs by default still.
+/// The test exercises the default executable lookup through `PATH`, independently of
+/// `--wg-command`.
 #[test]
 fn wg_enroll_prints_and_writes_exactly_what_it_always_has() {
     let dir = installer_fixture::scratch().unwrap();
@@ -350,8 +328,8 @@ fn wg_enroll_prints_and_writes_exactly_what_it_always_has() {
     assert_enrolment_bytes(dir.path(), &wg_conf, before, &out);
 }
 
-/// `--wg-command` names the binary root runs, so a test (and `add-device`'s
-/// own tests) can drive a real enrolment with a stub and an empty `PATH`.
+/// An explicit `--wg-command` must support a recording stub even when `PATH` is empty, as
+/// required by `add-device` tests.
 #[test]
 fn wg_enroll_runs_the_wg_command_it_is_given() {
     let dir = installer_fixture::scratch().unwrap();
@@ -378,9 +356,8 @@ fn wg_enroll_runs_the_wg_command_it_is_given() {
     assert_enrolment_bytes(dir.path(), &wg_conf, before, &out);
 }
 
-/// `wg-revoke` waits for the lock every writer of `wg0.conf` shares, from
-/// before it reads the file until after it rewrites it. Without that, a
-/// removal racing an enrolment writes the new block away.
+/// The command holds the shared `wg0.conf` lock from before reading through rewriting.
+/// Otherwise removal racing enrolment can overwrite the newly appended peer.
 #[test]
 fn wg_revoke_waits_for_the_wg_conf_lock() {
     let dir = installer_fixture::scratch().unwrap();

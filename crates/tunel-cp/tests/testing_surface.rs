@@ -1,11 +1,7 @@
 use tunel_cp::testing::CpBuilder;
 
-/// `Cp::record` is already the public form of the registry read that
-/// `registry_get_for_test` performed. Pinning the equivalence is what makes
-/// deleting the seam a rename rather than a change.
-///
-/// `ResidentRecord` derives no `Default`, so every field is spelled out
-/// rather than adding one — this task changes no production code.
+/// The public record read must agree with the durable registry. Spell out
+/// all fixture fields because `ResidentRecord` has no `Default`.
 #[test]
 fn record_returns_what_the_registry_holds() {
     use tunel_cp::registry::{Registry, ResidentRecord, ResidentState};
@@ -13,7 +9,6 @@ fn record_returns_what_the_registry_holds() {
     let t = CpBuilder::new_temp();
     let cfg = t.config();
     let mut reg = Registry::load_or_create(&cfg.registry_path).unwrap();
-    // `insert` saves; the registry has no separate `save` in its public API.
     reg.insert(ResidentRecord {
         model_id: "m1".into(),
         unit: "unit-m1".into(),
@@ -44,19 +39,15 @@ fn record_returns_what_the_registry_holds() {
         execution: Default::default(),
     })
     .unwrap();
-    drop(reg); // release the file lock before the daemon reads through it
+    drop(reg); // Release the file lock before the daemon reads the registry.
 
     let got = t.cp.record("m1").expect("the record just written");
     assert_eq!(got.unit, "unit-m1");
 }
 
-/// The builder must open a control plane that binds nothing — no adapter
-/// socket, no singleton guard — so several can exist at once in one test
-/// process. `Cp::new` claims both; `Cp::open` claims neither. Both control
-/// planes share one directory, and therefore one `adapter.sock`: two
-/// *different* directories would each get their own singleton guard and this
-/// would pass regardless of which constructor `CpBuilder::open` called,
-/// proving nothing about which one it actually uses.
+/// Open both fixtures over one directory to prove `CpBuilder::open` binds
+/// no socket and claims no singleton. Distinct directories would allow both
+/// even if the builder incorrectly used `Cp::new`.
 #[test]
 fn two_test_control_planes_can_exist_at_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -66,13 +57,9 @@ fn two_test_control_planes_can_exist_at_once() {
     assert!(b.record("nothing").is_none());
 }
 
-/// `CpBuilder::bind` must give a test the thing `open` deliberately withholds:
-/// a real adapter socket on disk, reachable the same way a resident's shim
-/// reaches it in production. Connecting to `adapter_socket` directly, rather
-/// than through `testing::connect_shim` (which never touches the socket file
-/// at all — see its own doc comment), is what actually distinguishes `bind`
-/// from `open` here: `open`'s `Cp` has no listener, so the same connect
-/// attempt against it fails with "connection refused" / "no such file".
+/// Connect to the actual adapter path to distinguish `bind` from `open`.
+/// The `testing::connect_shim` helper bypasses that socket file and cannot
+/// prove it exists or accepts connections.
 #[test]
 fn bind_gives_a_real_adapter_socket_a_shim_can_reach() {
     let dir = tempfile::tempdir().unwrap();
@@ -91,10 +78,10 @@ fn bind_gives_a_real_adapter_socket_a_shim_can_reach() {
     );
 }
 
-/// `bind` claims the singleton guard the same way `Cp::new` does, so a second
-/// one over the same config must be refused rather than silently taking over
-/// — see `tests/daemon.rs`'s `a_second_daemon_does_not_take_over_a_live_ones_socket`
-/// for the equivalent through the raw constructor.
+/// The builder provides the singleton protection of `Cp::new`. The
+/// raw-constructor equivalent is
+/// `a_second_daemon_does_not_take_over_a_live_ones_socket` in
+/// `tests/daemon.rs`.
 #[test]
 fn bind_claims_the_singleton_a_second_bind_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -108,17 +95,15 @@ fn bind_claims_the_singleton_a_second_bind_is_refused() {
     );
 }
 
-/// A browse root given to the builder must gate containment, not merely be
-/// stored. The browse tests set it per case and it is the containment
-/// boundary, so asserting it was *stored* would pass with it unwired.
+/// Test containment behavior because storing a browse root alone does
+/// not prove the builder connected it to path validation.
 #[test]
 fn a_browse_root_gates_containment() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("inside")).unwrap();
     let t = CpBuilder::new_temp_with(|b| b.browse_root(Some(root.path().to_path_buf())));
-    // `resolve_within` (crates/tunel-cp/src/browse.rs) refuses any relative
-    // request outright, so a request under the root has to be the absolute
-    // path — the same shape every `tests/browse.rs` case uses.
+    // The shared `resolve_within` interpreter rejects relative browse
+    // requests, so use an absolute path for the positive control.
     let inside = root.path().join("inside");
     assert!(
         t.list_dir(inside.to_str().unwrap()).is_ok(),
@@ -130,10 +115,9 @@ fn a_browse_root_gates_containment() {
     );
 }
 
-/// The collector must show a dropped message as *not sent*. The outbox evicts
-/// under `OUTBOX_CAP` pressure, and the seams this replaces read the queue, so
-/// they counted an evicted message as published. This is the behaviour
-/// difference that justifies the replacement.
+/// An outbox entry may be evicted before delivery under `OUTBOX_CAP`
+/// pressure. The collector must count messages actually sent, rather than
+/// messages that were only queued.
 #[test]
 fn a_message_evicted_from_a_full_outbox_is_not_reported_as_sent() {
     let t = CpBuilder::new_temp();
@@ -155,13 +139,9 @@ fn a_message_evicted_from_a_full_outbox_is_not_reported_as_sent() {
     );
 }
 
-/// A single published record must be read back through the collector. This is
-/// the plainest possible presence assertion — one record, one read — chosen
-/// because it is what a short quiescence window breaks first: a collector
-/// that decides "nothing more is coming" before the one message in flight has
-/// actually landed reports an empty `records()` and this assertion fails.
-/// Kept in the suite as the reproduction the delivery-waiting fix is measured
-/// against, not only as a one-off check.
+/// A collector can return too early if a short quiescence window expires
+/// before an in-flight record arrives. Publishing one record and immediately
+/// querying the collector reproduces the failure: the read returns no records.
 #[test]
 fn a_published_record_is_read_back_through_the_collector() {
     let t = CpBuilder::new_temp();
@@ -181,15 +161,10 @@ fn a_published_record_is_read_back_through_the_collector() {
     );
 }
 
-/// `bodies()` must count a matching-kind frame even when it carries no body,
-/// the way the seam it replaces did (`frame.body.clone().unwrap_or(Null)`).
-///
-/// Nothing in this codebase publishes a `Deliver` with `body: None` today —
-/// every call goes through `frame()` or a `frame_for_*` helper, all of which
-/// set `Some(...)`. So this is built directly through the collector's own
-/// wire rather than through any production path: the test connects to the
-/// bound `tunnel_socket` itself, standing in for the daemon's dial, before
-/// anything triggers the real one.
+/// The collector counts a bodyless matching frame as JSON null. The test writes
+/// it directly to the collector socket because production helpers populate the
+/// body and cannot construct this case. The test connects before the daemon
+/// starts dialing.
 #[test]
 fn a_bodyless_frame_of_a_tracked_kind_still_counts() {
     let t = CpBuilder::new_temp();
@@ -216,13 +191,9 @@ fn a_bodyless_frame_of_a_tracked_kind_still_counts() {
     writeln!(writer, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
     writer.flush().unwrap();
 
-    // This frame went straight onto the wire, never through `Cp::publish` or
-    // `Cp::queue` — so none of `Cp`'s own delivery counters ever learn it
-    // exists, and `bodies()`'s usual wait (exact for everything the daemon
-    // itself queues) is satisfied trivially before the collector's background
-    // thread has necessarily read the line back off the socket. That is a
-    // property of hand-writing a frame `Cp` never produces, not a gap in the
-    // daemon's own accounting, so this one call is retried locally instead.
+    // Direct socket writes bypass `Cp` delivery counters. The collector's
+    // usual wait can therefore finish before its reader receives this fixture
+    // frame. Poll for this externally injected frame explicitly.
     let bodies = proto::testing::wait("the collector to read the hand-written frame", || {
         let bodies = link.bodies("trace");
         Ok((!bodies.is_empty()).then_some(bodies))
@@ -235,17 +206,9 @@ fn a_bodyless_frame_of_a_tracked_kind_still_counts() {
     );
 }
 
-/// The disk mirror must agree with the live pending set, because a restart
-/// rebuilds the set from it. Asserting through the mirror therefore checks the
-/// thing a restart depends on, which reading the in-memory map never did.
-///
-/// Built through `Cp::new`, not `CpBuilder::new_temp()`/`TestCp`: `save_pending`
-/// writes only when the control plane holds the singleton
-/// (`crates/tunel-cp/src/daemon.rs`'s `persist_pending = singleton.is_some()`),
-/// and `TestCp` is deliberately built through `Cp::open`, which claims neither
-/// — see `CpBuilder::open`'s own comment. A `TestCp`-backed version of this test
-/// was tried first and failed with an empty mirror even though the request was
-/// genuinely held, which is what led here rather than to a weaker assertion.
+/// A restart restores pending approvals from the disk mirror, so inspect
+/// that mirror rather than the live map. Use `Cp::new` to claim the singleton:
+/// one-shot `Cp::open` fixtures do not persist pending requests.
 #[test]
 fn a_held_request_appears_in_the_disk_mirror() {
     let dir = tempfile::tempdir().unwrap();
@@ -274,9 +237,6 @@ fn a_held_request_appears_in_the_disk_mirror() {
     );
 }
 
-/// A bare registry insert, the same shape `tests/approval.rs`'s own
-/// `register_running` writes — duplicated here rather than shared, since each
-/// integration-test file is its own compilation unit.
 fn register_running(dir: &std::path::Path, model_id: &str) {
     let mut registry =
         tunel_cp::registry::Registry::load_or_create(&dir.join("registry.json")).unwrap();

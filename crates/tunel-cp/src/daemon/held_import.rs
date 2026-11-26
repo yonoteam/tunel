@@ -1,47 +1,49 @@
+use super::lifecycle_claims::LocalClaim;
 use super::{frame, transcript, Cp};
 use crate::lifecycle;
 use crate::registry::{ImportCursor, Obligation, ResidentRecord, ResidentState};
 use proto::frame::now_ms;
 use proto::harness::Harness;
-use proto::payload::RESIDENT_EXITED;
+use proto::push::PushKind;
 use std::path::Path;
 #[cfg(feature = "testing")]
 use std::sync::{Arc, Mutex};
 
-/// What a test asked to be told after each mark a drain writes.
+/// A test hook called after each mark a drain writes.
 #[cfg(feature = "testing")]
 pub(super) type MarkHook = Arc<dyn Fn(&str, usize) + Send + Sync>;
 
 #[cfg(feature = "testing")]
 static MARK_HOOK: Mutex<Option<MarkHook>> = Mutex::new(None);
 
-/// Hands a test the window between the two registry transactions a drain runs
-/// in — called on the draining thread with the model and how many of its marks
-/// have been written so far, so a hook that blocks holds the drain open there.
+/// Gives a test access to the interval between the two registry transactions
+/// of a drain. The hook is called on the draining thread with the model id and
+/// the number of its marks written so far, so a hook that blocks keeps the
+/// drain paused at that point.
 ///
-/// It exists because that window is what has to be provable: `drain_marks_locked`
-/// writes every owed mark and only then strikes the written ones off, and a
-/// one-shot CLI appending in between must not be lost. Arranging the overlap by
-/// watching the trace for the drain's first write and racing it is not the same
-/// thing — under load the first write becomes observable only after the last has
-/// gone in, which leaves nothing interleaved and the test failing on its own
-/// vacuity guard rather than on the behaviour it names.
+/// The hook exists because that interval must be tested: `drain_marks_locked`
+/// writes every pending mark and only then removes the written ones, and a
+/// mark a one-shot CLI appends in between must not be lost. Producing the
+/// overlap by watching the trace for the drain's first write and racing it
+/// does not work: under load the first write becomes visible only after the
+/// last one, so nothing interleaves and the test fails its own check that an
+/// overlap happened rather than testing the behaviour it names.
 ///
-/// **One hook for the whole process, so a hook must identify its own model.**
-/// `cargo test` runs a test binary's tests as threads sharing one address space,
-/// and more than one of them drains. A hook that answered for any id would stop
-/// a drain belonging to a test that never asked for one. `None` uninstalls.
+/// **There is one hook per process, so a hook must check the model id.**
+/// `cargo test` runs a test binary's tests as threads in one address space,
+/// and more than one of them drains. A hook that acted for every id would
+/// pause a drain belonging to another test. `None` removes the hook.
 ///
-/// Reachable here rather than through `crate::testing` because it belongs to
-/// this module's own drain and is compiled only under the same feature.
+/// It is defined here rather than in `crate::testing` because it belongs to
+/// this module's drain and is compiled only under the same feature.
 #[cfg(feature = "testing")]
 pub fn on_mark_written(hook: Option<MarkHook>) {
     *MARK_HOOK.lock().expect("mark hook") = hook;
 }
 
-/// Cloned out from under the lock before it is called: a hook that blocks —
-/// which is the whole point of one — would otherwise hold every other drain in
-/// the process behind it.
+/// Calls the hook after cloning it out of the lock. A hook that blocks, which
+/// is what the hook is for, would otherwise block every other drain in the
+/// process.
 #[cfg(feature = "testing")]
 fn mark_written(model_id: &str, written: usize) {
     let hook = MARK_HOOK.lock().expect("mark hook").clone();
@@ -50,118 +52,122 @@ fn mark_written(model_id: &str, written: usize) {
     }
 }
 
-/// The trace record one owed mark becomes.
+/// Builds the trace record for one pending mark (an `Obligation`).
 ///
-/// `state_since` is the boundary's own time and is why the obligation carries
-/// it: `frame` stamps `ts` when the record is written, so a marker drained a
-/// minute — or a daemon restart — after the transition would otherwise say the
-/// wrong `when` on the wire even though the registry knew the right one.
+/// The record carries `state_since`, the time of the transition, which is why
+/// the obligation stores it. `frame` sets `ts` when the record is written, so a
+/// marker drained a minute, or a daemon restart, after the transition would
+/// otherwise carry the wrong time although the registry recorded the right
+/// one.
 ///
-/// The reason rides where there is one. The state word alone does not say why a
-/// launch that never connected was disbelieved rather than merely lost, or why a
-/// declared handover was written off, and the trace is meant to be the account.
+/// The record carries the transition's reason when there is one. The state
+/// word alone does not say that a launch ended because its connection claim
+/// was refused (`ConnectionRefused`, "Ended before it could be verified")
+/// rather than because the harness never connected, or that a declared
+/// handoff ended unconfirmed (`REASON_HANDOFF_ABANDONED`), and the trace is
+/// meant to be the complete record.
 ///
-/// A refusal says which command was turned away and why in two closed words,
-/// and carries no prose at all. `because` rather than `reason` is deliberate:
-/// `reason` on a marker is a sentence the server wrote and a reader is shown as
-/// it stands, and a machine word rendered as one would read as a fragment of
-/// source code in the middle of a conversation. The words a person sees for a
-/// refusal are the phone's, chosen from a table that fails to build when a word
-/// arrives with nothing saying how to read it.
+/// A refusal carries the refused command and the reason as two closed-set
+/// words and no prose. The field is named `because` rather than `reason` on
+/// purpose. `reason` on a marker is a sentence the server wrote, which the
+/// phone shows unchanged, and a machine word shown that way would look like a
+/// fragment of source code in a conversation. The phone chooses the words a
+/// person sees for a refusal from a table that fails to build when a word has
+/// no entry.
 fn marker_body(obligation: &Obligation) -> serde_json::Value {
-    let mut body = serde_json::json!({
-        "type": "tunel",
-        "subtype": obligation.mark.as_subtype(),
-        "state_since": obligation.state_since,
-    });
-    if let lifecycle::MarkKind::Refused { command, because } = obligation.mark {
-        body["command"] = serde_json::json!(command.as_wire());
-        body["because"] = serde_json::json!(because.as_wire());
-    }
-    if let Some(reason) = &obligation.reason {
-        body["reason"] = serde_json::json!(reason);
-    }
-    body
+    lifecycle::MarkerBody::of(
+        obligation.mark,
+        obligation.state_since,
+        obligation.reason.clone(),
+    )
+    .to_body()
 }
 
 impl Cp {
-    /// Writes everything this resident's transitions owe the trace — the period
-    /// a keyboard held, then the marks — and strikes off exactly what was
-    /// written.
+    /// Writes every pending trace write of this resident's transitions (the
+    /// held period from a keyboard, then the marks) and removes exactly what
+    /// was written from the record.
     ///
-    /// **Only the daemon drains, and this guard is the whole of why.** A
-    /// transition is performed by whichever process ran it — the daemon for a
-    /// stop or a pick-up from the phone, a one-shot `tunel-cp handoff`,
-    /// `resume` or `stop --interrupt` for the others — and a one-shot process
-    /// must not write the trace: it opens its own per-process sequence cache
-    /// and holds no dial loop, so what it writes collides on sequence with the
-    /// daemon's own records and is never delivered live. Two records at one
-    /// sequence in a durable channel file is not a lost footnote; it is the
-    /// account contradicting itself, and a phone that dedups by sequence shows
-    /// one of them and silently drops the other. That is why every transition
-    /// records what it owes and this is the only thing that pays it: a `Cp`
-    /// with no bound adapter listener was opened for a one-shot command and
-    /// returns here without writing anything, leaving both debts on disk for
-    /// the daemon's next pass.
+    /// A record's `import_owed` and `marks_owed` fields hold the trace writes
+    /// its transitions recorded and that are not yet written. Each entry is
+    /// removed from the record once its write has succeeded.
     ///
-    /// **The held period goes first.** It is the conversation the pick-up mark
-    /// closes, so a drain that wrote the mark first would file the keyboard's
-    /// words after the record announcing they were over.
+    /// **Only the daemon drains, and the `is_bound` check enforces it.** A
+    /// transition runs in whichever process performed it: the daemon for a
+    /// stop or pick-up from the phone, and a one-shot `tunel-cp handoff`,
+    /// `resume` or `stop --interrupt` for the others. A one-shot process must
+    /// not write the trace. It opens its own per-process sequence cache and
+    /// runs no dial loop, so its records reuse sequence numbers of the
+    /// daemon's own records and are never delivered live. Two records at one
+    /// sequence in a durable channel file make the record contradict itself,
+    /// and a phone that deduplicates by sequence shows one and silently drops
+    /// the other. So every transition records its pending writes, and only
+    /// this function performs them. A `Cp` with no bound adapter listener was
+    /// opened for a one-shot command, and returns here without writing,
+    /// leaving both kinds of pending write on disk for the daemon's next pass.
     ///
-    /// **What is done under the gate**, which a Stop from the phone queues
-    /// behind: reading the record's own queue, writing its marks, and — only for
-    /// a record with a pick-up outstanding — reading a transcript bounded by
-    /// `transcript::MAX_TRANSCRIPT_BYTES`. That read is the same one the pick-up
-    /// itself used to do under this same gate; it has moved a few microseconds
-    /// later, not into a new place. No unbounded trace read happens here at all.
+    /// **The held period is written first.** It is the conversation the
+    /// pick-up mark ends, so a drain that wrote the mark first would place the
+    /// keyboard's messages after the record stating they were over.
+    ///
+    /// **Work done under the gate**, which a Stop from the phone waits behind:
+    /// reading the record's own pending queue, writing its marks, and, only for
+    /// a record with a pending pick-up import, reading a transcript of at most
+    /// `transcript::MAX_TRANSCRIPT_BYTES`. A pick-up would perform that same
+    /// transcript read under the same gate, so draining adds no new work under
+    /// it. No unbounded trace read happens here.
     pub(super) fn drain_owed(&self, model_id: &str) {
         if !self.shims.is_bound() {
             return;
         }
         // The same per-model gate every other lifecycle operation takes, so two
-        // daemon threads cannot drain one model at once and write what it owes
-        // twice.
-        let gate = self.stop_gate(model_id);
-        let _draining = gate.lock().expect("owed gate");
-        self.discharge_import_locked(model_id);
+        // daemon threads cannot drain one model at once and write its pending
+        // marks twice.
+        // Only the local gate is taken. It serialises with this daemon's stops,
+        // not with a one-shot command in another process.
+        let gate = self.lifecycle.gate(model_id);
+        let draining = gate.lock();
+        self.discharge_import_locked(&draining);
         if !self.marks_may_follow(model_id) {
             return;
         }
-        // Nothing is waiting on a held period for this record, so nothing may
-        // be left buffered for one: a period half-delivered by a shim that died
-        // before it could say it was whole is dropped here rather than left to
-        // be appended to by the next pick-up's items.
+        // No held period is pending for this record, so no buffered items may
+        // remain. A period partly delivered by a shim that died before sending
+        // `HeldDone` is dropped here, so the next pick-up's items are not
+        // appended to it.
         self.held_periods
             .lock()
             .expect("held periods")
             .remove(model_id);
-        self.drain_marks_locked(model_id);
+        self.drain_marks_locked(&draining);
     }
 
     /// Whether this record's marks may be written now, or must wait for a held
-    /// period that is still on its way.
+    /// period that has not yet arrived.
     ///
-    /// **The held period goes first**, which for a transcript import is settled
-    /// by the drain reading the file a few lines above the marks. A period that
-    /// arrives over the adapter socket cannot be settled that way: the pick-up
-    /// records the debt and returns, the relaunched shim connects, and only
-    /// after its resume is answered do the items arrive. Every drain in between
-    /// — the pick-up's own, and the one the shim's first message triggers —
-    /// would write the mark announcing a conversation whose words are not in
-    /// the trace yet, and file them underneath it.
+    /// **The held period is written first.** For a transcript import the drain
+    /// guarantees that by reading the file just before writing the marks. A
+    /// period that arrives over the adapter socket cannot be ordered that way:
+    /// the pick-up records the pending import and returns, the relaunched shim
+    /// connects, and the items arrive only after its resume is answered. Every
+    /// drain in between (the pick-up's own, and the one triggered by the shim's
+    /// first message) would write the mark announcing a conversation whose
+    /// messages are not in the trace yet, and they would then appear after
+    /// it.
     ///
-    /// So the answer is read from the record: a debt outstanding on a harness
-    /// whose history arrives that way, on a resident that can still speak, is a
-    /// period still coming. **Bounded by the resident's life, not by a timeout**
-    /// — a period that never arrives holds the mark only until the record stops
-    /// being one anything can speak from, and the mark is written then. That
-    /// leaves the mark late in a session where the account is already known to
-    /// be incomplete, which is the trade this makes rather than writing an
-    /// announcement above the silence it announces.
+    /// So the answer is read from the record: a pending import on a harness
+    /// whose history arrives over the socket (Codex), on a resident in
+    /// `Starting` or `Running`, means a period is still coming. **The wait is
+    /// bounded by the resident's state, not by a timeout.** A period that never
+    /// arrives holds the mark back only until the record leaves those states,
+    /// and the mark is written then. The mark is then late in a session whose
+    /// record is already known to be incomplete, which is preferred to writing
+    /// the announcement before the messages it announces.
     fn marks_may_follow(&self, model_id: &str) -> bool {
         let Ok(Some(rec)) = self.registry.with(|r| Ok(r.get(model_id).cloned())) else {
-            // Forgotten, or unreadable. `drain_marks_locked` says the same of
-            // both, and this is not the place to decide otherwise.
+            // The record is forgotten or unreadable. `drain_marks_locked`
+            // handles both cases itself, so this check does not hold the marks
+            // back.
             return true;
         };
         !(matches!(rec.harness, Harness::Codex)
@@ -169,25 +175,28 @@ impl Cp {
             && matches!(rec.state, ResidentState::Starting | ResidentState::Running))
     }
 
-    /// Carries across the held period this record's pick-up recorded as owed,
-    /// and clears the obligation only once it is wholly across.
+    /// Imports the held period this record's pick-up recorded as pending, and
+    /// clears the pending import only once the whole period is written.
     ///
-    /// **Write-then-clear, in that order and by identity.** The import appends
-    /// to the store and publishes, neither of which may happen inside a registry
-    /// transaction, so the clear is a second transaction — and a crash between
-    /// them re-imports on the next pass rather than losing the period. Import is
-    /// idempotent against that: its own cursor is written per record, so a
-    /// second run carries only what the first did not.
+    /// **It writes, then clears, in that order, and clears by id.** The import
+    /// appends to the store and publishes, and neither may happen inside a
+    /// registry transaction, so the clear is a second transaction. A crash
+    /// between them imports again on the next pass rather than losing the
+    /// period. The import is idempotent for that case: its cursor is written
+    /// per record, so a second run imports only what the first did not.
     ///
-    /// A partial import is **left owed**. The store refusing a write mid-period
-    /// is the one case where clearing would be a silent loss — the cursor
-    /// records how far it got, and the next pass resumes there.
-    fn discharge_import_locked(&self, model_id: &str) {
+    /// A partial import **stays pending**. A store that refuses a write in the
+    /// middle of a period is the one case where clearing would silently lose
+    /// messages. The cursor records how far the import got, and the next pass
+    /// resumes there.
+    fn discharge_import_locked(&self, held: &LocalClaim<'_>) {
+        let model_id = held.model_id();
         let rec = match self
             .registry
             .with(|registry| Ok(registry.get(model_id).cloned()))
         {
-            // Forgotten, or never registered. Nothing to carry across.
+            // The record was forgotten or never registered. There is nothing to
+            // import.
             Ok(None) => return,
             Ok(Some(rec)) => rec,
             Err(err) => {
@@ -203,17 +212,18 @@ impl Cp {
             return;
         };
         if matches!(rec.harness, Harness::Codex) {
-            // Nothing on disk to read. This harness's held period is answered
-            // over its own protocol, which only a shim speaks, so the debt is
-            // discharged by `on_held_done` when the period arrives and by
-            // nothing here. Reading a transcript path for it would search the
+            // There is no file to read. This harness's held period arrives over
+            // its own protocol, which only a shim speaks, so `on_held_done`
+            // clears the pending import when the period arrives, and nothing
+            // here does. Looking up a transcript path for it would search the
             // operator's whole Claude history for a file that cannot exist.
             return;
         }
         if !self.import_held_period(&rec, &self.home, owed.held_since) {
-            // Already logged and already notified where it mattered. The
-            // obligation stands, and its bound is unchanged, so the next pass
-            // resumes from the cursor the partial import left.
+            // The failure is already logged, and the operator notified where
+            // needed. The import stays pending with an unchanged lower bound,
+            // so the next pass resumes from the cursor the partial import
+            // left.
             return;
         }
         if let Err(err) = self
@@ -232,30 +242,33 @@ impl Cp {
 
     /// The marks half of [`drain_owed`], with the model's gate already held.
     ///
-    /// **Write-then-remove, across two registry transactions.** The store append
-    /// and the outbox publish in between must not run inside a registry
-    /// transaction, so they cannot be. A crash between the two leaves the
-    /// obligation on disk and the next drain writes the marker again: the trade
-    /// is deliberate, because a duplicated true note about a session beats a
-    /// lost one. Removal is by identity for the same reason — another process
-    /// can append to this queue while the markers are being written, and
-    /// clearing it would discard a mark nothing had written.
+    /// **It writes, then removes, across two registry transactions.** The
+    /// store append and the outbox publish between them must not run inside a
+    /// registry transaction. A crash between the two leaves the pending mark
+    /// on disk, and the next drain writes the marker again. That is
+    /// deliberate: a duplicated correct note about a session is better than a
+    /// lost one. Removal is by id for a related reason: another process can
+    /// append to this queue while the markers are being written, and clearing
+    /// the whole queue would discard a mark that was never written.
     ///
-    /// A write that fails stops the drain rather than skipping to the next mark.
-    /// The remaining marks stay owed, in the order they were owed in, and the
-    /// operator has already been told the store is in trouble
-    /// (`Trace::record_marker` notifies and, deliberately, never escalates to a
-    /// kill: losing a footnote about a resident is not grounds to end it).
+    /// A failed write stops the drain rather than skipping to the next mark.
+    /// The remaining marks stay pending, in their original order, and the
+    /// operator has already been notified that the store is failing
+    /// (`Trace::record_marker` notifies and deliberately never escalates to a
+    /// kill, because a missing note about a resident is no reason to stop
+    /// it).
     ///
-    /// Bounded work only: what is read here is the record's own queue, never the
+    /// The work is bounded: it reads the record's own pending queue, never the
     /// trace.
-    fn drain_marks_locked(&self, model_id: &str) {
+    fn drain_marks_locked(&self, held: &LocalClaim<'_>) {
+        let model_id = held.model_id();
         let owed = self
             .registry
             .with(|registry| Ok(registry.get(model_id).map(|rec| rec.marks_owed.clone())));
         let owed = match owed {
             Ok(Some(owed)) => owed,
-            // Forgotten, or never registered. Nothing to say it about.
+            // The record was forgotten or never registered, so there is no
+            // trace to mark.
             Ok(None) => return,
             Err(err) => {
                 tracing::warn!(
@@ -300,29 +313,30 @@ impl Cp {
             );
             return;
         }
-        // The push rides the mark that records a confirmed end, so it is raised
-        // once for it, by whichever drain writes and strikes off that mark. The
-        // banner therefore waits on the trace marker being written: a marker the
-        // store refuses stops the loop above before anything is pushed. And it
-        // goes only after the strike-off has landed, so a crash between the two
-        // loses a banner rather than repeating one when the mark is rewritten —
-        // a repeated banner is the failure the operator complained of.
+        // The push is sent with the mark that records a confirmed end, so it
+        // is sent once, by whichever drain writes and removes that mark. The
+        // banner therefore waits for the trace marker to be written: a marker
+        // the store refuses stops the loop above before any push is sent. The
+        // push is sent only after the removal is saved, so a crash between the
+        // two loses a banner rather than repeating it when the mark is written
+        // again. The operator has reported repeated banners as a failure, and
+        // a missing banner is the smaller one.
         for obligation in owed.iter().filter(|owed| written.contains(&owed.id)) {
             if obligation.push_exit {
-                self.notify(Some(model_id), RESIDENT_EXITED);
+                self.notify(Some(model_id), PushKind::ResidentExited);
             }
         }
     }
 
-    /// Takes one item of a period a keyboard held, and holds it.
+    /// Buffers one item of a period held at a keyboard.
     ///
-    /// **Nothing is written here, and that is the whole reason the period has
-    /// an end of its own.** The import computes over the whole period before it
-    /// publishes anything: where the inline tail begins, which message nobody
-    /// answered, and the time to stamp the boundary with — which is the first
-    /// item's. Fed one item at a time none of those is knowable, and an item
-    /// published as it arrived would be a flood in front of the operator behind
-    /// no boundary at all.
+    /// **Nothing is written here, which is why the period has its own end
+    /// message (`HeldDone`).** The import computes over the whole period before
+    /// it publishes anything: where the inline tail begins, which message got
+    /// no reply, and the time for the boundary record, which is the first
+    /// item's. None of those can be computed one item at a time, and items
+    /// published as they arrived would flood the operator's screen with no
+    /// boundary record before them.
     ///
     /// It also writes no registry state, so it can run on the adapter thread
     /// between a shim's other messages without taking the model's gate.
@@ -341,73 +355,76 @@ impl Cp {
             .push(transcript::HeldItem { turn_id, item, at });
     }
 
-    /// The period is whole: carry it across, then write the marks it was
-    /// holding back.
+    /// Handles the end of a held period: imports it, then writes the marks
+    /// that were waiting for it.
     ///
-    /// A period with no items is not a failure and leaves no note. A pick-up of
-    /// a session nobody touched at a keyboard has nothing to say, and a note
-    /// there would be noise standing where an absence of news belongs — the
-    /// same silence a transcript that is simply not there produces. What does
-    /// leave a note is a reply that could not be read at all, and that is
-    /// decided where the reply is parsed, not here.
+    /// A period with no items is not a failure and writes no note. A pick-up of
+    /// a session nobody used at a keyboard has nothing to report, and a note
+    /// there would be noise, matching the behaviour for a missing transcript.
+    /// A note is written for a reply that could not be read at all, and the
+    /// parser of the reply decides that, not this function.
     ///
-    /// The entry is taken out of the buffer **before** anything can fail, so a
-    /// period cannot be imported twice by a second `HeldDone` on a retrying
-    /// shim.
+    /// The entry is removed from the buffer **before** anything can fail, so a
+    /// second `HeldDone` from a retrying shim cannot import the period
+    /// twice.
     pub(super) fn on_held_done(&self, model_id: &str) {
-        // An absent entry is an empty period, not a missing one: a pick-up of a
-        // session nobody touched forwards no items at all, and the debt it
-        // recorded is discharged by this message and by nothing else.
+        // An absent entry is an empty period, not a missing one. A pick-up of a
+        // session nobody used forwards no items, and only this message clears
+        // the pending import it recorded.
         let items = self
             .held_periods
             .lock()
             .expect("held periods")
             .remove(model_id)
             .unwrap_or_default();
-        // The same refusal `drain_owed` makes, for the same reason: only a
-        // daemon may write the trace. Unreachable in production — these arrive
-        // on the adapter socket, which a one-shot process does not bind — and
-        // kept as the structural answer rather than as a comment saying so.
+        // The same check `drain_owed` makes, for the same reason: only a
+        // daemon may write the trace. Production never reaches it, because
+        // these messages arrive on the adapter socket, which a one-shot
+        // process does not bind. The check enforces that rather than relying
+        // on it.
         if !self.shims.is_bound() {
             return;
         }
-        let gate = self.stop_gate(model_id);
-        let _importing = gate.lock().expect("held period gate");
+        // Only the local gate is taken. It serialises with this daemon's stops,
+        // not with a one-shot command in another process.
+        let gate = self.lifecycle.gate(model_id);
+        let importing = gate.lock();
         self.import_held_items(model_id, &items);
         if !self.marks_may_follow(model_id) {
             return;
         }
-        self.drain_marks_locked(model_id);
+        self.drain_marks_locked(&importing);
     }
 
-    /// Carries a period a keyboard held into the trace, out of the items a
-    /// resumed thread gave back rather than out of a file.
+    /// Imports a period held at a keyboard into the trace, from the items a
+    /// resumed thread returned rather than from a file.
     ///
-    /// The sibling of [`import_held_period`](Self::import_held_period), and
-    /// everything after the two bounds is shared with it — so what the operator
-    /// sees of a Codex keyboard period is what they see of a Claude one, by
-    /// construction.
+    /// It is the counterpart of
+    /// [`import_held_period`](Self::import_held_period), and everything after
+    /// the two lower bounds is shared with it, so a Codex keyboard period is
+    /// shown to the operator exactly as a Claude one is.
     ///
-    /// **Two bounds, and which one applies is decided by whether it can
-    /// answer.** The cursor keeps a second pick-up from carrying the same items
-    /// again, and is always in force. Beside it stands the bound that keeps the
-    /// *first* pick-up from carrying the whole conversation the tunnel already
-    /// delivered live:
+    /// **There are two lower bounds.** The cursor stops a second pick-up from
+    /// importing the same items again, and always applies. The other bound
+    /// stops the *first* pick-up from importing the whole conversation the
+    /// tunnel already delivered live, and is the first of these that can be
+    /// computed:
     ///
-    /// - the last turn watched to its end, when the period contains it. Exact,
-    ///   and it deliberately keeps the turn that was in flight when the session
-    ///   went down — the tunnel saw only part of that one, and what it saw is
-    ///   the only copy of the model's side, so the operator's prompt and the
-    ///   fact of the interruption are worth a duplicate.
-    /// - failing that — a record stopped before anything recorded a turn, or a
-    ///   turn id this thread's history does not carry — the time the session
-    ///   went down, compared against turn times. Absent must not mean "carry
-    ///   everything": that would flood the first pick-up of an existing
-    ///   resident with duplicates of a whole watched session.
+    /// - The last turn observed to its end, when the period contains it. It is
+    ///   exact, and it deliberately keeps the turn that was in progress when
+    ///   the session went down. The tunnel received only part of that turn,
+    ///   and what it received is the only copy of the model's side, so the
+    ///   operator's prompt and the fact of the interruption justify a
+    ///   duplicate.
+    /// - Otherwise (a record stopped before any turn was recorded, or a turn
+    ///   id missing from this thread's history), the time the session went
+    ///   down, compared with turn times. Having no bound must not mean
+    ///   "import everything", which would flood the first pick-up of an
+    ///   existing resident with duplicates of a whole observed session.
     ///
-    /// The debt is discharged only once the period is wholly across, and left
-    /// standing otherwise: the buffer is gone either way, so what is left owed
-    /// is carried by the next pick-up from the cursor this one wrote.
+    /// The pending import is cleared only once the whole period is written,
+    /// and stays pending otherwise. The buffer is gone either way, so the next
+    /// pick-up imports what remains from the cursor this one wrote.
     fn import_held_items(&self, model_id: &str, items: &[transcript::HeldItem]) {
         debug_assert!(
             self.shims.is_bound(),
@@ -417,8 +434,8 @@ impl Cp {
              cache for this channel"
         );
         let rec = match self.registry.with(|r| Ok(r.get(model_id).cloned())) {
-            // Forgotten, or never registered. There is no trace to carry
-            // anything into.
+            // The record was forgotten or never registered, so there is no
+            // trace to import into.
             Ok(None) => return,
             Ok(Some(rec)) => rec,
             Err(err) => {
@@ -435,10 +452,10 @@ impl Cp {
         let cursor = rec.imported_through.as_ref();
         let since = transcript::Since {
             after_ms: cursor.map_or(0, |c| c.at).max(match watched_through {
-                // The turn bound answered, and it is the exact one: comparing
-                // turn times as well would drop the turn that was in flight
-                // when the session went down, which started before the stop and
-                // is the one the operator most wants the prompt of.
+                // The turn bound applies, and it is exact. Comparing turn
+                // times as well would drop the turn that was in progress when
+                // the session went down, which started before the stop and is
+                // the turn whose prompt the operator most wants to see.
                 Some(_) => 0,
                 None => rec.import_owed.as_ref().map_or(0, |owed| owed.held_since),
             }),
@@ -446,9 +463,9 @@ impl Cp {
         };
         let held = transcript::period_from_items(&items[watched_through.unwrap_or(0)..], &since);
         if !self.publish_held_period(model_id, &held, transcript::item_body) {
-            // Already logged and already notified where it mattered. The debt
-            // stands and the cursor says how far this got, so the next pick-up
-            // resumes there.
+            // The failure is already logged, and the operator notified where
+            // needed. The import stays pending and the cursor records how far
+            // it got, so the next pick-up resumes there.
             return;
         }
         let Some(owed) = rec.import_owed.as_ref() else {
@@ -468,55 +485,53 @@ impl Cp {
         }
     }
 
-    /// Carries what was said at a keyboard into the trace, so that picking a
-    /// session up returns the operator to a conversation they recognise rather
-    /// than to a stranger.
+    /// Imports what was said at a keyboard into the trace, so that picking a
+    /// session up shows the operator the conversation as it continued, not
+    /// only the part the tunnel observed.
     ///
-    /// **What the phone is shown, and what it is only offered.** The last
-    /// exchange — what the operator typed at the keyboard *and* the model's
-    /// reply — is published, so it is simply there when the session opens. The
-    /// rest of the held period is appended to the store and delivered to
-    /// nobody, which leaves a run of sequences the phone never received: its
-    /// own gap detection draws the load-earlier marker over them the moment the
-    /// next live record arrives, and the operator fetches that span only if
-    /// they want it. Delivering it live and not storing it at all are both
-    /// wrong — the first floods a screen nobody opened, the second loses the
-    /// account.
+    /// **Some of it is shown, and the rest is only fetchable.** The last
+    /// exchange (what the operator typed at the keyboard *and* the model's
+    /// reply) is published, so it is visible when the session opens. The rest
+    /// of the held period is appended to the store and delivered to no
+    /// device, which leaves a range of sequences the phone never received.
+    /// When the next live record arrives, the phone's gap detection draws the
+    /// load-earlier marker over that range, and the operator fetches it only
+    /// on request. Delivering it live floods a screen nobody opened, and not
+    /// storing it loses the record, so both are wrong.
     ///
-    /// **Everything written here says it was imported**, by its own `type` on
-    /// the wire rather than by a label inside the text of a witnessed record.
-    /// The tunnel did not see any of this happen; it read it afterwards out of
-    /// another program's file, and a reader must be able to tell the two apart
-    /// by looking at a field.
+    /// **Every record written here is marked as imported** by its own `type`
+    /// field, not by a label in the text of an observed record. The tunnel did
+    /// not observe any of it happen. It read it later from another program's
+    /// file, and a reader must be able to tell the two apart from a field.
     ///
-    /// **It runs before the relaunched harness's first record**, which is a
-    /// property of where it is called from rather than of this function: the
-    /// pick-up drains on its way out, and a shim's first message is drained
-    /// before that message is handled. An import racing the new harness's first
-    /// words would file the keyboard's conversation after the pick-up that
+    /// **It runs before the relaunched harness's first record.** The callers
+    /// guarantee this, not this function: the pick-up drains before it returns,
+    /// and a shim's first message triggers a drain before that message is
+    /// handled. An import that ran concurrently with the new harness's first
+    /// record could place the keyboard's conversation after the pick-up that
     /// ended it.
     ///
-    /// **Only the daemon runs it.** Every caller is the drain, which refuses on
-    /// a `Cp` with no bound adapter listener — a one-shot CLI process, whose own
-    /// sequence cache would collide with the daemon's on this very channel. The
-    /// assertion below is the same one `record_marker` carries, for the same
-    /// reason: a future caller added off an unbound `Cp` fails loudly in a debug
-    /// build rather than silently writing two records at one sequence.
+    /// **Only the daemon runs it.** Every caller is the drain, which returns
+    /// early on a `Cp` with no bound adapter listener, which is a one-shot CLI
+    /// process whose own sequence cache would reuse the daemon's sequence
+    /// numbers on this channel. The assertion below is the same one
+    /// `record_marker` carries, for the same reason: a future caller on an
+    /// unbound `Cp` fails loudly in a debug build rather than silently writing
+    /// two records at one sequence.
     ///
-    /// `held_since` is the floor of the period, and it comes from the
-    /// obligation rather than from the record: `Launched` has already restamped
-    /// `state_since` by the time this runs, and the stamp it replaced is the one
-    /// that says when the keyboard took over.
+    /// `held_since` is the period's lower bound, and it comes from the pending
+    /// import rather than from the record. `Launched` has already set a new
+    /// `state_since` by the time this runs, and the value it replaced is the
+    /// time the keyboard took over.
     ///
-    /// Answers whether the period is wholly across, so a caller can leave the
-    /// debt standing when it is not. A transcript that cannot be *read* leaves a
-    /// note saying so where the words would have been, and is finished with. A
-    /// transcript that is simply not *there* leaves nothing: every session has
-    /// one only if it has ever run under this harness's configuration, and a
-    /// note on every pick-up of a session nobody touched at a keyboard would be
-    /// noise standing where an absence of news belongs. Both are answers, not
-    /// failures — only a store that would not take the words leaves anything
-    /// outstanding.
+    /// Returns whether the whole period was written, so a caller can leave
+    /// the import pending when it was not. A transcript that cannot be *read*
+    /// leaves a note saying so in place of the messages, and the import is
+    /// complete. A transcript that does *not exist* leaves nothing. A session
+    /// has one only if it has run under this harness's configuration, and a
+    /// note on every pick-up of a session nobody used at a keyboard would be
+    /// noise. Both count as complete, not as failures. Only a store that
+    /// refuses the writes leaves the import pending.
     fn import_held_period(&self, rec: &ResidentRecord, home: &Path, held_since: u64) -> bool {
         debug_assert!(
             self.shims.is_bound(),
@@ -536,12 +551,12 @@ impl Cp {
                 return true;
             }
         };
-        // The later of the two bounds. The cursor keeps a second pick-up from
-        // carrying the same words again; `held_since` keeps the first one from
-        // carrying the whole conversation the tunnel already witnessed, which
-        // is in this file too. What has come out of the cursor's own
-        // millisecond is named record by record rather than closed over — see
-        // `ImportCursor::uuids`.
+        // The later of the two lower bounds applies. The cursor stops a second
+        // pick-up from importing the same messages again, and `held_since`
+        // stops the first one from importing the whole conversation the tunnel
+        // already observed, which is in this file too. Records already
+        // imported at the cursor's own millisecond are listed by uuid rather
+        // than excluded by time (see `ImportCursor::uuids`).
         let cursor = rec.imported_through.as_ref();
         let since = transcript::Since {
             after_ms: cursor.map_or(0, |c| c.at).max(held_since),
@@ -562,20 +577,19 @@ impl Cp {
         carried
     }
 
-    /// Puts a held period in the trace and records how far it got, whichever
+    /// Writes a held period to the trace and records how far it got, whichever
     /// route the period arrived by.
     ///
-    /// **Shared by both importers on purpose.** What the operator sees of a
-    /// keyboard period — the boundary that explains it, what is inline and what
-    /// sits behind the gap marker, the dangling message marked — is decided
-    /// here and in one place, so "a thread import produces the same records as
-    /// a transcript import" is true by construction rather than by two
-    /// implementations agreeing. `body_of` is the only thing that differs, and
-    /// it differs because a transcript record is a message and a thread's item
-    /// is not.
+    /// **Both importers share it on purpose.** What the operator sees of a
+    /// keyboard period (the boundary record that explains it, which records
+    /// are inline and which are behind the gap marker, and the marking of a
+    /// message with no reply) is decided here, in one place, so a thread
+    /// import and a transcript import produce the same records without two
+    /// implementations having to agree. Only `body_of` differs, because a
+    /// transcript record is a message and a thread's item is not.
     ///
-    /// Answers whether the period is wholly across, so a caller can leave the
-    /// debt standing when it is not.
+    /// Returns whether the whole period was written, so a caller can leave the
+    /// import pending when it was not.
     fn publish_held_period(
         &self,
         model_id: &str,
@@ -585,27 +599,27 @@ impl Cp {
         if held.records.is_empty() {
             return true;
         }
-        // The reconstructed boundary, published rather than held back: it is
-        // the sentence that explains everything under it, and behind the gap
-        // marker nobody would read it. Nothing witnessed this — it is inferred
-        // from the period's own first timestamp — which is exactly why it
-        // is an imported record and not a lifecycle mark.
+        // The reconstructed boundary record is published, not stored silently,
+        // because it explains every record after it, and behind the gap marker
+        // nobody would read it. No component observed this boundary. It is
+        // inferred from the period's first timestamp, which is why it is an
+        // imported record and not a lifecycle mark.
         if !self.publish_imported(
             model_id,
             transcript::boundary_body(held.records[0].at, held.unreadable_lines),
         ) {
             return false;
         }
-        // How far the store actually got. The cursor is written from this and
-        // never from what was intended, so a write that fails part way leaves
-        // the rest owed rather than silently dropped. See
-        // `transcript::advance_cursor` for why it names every record at a
-        // millisecond rather than only the last.
+        // How far the store actually got. The cursor is written from this, never
+        // from what was intended, so a write that fails part way leaves the
+        // rest pending rather than silently dropped. `transcript::advance_cursor`
+        // explains why it lists every record at a millisecond rather than only
+        // the last.
         let mut written: Option<ImportCursor> = None;
         let mut complete = true;
         for (i, held_rec) in held.records.iter().enumerate() {
-            // Before the branch, so a record behind the gap marker is stored
-            // as cleanly as one sent inline.
+            // Images are removed before the branch, so a record behind the gap
+            // marker is stored the same way as one sent inline.
             let body =
                 crate::trace_images::without_images(body_of(held_rec, held.unanswered == Some(i)));
             let ok = if i < held.tail_from {
@@ -626,41 +640,42 @@ impl Cp {
             .registry
             .with(|registry| registry.set_import_cursor(model_id, cursor))
         {
-            // The words are in the trace and the note of how far we got is not,
-            // so the next pick-up carries them again. A visible duplicate beats
-            // a silent loss, which is the same trade the mark drain takes.
+            // The messages are in the trace but the cursor is not saved, so the
+            // next pick-up imports them again. A visible duplicate is better
+            // than a silent loss, the same choice the mark drain makes.
             tracing::warn!(
                 model_id,
                 error = %err,
                 "the keyboard's words were carried into the trace and how far could not be \
                  recorded; the next pick-up will carry them again"
             );
-            // And the debt stands, for the same reason: a cursor that was not
-            // written cannot be resumed from, so the only honest answer is that
-            // this period is not accounted for yet.
+            // The import also stays pending, for the same reason: an unsaved
+            // cursor cannot be resumed from, so this period is not yet
+            // complete.
             return false;
         }
         complete
     }
 
-    /// One imported record, delivered as well as stored. Answers whether it
-    /// landed, because an import stops at its first failure rather than writing
-    /// the rest of a conversation around a hole.
+    /// Stores and delivers one imported record. Returns whether it was
+    /// written, because an import stops at its first failure rather than
+    /// writing the rest of a conversation with a record missing.
     fn publish_imported(&self, model_id: &str, body: serde_json::Value) -> bool {
         let channel = format!("trace/{model_id}");
         match self.publish(frame(&channel, Some(model_id), "trace", body)) {
             Ok(()) => true,
             Err(err) => {
                 tracing::warn!(model_id, error = %err, "an imported record could not be written to the trace");
-                self.trace.notify(&self.outbox, None, "trace_store_failed");
+                self.trace
+                    .notify(&self.outbox, None, PushKind::TraceStoreFailed);
                 false
             }
         }
     }
 
-    /// One imported record, stored and delivered to nobody. See
-    /// `Outbox::append_silently`: this is what puts the held period behind the
-    /// phone's own gap marker rather than in front of the operator.
+    /// Stores one imported record and delivers it to no device. Through
+    /// `Outbox::append_silently`, this places the held period behind the
+    /// phone's gap marker rather than on the operator's screen.
     fn append_imported_silently(&self, model_id: &str, body: serde_json::Value) -> bool {
         let channel = format!("trace/{model_id}");
         match self
@@ -670,23 +685,24 @@ impl Cp {
             Ok(_) => true,
             Err(err) => {
                 tracing::warn!(model_id, error = %err, "an imported record could not be written to the trace");
-                self.trace.notify(&self.outbox, None, "trace_store_failed");
+                self.trace
+                    .notify(&self.outbox, None, PushKind::TraceStoreFailed);
                 false
             }
         }
     }
 
-    /// The import, driven against a caller-supplied home rather than this
-    /// daemon's own. A test cannot write into the operator's real
-    /// `~/.claude/projects` to arrange a held period, and the process-wide
-    /// `HOME` this daemon reads at construction is not a thing one test may
-    /// change out from under another.
+    /// Runs the import against a home directory the caller supplies rather
+    /// than this daemon's own. A test cannot write into the operator's real
+    /// `~/.claude/projects` to set up a held period, and one test must not
+    /// change the process-wide `HOME` this daemon reads at construction while
+    /// another test runs.
     ///
-    /// The bound is the record's own `state_since`, which is what a pick-up
-    /// captures into the obligation before `Launched` moves it — so a test
-    /// naming a stopped-at stamp on the record gets the period it wrote.
-    /// Requires a bound `Cp`, like every production caller: the import is the
-    /// daemon's to perform.
+    /// The lower bound is the record's own `state_since`, which a pick-up
+    /// copies into the pending import before `Launched` changes it, so a test
+    /// that sets a stop time on the record gets the period it wrote. It
+    /// requires a bound `Cp`, like every production caller, because only the
+    /// daemon performs imports.
     #[cfg(feature = "testing")]
     pub(crate) fn import_held_period_from(&self, model_id: &str, home: &Path) {
         let Ok(Some(rec)) = self.registry.with(|r| Ok(r.get(model_id).cloned())) else {
@@ -695,20 +711,21 @@ impl Cp {
         self.import_held_period(&rec, home, rec.state_since);
     }
 
-    /// Drains every record that owes the trace anything — a mark, a held
-    /// period, or both.
+    /// Drains every record with a pending trace write: a mark, a held period,
+    /// or both.
     ///
-    /// Run from the reconciliation loop, whose **first pass is immediate**: a
-    /// process that wrote an obligation and then exited — every one-shot CLI
-    /// transition, `tunel-cp resume` and the conversation it picks up included —
-    /// is discharged the next time the daemon starts, and so is anything left
-    /// owing by a daemon that went down mid-drain. That is what the obligation
-    /// buys over writing the trace where the transition happened.
+    /// The reconciliation loop calls it, and its **first pass runs at once**.
+    /// Pending writes recorded by a process that then exited (every one-shot
+    /// CLI transition, including `tunel-cp resume` and the conversation it
+    /// picks up) are written the next time the daemon starts, as are any left
+    /// by a daemon that stopped in the middle of a drain. Recording pending
+    /// writes, rather than writing the trace where the transition happened,
+    /// exists to make that possible.
     ///
-    /// The registry read that picks candidates is outside the per-model gate,
-    /// matching `reconcile_records` just above; each model is then re-read under
-    /// its own gate, so a debt that changed in between is drained as it stands
-    /// rather than as this pass remembers it.
+    /// The registry read that selects candidates runs outside the per-model
+    /// gate, as `reconcile_records` does. Each model is then read again under
+    /// its own gate, so a pending write that changed in between is drained in
+    /// its current form rather than as this pass read it.
     pub(super) fn drain_all_owed(&self) {
         let owing = self.registry.with(|registry| {
             Ok(registry
@@ -731,5 +748,58 @@ impl Cp {
         for model_id in owing {
             self.drain_owed(&model_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::marker_body;
+    use crate::lifecycle::MarkKind;
+    use crate::registry::Obligation;
+    use proto::link::{RefusalReason, RefusedCommand};
+
+    fn obligation(mark: MarkKind, state_since: u64, reason: Option<&str>) -> Obligation {
+        Obligation {
+            id: "o1".to_string(),
+            mark,
+            reason: reason.map(str::to_string),
+            state_since,
+            push_exit: false,
+        }
+    }
+
+    /// The expected bytes are written out, so a change to how a marker body is
+    /// built fails here instead of changing what a phone reads in a trace.
+    #[test]
+    fn marker_body_writes_these_bytes() {
+        assert_eq!(
+            marker_body(&obligation(MarkKind::Stopped, 1, None)),
+            serde_json::json!({"type": "tunel", "subtype": "stopped", "state_since": 1u64}),
+        );
+        assert_eq!(
+            marker_body(&obligation(
+                MarkKind::Unreachable,
+                2,
+                Some("Lost contact — may still be running"),
+            )),
+            serde_json::json!({
+                "type": "tunel", "subtype": "unreachable", "state_since": 2u64,
+                "reason": "Lost contact — may still be running",
+            }),
+        );
+        assert_eq!(
+            marker_body(&obligation(
+                MarkKind::Refused {
+                    command: RefusedCommand::Stop,
+                    because: RefusalReason::MissingField,
+                },
+                3,
+                None,
+            )),
+            serde_json::json!({
+                "type": "tunel", "subtype": "refused", "command": "stop",
+                "because": "missing_field", "state_since": 3u64,
+            }),
+        );
     }
 }

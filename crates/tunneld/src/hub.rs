@@ -27,12 +27,9 @@ impl Hub {
         let byte_len = serde_json::to_vec(&f)
             .map(|v| v.len())
             .unwrap_or(usize::MAX);
-        // The last line of defence, not the place that handles this: a frame
-        // dropped here consumes no sequence number, so it leaves no gap for
-        // the phone to notice and the user is never told. The producer
-        // substitutes a marker of its own before the frame gets this far (see
-        // the control plane's `publish`), and this guard is what makes it
-        // safe to assume nothing legitimate arrives oversized.
+        // Dropping here consumes no sequence number and produces no detectable
+        // gap or user notification. Producers must replace oversized frames
+        // with their own marker before ingestion, as control-plane `publish` does.
         if byte_len > MAX_FRAME_BYTES {
             tracing::warn!(channel = %f.channel, "frame exceeds MAX_FRAME_BYTES; dropping");
             return f;
@@ -46,21 +43,17 @@ impl Hub {
             .or_insert_with(|| ChannelLog::new(self.replay_cap));
         let appended = log.append(f.clone());
         f.seq = appended.seq;
-        // append reports directly whether this call is what stored the
-        // frame, rather than leaving the caller to infer it from the
-        // sequence: a split record deliberately repeats its seq across
-        // several frames, so "the sequence advanced" is not the same
-        // question as "this frame is new" once a record can span more than
-        // one. A frame append did not store must not reach live subscribers
-        // either, or live and replayed views would diverge at that seq.
+        // Split-record frames can share a sequence number, so sequence advances
+        // cannot identify new frames. Broadcast only frames `append` stored,
+        // or live and replayed views would diverge at that sequence.
         if appended.stored {
             let _ = self.tx.send(f.clone());
         }
         f
     }
 
-    /// `tail` bounds how many records of history come back; 0 means all of
-    /// them. Anything cut is reported as missing rather than dropped.
+    /// The `tail` limit counts records, with zero requesting all history.
+    /// Report truncated history as missing rather than silently dropping it.
     pub fn replay(&self, channel: &str, after: u64, tail: u64) -> Replay {
         match self.logs.get(channel) {
             Some(log) => log.replay_tail(after, tail as usize),
@@ -68,13 +61,11 @@ impl Hub {
         }
     }
 
-    /// The newest frame of a kind still held for a channel.
     pub fn latest(&self, channel: &str, kind: &str) -> Option<Frame> {
         self.logs.get(channel)?.latest_of_kind(kind).cloned()
     }
 
-    /// The latest complete activity map on a channel: one frame, or every
-    /// piece of a split one in order.
+    /// Return every piece of a split activity map in order.
     pub fn latest_map(&self, channel: &str) -> Vec<Frame> {
         self.logs
             .get(channel)

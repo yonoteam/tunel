@@ -1,4 +1,5 @@
 use proto::link::{CpToTun, TunToCp};
+use proto::push::{NotifyKind, PushKind};
 use proto::wire::{ClientMsg, Hello, ServerMsg};
 
 #[test]
@@ -17,15 +18,29 @@ fn tagged_json_shapes_are_stable() {
     let h = serde_json::to_string(&Hello::Resume { v: 2 }).unwrap();
     assert_eq!(h, r#"{"op":"resume","v":2}"#);
 
-    let n = serde_json::to_string(&CpToTun::Notify {
+    // A newer control plane may send a word no `PushKind` names. It encodes
+    // to the same bytes and decodes back to the same message.
+    let unrecognised = CpToTun::Notify {
         device_id: None,
         model_id: Some("m1".into()),
-        kind: "approval_pending".into(),
-    })
-    .unwrap();
+        kind: NotifyKind::from_word("approval_pending"),
+    };
+    let n = serde_json::to_string(&unrecognised).unwrap();
     assert_eq!(
         n,
         r#"{"op":"notify","device_id":null,"model_id":"m1","kind":"approval_pending"}"#
+    );
+    assert_eq!(serde_json::from_str::<CpToTun>(&n).unwrap(), unrecognised);
+
+    let known = serde_json::to_string(&CpToTun::Notify {
+        device_id: None,
+        model_id: None,
+        kind: PushKind::TraceStoreFailed.into(),
+    })
+    .unwrap();
+    assert_eq!(
+        known,
+        r#"{"op":"notify","device_id":null,"model_id":null,"kind":"trace_store_failed"}"#
     );
 }
 
@@ -72,10 +87,10 @@ use proto::wire::PairPayload;
 
 #[test]
 fn hello_pair_states_only_a_version_and_payload_roundtrips() {
-    // Hello::Pair carries no secrets: the token and identity ride inside the
-    // encrypted msg3 payload below. The version is the only thing on it, and
-    // it is stated in the clear so a refusal can be a sentence rather than a
-    // dead socket.
+    // `Hello::Pair` carries no secrets. The token and identity travel inside
+    // the encrypted third handshake message as the `PairPayload` below. The
+    // greeting carries only the version, in the clear, so the server can
+    // answer a refusal with a sentence instead of closing the socket.
     assert_eq!(
         serde_json::to_string(&Hello::Pair { v: 2 }).unwrap(),
         r#"{"op":"pair","v":2}"#
@@ -90,10 +105,10 @@ fn hello_pair_states_only_a_version_and_payload_roundtrips() {
     assert_eq!(round, p);
 }
 
-/// The greeting every app shipped before the field existed still sends. Its
-/// absence must not be a parse failure — a greeting that would not parse could
-/// only be answered by hanging up — and must not read as zero, because the
-/// number goes into the sentence the operator is asked to act on.
+/// Every app built before the `v` field existed sends this greeting. A missing
+/// version must not fail the parse, because the server can answer an
+/// unparsed greeting only by closing the connection. It must not read as zero
+/// either, because the number appears in the sentence the operator acts on.
 #[test]
 fn a_greeting_with_no_version_reads_as_the_version_before_the_field() {
     let pair: Hello = serde_json::from_str(r#"{"op":"pair"}"#).unwrap();
@@ -102,10 +117,9 @@ fn a_greeting_with_no_version_reads_as_the_version_before_the_field() {
     assert_eq!(resume.version(), 1);
 }
 
-/// The mechanism has to work in the other direction too: a client newer than
-/// the server greets it with fields it has never heard of, and the greeting
-/// still parses well enough for the server to answer in words instead of
-/// dropping the connection.
+/// A client newer than the server may greet it with fields the server does
+/// not define. The greeting still parses, so the server can answer with a
+/// sentence instead of dropping the connection.
 #[test]
 fn a_greeting_from_a_newer_client_still_parses() {
     let h: Hello =
@@ -139,8 +153,8 @@ fn a_frame_carries_its_piece_number_and_omits_it_when_whole() {
         part: None,
         parts: None,
     };
-    // A whole record must serialize exactly as it does today: an older app
-    // reading these fields as absent is reading the truth, not a default.
+    // A whole record omits `part` and `parts`, so an older app that reads
+    // them as absent reads the correct value, not a default.
     let text = serde_json::to_string(&whole).unwrap();
     assert!(
         !text.contains("part"),
@@ -175,9 +189,9 @@ fn a_range_request_defaults_to_the_start_of_its_first_record() {
     }
 }
 
-/// An enrolled device is not upgraded with the server, and a subscribe with no
-/// `tail` is what every one of them sent before the field existed. It has to
-/// keep meaning what it meant: the whole channel, not an empty one.
+/// An enrolled device's app is not updated with the server, and an app built
+/// before the `tail` field existed sends a subscribe without it. That
+/// subscribe must still request the whole channel, not an empty one.
 #[test]
 fn a_subscribe_without_a_tail_still_asks_for_everything() {
     let m: ClientMsg =
@@ -193,10 +207,10 @@ fn a_subscribe_without_a_tail_still_asks_for_everything() {
     }
 }
 
-/// An older peer on either side of the link writes no `ask`, and a line
-/// `tunneld` or the control plane cannot parse is dropped with a warning. So an
-/// absent key must read as `0`, which means "uncorrelated" and takes the
-/// device route a reply took before the field existed.
+/// An older peer on either side of the link writes no `ask`, and `tunneld` and
+/// the control plane drop a line they cannot parse with a warning. An absent
+/// key therefore reads as `0`, which means "uncorrelated" and sends the reply
+/// by the device route.
 #[test]
 fn an_ask_absent_from_the_wire_reads_as_zero() {
     let req: TunToCp = serde_json::from_str(
@@ -230,8 +244,8 @@ fn an_ask_absent_from_the_wire_reads_as_zero() {
     );
 }
 
-/// The app reads this exact shape to learn that a store-served tail has been
-/// relayed whole; an older app drops an op it does not know.
+/// The app reads this exact shape to learn that a tail served from the store
+/// has been relayed in full. An older app drops an op it does not know.
 #[test]
 fn tail_complete_has_its_wire_shape() {
     assert_eq!(

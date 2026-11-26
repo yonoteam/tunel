@@ -1,15 +1,14 @@
-//! The updater's own durable state: what is staged, what has been approved,
-//! and what is installed.
+//! The updater's durable state: what is staged, what has been approved, and
+//! what is installed.
 //!
-//! This is the daemon-and-CLI shared file the way `crates/tunel-cp/src/
-//! registry.rs`'s doc comment describes: the desk ceremony (`tunel-updated
-//! trust <fingerprint>`) runs as a separate one-shot process from the running
-//! daemon, and this store's own directory is the only thing the two share.
-//! [`Store::open`] therefore takes a whole-directory exclusive lock for its
-//! lifetime, the same shape `Registry::load_or_create` does — a caller opens
-//! it, performs one read-modify-write, and drops it, rather than holding one
-//! `Store` for a process's entire lifetime while another writer waits behind
-//! it.
+//! The running daemon and the one-shot desk commands (`tunel-updated trust
+//! <fingerprint>` and the others) are separate processes that share only this
+//! directory. [`Store::open`] therefore takes an exclusive lock on the whole
+//! directory for the `Store`'s lifetime, as `crates/tunel-cp/src/registry.rs`'s
+//! `Registry::load_or_create` does. The daemon holds one `Store` for its
+//! whole run, so while it runs the desk commands send their request through
+//! `admin.sock` (see `crate::admin`), and they open the store directly only
+//! when the daemon is not running.
 //!
 //! ## Layout
 //!
@@ -32,38 +31,30 @@
 //! `crate::watchdog`, whose module doc says what each means and in which
 //! order they are written. This module only reads and writes them.
 //!
-//! `candidates/` is not named in the design proposal's layout table, which
-//! lists only what a *trusted* signer needs; a submitted-but-unconfirmed key
-//! still has to live somewhere durable between the `deploy_enroll` frame that
-//! proposes it and the desk command that promotes it, and putting it beside
-//! `signers/` under the same store keeps every signer-key file subject to the
-//! same lock and the same root-only permissions. See [`Store::trust_candidate`].
+//! `candidates/` holds a submitted key between the `deploy_enroll` frame
+//! that submits it and the desk command that promotes it. It sits beside
+//! `signers/` so every signer-key file is under the same lock and the same
+//! root-only permissions. See [`Store::trust_candidate`].
 //!
-//! ## What this store actually guarantees about a `request_id`, and what it does not
+//! ## What this store guarantees about a `request_id`, and what it does not
 //!
-//! **What it guarantees:** there is at most one live stage at a time, checked
-//! against the filesystem itself rather than an in-memory flag — see
-//! [`Store::record_stage`] — and [`Store::consume_pending`] frees that slot
-//! (removes its `.meta`) as part of the same call that hands a caller the
-//! bytes to install, not after. So once `consume_pending` has run for a given
-//! stage, nothing durable still says that request is pending, including after
-//! a restart, because the check is against a file on disk, never against
-//! anything a running process merely remembers.
+//! **Guaranteed:** at most one stage exists at a time, checked against the
+//! filesystem rather than an in-memory flag (see [`Store::record_stage`]).
+//! [`Store::consume_pending`] frees that slot (removes its `.meta`) in the
+//! same call that returns the bytes to install, not afterwards. Once
+//! `consume_pending` has run for a stage, nothing on disk says that request
+//! is pending, also after a restart.
 //!
-//! **What it does not guarantee, and whose job it actually is:**
-//! [`Store::record_stage`] takes whatever `request_id` its caller hands it —
-//! it does not track which ids have ever been used, only which one, if any,
-//! is *currently* staged. A caller can re-stage under a `request_id` that was
-//! already consumed, with entirely different bytes, and this store will
-//! accept it; nothing here remembers that string was ever seen before. The
-//! actual single-use property a phone's approval depends on — that a captured
-//! or replayed `deploy_response` cannot be walked back onto some *other*
-//! bundle by staging fresh bytes under the same id — rests entirely on
-//! `request_id` being unpredictable, unguessable bits minted fresh by
-//! `stage.rs`. That is a contract on this store's caller, not a property this
-//! module enforces; a staging path that
-//! ever mints a predictable or reused id would defeat this store's
-//! at-most-one check without tripping anything in it.
+//! **Not guaranteed, and left to the caller:** [`Store::record_stage`]
+//! accepts any `request_id` its caller passes. It records only which id, if
+//! any, is staged now, not which ids were ever used. A caller can stage
+//! different bytes under a `request_id` that was already consumed, and this
+//! store accepts it. The single-use property a phone's approval depends on
+//! (a captured or replayed `deploy_response` cannot be applied to other
+//! bytes staged under the same id) rests on `request_id` being unpredictable
+//! bits minted fresh by `stage.rs`. That is a contract on this store's
+//! caller. A staging path that minted a predictable or reused id would
+//! defeat it without failing any check here.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -83,8 +74,8 @@ use proto::identity::normalize_sign_pub;
 pub const DEFAULT_STORE_DIR: &str = "/var/lib/tunel-updated";
 use proto::update::DeployTarget;
 
-/// Where a submitted signer's key sits before the desk trusts it, and where a
-/// trusted one sits afterward. See the module doc comment.
+/// Pinned (trusted) signer keys. `CANDIDATES_DIR` holds submitted keys the
+/// desk has not yet trusted. See the module doc comment.
 const SIGNERS_DIR: &str = "signers";
 pub(crate) const CANDIDATES_DIR: &str = "candidates";
 const STAGED_DIR: &str = "staged";
@@ -101,41 +92,36 @@ pub const ROLLBACK_FAILED_FILE: &str = "rollback-failed.json";
 pub const PREVIOUS_DIR: &str = "previous";
 const LOCK_FILE: &str = ".lock";
 
-/// The default age [`Store::sweep_orphaned_bundles`] requires before it will
-/// remove an orphaned `staged/*.bundle`. Sized the same order as
-/// `stage.rs::SCRATCH_STALE_AGE` for the same reason: comfortably longer
-/// than any real `record_stage` call could take between moving a bundle
-/// into place and writing its `.meta` beside it, so a bundle this old
-/// cannot belong to a stage still being written.
+/// The default age an orphaned `staged/*.bundle` must reach before
+/// [`Store::sweep_orphaned_bundles`] removes it. It matches
+/// `stage.rs::SCRATCH_STALE_AGE`, for the same reason: it is much longer than
+/// any real `record_stage` call takes between moving a bundle into place and
+/// writing its `.meta`, so a bundle this old cannot belong to a stage still
+/// being written.
 pub const ORPHANED_BUNDLE_STALE_AGE: Duration = Duration::from_secs(300);
 
 /// A pinned deploy-approval public key, read back from `signers/`.
 ///
-/// `public_key` is carried as whatever bytes the file holds, verbatim
-/// (trimmed of trailing newline only) — this module mostly does not parse or
-/// interpret key material; that is the ceremony/verification code's job, on
-/// whatever encoding it chooses to write. Keeping this store ignorant of the
-/// encoding is what lets it hold a candidate key it cannot yet itself verify.
-/// `Store::promote_candidate` is the one deliberate exception, refusing a
-/// small-order ("weak") ed25519 point at the moment of pinning — see that
-/// method's own doc comment for why a security-motivated exception belongs
-/// there rather than nowhere.
+/// `public_key` is the file's contents with surrounding whitespace trimmed.
+/// This module preserves key text without decoding it. The ceremony and
+/// verification code choose and parse the encoding, which lets this store
+/// hold a candidate key it cannot verify itself. `Store::promote_candidate`
+/// is the one exception: it refuses a small-order ("weak") ed25519 point
+/// when the key is pinned (see its doc comment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerKey {
     pub fingerprint: String,
     pub public_key: String,
 }
 
-/// What `meta.json` inside a staged bundle claimed, plus everything the
-/// updater itself determined while staging it.
+/// What `meta.json` inside a staged bundle claimed, plus what the updater
+/// determined while staging it.
 ///
-/// Deliberately plain fields, not a wrapper around [`crate::bundle::
-/// BundleManifest`]: that type's constructor is private on purpose (see its
-/// own doc comment — its `sha256` is the value an operator's signature binds
-/// to, and nothing outside `bundle.rs` may mint one). A caller builds a
-/// `StagedMeta` by copying values out of a `BundleManifest` through its
-/// accessors, never by trying to round-trip the manifest type itself through
-/// this store.
+/// Plain fields, not a wrapper around [`crate::bundle::BundleManifest`]. That
+/// type's constructor is private because its `sha256` is the value an
+/// operator's signature covers, and only `bundle.rs` may create one. A caller
+/// builds a `StagedMeta` by copying values out of a `BundleManifest` through
+/// its accessors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StagedMeta {
     pub request_id: String,
@@ -150,54 +136,44 @@ pub struct StagedMeta {
     pub claimed_summary: Option<String>,
 }
 
-/// One word in the append-only log: which of the four transitions the design
-/// proposal names for `log.jsonl` a [`LogEntry`] records, plus [`Self::
-/// Refused`], added because a probe against the deploy-approval channel
-/// left no durable trace at all — see
-/// `crates/tunel-updated/src/verify.rs`'s module doc for what a `Refused`
-/// entry carries and why every refusal writes one.
+/// The event a [`LogEntry`] in the append-only log records. [`Self::Refused`]
+/// exists so that a probe against the deploy-approval channel leaves a
+/// durable record. `crates/tunel-updated/src/verify.rs`'s module doc says
+/// what a `Refused` entry carries and why every refusal writes one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogEvent {
     Staged,
     Approved,
-    /// Written once, immediately before the first byte of an approved
-    /// install is written to a real target — before either binary is
-    /// touched, not after. Its whole purpose is to make a crash mid-install
-    /// distinguishable from "never started": without it, the only durable
-    /// trace of an install was [`Self::Installed`], written only once every
-    /// binary and the whole `pwa/` tree had already been switched over, so a
-    /// crash between two binaries left a mixed, half-installed set with
-    /// *zero* trace in `log.jsonl` — indistinguishable from an approval that
-    /// was never acted on at all. See `crate::install`'s module doc.
+    /// Written once, before the first byte of an approved install reaches a
+    /// real target. It distinguishes a crash during an install from an
+    /// install that never started: [`Self::Installed`] is written only after
+    /// every binary and the whole `pwa/` tree are replaced, so without this
+    /// entry a crash between two binaries would leave a mixed set of binaries
+    /// and no record in `log.jsonl`, which reads like an approval nobody acted
+    /// on. See `crate::install`'s module doc.
     Installing,
     Installed,
     RolledBack,
     Refused,
-    /// Written when every real install step succeeded (`Installed` is
-    /// already on record for the same serial) but the final `tunneld`
-    /// restart itself failed — added because, without it, the log read
-    /// `Approved,
-    /// Installing, Installed`, byte-identical to a fully clean install, and
-    /// a reconnecting `tunneld` (or the desk `list` command) had no way to
-    /// tell the two apart. `crate::card::run_response` is the only writer,
-    /// and it also pushes a corrected `DeployResult` over the still-live
-    /// connection the moment the restart fails — this entry is what makes
-    /// that correction durable across a reconnect too. No longer written:
-    /// a failed restart now leads to a rollback (`crate::watchdog`). Kept
-    /// so a log written by an earlier updater still parses and replays.
+    /// No longer written: a failed restart now leads to a rollback
+    /// (`crate::watchdog`). It is kept so a log written by an earlier updater
+    /// still parses and replays. It recorded an install whose file steps all
+    /// succeeded (`Installed` already logged for the same serial) but whose
+    /// final `tunneld` restart failed. Without it the log would read
+    /// `Approved, Installing, Installed`, the same as a clean install.
     RestartFailed,
     /// A rollback was attempted and did not put the previous build back.
     /// Written by `crate::watchdog` only after `rollback-failed.json`, so a
     /// crash between the two cannot lose the failure.
     RollbackFailed,
-    /// An approved root command ran; `detail` carries its exit status. The
-    /// root lines carry no bundle: `sha256` is empty and `detail` holds JSON
-    /// (`crate::root`). Only what follows an operator's action on the phone
-    /// is written: a request, an expiry and a withdrawal go to tracing.
+    /// An approved root command ran, and `detail` carries its exit status. Root
+    /// entries carry no bundle: `sha256` is empty and `detail` holds JSON
+    /// (`crate::root`). Only what follows an operator's action on the phone is
+    /// logged here. A request, an expiry and a withdrawal go to tracing.
     RootRan,
     RootDeclined,
-    /// A root approval was refused; `detail` says why.
+    /// A root approval was refused, and `detail` says why.
     RootRefused,
 }
 
@@ -208,28 +184,28 @@ pub enum WatchdogPhase {
     /// Files are being replaced or the daemons restarted. An updater that
     /// starts and finds this rolls back at once.
     Installing,
-    /// Both restarts returned; a device's commit is awaited until
+    /// Both restarts returned, and a device's commit is awaited until
     /// [`WatchdogState::deadline_ms`].
     Awaiting,
 }
 
-/// The contents of `watchdog.json`, the single authority on whether an
-/// install is still being guarded. See `crate::watchdog`.
+/// The contents of `watchdog.json`, the only record of whether an install is
+/// still being guarded. See `crate::watchdog`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchdogState {
     pub request_id: String,
     pub serial: u64,
-    /// The approved bundle's hash, carried so every log line the watchdog
-    /// appends for this install names the same bytes `Approved` did.
+    /// The approved bundle's hash, so every log line the watchdog appends for
+    /// this install names the same bytes as the `Approved` line.
     pub sha256: String,
-    /// The build id the install carries (`tunel-shell-<12 hex>`), when one
-    /// could be read. A device commits only from this build.
+    /// The build id the install carries (`tunel-shell-<12 hex>`), when it could
+    /// be read. A device commits only when it runs this build.
     #[serde(default)]
     pub candidate_build: Option<String>,
     pub phase: WatchdogPhase,
-    /// Wall-clock milliseconds after which an `awaiting` install rolls
-    /// back. Absent while `installing`. Written once, when the phase moves,
-    /// so a restart neither forgets nor extends it.
+    /// Wall-clock milliseconds after which an `awaiting` install rolls back.
+    /// Absent while `installing`. Written once, when the phase changes, so a
+    /// restart neither loses nor extends it.
     #[serde(default)]
     pub deadline_ms: Option<u64>,
 }
@@ -239,16 +215,15 @@ pub struct WatchdogState {
 pub struct RollbackFailedFlag {
     pub request_id: String,
     pub serial: u64,
-    /// The `detail` the matching `RollbackFailed` line carries, so a
-    /// restart that finds the flag but not the line can append the same one.
+    /// The `detail` of the matching `RollbackFailed` line, so a restart that
+    /// finds the flag but not the line can append the same line.
     #[serde(default)]
     pub detail: Option<String>,
 }
 
-/// One line of `log.jsonl`. `serial` and `sig` are absent for a [`LogEvent::
-/// Staged`] entry — nothing has been approved or installed yet at that point,
-/// so there is no serial minted and no signature to carry — and present from
-/// [`LogEvent::Approved`] onward.
+/// One line of `log.jsonl`. `serial` and `sig` are absent for a
+/// [`LogEvent::Staged`] entry, because no serial is minted and no signature
+/// exists yet, and present from [`LogEvent::Approved`] onward.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogEntry {
     pub ts: u64,
@@ -266,23 +241,19 @@ pub struct LogEntry {
 /// The updater's durable state, rooted at one directory.
 ///
 /// Holds an exclusive advisory lock on that directory for as long as this
-/// value lives — see the module doc comment for why, and for the rule that a
-/// caller opens one of these per logical operation rather than for a whole
-/// process's lifetime.
+/// value lives (see the module doc comment).
 ///
-/// **`.lock`'s `flock` serializes across *processes*, never within one.**
-/// `Store::open` acquires it once and holds it for this value's whole
-/// lifetime, so two calls that share one already-open `Store` — the ordinary
-/// shape of an `Arc<Store>` handed to every task on an async server — run
-/// fully concurrently as far as `flock` is concerned. [`Self::log_gate`] is
-/// the in-process critical section that closes the gap `flock` leaves: a real
-/// two-thread race against `verify_deploy`'s check-then-write returned `Ok`
-/// to both callers every time it was tried before this field existed, and in
-/// some runs `append_log`'s (now-fixed) two-syscall write let the two
-/// concurrent appends interleave into an unparseable line, silently erasing
-/// the one-shot marker `log_entries` was supposed to find on the next call.
-/// See [`Self::with_log_gate`] and `verify.rs`'s module doc for the full
-/// account.
+/// **`.lock`'s `flock` serializes processes, not calls within one process.**
+/// `Store::open` acquires it once and holds it for this value's lifetime, so
+/// two calls on one open `Store`, as with an `Arc<Store>` shared by every
+/// task of an async server, are not ordered by `flock` at all.
+/// [`Self::log_gate`] is the in-process critical section for that case. A
+/// real two-thread race against `verify_deploy`'s check-then-write, run
+/// before the gate existed, returned `Ok` to both callers every time. In some
+/// runs two concurrent appends also interleaved into one unparseable line
+/// (when `append_log` used two writes), which removed the single-use marker
+/// `log_entries` reads on the next call. See [`Self::with_log_gate`] and
+/// `verify.rs`'s module doc.
 pub struct Store {
     root: PathBuf,
     _lock: FileLock,
@@ -290,31 +261,26 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens the store at `root`, creating its directory layout if this is
-    /// the first time, and blocking until any other holder (this process or
-    /// another) releases the lock.
+    /// Opens the store at `root`, creating its directory layout on first use,
+    /// and blocks until any other holder (in this process or another) releases
+    /// the lock.
     pub fn open(root: &Path) -> anyhow::Result<Self> {
         Self::prepare_layout(root)?;
         let lock = FileLock::acquire(&root.join(LOCK_FILE))?;
         Ok(Self::from_parts(root, lock))
     }
 
-    /// Like [`Self::open`], but never blocks waiting for the lock:
-    /// `Ok(None)` means another process already holds it, right now,
-    /// distinguished from every other failure (still `Err`).
+    /// Like [`Self::open`], but never waits for the lock. `Ok(None)` means
+    /// another process holds it now. Every other failure is still `Err`.
     ///
-    /// Exists because [`Self::open`]'s blocking wait is the wrong choice for
-    /// two real call sites this store cannot itself see: a one-shot desk
-    /// command (`tunel-updated trust`/`list`) that ends up needing to open
-    /// the store directly — only because nothing answered on `card::admin`'s
-    /// `admin.sock` at all — must not then hang indefinitely if the reason
-    /// nothing answered turns out to be "the daemon is up and mid-startup,
-    /// already holding this very lock, and simply hasn't bound that socket
-    /// yet"; and the daemon's own `run` startup must not silently block
-    /// forever if a second copy of itself is already running, which is
-    /// indistinguishable from a hang with no output at all. Both want the
-    /// same thing this method gives directly: try, and if someone else has
-    /// it, say so and let the caller decide, rather than wait.
+    /// Two callers must not wait. A one-shot desk command (`tunel-updated
+    /// trust`, `untrust` or `list`) opens the store directly only when nothing
+    /// answered on `crate::admin`'s `admin.sock`, and the reason may be a daemon
+    /// that is starting, already holds this lock, and has not bound the socket
+    /// yet. Waiting would hang the command. And the daemon's own `run` must not
+    /// block when another copy is already running, because a blocked start
+    /// prints nothing and looks like a hang. Both callers instead report that
+    /// another process holds the lock.
     pub fn try_open(root: &Path) -> anyhow::Result<Option<Self>> {
         Self::prepare_layout(root)?;
         match FileLock::try_acquire(&root.join(LOCK_FILE))? {
@@ -323,9 +289,8 @@ impl Store {
         }
     }
 
-    /// The directory-layout half of [`Self::open`]/[`Self::try_open`],
-    /// shared so the two can never drift into creating the layout two
-    /// different ways.
+    /// Creates the directory layout for [`Self::open`] and [`Self::try_open`],
+    /// so both create it the same way.
     fn prepare_layout(root: &Path) -> anyhow::Result<()> {
         fs::create_dir_all(root)?;
         set_dir_private(root)?;
@@ -345,57 +310,43 @@ impl Store {
         }
     }
 
-    /// This store's own root directory — read-only, and the only thing a
-    /// caller may do with it is join a path back onto it (e.g. to list
-    /// `candidates/` for an audit display, `crate::admin::audit_text`'s own
-    /// use). Added so a caller does not have to duplicate this crate's own
-    /// layout knowledge (`store_root.join("candidates")`) against a
-    /// `store_root` threaded through separately from the `Store` itself —
-    /// two paths built that way can drift into using different filtering
-    /// rules for the same directory. A single accessor removes the second, separately
-    /// threaded copy of the root path this could drift against.
+    /// This store's root directory. A caller only joins paths onto it (for
+    /// example `crate::admin::audit_text` listing `candidates/`). Callers use
+    /// this rather than a root path passed around separately from the `Store`,
+    /// which could differ from the store's own, and two code paths could then
+    /// filter `candidates/` by different rules.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Runs `f` with this `Store`'s in-process log gate held, serializing it
-    /// against every other call that also goes through this gate on the same
-    /// open `Store` — see the struct's own doc comment for the race this
-    /// closes. `f` should do only what it needs to and return; holding the
-    /// gate across slow, unrelated I/O (reading a large staged bundle, say)
-    /// would stall every other gated caller sharing this `Store` for no
-    /// reason connected to what the gate actually protects.
+    /// Runs `f` with this `Store`'s in-process log gate held, so it is
+    /// serialized with every other call through this gate on the same open
+    /// `Store` (see the struct's doc comment for the race). `f` should do only
+    /// what needs the gate: slow, unrelated I/O (reading a large staged bundle,
+    /// for example) inside it would delay every other gated caller.
     ///
-    /// Poisoning is recovered from (`unwrap_or_else(|e| e.into_inner())`),
-    /// the same posture `stage.rs`'s own gate takes and for the same
-    /// reason: the data behind this gate is durable, on-disk state with no
-    /// invariant a panic mid-`f` could leave worse than a permanently
-    /// poisoned mutex would — a poisoned gate would be one panic away from
-    /// refusing every future verification this process ever attempts.
+    /// Poisoning is recovered (`unwrap_or_else(|e| e.into_inner())`), as in
+    /// `stage.rs`'s gate. The data behind this gate is durable on-disk state
+    /// that a panic in `f` cannot leave inconsistent, while a poisoned gate
+    /// would make every later verification in this process fail.
     pub fn with_log_gate<T>(&self, f: impl FnOnce() -> T) -> T {
         let _guard = self.log_gate.lock().unwrap_or_else(|e| e.into_inner());
         f()
     }
 
-    // ------------------------------------------------------------ signers
-
-    /// The trusted signer keys, best-effort: a directory that cannot be
-    /// listed at all reports as empty, and an individual entry that cannot be
-    /// read is skipped rather than failing every other entry alongside it.
-    /// `pinned_signers` is read on every verification, so a single damaged
-    /// file must not be able to take every other signer down with it — the
-    /// desk ceremony that repairs a damaged key file is a separate, rarer
-    /// path than the verification that reads this list.
+    /// The trusted signer keys, best-effort. A directory that cannot be listed
+    /// gives an empty list, and an entry that cannot be read is skipped.
+    /// `pinned_signers` is read on every verification, so one damaged file must
+    /// not remove every other signer. The desk ceremony that repairs a damaged
+    /// key file runs far less often than verification.
     ///
-    /// **An empty result must never be read by a caller as "no signers have
-    /// been provisioned yet, so trust whichever key answers first."** It is
-    /// indistinguishable here from "the directory could not be listed" and
-    /// from "provisioning genuinely has not happened" — both fail the same
-    /// way, on purpose, because a verifier that treated an I/O hiccup as
-    /// "nothing pinned yet" would open exactly the bootstrap-trust hole the
-    /// desk ceremony exists to close. `verify.rs`/`ceremony.rs` must treat
-    /// an empty list as "nothing can verify right now," never as "anything
-    /// may enroll."
+    /// **A caller must never read an empty result as "nothing is provisioned
+    /// yet, so trust the first key that answers."** An empty result is the same
+    /// whether the directory could not be listed or no signer has been pinned,
+    /// on purpose: a verifier that treated an I/O error as "nothing pinned yet"
+    /// would reopen the first-key trust hole the desk ceremony exists to close.
+    /// `verify.rs` and `ceremony.rs` must treat an empty list as "nothing can
+    /// verify now", never as "any key may enroll".
     pub fn pinned_signers(&self) -> Vec<SignerKey> {
         read_pub_dir(&self.root.join(SIGNERS_DIR))
     }
@@ -403,27 +354,22 @@ impl Store {
     /// Records a submitted deploy-signing key as a *candidate*, not yet
     /// trusted, and returns the fingerprint it was filed under.
     ///
-    /// The fingerprint is **derived from the key itself** — the first four
-    /// bytes of its SHA-256 digest, hex-encoded to the same eight characters
-    /// the design proposal's desk ceremony describes comparing by eye — never
-    /// accepted as a separate argument. An earlier version took the
-    /// fingerprint as a caller-supplied string independent of the key, which
-    /// made the mismatch this exists to prevent representable at all:
+    /// The fingerprint is **computed from the key**: the first four bytes of
+    /// its SHA-256 digest, hex-encoded to the eight characters the operator
+    /// compares by eye at the desk. It is never a separate argument. When the
+    /// fingerprint was a caller-supplied string,
     /// `trust_candidate("f00d", key_a)` followed by
-    /// `trust_candidate("f00d", key_b)` silently overwrote the first
-    /// submission, and a later `promote_candidate("f00d")` pinned whichever
-    /// key arrived last — not the one the operator's terminal fingerprint
-    /// matched. Deriving the fingerprint from the key makes two different
-    /// keys land at two different paths by construction, so there is no
-    /// shared filename for a second submission to collide onto short of an
-    /// actual SHA-256 collision.
+    /// `trust_candidate("f00d", key_b)` overwrote the first submission, and a
+    /// later `promote_candidate("f00d")` pinned whichever key arrived last, not
+    /// the one whose fingerprint the operator compared. With a computed
+    /// fingerprint, two different keys get two different paths unless SHA-256
+    /// collides.
     ///
-    /// Resubmitting the identical key is a no-op returning the same
-    /// fingerprint. A *different* key whose derived fingerprint nonetheless
-    /// collides with an existing candidate's is refused rather than silently
-    /// overwriting it — this cannot be exercised with a real fixture (this
-    /// module has no way to construct two inputs that collide under SHA-256),
-    /// so it is unmeasured by this crate's own tests.
+    /// Resubmitting the identical key returns the same fingerprint and changes
+    /// nothing. A different key whose fingerprint matches an existing
+    /// candidate's is refused rather than overwriting it. No test covers that
+    /// case, because no fixture can produce two keys with the same SHA-256
+    /// prefix on demand.
     pub fn trust_candidate(&self, public_key: &str) -> anyhow::Result<String> {
         let key = public_key.trim();
         if key.is_empty() {
@@ -443,30 +389,24 @@ impl Store {
         Ok(fingerprint)
     }
 
-    /// Moves a candidate key into the pinned set. This is what `tunel-updated
-    /// trust <fingerprint>` does after the desk has compared the fingerprint
-    /// by eye; nothing about a candidate makes it trusted before this runs.
+    /// Moves a candidate key into the pinned set. `tunel-updated trust
+    /// <fingerprint>` runs this after the operator has compared the
+    /// fingerprint by eye. A candidate is not trusted before this runs.
     ///
-    /// **Refuses a small-order ("weak") ed25519 point.** This is the one
-    /// deliberate exception to this module's general rule of not parsing key
-    /// material (stated above, and still true of `trust_candidate`, which
-    /// files a candidate under its fingerprint without ever decoding it as a
-    /// curve point) — a weak-key check was added after pinning the identity
-    /// point (`01` followed by 31 zero bytes) through this exact
-    /// `trust_candidate` →
-    /// `promote_candidate` path and then presented a fixed 64-byte constant
-    /// (`01` followed by 63 zero bytes, decoded from base64) as `deploy_sig`:
-    /// it verified against *any* message under the non-strict check `verify.
-    /// rs` used at the time, with no secret involved and no signature
-    /// actually computed. `verify.rs`'s switch to `verify_strict` (see that
-    /// module) already closes this at the point a signature is checked, and
-    /// this is the second, independent line of defense at the point a key is
-    /// pinned in the first place — a weak key that is never pinned cannot be
-    /// exploited by whatever the checking code does or fails to do later.
-    /// The fingerprint an operator compares by eye at the desk is a SHA-256
-    /// of the key and looks entirely ordinary for a weak key, so the desk
-    /// ceremony's own visual check cannot be relied on to catch this; the
-    /// refusal has to be mechanical.
+    /// **Refuses a small-order ("weak") ed25519 point.** This is the one place
+    /// this module parses key material (`trust_candidate` files a candidate
+    /// without decoding it as a curve point). It was reproduced as an exploit:
+    /// pinning the identity point (`01` followed by 31 zero bytes) through
+    /// `trust_candidate` and `promote_candidate`, then presenting a fixed 64-byte
+    /// `deploy_sig` (`01` followed by 63 zero bytes, base64-encoded), produced a
+    /// signature that verified for any message under the non-strict check
+    /// `verify.rs` then used, with no secret involved. `verify.rs` now uses
+    /// `verify_strict`, which refuses it when a signature is checked. This check
+    /// refuses the key when it is pinned, so a weak key cannot be pinned
+    /// whatever the verifying code does later. The fingerprint the operator
+    /// compares is a SHA-256 of the key and looks ordinary for a weak key, so
+    /// the desk comparison cannot catch this, and the refusal has to be in
+    /// code.
     pub fn promote_candidate(&self, fingerprint: &str) -> anyhow::Result<()> {
         require_safe_component(fingerprint)?;
         let from = self.root.join(CANDIDATES_DIR).join(pub_name(fingerprint));
@@ -479,10 +419,10 @@ impl Store {
         place_file(&from, &to)
     }
 
-    /// Removes a pinned signer key, so nothing it signs is trusted from now
-    /// on. This is what `tunel-updated untrust <fingerprint>` does. The
-    /// fingerprint must name a pinned key in full, the same discipline as
-    /// [`Self::promote_candidate`]: a prefix names no file and is refused.
+    /// Removes a pinned signer key, so nothing it signs is trusted afterwards.
+    /// `tunel-updated untrust <fingerprint>` runs this. The fingerprint must name
+    /// a pinned key in full, as in [`Self::promote_candidate`]: a prefix names
+    /// no file and is refused.
     pub fn untrust_signer(&self, fingerprint: &str) -> anyhow::Result<()> {
         require_safe_component(fingerprint)?;
         let path = self.root.join(SIGNERS_DIR).join(pub_name(fingerprint));
@@ -494,27 +434,24 @@ impl Store {
         Ok(())
     }
 
-    // ------------------------------------------------------------- staging
-
     /// Moves `bytes_path` into quarantine as the pending stage and writes its
     /// metadata beside it, refusing if a stage is already pending.
     ///
-    /// The at-most-one check is against the filesystem itself — whether any
-    /// `staged/*.meta` file exists — not against [`Self::pending`]'s parsed
-    /// answer, so a `.meta` file this store cannot parse still occupies the
-    /// slot rather than silently allowing a second stage to land beside it.
+    /// The at-most-one check reads the filesystem (whether any `staged/*.meta`
+    /// file exists), not [`Self::pending`]'s parsed result, so a `.meta` file
+    /// this store cannot parse still occupies the slot and no second stage is
+    /// written beside it.
     ///
-    /// This does **not** check whether `meta.request_id` has ever been staged
-    /// before. See the module doc comment: that is `stage.rs`'s contract to
-    /// keep (mint unpredictable ids), not something this method can enforce
-    /// from the string alone.
+    /// This does **not** check whether `meta.request_id` was ever staged before.
+    /// See the module doc comment: `stage.rs` must mint unpredictable ids, and
+    /// this method cannot enforce that from the string.
     pub fn record_stage(&self, meta: StagedMeta, bytes_path: &Path) -> anyhow::Result<()> {
         require_safe_component(&meta.request_id)?;
         if self.watchdog_state_exists() {
-            // While an install is guarded, `previous/` holds the only copy of
-            // the build a rollback would restore. A second install would
-            // overwrite it, so nothing new may even be staged until the
-            // guarded one is confirmed or rolled back.
+            // While an install is guarded, `previous/` holds the only copy of the
+            // build a rollback would restore. A second install would overwrite it,
+            // so nothing new may be staged until the guarded install is confirmed
+            // or rolled back.
             anyhow::bail!(
                 "the previous deploy is still waiting to be confirmed or rolled back; \
                  stage again once it has settled"
@@ -529,27 +466,23 @@ impl Store {
         place_file(bytes_path, &bundle_dest)?;
         let json = serde_json::to_string_pretty(&meta)?;
         if let Err(e) = write_atomic(&meta_dest, &json) {
-            // The bundle bytes already moved; leaving them without a meta
-            // file would look like a pending stage nothing can read. Best
-            // effort cleanup so a failed stage leaves no half-written state
-            // behind to trip the at-most-one check for a future attempt.
+            // The bundle has already moved. Without a meta file it would look like a
+            // pending stage nothing can read, so it is removed (best-effort) and a
+            // failed stage leaves nothing for the at-most-one check to find.
             let _ = fs::remove_file(&bundle_dest);
             return Err(e);
         }
         Ok(())
     }
 
-    /// The current pending stage, if this store can find and parse exactly
-    /// one. `None` when nothing is staged, when a `.meta` file exists but
-    /// cannot be parsed, and — deliberately — when *more than one* `.meta`
-    /// file is present: with two candidates this store cannot safely say
-    /// which one a caller means, and picking the first one `read_dir` happens
-    /// to yield would make the answer depend on filesystem iteration order
-    /// rather than on anything meaningful. [`Self::record_stage`]'s own
-    /// occupancy check treats every one of these same states as "still
-    /// occupied," which is the safer answer for that call — a state this
-    /// method reports as "nothing to show" still blocks a new stage from
-    /// landing beside it.
+    /// The pending stage, if this store finds and parses exactly one. `None`
+    /// when nothing is staged, when a `.meta` file cannot be parsed, and when
+    /// more than one `.meta` file exists: with two, this store cannot tell which
+    /// one a caller means, and taking the first `read_dir` returns would make
+    /// the answer depend on directory iteration order.
+    /// [`Self::record_stage`]'s occupancy check treats all of these states as
+    /// occupied, so a state this method reports as `None` still blocks a new
+    /// stage.
     pub fn pending(&self) -> Option<StagedMeta> {
         let paths = self.staged_meta_paths().ok()?;
         let [only] = paths.as_slice() else {
@@ -559,21 +492,18 @@ impl Store {
         serde_json::from_str(&text).ok()
     }
 
-    /// Removes whatever is in `staged/`, bundle and meta alike. Idempotent —
-    /// clearing an already-empty stage is not an error, since a caller
-    /// racing an expiry sweep against a `cancel` frame should not have to
-    /// tell the two apart.
+    /// Removes everything in `staged/`, bundle and meta alike. Clearing an
+    /// empty stage is not an error, so a caller racing an expiry sweep against a
+    /// `cancel` does not have to tell the two apart.
     ///
-    /// Reads each entry's own [`fs::symlink_metadata`], never
-    /// [`Path::is_file`] — `is_file` follows a symlink and reports `false`
-    /// for one that dangles, which an earlier version read as "nothing here"
-    /// and silently left the dangling link in place while still returning
-    /// `Ok(())`. That is the exact shape `crates/tunel-cp/src/browse.rs`'s
-    /// own comment warns about: "cannot tell what is here" is never "nothing
-    /// is here." A directory where only a file or a symlink is expected is
-    /// refused outright rather than silently skipped — this method never
-    /// returns `Ok` while the slot could still be occupied by something it
-    /// declined to touch.
+    /// Each entry is checked with [`fs::symlink_metadata`], never
+    /// [`Path::is_file`]: `is_file` follows a symlink and returns `false` for a
+    /// dangling one, so a dangling link would be left in place while the call
+    /// returned `Ok(())`. `crates/tunel-cp/src/browse.rs` warns about the same
+    /// mistake: an entry that cannot be read is not an absent entry. A directory
+    /// where only files and symlinks belong is refused, so this method never
+    /// returns `Ok` while something it did not remove could still occupy the
+    /// slot.
     pub fn clear_pending(&self) -> anyhow::Result<()> {
         let staged = self.root.join(STAGED_DIR);
         let entries = match fs::read_dir(&staged) {
@@ -595,40 +525,31 @@ impl Store {
         Ok(())
     }
 
-    /// Removes any `staged/*.bundle` whose matching `.meta` is missing and
-    /// which has sat untouched for at least `stale_after` — the shape
-    /// `place_file`'s cross-filesystem fallback used to leave behind on a
-    /// failed copy (see that function's own doc comment). That path now
-    /// cleans up after itself on every *returned* error, but nothing can
-    /// run that cleanup if the process is killed or the machine loses power
-    /// mid-copy — this sweep is the second, independent line of defense for
-    /// exactly that case, the same relationship
-    /// [`crate::stage::sweep_stale_scratch_files`] has to a scratch file a
-    /// crashed connection never got to clean up itself (different files,
-    /// different directory, same shape of problem).
+    /// Removes every `staged/*.bundle` that has no matching `.meta` and has not
+    /// been modified for at least `stale_after`. `place_file`'s
+    /// cross-filesystem copy removes its partial destination on every returned
+    /// error, but a process kill or power loss during the copy runs no cleanup,
+    /// and this sweep removes what that leaves. It relates to `place_file` as
+    /// [`crate::stage::sweep_stale_scratch_files`] relates to a scratch file an
+    /// interrupted connection left.
     ///
-    /// `stale_after` is a parameter rather than a fixed constant so a test
-    /// can pass `Duration::ZERO` and sweep immediately, deterministically,
-    /// without sleeping or forging a file's mtime; a real caller should pass
-    /// [`ORPHANED_BUNDLE_STALE_AGE`]. The age gate exists for the same
-    /// reason `stage.rs`'s scratch sweep has one: without it, a sweep
-    /// running concurrently with a `record_stage` call in a *different*
-    /// process — unlikely, since both would need this store's own lock, but
-    /// not impossible if a caller opens two `Store`s in one process — could
-    /// observe the brief window between `record_stage` moving the bundle
-    /// into place and writing its `.meta` beside it, and remove a bundle
-    /// nothing has actually abandoned.
+    /// `stale_after` is a parameter so a test can pass `Duration::ZERO` and
+    /// sweep at once without sleeping or forging an mtime. A real caller passes
+    /// [`ORPHANED_BUNDLE_STALE_AGE`]. The age check is there for the same reason
+    /// as in `stage.rs`'s scratch sweep: a sweep running while `record_stage`
+    /// is between moving a bundle into place and writing its `.meta` would
+    /// otherwise remove a bundle that is still being staged. That race needs a
+    /// second `Store` open on the same directory, which the lock normally
+    /// prevents.
     ///
-    /// Best-effort and loud rather than fatal, matching
-    /// `stage.rs::sweep_stale_scratch_files`'s own precedent: a directory
-    /// that cannot be listed, or one entry that cannot be inspected or
-    /// removed, is skipped rather than failing the whole sweep, since
-    /// whatever calls this at startup must still be able to start. Returns
-    /// how many files were actually removed.
+    /// Best-effort and logged rather than fatal, like
+    /// `stage.rs::sweep_stale_scratch_files`: a directory that cannot be listed,
+    /// or an entry that cannot be inspected or removed, is skipped, because the
+    /// caller at startup must still start. Returns how many files were removed.
     ///
-    /// Called during updater startup before its service sockets are bound,
-    /// matching the one startup call to
-    /// [`crate::stage::serve_stage_with_config`]'s scratch sweep.
+    /// Called during updater startup, before the service sockets are bound, as
+    /// [`crate::stage::serve_stage_with_config_and_gate`] runs its scratch sweep
+    /// once at startup.
     pub fn sweep_orphaned_bundles(&self, stale_after: Duration) -> usize {
         let staged = self.root.join(STAGED_DIR);
         let Ok(entries) = fs::read_dir(&staged) else {
@@ -646,10 +567,9 @@ impl Store {
             if staged.join(meta_name(stem)).is_file() {
                 continue; // a live `.meta` still names this bundle
             }
-            // `symlink_metadata`, not `metadata`: the same reason
-            // `clear_pending` reads it this way — a dangling symlink must
-            // still be judged and removed on its own terms, never silently
-            // skipped because following it fails.
+            // `symlink_metadata`, not `metadata`, for the same reason as in
+            // `clear_pending`: a dangling symlink is judged by its own metadata
+            // and removed, not skipped because following it fails.
             let is_stale = fs::symlink_metadata(&path)
                 .and_then(|m| m.modified())
                 .and_then(|modified| {
@@ -683,12 +603,10 @@ impl Store {
         Ok(!self.staged_meta_paths()?.is_empty())
     }
 
-    /// Every `.meta` file directly inside `staged/`, in whatever order
-    /// `read_dir` happens to yield them — callers decide what zero, one, or
-    /// more than one means for their own purpose. A missing `staged/`
-    /// directory reports as empty rather than an error, the same as every
-    /// other read here that treats "nothing has ever been staged" as an
-    /// ordinary state rather than a fault.
+    /// Every `.meta` file directly inside `staged/`, in `read_dir` order. Each
+    /// caller decides what zero, one, or several mean for it. A missing
+    /// `staged/` directory gives an empty list, not an error, because nothing
+    /// having been staged is an ordinary state.
     fn staged_meta_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
         let staged = self.root.join(STAGED_DIR);
         let entries = match fs::read_dir(&staged) {
@@ -706,34 +624,25 @@ impl Store {
         Ok(out)
     }
 
-    /// Consumes whatever stage is currently pending: moves its quarantined
-    /// bundle into `installed/<serial>.bundle`, then removes its `.meta`, and
-    /// returns the parsed [`StagedMeta`] plus the path the bytes now live at
-    /// for a caller to install from.
+    /// Consumes the pending stage: moves its quarantined bundle to
+    /// `installed/<serial>.bundle`, then removes its `.meta`, and returns the
+    /// parsed [`StagedMeta`] and the bundle's new location to install from.
     ///
-    /// **This is the only public way to move a bundle out of `staged/` and
-    /// into `installed/`.** The bundle move and the meta removal both have
-    /// to be durable before a caller ever writes the first installed byte
-    /// anywhere else, because freeing the slot is what makes the approval
-    /// single-use — a version of this store that instead exposed "retain the
-    /// bundle" and "clear the pending slot" as two separate *public* calls
-    /// left only one safe order (install, *then* clear: clearing first
-    /// deletes the very bytes about to be installed), and that order has a
-    /// crash window between "approved" and "cleared" during which
-    /// `pending()` still reports the request live and a captured
-    /// `deploy_response` — whose four signed fields (`action`,
-    /// `bundle_sha256`, `request_id`, `serial`) none of which had changed —
-    /// still matched it. Folding both steps into one call removes the window
-    /// by construction rather than by caller discipline; **an earlier
-    /// version did exactly that, and left the finding only mitigated
-    /// rather than closed** by also keeping a public `retain_installed`
-    /// beside it, on the strength of a doc comment and a design ruling
-    /// telling callers not to use it standalone — the identical window is
-    /// reproducible through that second method just as easily, using
-    /// nothing but public API. `retain_installed` is gone now; see the
-    /// doc comment on the private
-    /// `retain` helper this method calls, and the `compile_fail` example
-    /// below, for what closing it for real looked like.
+    /// **This is the only public way to move a bundle from `staged/` to
+    /// `installed/`.** Both the move and the meta removal must be durable
+    /// before a caller writes the first installed byte anywhere, because freeing
+    /// the slot is what makes the approval single-use. With "retain the bundle"
+    /// and "clear the pending slot" as two separate public calls, the only safe
+    /// order is install, then clear (clearing first deletes the bytes about to
+    /// be installed). That order has a crash window between approval and
+    /// clearing in which `pending()` still reports the request, and a captured
+    /// `deploy_response`, whose four signed fields (`action`, `bundle_sha256`,
+    /// `request_id`, `serial`) are all unchanged, still matches it. Doing both
+    /// steps in one call removes the window. A public `retain_installed` kept
+    /// beside this method, documented as "do not use alone", reopened the same
+    /// window through public API alone, so it was removed. The private `retain`
+    /// helper this method calls, and the `compile_fail` example below, show
+    /// that no such public method remains.
     ///
     /// ```compile_fail
     /// use tunel_updated::store::{Store, StagedMeta};
@@ -764,21 +673,17 @@ impl Store {
     /// assert!(store.pending().is_some()); // <- what the window let through
     /// ```
     ///
-    /// Fails, rather than guessing or silently doing nothing useful, in three
-    /// cases: no stage is pending; more than one `.meta` file is present
-    /// (the same refusal [`Self::pending`] makes, for the same reason — this
-    /// store cannot tell which one a caller means); and — the case a crash
-    /// *inside a previous call to this method* leaves behind — a `.meta`
-    /// names a `request_id` whose `.bundle` this call cannot find or move.
-    /// That last state is not one this method repairs on its own: the stale
-    /// `.meta` still occupies the slot exactly as [`Self::record_stage`]'s
-    /// on-disk check reads it, and clearing it is
-    /// [`Self::clear_pending`]'s job, run by whatever desk or sweep decides
-    /// an unrecoverable request should be abandoned. Because the bundle is
-    /// always moved *before* the meta is removed, that crash state always
-    /// looks like "the bundle already left, the meta has not caught up," and
-    /// never the reverse — the reverse would mean an approval was consumed
-    /// with nothing durable to install from at all.
+    /// Fails, rather than guessing, in three cases: no stage is pending; more
+    /// than one `.meta` file exists (the same refusal as [`Self::pending`],
+    /// for the same reason); or a `.meta` names a `request_id` whose `.bundle`
+    /// this call cannot find or move, which is what a crash inside an earlier
+    /// call to this method leaves. This method does not repair that state. The
+    /// stale `.meta` still occupies the slot for [`Self::record_stage`]'s
+    /// on-disk check, and [`Self::clear_pending`] clears it when a desk command
+    /// or a sweep abandons the request. The bundle is always moved before the
+    /// meta is removed, so that crash state is always "bundle moved, meta still
+    /// present", never the reverse. The reverse would be an approval consumed
+    /// with nothing durable to install from.
     pub fn consume_pending(&self, serial: u64) -> anyhow::Result<(StagedMeta, RetainedBundle)> {
         let paths = self.staged_meta_paths()?;
         let meta_path = match paths.as_slice() {
@@ -791,10 +696,9 @@ impl Store {
         };
         let text = fs::read_to_string(&meta_path)?;
         let meta: StagedMeta = serde_json::from_str(&text)?;
-        // Defense in depth against a `.meta` this store did not itself just
-        // write cleanly — the same posture `record_stage` takes on the way
-        // in, taken again on the way out, since nothing prevents a `.meta`
-        // file on disk from having been altered between the two calls.
+        // Checked again on the way out, as `record_stage` checks it on the way
+        // in, because the `.meta` file on disk may have been changed between the
+        // two calls.
         require_safe_component(&meta.request_id)?;
         let bundle_path = self
             .root
@@ -810,45 +714,31 @@ impl Store {
         Ok((meta, RetainedBundle { path: dest, serial }))
     }
 
-    // -------------------------------------------------------------- serial
-
-    /// Mints the next install serial, durably, and returns it. The first
-    /// call any store ever makes returns `1` — `0` is reserved as "nothing
-    /// has ever been installed."
+    /// Mints the next install serial, durably, and returns it. The first call on
+    /// any store returns `1`. `0` means nothing has ever been installed.
     ///
-    /// Returns `Result` rather than panicking on failure — reversed from this
-    /// module's first submission, which read the brief's `-> u64` signature
-    /// as license to `.expect()` internally. Verified during review: a
-    /// `serial` file containing `not-a-number` is not the only way this can
-    /// fail (`ENOSPC`, a read-only remount, `u64` overflow all reach the same
-    /// code), and every one of them aborts the root daemon that owns the
-    /// phone's whole approval channel over one stray byte. A panic is the
-    /// right response only when the alternative is silently continuing with
-    /// wrong state — a *repeated* serial, say — not whenever an I/O call can
-    /// fail; returning `Err` lets whatever calls this decide what "the
-    /// install serial counter is unreadable" should mean for a running
-    /// daemon, which is not this module's decision to make unilaterally.
+    /// Returns `Result` instead of panicking. A `serial` file holding
+    /// `not-a-number`, `ENOSPC`, a read-only remount and `u64` overflow all
+    /// reach this code, and a panic in any of them would stop the root daemon
+    /// that carries the phone's whole approval channel. A panic is right only
+    /// when continuing would use wrong state (a repeated serial, for example),
+    /// not for every I/O failure. The caller decides what an unreadable serial
+    /// counter means for a running daemon.
     pub fn next_serial(&self) -> anyhow::Result<u64> {
         let next = self.peek_next_serial()?;
         write_atomic(&self.root.join(SERIAL_FILE), &next.to_string())?;
         Ok(next)
     }
 
-    /// The serial [`Self::next_serial`] would mint if called right now,
-    /// without minting it: reads the same counter file and applies the same
-    /// arithmetic, but never writes. Calling this any number of times —
-    /// including zero, including from a path that goes on to refuse the
-    /// request it was asked about — never advances the counter and never
-    /// touches disk.
+    /// The serial [`Self::next_serial`] would mint now, without minting it. It
+    /// reads the same counter file and applies the same arithmetic, but never
+    /// writes, so any number of calls, including from a path that then refuses
+    /// the request, leaves the counter unchanged.
     ///
-    /// This is what a verifier checks a phone's claimed `serial` against: the
-    /// store's own current account of "what serial would this install become
-    /// right now," read from the one counter file [`Self::next_serial`]
-    /// itself reads, never a value invented separately from it. Exists
-    /// because `next_serial`'s mutation is wrong for that purpose — a
-    /// verification attempt that turns out to be a forged signature, an
-    /// expired stage, or any other refusal must not have burned a serial
-    /// number just by being asked about.
+    /// A verifier checks a phone's claimed `serial` against this value, read
+    /// from the counter file [`Self::next_serial`] reads. `next_serial` is
+    /// unsuitable for that because it writes: a verification that ends in a
+    /// refusal (a forged signature, an expired stage) must not use up a serial.
     pub fn peek_next_serial(&self) -> anyhow::Result<u64> {
         let current = self.read_serial_counter()?;
         current
@@ -856,10 +746,9 @@ impl Store {
             .ok_or_else(|| anyhow::anyhow!("install serial counter overflowed"))
     }
 
-    /// The persistent counter's current raw value — `0` when nothing has
-    /// ever been minted — shared by [`Self::next_serial`] and
-    /// [`Self::peek_next_serial`] so the two can never read it two different
-    /// ways.
+    /// The counter's current value, `0` when nothing has been minted. Shared by
+    /// [`Self::next_serial`] and [`Self::peek_next_serial`] so both read it the
+    /// same way.
     fn read_serial_counter(&self) -> anyhow::Result<u64> {
         let path = self.root.join(SERIAL_FILE);
         match fs::read_to_string(&path) {
@@ -872,29 +761,21 @@ impl Store {
         }
     }
 
-    // ---------------------------------------------------------------- log
-
-    /// Appends one line to `log.jsonl`. Opened with `create(true)` and
-    /// `append(true)`, never `truncate(true)` — the whole reason this file
-    /// exists is that every past line survives every later one, and a bug
-    /// that swapped this for a truncating open would pass every test that
-    /// only ever checks the *last* write.
+    /// Appends one line to `log.jsonl`. The file is opened with `create(true)`
+    /// and `append(true)`, never `truncate(true)`: every earlier line must
+    /// remain, and a truncating open would pass every test that checks only the
+    /// last write.
     ///
     /// **The JSON and its trailing newline are written in one `write_all`
-    /// call, not two.** An earlier version issued them as separate calls,
-    /// and two concurrent `append_log` calls on one open `Store` (an
-    /// ordinary shape once this store is shared as one
-    /// `Arc` across a server's tasks) whose writes interleaved into a single
-    /// unparseable physical line, in 3 of 40 rounds — and since [`Self::
-    /// log_entries`] silently skips whatever it cannot parse, that round's
-    /// `Approved` entry vanished from the log entirely, not merely landed out
-    /// of order. A single `write_all` of the whole `line + "\n"` is what
-    /// `O_APPEND` actually gives an atomicity guarantee over on a local
-    /// filesystem — two separate calls are two separate chances for another
-    /// writer's append to land in between. This alone does not replace
-    /// [`Store::with_log_gate`]: two full, valid entries still need never to
-    /// interleave with *each other's meaning* (the check-then-write race the
-    /// gate exists for), only with each other's bytes.
+    /// call.** Written as two calls, two concurrent `append_log` calls on one
+    /// open `Store` (an `Arc` shared by a server's tasks) interleaved into one
+    /// unparseable line in 3 of 40 runs. [`Self::log_entries`] skips lines it
+    /// cannot parse, so that run's `Approved` entry disappeared from the log.
+    /// `O_APPEND` makes a single write atomic on a local filesystem, and two
+    /// writes give another writer's append a place to land in between. This
+    /// does not replace [`Store::with_log_gate`]: it keeps two entries' bytes
+    /// apart, and the gate orders the check-then-write sequences that read and
+    /// append entries.
     pub fn append_log(&self, entry: LogEntry) -> anyhow::Result<()> {
         let mut line = serde_json::to_string(&entry)?;
         line.push('\n');
@@ -907,27 +788,18 @@ impl Store {
         Ok(())
     }
 
-    /// Every line of `log.jsonl` this store can parse, in the order they were
-    /// appended. Not named by the brief's interface list, but required to
-    /// make that list's own contract testable from outside this module:
-    /// `Store`'s fields are private, so nothing beyond this crate can read
-    /// `log.jsonl` any other way.
+    /// Every line of `log.jsonl` this store can parse, in append order. It is
+    /// public because `Store`'s fields are private and code outside this crate
+    /// has no other way to read `log.jsonl`.
     ///
     /// A line that fails to parse is skipped, not fatal to the whole read.
-    /// `append_log` writes an entry's JSON and its trailing newline in one
-    /// `write_all` call now (see that method's own doc comment for why it
-    /// was two, and what that cost), but a single `write_all` is not a
-    /// guarantee a crash mid-syscall or a full disk cannot still produce a
-    /// torn final line — only that two *concurrent, complete* appends can no
-    /// longer interleave into one. Skipping what cannot be parsed, rather
-    /// than failing outright, still matters for that narrower case. An
-    /// earlier version collected into `Result<Vec<_>>` and let that one line
-    /// fail the entire call, which would have made the append-only record of
-    /// every install this machine has ever performed unreadable because of
-    /// its single newest, least-trustworthy line — the opposite of what an
-    /// audit log is for. [`Self::pinned_signers`] already skips what it
-    /// cannot read for the same reason; this matches that posture rather
-    /// than introducing a second one.
+    /// `append_log` writes each entry in one `write_all` call, which stops two
+    /// complete concurrent appends from interleaving, but a crash during the
+    /// write or a full disk can still leave a torn final line. Failing the
+    /// whole read on that line would make the record of every install this
+    /// machine has performed unreadable because of its newest and least
+    /// reliable line. [`Self::pinned_signers`] skips what it cannot read for the
+    /// same reason.
     pub fn log_entries(&self) -> anyhow::Result<Vec<LogEntry>> {
         let path = self.root.join(LOG_FILE);
         let text = match fs::read_to_string(&path) {
@@ -942,40 +814,24 @@ impl Store {
             .collect())
     }
 
-    // ----------------------------------------------------------- installed
-
-    /// Moves `src` into `installed/<serial>.bundle`. Checked with
-    /// [`fs::symlink_metadata`], not [`Path::exists`] — `exists` follows a
-    /// symlink and answers `false` for a dangling one, which would let a
-    /// stray dangling link at the destination path be silently overwritten
-    /// by [`fs::rename`] rather than refused. Refusing an already-occupied
-    /// serial matters beyond tidiness: a serial re-minted onto a slot that
-    /// already holds a bundle would let [`fs::rename`] — which overwrites its
-    /// destination without complaint on POSIX — silently destroy the
-    /// retained record of what an earlier serial installed.
+    /// Moves `src` into `installed/<serial>.bundle`. The destination is checked
+    /// with [`fs::symlink_metadata`], not [`Path::exists`]: `exists` follows a
+    /// symlink and returns `false` for a dangling one, so [`fs::rename`] would
+    /// replace a dangling link at the destination instead of the call being
+    /// refused. An occupied serial is refused because [`fs::rename`] replaces
+    /// its destination without error on POSIX, and a serial minted twice would
+    /// destroy the retained copy of what the earlier serial installed.
     ///
-    /// **Private, and stays that way.** An earlier version kept a public
-    /// `retain_installed(serial, bundle_path)` beside
-    /// [`Self::consume_pending`], on a speculative "desk-driven re-retain
-    /// after manual repair" rationale — no caller for that operation is
-    /// named anywhere in this crate's plan, and its mere presence reopened
-    /// the exact replayable window closed above: it is reproducible using
-    /// only public API (`record_stage`, the old
-    /// `retain_installed`, `pending()`) — stage a bundle, retain it directly,
-    /// and observe `pending()` still reporting the request live while
-    /// `installed/<serial>.bundle` already held the bytes. `consume_pending`
-    /// was already the safe way to do this; the mistake was leaving a second,
-    /// unsafe way standing beside it with nothing but a doc comment and a
-    /// design-review ruling — neither of which a future `install.rs` author
-    /// is guaranteed to have read — keeping the old order available. Making
-    /// this method private removes the unsafe order from the public surface
-    /// entirely rather than trusting a caller to avoid it: there is now no
-    /// `pub` function on `Store` that can move a bundle into `installed/`
-    /// without also freeing the slot in the same call. See the
-    /// `compile_fail` doctest on [`Self::consume_pending`] and the
-    /// in-module `tests` at the end of this file, which is where this
-    /// method's own coverage (an overwrite must be refused) now lives, since
-    /// an integration test in `tests/` can no longer reach it.
+    /// **Private on purpose.** A public `retain_installed(serial, bundle_path)`
+    /// beside [`Self::consume_pending`] reopened the replay window
+    /// `consume_pending` closes, using only public API: stage a bundle, retain
+    /// it directly, and `pending()` still reports the request while
+    /// `installed/<serial>.bundle` holds the bytes. As a private method, no
+    /// `pub` function on `Store` can move a bundle into `installed/` without
+    /// freeing the slot in the same call. See the `compile_fail` doctest on
+    /// [`Self::consume_pending`]. This method's own test (an overwrite is
+    /// refused) is in the `tests` module at the end of this file, because an
+    /// integration test in `tests/` cannot reach it.
     fn retain(&self, serial: u64, src: &Path) -> anyhow::Result<PathBuf> {
         let dest = self
             .root
@@ -990,14 +846,11 @@ impl Store {
         Ok(dest)
     }
 
-    // ------------------------------------------------------------ watchdog
-
-    /// Whether `watchdog.json` is present at all — parseable or not. The
-    /// one-at-a-time refusals ([`Self::record_stage`], and the approval
-    /// path in `crate::card`) read this rather than a parsed answer, for the
-    /// reason [`Self::record_stage`] reads `.meta` files rather than
-    /// [`Self::pending`]: a file this store cannot parse still occupies the
-    /// slot.
+    /// Whether `watchdog.json` exists, parseable or not. The one-at-a-time
+    /// refusals ([`Self::record_stage`], and the approval path in `crate::card`)
+    /// read this rather than a parsed value, for the same reason
+    /// [`Self::record_stage`] reads `.meta` files rather than [`Self::pending`]:
+    /// a file this store cannot parse still occupies the slot.
     pub fn watchdog_state_exists(&self) -> bool {
         fs::symlink_metadata(self.root.join(WATCHDOG_FILE)).is_ok()
     }
@@ -1044,30 +897,23 @@ impl Store {
     }
 }
 
-/// Proof that a specific path is `installed/<serial>.bundle` because *this
-/// module* — not `crate::install`, not any other caller — put it there or
-/// confirmed it is there right now. Exists to close a real containment
-/// bypass reproducible against an earlier version of the install path:
-/// `crate::install::InstallTargets` used to carry a bare `PathBuf`
-/// for the bundle to install from, so nothing stopped a caller from
-/// building one that pointed at `staged/<request_id>.bundle` directly —
-/// never calling [`Store::consume_pending`] at all, installing an approval
-/// that was never spent, with `installed/` left empty and `store.pending()`
-/// still reporting the request live. The exact shape of the bypass this
-/// crate's own `compile_fail` doctest on [`Store::consume_pending`] already
-/// closed once, at the method level ("retain the bundle without freeing the
-/// slot") — rebuilt one type up, at the *caller's* level, because nothing
-/// stopped `install.rs` from holding a path to `staged/` instead of
-/// `installed/` in the first place.
+/// Proof that a path is `installed/<serial>.bundle` because this module put
+/// it there. When `crate::install::InstallTargets` carried a plain `PathBuf`
+/// for the bundle to install from, a caller could point it at
+/// `staged/<request_id>.bundle` and never call [`Store::consume_pending`]:
+/// the install then used an approval that was never spent, `installed/` stayed
+/// empty, and `store.pending()` still reported the request (reproduced).
+/// That is the bypass the `compile_fail` doctest on
+/// [`Store::consume_pending`] closes at the method level ("retain the bundle
+/// without freeing the slot"), repeated one level up in `install.rs`.
 ///
-/// **Both fields are private, and this module is the only place a
-/// [`RetainedBundle`] can be constructed at all** — [`Store::consume_pending`]
-/// (a fresh approval, just spent) is the only constructor, gated on this
-/// store's own filesystem state, never on a caller's claim about a path. `crate::install::InstallTargets::quarantine_bundle`
-/// holds one of these rather than a `PathBuf` precisely so that installing
-/// from `staged/` — or from anywhere this module did not itself just
-/// verify — is a compile error, not a runtime check a future caller could
-/// omit.
+/// **Both fields are private, and [`Store::consume_pending`] is the only
+/// constructor**, based on this store's filesystem state, never on a
+/// caller's claim about a path.
+/// `crate::install::InstallTargets::quarantine_bundle` holds this type
+/// rather than a `PathBuf`, so installing from `staged/`, or from any path
+/// this module did not produce, is a compile error rather than a runtime
+/// check a future caller could leave out.
 ///
 /// ```compile_fail
 /// use tunel_updated::store::RetainedBundle;
@@ -1089,31 +935,26 @@ pub struct RetainedBundle {
 }
 
 impl RetainedBundle {
-    /// Where the retained bundle's bytes sit — always
-    /// `installed/<serial>.bundle` for this value's own [`Self::serial`].
+    /// Where the retained bundle's bytes are: always
+    /// `installed/<serial>.bundle` for this value's [`Self::serial`].
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The serial this bundle is retained under. For a value from
-    /// [`Store::consume_pending`], this is the serial that call actually
-    /// used — the ground truth for what got installed, independent of
-    /// whatever serial a caller's own [`crate::verify::VerifiedDeploy`]
-    /// separately claims (see that type's doc comment on the gap between a
-    /// peeked and a minted serial). A caller building an install plan
-    /// should prefer this value over any serial carried alongside it.
+    /// The serial this bundle is retained under: the serial
+    /// [`Store::consume_pending`] was called with, which is the serial actually
+    /// installed. It can differ from the serial in a caller's
+    /// [`crate::verify::VerifiedDeploy`] (see that type's doc comment on the gap
+    /// between a peeked and a minted serial). A caller building an install plan
+    /// should use this value.
     pub fn serial(&self) -> u64 {
         self.serial
     }
 }
 
-// --------------------------------------------------------------- helpers
-
 /// Reads every `*.pub` file directly inside `dir` into a [`SignerKey`],
 /// skipping any entry this process cannot read or whose name is not
-/// `<fingerprint>.pub`. Shared by [`Store::pinned_signers`] — the only
-/// current caller, but written as a free function because "list the `.pub`
-/// files in a directory" is not otherwise a `Store`-specific operation.
+/// `<fingerprint>.pub`. [`Store::pinned_signers`] is the only caller.
 fn read_pub_dir(dir: &Path) -> Vec<SignerKey> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -1138,34 +979,27 @@ fn read_pub_dir(dir: &Path) -> Vec<SignerKey> {
     out
 }
 
-/// An eight-character hex fingerprint derived from a public key's own bytes —
-/// the first four bytes of its SHA-256 digest — matching the width the
-/// design proposal's desk ceremony describes comparing by eye. See
-/// [`Store::trust_candidate`]'s doc comment for why this is derived rather
-/// than accepted as a caller-supplied argument.
+/// An eight-character hex fingerprint computed from a public key's text: the
+/// first four bytes of its SHA-256 digest, the width the operator compares
+/// by eye at the desk. See [`Store::trust_candidate`] for why it is computed
+/// rather than passed in.
 ///
-/// Truncating to four bytes (32 bits) is what the proposal's own ceremony UX
-/// calls for, not a strength this function chose; a deliberate search for a
-/// second key colliding with a specific already-pinned fingerprint is well
-/// within reach of ordinary hardware at this width. That is a property of
-/// the ceremony's display format, inherited here rather than introduced —
-/// named here rather than silently widened, since changing the width is a
-/// product decision about what the operator compares
-/// at the desk, not a decision this store gets to make alone.
+/// Four bytes (32 bits) is the width of the desk comparison, not a strength
+/// chosen here. A deliberate search for a second key matching a specific
+/// pinned fingerprint at this width is within reach of ordinary hardware.
+/// Widening it changes what the operator compares at the desk, which is a
+/// product decision, not one this store makes.
 fn fingerprint_of(public_key: &str) -> String {
     let digest = Sha256::digest(public_key.as_bytes());
     hex::encode(&digest[..4])
 }
 
-/// Refuses `key_text` if it does not decode as a well-formed, non-weak
-/// ed25519 public key. Called only from [`Store::promote_candidate`] — see
-/// that method's doc comment for why this one call is a deliberate exception
-/// to this module's otherwise-strict "do not parse key material" rule.
-/// Anything that is not even a well-formed curve point is refused here too
-/// (not just weak ones): a key nothing can ever verify a real signature
-/// against is exactly as useless to pin as a weak one, and refusing it here
-/// is a better failure than pinning it and refusing every subsequent
-/// verification attempt against it forever after.
+/// Refuses `key_text` unless it decodes as a well-formed, non-weak ed25519
+/// public key. Called only from [`Store::promote_candidate`], the one place
+/// this module parses key material (see that method's doc comment). A key
+/// that is not a valid curve point is refused too: no real signature can
+/// ever verify against it, and refusing it when it is pinned is better than
+/// pinning it and refusing every later verification.
 fn reject_weak_signer_key(key_text: &str) -> anyhow::Result<()> {
     let normalized = normalize_sign_pub(key_text)
         .ok_or_else(|| anyhow::anyhow!("candidate key is not 64 lowercase hex characters"))?;
@@ -1196,18 +1030,15 @@ fn meta_name(request_id: &str) -> String {
     format!("{request_id}.meta")
 }
 
-/// Refuses anything that is not a safe single path component: non-empty and
-/// every character ASCII alphanumeric, `-` or `_` — covering plain hex, a
-/// UUID's hyphenated form, and any key fingerprint spelled in either.
-/// Deliberately excludes `.`, so no allowed string can ever spell `.` or
-/// `..`. Every value this module turns into a filename — a `request_id`, a
-/// signer `fingerprint` — goes through this first, even though both are
-/// meant to be minted by trusted code elsewhere (a random hex id, a key
-/// fingerprint) rather than typed in by a device. Trusting that blindly here
-/// is exactly the shape of bug `crates/tunel-cp/src/browse.rs`'s doc comment
-/// warns about: the one interpreter that turns a caller-supplied string into
-/// a path is where containment is enforced, regardless of how trustworthy the
-/// caller is assumed to be upstream.
+/// Refuses anything that is not a safe single path component: non-empty,
+/// every character ASCII alphanumeric, `-` or `_`. That covers plain hex, a
+/// hyphenated UUID, and any key fingerprint in either form. `.` is excluded,
+/// so no allowed string can be `.` or `..`. Every value this module turns
+/// into a filename (a `request_id`, a signer `fingerprint`) passes through
+/// this check, even though trusted code mints both. As
+/// `crates/tunel-cp/src/browse.rs`'s doc comment says, containment is
+/// enforced where a string becomes a path, whatever is assumed about the
+/// caller.
 fn require_safe_component(s: &str) -> anyhow::Result<()> {
     if !s.is_empty()
         && s.chars()
@@ -1218,14 +1049,13 @@ fn require_safe_component(s: &str) -> anyhow::Result<()> {
     anyhow::bail!("not a safe path component: {s:?}")
 }
 
-/// Moves `src` to `dest`, preferring an atomic rename and falling back to a
-/// copy-then-remove when the two are not on the same filesystem (`EXDEV`) —
-/// the store's own root and a caller's scratch/temp directory are not
-/// guaranteed to share one. The fallback still fsyncs the destination before
-/// removing the source, so a crash between the two never leaves neither copy
-/// intact. Either path fsyncs the affected directories afterward — see
-/// [`fsync_parent_dir`] — so the move itself, not just the bytes, survives a
-/// crash.
+/// Moves `src` to `dest`, using an atomic rename and falling back to copy
+/// then remove when the two are on different filesystems (`EXDEV`), because
+/// the store root and a caller's temporary directory may differ. The
+/// fallback fsyncs the destination before removing the source, so a crash
+/// between the two always leaves at least one complete copy. Both paths then
+/// fsync the affected directories ([`fsync_parent_dir`]), so the move itself
+/// survives a crash, not only the bytes.
 fn place_file(src: &Path, dest: &Path) -> anyhow::Result<()> {
     match fs::rename(src, dest) {
         Ok(()) => {
@@ -1236,26 +1066,20 @@ fn place_file(src: &Path, dest: &Path) -> anyhow::Result<()> {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
         Err(e) => return Err(e.into()),
     }
-    // A found-and-fixed defect: the fallback used to run these same steps
-    // inline, and any failure partway — the read, the write, either fsync,
-    // the final unlink of `src` — returned an error while whatever had
-    // already landed at `dest` stayed there. `staged/`'s own occupancy
-    // check ([`Store::any_pending_meta_exists`]) only ever looks at `.meta`
-    // files, so an orphaned `.bundle` left this way is invisible to it and
-    // was never swept by anything — it simply accumulated. In this crate's
-    // real deployment `/tmp` (where a stager's scratch file lives) is
-    // tmpfs and the store root is not, so this `EXDEV` branch is the normal
-    // path here, not a rare one; a full disk or a stager disconnecting
-    // mid-upload took it on every affected call. `copy_across_devices` is
-    // now the only thing that can fail here, and any error it returns is
-    // met with an unconditional best-effort removal of `dest` before this
-    // function's own `?` propagates the error — so no path through
-    // `record_stage` (the only production caller that can reach a genuine
-    // `EXDEV`) can return `Err` while leaving a partial bundle behind.
-    // [`Store::sweep_orphaned_bundles`] is the second, independent line of
-    // defense for the case nothing here can catch at all: a hard kill or a
-    // power loss between two of `copy_across_devices`'s own steps, where no
-    // Rust code ever runs to clean up after itself.
+    // Every failure inside `copy_across_devices` (the read, the write, either
+    // fsync, the final unlink of `src`) is followed by a best-effort removal
+    // of `dest` before the error is returned. Otherwise a partial `.bundle`
+    // would stay in `staged/`, where the occupancy check
+    // ([`Store::any_pending_meta_exists`]) reads only `.meta` files and so
+    // never notices it, and nothing would remove it. In production `/tmp`
+    // (the stager's scratch directory) is a tmpfs and the store root is not,
+    // so this `EXDEV` path is the normal one, and a full disk or a stager
+    // disconnecting during an upload reaches this error path. With the
+    // removal, no path through `record_stage` (the only production caller
+    // that reaches a real `EXDEV`) returns `Err` with a partial bundle left
+    // behind. [`Store::sweep_orphaned_bundles`] covers a hard kill or power
+    // loss between two of `copy_across_devices`'s steps, when no cleanup code
+    // runs.
     if let Err(e) = copy_across_devices(src, dest) {
         let _ = fs::remove_file(dest);
         return Err(e);
@@ -1263,10 +1087,9 @@ fn place_file(src: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The actual byte-moving half of [`place_file`]'s cross-filesystem
-/// fallback, factored out so [`place_file`] can wrap *every* failure mode
-/// of this function — not just the ones a caller happened to anticipate —
-/// in one cleanup site rather than several.
+/// The copying part of [`place_file`]'s cross-filesystem fallback. It is a
+/// separate function so [`place_file`] can clean up after every failure in
+/// it from one place.
 fn copy_across_devices(src: &Path, dest: &Path) -> anyhow::Result<()> {
     let mut src_file = File::open(src)?;
     let mut dest_file = {
@@ -1287,15 +1110,14 @@ fn copy_across_devices(src: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Replaces `path`'s contents with `text`, atomically and owner-only — the
-/// same shape `crates/tunel-cp/src/lockfile.rs::write_replacing` uses, kept
-/// as its own small copy here rather than a cross-crate dependency: this
-/// crate is root-owned and deliberately does not depend on `tunel-cp`, which
-/// runs as the operator. Unlike that copy, this one also fsyncs the
-/// destination's parent directory after the rename — a `fsync` on the temp
-/// file only guarantees the file's own bytes; the directory entry the rename
-/// creates or repoints needs its own fsync to be durable across a crash, and
-/// this is where `serial` and every staged `.meta` file are written.
+/// Replaces `path`'s contents with `text`, atomically and owner-only, as
+/// `crates/tunel-cp/src/lockfile.rs::write_replacing` does. It is a local
+/// copy because this root-owned crate does not depend on `tunel-cp`, which
+/// runs as the operator. Unlike that function, this one also fsyncs the
+/// parent directory after the rename: an `fsync` on the temporary file makes
+/// only its bytes durable, and the directory entry the rename creates or
+/// changes needs its own fsync to survive a crash. `serial` and every staged
+/// `.meta` file are written here.
 fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let suffix: u32 = std::process::id();
@@ -1344,14 +1166,13 @@ fn remove_durably(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// fsyncs the directory containing `path`. A `fsync` on a file guarantees
-/// only that file's own data and metadata; the directory entry a rename or a
-/// new file's creation adds (or repoints) needs its own fsync for the
-/// *operation itself* — not just the bytes — to be durable across a crash.
-/// Without this, `serial` can revert to an earlier value after power loss
-/// even though the write that advanced it called `sync_all` on the file, and
-/// a `consume_pending` move can appear to have never happened despite the
-/// moved file's own data being safely on disk.
+/// Fsyncs the directory containing `path`. An `fsync` on a file makes only
+/// that file's data and metadata durable. The directory entry that a rename
+/// or a file creation adds or changes needs its own fsync for the operation
+/// itself to survive a crash. Without it, `serial` can revert to an earlier
+/// value after power loss even though the write that advanced it called
+/// `sync_all`, and a `consume_pending` move can be undone although the moved
+/// file's data is on disk.
 fn fsync_parent_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         File::open(parent)?.sync_all()?;
@@ -1359,21 +1180,18 @@ fn fsync_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Sets `path`'s mode to `0700` — owner-only, including the execute bit for
-/// traversal — for a **directory** this store itself creates. Never call
-/// this on a file: see [`set_file_private`].
+/// Sets `path`'s mode to `0700` (owner-only, with the execute bit for
+/// traversal) for a **directory** this store creates. Never call this on a
+/// file: see [`set_file_private`].
 fn set_dir_private(path: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o700)) {
-        // Not escalated to `Err`: every caller of this function already
-        // creates `path` itself moments before calling this (`Store::
-        // prepare_layout`), so a failure here is a real anomaly, not an
-        // ordinary condition worth aborting startup over -- but it must not
-        // be silent either. This directory can hold pinned signer keys
-        // (`signers/`) or candidates awaiting the desk's own comparison
-        // (`candidates/`); a mode that stayed wider than intended is exactly
-        // the class of defect `narrow_socket_group` (`main.rs`) already logs
-        // loudly for the same reason.
+        // Not returned as `Err`: every caller creates `path` itself just before
+        // this call (`Store::prepare_layout`), so a failure here is an anomaly,
+        // not a reason to stop startup. It must still be logged. This directory
+        // can hold pinned signer keys (`signers/`) or candidates awaiting the
+        // desk's comparison (`candidates/`), and a wider mode than intended is
+        // the kind of defect `narrow_socket_group` (`main.rs`) also logs.
         tracing::warn!(
             path = %path.display(),
             error = %err,
@@ -1383,23 +1201,19 @@ fn set_dir_private(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sets `path`'s mode to `0600` — owner-only, no execute bit — for a
-/// **file**. `place_file`'s rename path used to call the directory-mode
-/// setter on its destination, which left a freshly staged `.bundle` — bytes
-/// nobody has verified yet — with the execute bit set. A `.bundle`'s content
-/// is never meant to run; nothing in this crate should hand a caller a path
-/// with `0700` on it that isn't a directory.
+/// Sets `path`'s mode to `0600` (owner-only, no execute bit) for a **file**.
+/// A staged `.bundle` holds unverified bytes that are never meant to run, so
+/// it must not get the `0700` mode [`set_dir_private`] gives a directory.
 fn set_file_private(path: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     Ok(())
 }
 
-/// Held for as long as the lock is: `flock` is released when the last
-/// descriptor for the open file description is closed, which is what
-/// dropping this does. The same shape as `crates/tunel-cp/src/lockfile.rs::
-/// FileLock`, kept local for the reason [`write_atomic`]'s doc comment
-/// gives.
+/// Holds the lock while it exists: `flock` is released when the last
+/// descriptor for the open file description closes, which dropping this
+/// does. The same design as `crates/tunel-cp/src/lockfile.rs::FileLock`,
+/// kept local for the reason [`write_atomic`]'s doc comment gives.
 struct FileLock {
     _file: File,
 }
@@ -1417,15 +1231,14 @@ impl FileLock {
         Ok(Self { _file: file })
     }
 
-    /// Like [`Self::acquire`], but never blocks: `Ok(None)` means another
-    /// holder already has the lock, distinguished from every other failure
-    /// mode, which is still `Err`. Exists for [`Store::try_open`] — see that
-    /// method's own doc comment for why a caller needs this distinction
-    /// rather than the plain blocking wait every other opener wants.
+    /// Like [`Self::acquire`], but never blocks. `Ok(None)` means another holder
+    /// has the lock, and every other failure is still `Err`. Used by
+    /// [`Store::try_open`], whose doc comment says why a caller needs the
+    /// distinction.
     fn try_acquire(path: &Path) -> anyhow::Result<Option<Self>> {
         let file = Self::open_lock_file(path)?;
-        // SAFETY: same as `acquire` — `LOCK_NB` only changes whether the
-        // call blocks, not what memory it touches.
+        // SAFETY: as in `acquire`. `LOCK_NB` changes only whether the call
+        // blocks, not what memory it touches.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
             return Ok(Some(Self { _file: file }));
@@ -1449,12 +1262,9 @@ impl FileLock {
     }
 }
 
-// -------------------------------------------------- in-module unit tests
-//
-// `Store::retain` is a private helper (see its own doc comment for why, and
-// the note on `Store::consume_pending`) — an integration test under
-// `tests/` only sees `pub` items, so its own coverage has to live
-// here, as a submodule of the module that can actually see it.
+// `Store::retain` is private (see its doc comment and the note on
+// `Store::consume_pending`), and an integration test under `tests/`
+// reaches only `pub` items, so its tests are here.
 
 #[cfg(test)]
 mod tests {
@@ -1508,8 +1318,8 @@ mod tests {
         assert_eq!(store.pinned_signers().len(), 1);
     }
 
-    /// Property: the root lines are ordinary log lines: they append and read
-    /// back with an empty `sha256` and the request in `detail`.
+    /// Property: root entries are ordinary log lines. They append and read back
+    /// with an empty `sha256` and the request in `detail`.
     #[test]
     fn root_log_lines_round_trip() {
         let (_dir, store) = temp_store();
@@ -1564,20 +1374,16 @@ mod tests {
     // store::tests::retain_refuses_to_overwrite_an_existing_serial`.
     // Observed: the second `store.retain(7, &b2)` call returned `Ok(..)` and
     // `installed/7.bundle` held `"second-build-different-bytes"` instead of
-    // the original — both assertions failed. Reverted afterward.
+    // the original, and both assertions failed.
 
     #[test]
     fn retain_alone_does_not_free_the_pending_slot() {
-        // The property that made `retain_installed` unsafe as a *public*
-        // method, pinned here against the private helper directly: calling
-        // `retain` on a bundle that is still `staged/`'s pending one moves
-        // the bytes into `installed/` but does not touch the `.meta` — on
-        // its own, this reproduces the exact window the old public
-        // `retain_installed` opened. `consume_pending` is what
-        // fixes this (it calls `retain` and then removes the `.meta` in the
-        // same call); this test exists to show `retain` alone still has the
-        // unsafe shape, which is exactly why it must never be reachable
-        // from outside this module on its own.
+        // Calling `retain` on the pending bundle moves the bytes into
+        // `installed/` but leaves the `.meta`, the same window a public
+        // `retain_installed` opened. `consume_pending` calls `retain` and then
+        // removes the `.meta` in one call. This test shows that `retain` alone
+        // still leaves the window open, which is why it must never be reachable
+        // from outside this module.
         let (dir, store) = temp_store();
         let scratch = tempfile::tempdir().expect("scratch tempdir");
 

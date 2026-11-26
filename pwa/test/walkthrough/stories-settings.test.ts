@@ -1,18 +1,9 @@
 // @vitest-environment jsdom
 //
-// The settings screen, driven end to end.
-//
-// The unit tests (`views.test.ts`, `app-deploy-enroll.test.ts`) call
-// `renderSettings` and the list with hand-made state and prove the gear opens
-// something and the landing page no longer draws the build id or the deploy
-// key. What none of them can say is whether tapping the *real* gear, against a
-// *real* app booted the way `app.ts`'s own `run()` boots it, actually
-// navigates — a control can be present, wired to a handler that fires, and
-// still land on a screen this app never draws, and that is the "wired but
-// nothing happens" failure this whole layer of testing exists to catch.
-//
-// Its own file rather than more of `stories.test.ts`, because vitest runs
-// files in parallel.
+// Drive Settings through the real app's `run()` entry point. Tests that supply
+// `renderSettings` with state can verify controls and handlers independently without
+// establishing that a gear tap navigates to a rendered screen. Separate files let vitest
+// run stories in parallel.
 import { test, expect } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -25,18 +16,13 @@ import { walkthroughCanRun } from './prerequisites.js';
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
 
-// The move the whole round made: the build id and the deploy-key control came
-// off the list and behind a gear. Both halves are checked in one story so a
-// regression that merely duplicated the controls onto both screens — which
-// would still pass a story that only looked at Settings — cannot pass this
-// one.
+// Check both screens so duplicating administrative controls on the landing and Settings
+// cannot pass.
 runIf('the gear opens Settings; the build id and the deploy-key control are there, and the landing page has neither', async () => {
   await story('settings-open', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
 
-    // The landing page, before anything is tapped: neither administrative
-    // control is drawn here any more, and the gear that replaces them is.
     expect(phone.$('[data-build-id]')).toBeNull();
     expect(phone.$('[data-deploy-enroll-slot]')).toBeNull();
     expect(phone.$('[data-open-settings]')).not.toBeNull();
@@ -44,50 +30,38 @@ runIf('the gear opens Settings; the build id and the deploy-key control are ther
     phone.tap('[data-open-settings]');
     await phone.until('the settings screen is open', () => phone.$('[data-settings]'), 10000);
 
-    // The build id, read off the running bundle's own compile-time identity —
-    // the same assertion `stories.test.ts`'s `build-id` story makes, now aimed
-    // at the screen the id actually lives on today.
+    // Read the running bundle's compile-time identity, as the `build-id` story does.
     await phone.until('the build id is on the screen', () => phone.$('[data-build-id]'), 10000);
     expect(phone.$('[data-build-id]')?.textContent).toBe('Build0.0.0-test+tunel-shell-under-test');
 
-    // The deploy-key control, present as a control this phone can act on
-    // rather than as a status string it can only read.
+    // Require an actionable enrolment control as well as key-status text.
     expect(phone.$('[data-deploy-enroll-slot]')).not.toBeNull();
     expect(phone.$('[data-has-deploy-key]')).not.toBeNull();
     expect(phone.screen()).toContain('No deploy key on this device.');
 
-    // The devices this server has enrolled, asked for by the tap that opened
-    // the screen and answered by a real `tunneld` out of its own registry.
-    // Nothing here is hand-made: the row below is this very phone, and it is
-    // marked as such from the Noise session the listing was asked on rather
-    // than from any id this app holds.
+    // The registry listing identifies this device from the request's Noise session,
+    // independently of an id held by the app.
     await phone.until('the devices list has arrived', () => phone.$('[data-device]'), 10000);
     expect(phone.all('[data-device]').length).toBeGreaterThanOrEqual(1);
     const thisOne = phone.$('[data-device] [data-this-one]');
     expect(thisOne).not.toBeNull();
 
-    // The phone in the operator's hand is never offered a slider. Absent, not
-    // disabled — a control that could be made to work on the one row where
-    // working would take this device's own access away.
+    // Omit self-revoke entirely, rather than disabling a control that would remove this
+    // phone's access.
     const own = thisOne!.closest('[data-device]') as HTMLElement;
     expect(own.querySelector('[data-revoke]')).toBeNull();
 
-    // And the list this screen replaced is not sitting underneath it — the
-    // gear navigated, rather than merely adding a panel over what was already
-    // on screen.
+    // Settings must replace the landing, rather than overlay it while leaving launch
+    // controls underneath.
     expect(phone.$('[data-open-settings]')).toBeNull();
     expect(phone.$('[data-new-resident]')).toBeNull();
   });
 }, 60000);
 
-// Operator: "Can we make tunel track the weekly session limits for both
-// harnesses in the settings page? With a similar circle that we use for
-// compaction?" Chosen from the phone: "Weekly ring + 5-hour line", checked
-// "When Settings opens", and the "Check again" button.
-//
-// The real control plane starts both fake harnesses itself, the lean way it
-// starts the real ones, and each fake counts the questions it was asked — so
-// "Check again asks again" is read off the harness side, not off the app.
+// Settings tracks weekly limits for both harnesses with rings like the compaction gauge.
+// Deliberate choice: weekly rings, a five-hour line, checks on Settings open and Check again.
+// The real control plane launches both fake harnesses through the
+// production usage path. Harness-side counters establish that a fresh check reaches them.
 runIf('Weekly limits: opening Settings checks both harnesses, and Check again asks again', async () => {
   await story('settings-weekly-limits', async (stack) => {
     const claudeAsks = () => {
@@ -110,9 +84,8 @@ runIf('Weekly limits: opening Settings checks both harnesses, and Check again as
     await phone.until('the settings screen is open', () => phone.$('[data-settings]'), 10000);
     expect(phone.$('[data-settings-group="weekly-limits"]')).not.toBeNull();
 
-    // Both rows carry the fakes' first reading: the week as a ring, when it
-    // resets, and Claude Code's 5-hour window — which Codex does not report
-    // on this account, so its row has no such line.
+    // The Codex fixture reports no five-hour window, while Claude reports one. The view
+    // must represent that difference.
     await phone.until('both readings are on the screen', () => pct('claude-code') === '86' && pct('codex') === '4', 20000);
     const claude = phone.$('[data-limit="claude-code"]')!;
     const codex = phone.$('[data-limit="codex"]')!;
@@ -124,18 +97,15 @@ runIf('Weekly limits: opening Settings checks both harnesses, and Check again as
     expect(button()!.textContent).toBe('Checked just now · Check again');
     expect([claudeAsks(), codexAsks()]).toEqual([1, 1]);
 
-    // At once: the server answers from a reading younger than its cache
-    // rather than starting either harness again — "repeated opens cannot pile
-    // up processes" — but it does answer, so the button goes through
-    // Checking… and back.
+    // An immediate check must return cached readings without launching more harness
+    // processes. It still answers, completing the button's Checking state.
     phone.tap('[data-limits-check]');
     expect(button()!.textContent).toBe('Checking…');
     await phone.until('the second ask is answered', () => button()?.textContent === 'Checked just now · Check again', 20000);
     expect([pct('claude-code'), pct('codex')]).toEqual(['86', '4']);
     expect([claudeAsks(), codexAsks()]).toEqual([1, 1]);
 
-    // Past the server's cache, Check again reaches both harnesses, and the
-    // screen shows the new reading rather than the one before it.
+    // After cache expiry, require fresh harness queries and changed readings.
     await testWindow(USAGE_CACHE_MS + 500, `longer than the ${USAGE_CACHE_MS} ms usage cache this stack configures`);
     phone.tap('[data-limits-check]');
     await phone.until('the fresh reading is on the screen', () => pct('claude-code') === '87' && pct('codex') === '5', 20000);
@@ -143,8 +113,6 @@ runIf('Weekly limits: opening Settings checks both harnesses, and Check again as
   });
 }, 90000);
 
-// The way back, and the one thing it must not cost: the sessions the operator
-// was looking at before they went looking for the build id.
 runIf('going back from Settings returns to the list with the sessions still on it', async () => {
   await story('settings-back', async (stack) => {
     const modelId = await stack.startResident('epsilon');
@@ -162,12 +130,10 @@ runIf('going back from Settings returns to the list with the sessions still on i
   });
 }, 60000);
 
-// Operator: "There should be a toggle in the settings page that enables a user
-// to see the messages nicely formatted (as intended) or plainly"; "the toggles
-// in the settings will need their '?' icons for users who want to understand
-// that". The choice is kept on the phone, so it must be there after the app
-// is closed and opened again; the in-process IndexedDB stands in for the
-// phone's own across `dispose()` and a new `Phone`.
+// Settings must offer a toggle between rendered Markdown and plain message text,
+// with a ? help control to explain it.
+// The display preference is stored on the device and must persist across reopen.
+// In-process IndexedDB supplies that storage across `dispose()` and a new `Phone`.
 runIf('Format messages: flipped off, it is still off after the app is reopened, and its "?" explains it', async () => {
   await story('settings-display-pref', async (stack) => {
     const phone = new Phone(stack);
@@ -179,7 +145,6 @@ runIf('Format messages: flipped off, it is still off after the app is reopened, 
     expect(box().checked).toBe(true);
     expect(phone.$('[data-settings-group="conversation"]')).not.toBeNull();
 
-    // The "?" opens its one line.
     const help = phone.$('[data-display-help="formatMessages"]')!;
     expect(help.getAttribute('aria-expanded')).toBe('false');
     phone.tap('[data-display-help="formatMessages"]');
@@ -188,7 +153,7 @@ runIf('Format messages: flipped off, it is still off after the app is reopened, 
 
     phone.tap('input[data-display-pref="formatMessages"]');
     await phone.until('the switch reads off', () => !box().checked, 10000);
-    // The "?" is the same node and still open after the redraw the tap caused.
+    // A preference redraw must preserve the open help control's node and expanded state.
     expect(phone.$('[data-display-help="formatMessages"]')).toBe(help);
     expect(help.getAttribute('aria-expanded')).toBe('true');
 
@@ -200,7 +165,7 @@ runIf('Format messages: flipped off, it is still off after the app is reopened, 
     await again.until('the preference was kept', () =>
       (again.$('input[data-display-pref="formatMessages"]') as HTMLInputElement | null)?.checked === false, 10000);
 
-    // Put back, so the file's other stories start from the default.
+    // Restore the default shared by the file's other stories.
     again.tap('input[data-display-pref="formatMessages"]');
     await again.until('the switch reads on again', () =>
       (again.$('input[data-display-pref="formatMessages"]') as HTMLInputElement).checked, 10000);
@@ -208,11 +173,9 @@ runIf('Format messages: flipped off, it is still off after the app is reopened, 
   });
 }, 90000);
 
-// Operator: "the messages that the agents send tend to be in markdown.
-// However, tunel displays them plainly and reading the tables the agents make
-// is difficult." With the switch on (the default) a model's table is a table;
-// turned off, the same conversation, still open, draws the plain words — and a
-// half-typed message in its box is still there when the operator comes back.
+// Replies commonly contain Markdown, but plain rendering made their tables difficult
+// to read. Render Markdown so tables remain readable. Changing this preference requires
+// leaving the conversation, which must not discard its draft.
 runIf('Format messages off: an open conversation draws the plain words, and the draft survives', async () => {
   await story('settings-format-off', async (stack) => {
     const modelId = await stack.startResident('formatter');
@@ -249,16 +212,15 @@ runIf('Format messages off: an open conversation draws the plain words, and the 
       expect(bubble()!.classList.contains('is-md')).toBe(false);
       expect((phone.$('[data-chat]') as HTMLTextAreaElement).value).toBe('half a thought');
     } finally {
-      // Put back, so the file's other stories start from the default.
+      // Restore the default shared by the file's other stories.
       await flip();
     }
     await phone.until('the reply is a table again', () => bubble()?.querySelector('table'), 10000);
   });
 }, 90000);
 
-// Rename, against a real tunneld: the name is stored in its registry and the
-// listing it answers with draws the new name. Then a name the server refuses,
-// sent past the phone's own check, comes back as the D5 sentence.
+// Check registry-backed renaming and a server refusal that passes the phone's own
+// validation. The latter must reopen the name field with the blank-name error.
 runIf('the device in hand renames itself, and a refused name says why', async () => {
   await story('settings-rename', async (stack) => {
     const phone = new Phone(stack);
@@ -273,16 +235,15 @@ runIf('the device in hand renames itself, and a refused name says why', async ()
     phone.tap('[data-rename-save]');
     await phone.until('the listing draws the new name',
       () => (row().querySelector('.name')?.textContent === 'Work iPad' ? true : null), 10000);
-    // Stored by the server, not only drawn: a fresh listing says the same.
+    // A fresh listing establishes server persistence beyond the local display.
     phone.tap('[data-settings-back]');
     phone.tap('[data-open-settings]');
     await phone.until('a fresh listing has the stored name',
       () => (phone.$('[data-device] [data-this-one]')?.closest('[data-device]')?.querySelector('.name')?.textContent === 'Work iPad' ? true : null),
       10000);
 
-    // The server's own refusal, through the real wire. U+0085 is whitespace
-    // to the server's `trim` and not to JavaScript's, so the phone's own
-    // check passes it and the registry refuses it as blank.
+    // The server's `trim` treats U+0085 as whitespace, while JavaScript's does not. This
+    // reaches a real blank-name refusal past client validation.
     phone.tap('[data-rename]');
     phone.typeInto('[data-rename-input]', '\u0085');
     phone.tap('[data-rename-save]');

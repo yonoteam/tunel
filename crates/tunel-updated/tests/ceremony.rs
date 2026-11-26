@@ -1,7 +1,6 @@
-//! Integration tests for `crate::ceremony` — the desk key ceremony's two
-//! thin delegations to `crate::store::Store`. Each test's doc comment states
-//! the property it holds and the mutation that would break it, per this
-//! round's standing testing requirement.
+//! Integration tests for `crate::ceremony`, the desk key ceremony's two
+//! delegations to `crate::store::Store`. Each test's doc comment states the
+//! property it checks and the mutation that makes it fail.
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::json;
@@ -66,25 +65,20 @@ fn far_future() -> u64 {
     now_ms() + 15 * 60 * 1000
 }
 
-// -------------------------------------------------------- required test
-// (named directly by the task brief's own failing-state text)
-
-/// Property: a deploy signed by a candidate key `ceremony::record_candidate`
-/// just filed does **not** verify until `ceremony::promote` runs against the
-/// same fingerprint, and does verify immediately afterward. This is the
-/// desk gate the whole ceremony exists for — pinned end to end through
-/// `verify::verify_deploy` itself, not merely against `ceremony`'s own
-/// return values, since a mutation that made `record_candidate` trust
-/// immediately could still return a plausible-looking fingerprint.
+/// Property: a deploy signed by a key that `ceremony::record_candidate` filed
+/// as a candidate does **not** verify until `ceremony::promote` runs for the
+/// same fingerprint, and verifies after it. This desk step is the purpose of
+/// the ceremony. The test checks it through `verify::verify_deploy`, because
+/// a `record_candidate` that trusted the key at once would still return a
+/// valid fingerprint.
 ///
-/// Mutation (performed and reverted; see the task report): change
-/// `ceremony::record_candidate` to call `store.promote_candidate` on the
-/// fingerprint it just filed, before returning — i.e. skip the desk's
-/// `trust` step entirely, exactly the "write straight into `signers/`"
-/// shortcut the brief names. Run: the first `verify_deploy` call below (
-/// before this test's own call to `ceremony::promote`) verified `Ok`
-/// instead of being refused, because the candidate was already trusted the
-/// instant it was filed. Reverted after confirming the failure.
+/// Mutation (performed and reverted): make `ceremony::record_candidate` call
+/// `store.promote_candidate` on the fingerprint it filed before returning,
+/// which skips the desk's `trust` step and writes the key straight into
+/// `signers/`. Run: the first `verify_deploy` call, made before
+/// `ceremony::promote`, verified `Ok` instead of being refused, because the
+/// candidate was already trusted the instant it was filed.
+/// Reverted after confirming the failure.
 #[test]
 fn a_deploy_signed_by_a_candidate_key_is_refused_until_trust_promotes_it_then_accepted() {
     let (_dir, store) = temp_store();
@@ -99,9 +93,7 @@ fn a_deploy_signed_by_a_candidate_key_is_refused_until_trust_promotes_it_then_ac
     let serial = store.peek_next_serial().unwrap();
     let payload = valid_payload(&meta, serial, &key);
 
-    // Before `promote`: a correctly signed payload from a key that has only
-    // ever been filed as a candidate must not verify. `NoPinnedSigner` is
-    // the exact refusal, since nothing is pinned yet at all.
+    // No key is pinned yet, so the refusal is `NoPinnedSigner`.
     assert_eq!(
         verify_deploy(&store, &payload),
         Err(VerifyError::NoPinnedSigner),
@@ -110,28 +102,21 @@ fn a_deploy_signed_by_a_candidate_key_is_refused_until_trust_promotes_it_then_ac
 
     ceremony::promote(&store, &fingerprint).expect("promoting the filed candidate must succeed");
 
-    // The exact same payload, unchanged, now verifies — nothing about the
-    // signature or the staged bundle changed; only the desk's own decision
-    // did.
+    // The unchanged payload verifies. Only the promotion changed between the
+    // two calls.
     let verified = verify_deploy(&store, &payload)
         .expect("the same payload must verify once its signer is promoted");
     assert_eq!(verified.request_id, meta.request_id);
 }
 
-// ------------------------------------------------------- delegation tests
-
-/// Property: `ceremony::promote` actually reaches `Store::promote_candidate`
-/// rather than trivially succeeding — promoting a fingerprint nothing ever
-/// filed as a candidate must fail, the same refusal
-/// `Store::promote_candidate` itself gives (`tests/store.rs`'s own
-/// `promote_candidate_without_a_submission_is_refused` covers the `Store`
-/// half of this; this test covers that `ceremony::promote` is a real
-/// delegation, not a stub).
+/// Property: `ceremony::promote` calls `Store::promote_candidate`, so
+/// promoting a fingerprint that was never filed as a candidate fails. The
+/// `Store` refusal itself is covered by
+/// `promote_candidate_without_a_submission_is_refused` in `tests/store.rs`.
 ///
-/// Mutation: change `ceremony::promote` to `Ok(())` unconditionally, never
-/// calling `store.promote_candidate`. Run: this test's `assert!(result.
-/// is_err())` fails, since the stub always succeeds. Reverted after
-/// confirming the failure.
+/// Mutation: make `ceremony::promote` return `Ok(())` without calling
+/// `store.promote_candidate`. Run: the `assert!(result.is_err())` fails.
+/// Reverted after confirming the failure.
 #[test]
 fn promoting_a_fingerprint_with_no_filed_candidate_is_refused() {
     let (_dir, store) = temp_store();
@@ -142,16 +127,15 @@ fn promoting_a_fingerprint_with_no_filed_candidate_is_refused() {
     );
 }
 
-/// Property: `ceremony::record_candidate` is idempotent for the identical
-/// key — resubmitting it returns the same fingerprint rather than erroring
-/// or minting a second one — matching `Store::trust_candidate`'s own
-/// documented resubmission rule, reached through `ceremony`'s delegation.
+/// Property: recording the same key twice through
+/// `ceremony::record_candidate` returns the same fingerprint, without an error
+/// or a second fingerprint. This is `Store::trust_candidate`'s resubmission
+/// rule, reached through the delegation.
 ///
-/// Mutation: change `ceremony::record_candidate` to mint its own fingerprint
-/// from an incrementing counter instead of delegating to
-/// `store.trust_candidate`. Run: the second call's fingerprint differs from
-/// the first, and the `assert_eq!` below fails. Reverted after confirming
-/// the failure.
+/// Mutation: make `ceremony::record_candidate` derive its fingerprint from an
+/// incrementing counter instead of calling `store.trust_candidate`. Run: the two
+/// fingerprints differ and the `assert_eq!` fails.
+/// Reverted after confirming the failure.
 #[test]
 fn recording_the_identical_candidate_key_twice_is_idempotent() {
     let (_dir, store) = temp_store();

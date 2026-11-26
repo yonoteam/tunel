@@ -1,5 +1,5 @@
-//! The deploy watchdog: a phone-approved install that no device confirms is
-//! put back by itself.
+//! The deploy watchdog: the updater rolls back a phone-approved install that
+//! no device confirms.
 //!
 //! ## What is on disk, and what each file means
 //!
@@ -7,13 +7,13 @@
 //!   three binaries and the whole managed PWA directory, less the names in
 //!   [`crate::install::PWA_PRESERVE`] — taken immediately before an install
 //!   writes anything. That copy *is* the previous build, whoever installed
-//!   it, desk or phone. Nothing searches earlier bundles.
-//! - **`watchdog.json`** ([`crate::store::WatchdogState`]) is the single
-//!   authority on whether an install is still guarded. It is written after
-//!   the copy and before the first managed file changes, in phase
-//!   `installing`; after both restarts return it moves to `awaiting` with a
-//!   deadline [`COMMIT_WINDOW`] from that moment, written down so a restart
-//!   of this daemon neither forgets nor extends it. It is removed only after
+//!   it, desk or phone. No earlier bundle is searched.
+//! - **`watchdog.json`** ([`crate::store::WatchdogState`]) alone decides
+//!   whether an install is still guarded. It is written in phase
+//!   `installing` after the copy and before the first managed file changes.
+//!   After both restarts return it moves to `awaiting` with a deadline
+//!   [`COMMIT_WINDOW`] from that moment, stored in the file so a restart of
+//!   this daemon keeps the same deadline. It is removed only after
 //!   the install's final line is in `log.jsonl` — `Installed` (a device
 //!   committed), `RolledBack`, or `RollbackFailed`.
 //! - **`rollback-failed.json`** ([`crate::store::RollbackFailedFlag`]) names
@@ -23,18 +23,18 @@
 //!   lose the failure. Only a later confirmed install removes it. While it
 //!   exists, every card and result this daemon publishes carries it.
 //!
-//! ## Who moves it
+//! ## Transitions run under the install gate
 //!
-//! Every transition — an install, a device's commit, the deadline passing,
-//! and the recovery at startup — runs holding the one install gate that
-//! `card.sock` and `stage.sock` already share, and re-reads `watchdog.json`
-//! under it. So a commit and a timeout or restore never interleave: a commit
+//! Every transition (an install, a device's commit, the deadline passing,
+//! and the recovery at startup) holds the install gate that `card.sock` and
+//! `stage.sock` share, and re-reads `watchdog.json` under it. So a commit
+//! and a timeout or restore never interleave: a commit
 //! that arrives while a restore holds the gate finds the state file gone, or
 //! its deadline passed, and is ignored.
 //!
-//! The deadline is enforced by [`Watchdog::run_supervisor`], a thread
-//! `main` starts. It depends on no card connection, so it rolls back when
-//! nothing is connected at all.
+//! [`Watchdog::run_supervisor`], on a thread `main` starts, enforces the
+//! deadline. It needs no card connection, so it rolls back when no device is
+//! connected.
 //!
 //! ## Restarts
 //!
@@ -46,10 +46,10 @@
 //! *stop* is ended only by the unit's own stop timeout, which the rollback's
 //! restart then waits behind.
 //!
-//! ## A failed rollback
+//! ## A failed rollback is not retried
 //!
-//! Is never retried by this daemon. The flag is written, the failure logged,
-//! the state file removed, and deploys stay open so a fix can be staged.
+//! The flag is written, the failure logged and the state file removed.
+//! Deploys stay open so a fix can be staged.
 
 use std::fs;
 use std::io::Read as _;
@@ -72,59 +72,57 @@ use crate::verify::VerifiedDeploy;
 /// The reason word for a rollback because no device confirmed the new build
 /// in time. The app maps it to its own sentence (`pwa/src/views/deploy.ts`).
 pub const NO_DEVICE_REACHED: &str = "no_device_reached";
-/// The reason word for a rollback because the install itself failed — a
-/// file that could not be written, or a restart that failed or overran.
+/// The reason word for a rollback because the install itself failed: a
+/// file could not be written, or a restart failed or overran.
 pub const INSTALL_FAILED: &str = "install_failed";
 
 /// How long after both restarts return a device has to confirm the new
-/// build. The spec's five minutes; the operator ruled the times unchanged.
+/// build. The value is the design's, kept unchanged by the operator.
 pub const COMMIT_WINDOW: Duration = Duration::from_secs(5 * 60);
 
-/// The bound on one `systemctl restart` client. Longer than systemd's
+/// The bound on one `systemctl restart` client. It exceeds systemd's
 /// default 90-second stop timeout, which neither `tunel-cp.service` nor
-/// `tunneld.service` overrides: a restart that is merely slow to stop is
-/// then never misread as a failure (and rolled back, healthy), while a
-/// client still waiting past this is waiting on something systemd itself
-/// has not resolved within its own stop timeout. Both units are
-/// `Type=simple`, so an ordinary restart returns in well under a second.
+/// `tunneld.service` overrides, so a restart that is only slow to stop is not
+/// counted as a failure and a healthy build is not rolled back. A client
+/// still waiting past this bound is waiting on a stop that systemd did not
+/// finish within its own timeout. Both units are `Type=simple`, so an
+/// ordinary restart returns in well under a second.
 pub const RESTART_TIME_LIMIT: Duration = Duration::from_secs(120);
 
 /// How long recovery at startup waits for the operator's user manager to
 /// answer before restarting `tunel-cp` anyway. Lingering starts that
 /// manager at boot, but nothing orders this system unit after it (the
 /// operator's uid is not fixed, so no `After=user@<uid>.service` can name
-/// it). Two minutes covers a slow boot without leaving a rolled-back
-/// machine waiting indefinitely; past it the restart is tried regardless,
-/// and its own failure is reported.
+/// it). The bound covers a slow boot without leaving a rolled-back machine
+/// waiting indefinitely. After it the restart is tried regardless, and its
+/// failure is reported.
 pub const BOOT_WAIT: Duration = Duration::from_secs(120);
-/// The pause between two asks of the user manager during [`BOOT_WAIT`].
+/// The pause between two probes of the user manager during [`BOOT_WAIT`].
 pub const BOOT_POLL: Duration = Duration::from_secs(2);
-/// The bound on one ask of the user manager.
+/// The bound on one probe of the user manager.
 const MANAGER_PROBE_LIMIT: Duration = Duration::from_secs(5);
 /// How often [`Watchdog::run_supervisor`] checks the deadline. The deadline
-/// is minutes; a second's lateness is invisible.
+/// is minutes away, so a check up to one interval late does not matter.
 pub const SUPERVISOR_INTERVAL: Duration = Duration::from_secs(1);
-/// How often [`run_bounded`] checks whether its child has exited.
 const RESTART_POLL: Duration = Duration::from_millis(50);
 
-/// The three binaries the copy holds, by their name under `bin_dir`.
+/// The binaries the copy holds, by their name under `bin_dir`.
 const MANAGED_BINARIES: &[&str] = &["tunneld", "tunel-cp", "tunel-resident"];
 
 /// Where the build id sits in a served `sw.js`: `tunel-shell-` and 12
 /// lowercase hex characters (`pwa/src/build-id.mjs`).
 const BUILD_ID_PREFIX: &str = "tunel-shell-";
 const BUILD_ID_HEX_LEN: usize = 12;
-/// `sw.js` is a few kilobytes; nothing larger is read looking for its id.
+/// `sw.js` is a few kilobytes, so at most this many bytes are read when
+/// looking for its id.
 const SW_JS_READ_CAP: u64 = 4 * 1024 * 1024;
 
 /// The request id a failure is recorded under when the state file that
 /// would have named it cannot be read.
 pub const UNKNOWN_REQUEST: &str = "unknown";
 
-/// Where an in-progress copy is built before it replaces `previous/`.
+/// The directory where a copy is built before it replaces `previous/`.
 const PREVIOUS_NEW_DIR: &str = "previous.new";
-
-// ------------------------------------------------------------------ seams
 
 /// The wall clock and the pause, injected so a test can move time.
 pub trait Clock: Send + Sync {
@@ -132,7 +130,6 @@ pub trait Clock: Send + Sync {
     fn pause(&self, d: Duration);
 }
 
-/// The real clock.
 pub struct SystemClock;
 
 impl Clock for SystemClock {
@@ -153,7 +150,6 @@ pub trait Restarter: Send + Sync {
     fn manager_answers(&self) -> bool;
 }
 
-/// The real restarter: runs `systemctl`, each call bounded.
 pub struct SystemctlRestarter {
     pub operator: Operator,
 }
@@ -169,8 +165,8 @@ impl Restarter for SystemctlRestarter {
 }
 
 /// Runs `command`, failing if it cannot start, exits non-zero, or is still
-/// running after `limit`. On overrun the client is killed and reaped; per
-/// the measurement in this module's doc, that cancels nothing in systemd.
+/// running after `limit`. On overrun the client is killed and reaped, which
+/// cancels no systemd job (module doc, "Restarts").
 pub fn run_bounded(command: &[String], limit: Duration) -> anyhow::Result<()> {
     let (program, args) = command
         .split_first()
@@ -203,11 +199,9 @@ pub fn run_bounded(command: &[String], limit: Duration) -> anyhow::Result<()> {
     }
 }
 
-// --------------------------------------------------------------- details
-
-/// The `detail` a `RolledBack`/`RollbackFailed` line carries: the reason
-/// word, then the sentence a device is shown. Kept in one string so the
-/// log's shape does not change; [`decode_detail`] is the inverse.
+/// The `detail` of a `RolledBack` or `RollbackFailed` line: the reason
+/// word, then the sentence a device is shown. Both are kept in one string so
+/// the log's entry format does not change. [`decode_detail`] is the inverse.
 pub fn encode_detail(reason: &str, message: &str) -> String {
     format!("{reason}: {message}")
 }
@@ -230,8 +224,8 @@ pub fn is_past_deadline(state: &WatchdogState, now_ms: u64) -> bool {
     state.deadline_ms.is_none_or(|deadline| now_ms >= deadline)
 }
 
-/// The `awaiting_commit` result for `state` — what a device is shown while
-/// the watchdog waits, and what a redialling `tunneld` is sent first.
+/// The `awaiting_commit` result for `state`: what a device is shown while
+/// the watchdog waits, and what a reconnecting `tunneld` is sent first.
 pub fn awaiting_result(store: &Store, state: &WatchdogState) -> DeployResult {
     DeployResult {
         request_id: state.request_id.clone(),
@@ -244,12 +238,13 @@ pub fn awaiting_result(store: &Store, state: &WatchdogState) -> DeployResult {
     }
 }
 
-/// Whether a failed rollback's warning is still owed to every device.
+/// Whether `rollback-failed.json` exists, so every device must show the
+/// failed-rollback warning.
 pub fn rollback_failure_outstanding(store: &Store) -> bool {
     match store.rollback_failed_flag() {
         Ok(flag) => flag.is_some(),
         Err(err) => {
-            // Cannot tell: show the warning rather than hide it.
+            // An unreadable flag shows the warning rather than hiding it.
             tracing::error!(error = %err, "watchdog: rollback-failed.json could not be read");
             true
         }
@@ -268,8 +263,6 @@ pub enum CommitOutcome {
     Ignored,
 }
 
-// --------------------------------------------------------------- watchdog
-
 /// Everything a guarded install, a commit, the deadline and the startup
 /// recovery need. Cheap to build: `crate::card` builds one per server, and
 /// `main` one for the supervisor, over the same store and gate.
@@ -283,20 +276,20 @@ pub struct Watchdog {
     /// The account whose user manager runs `tunel-cp`.
     operator: Operator,
     /// The `(request_id, serial)` of every install this value has already
-    /// run a rollback for. A rollback whose bookkeeping failed (the state
-    /// file could not be removed, and the log line could not be appended)
-    /// would otherwise look unsettled on the next tick and be restored and
-    /// restarted again, every second; this is the last line against that.
+    /// run a rollback for. When the state file cannot be removed and the
+    /// log line cannot be appended, this list is the only record that stops
+    /// the next tick from restoring and restarting again, every second.
     rolled_back: Mutex<Vec<(String, u64)>>,
 }
 
-/// What the store already says about a state file, before anything acts on
-/// it. See [`Watchdog::settle_if_decided`].
+/// Whether a state file's install has already ended, checked before
+/// anything acts on it. See [`Watchdog::settle_if_decided`].
 enum Settled {
-    /// Nothing says how it ended: it may be acted on.
+    /// No final log line, flag or local rollback record names it, so it may
+    /// be acted on.
     Open,
-    /// It ended (a final log line exists, or the flag names it, or this
-    /// process already rolled it back); only its state file is left.
+    /// It ended (a final log line exists, the flag names it, or this process
+    /// already rolled it back). Only its state file remains.
     Decided,
 }
 
@@ -326,13 +319,11 @@ impl Watchdog {
         &self.store
     }
 
-    /// Takes the install gate, recovering from poison the way every other
-    /// holder of it does.
+    /// Takes the install gate, recovering from poison as every other holder
+    /// of it does.
     pub fn lock_gate(&self) -> MutexGuard<'_, ()> {
         self.gate.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    // ---------------------------------------------------------- install
 
     /// Installs an approved, already-consumed bundle under the watchdog.
     /// **The caller holds the install gate** (`crate::card::run_response`
@@ -479,8 +470,6 @@ impl Watchdog {
         publish(awaiting_result(&self.store, &state));
     }
 
-    // ----------------------------------------------------------- commit
-
     /// A device's `deploy_commit`. Takes the gate itself.
     pub fn commit(&self, device_id: &str, request_id: &str) -> CommitOutcome {
         let _gate = self.lock_gate();
@@ -564,12 +553,11 @@ impl Watchdog {
         })
     }
 
-    // ------------------------------------------------------------- time
-
     /// Rolls back an `awaiting` install whose deadline has passed, and an
-    /// `installing` one: while this daemon runs, only an install holding
-    /// the gate can be `installing`, so seeing one here — holding the gate —
-    /// means that installer is gone (a panic the blocking pool absorbed).
+    /// `installing` one. While this daemon runs, only an install holding the
+    /// gate can be `installing`, so an `installing` state read here, under
+    /// the gate, means that installer ended without finishing (its task
+    /// panicked and the blocking pool caught the panic).
     /// Takes the gate itself. Nothing is restored for a state the store
     /// already settled ([`Self::settle_if_decided`]).
     pub fn tick(&self) {
@@ -610,15 +598,15 @@ impl Watchdog {
         }
     }
 
-    /// Whether the store already says how `state`'s install ended; if so,
-    /// finishes the bookkeeping (best effort) and answers `Decided`, and the
-    /// caller must not restore. Applied before *any* restore, at startup and
-    /// on every tick:
+    /// Whether the store already records how `state`'s install ended. If so,
+    /// it finishes the bookkeeping (best effort) and returns `Decided`, and
+    /// the caller must not restore. It runs before *any* restore, at startup
+    /// and on every tick. The install has ended when:
     ///
-    /// - the failure flag names this deploy: its rollback already failed.
-    ///   The missing `RollbackFailed` line is appended if absent;
-    /// - a final line for it is already in the log (`Installed`,
-    ///   `RolledBack`, `RollbackFailed`);
+    /// - the failure flag names this deploy, so its rollback already failed.
+    ///   A missing `RollbackFailed` line is appended.
+    /// - a final line for it is in the log (`Installed`, `RolledBack`,
+    ///   `RollbackFailed`).
     /// - this process already ran its rollback.
     ///
     /// In each case the state file is removed. A removal that fails is
@@ -643,8 +631,8 @@ impl Watchdog {
             if !logged {
                 if let Err(err) = self.append(LogEvent::RollbackFailed, state, flag.detail.clone())
                 {
-                    // The flag already carries the failure; the state file
-                    // goes regardless, so nothing restores it again.
+                    // The flag already records the failure. The state file
+                    // is removed regardless, so no later tick restores again.
                     tracing::error!(error = %err, "watchdog: could not append RollbackFailed");
                 }
             }
@@ -684,10 +672,10 @@ impl Watchdog {
     /// First the failed-rollback flag is reconciled from the log, before any
     /// state cleanup. Then `watchdog.json`, if any, is settled:
     ///
-    /// - one the store already settled ([`Self::settle_if_decided`]) is
+    /// - A state whose install already ended ([`Self::settle_if_decided`]) is
     ///   only cleaned up. **No second restore.**
-    /// - one that cannot be read is set aside as a failed rollback of an
-    ///   unknown deploy ([`Self::set_aside_unreadable_state`]);
+    /// - A state that cannot be read is set aside as a failed rollback of an
+    ///   unknown deploy ([`Self::set_aside_unreadable_state`]).
     /// - `installing` rolls back at once, `awaiting` past its deadline rolls
     ///   back, and `awaiting` before it keeps waiting for [`Self::tick`].
     pub fn recover_at_startup(&self) {
@@ -737,13 +725,13 @@ impl Watchdog {
     }
 
     /// A `watchdog.json` that exists but cannot be read names no deploy, so
-    /// nothing can be restored on its behalf, and left in place it would
-    /// refuse every later stage and approval. It is treated as a failed
-    /// rollback of an unknown deploy: the flag first (so the warning shows),
+    /// nothing can be restored for it, and left in place it would refuse
+    /// every later stage and approval. It is treated as a failed rollback of
+    /// an unknown deploy: the flag is written first (so the warning shows),
     /// then the `RollbackFailed` line (so a later confirmed install clears
-    /// it), then the file is renamed aside inside the store, under a name
-    /// the one-at-a-time check does not look at. Nothing is deleted and
-    /// nothing is restored.
+    /// the flag), then the file is renamed inside the store to a name the
+    /// single-install check does not read. Nothing is deleted and nothing is
+    /// restored.
     fn set_aside_unreadable_state(&self, err: &anyhow::Error) {
         tracing::error!(error = %err,
             "watchdog: watchdog.json unreadable at startup; setting it aside as a failed rollback");
@@ -787,8 +775,8 @@ impl Watchdog {
     /// Makes `rollback-failed.json` agree with the log. A terminal
     /// `RollbackFailed` with no later `Installed` means the flag exists; an
     /// `Installed` after the flag's own `RollbackFailed` means it is cleared.
-    /// A flag whose `RollbackFailed` line is not yet in the log is newer
-    /// than the log — a crash between the two writes — and is kept.
+    /// A flag whose `RollbackFailed` line is not yet in the log was written
+    /// just before a crash between the two writes, and is kept.
     fn reconcile_flag(&self) {
         let entries = match self.store.log_entries() {
             Ok(entries) => entries,
@@ -817,7 +805,7 @@ impl Watchdog {
                     && e.serial == Some(current.serial)
             });
             match position {
-                None => return, // newer than the log; the state handling finishes it
+                None => return, // not yet logged, settle_if_decided appends the line
                 Some(i) if installed_after(i) => {
                     tracing::info!(request_id = %current.request_id,
                         "watchdog: a confirmed install followed the failed rollback; clearing it");
@@ -866,7 +854,7 @@ impl Watchdog {
         self.watch_deadline(interval);
     }
 
-    /// Checks the deadline every `interval`, for ever. The half of
+    /// Checks the deadline every `interval`, for ever. It is the part of
     /// [`Self::run_supervisor`] after recovery, separate so a test can drive
     /// it alone.
     pub fn watch_deadline(&self, interval: Duration) {
@@ -876,12 +864,10 @@ impl Watchdog {
         }
     }
 
-    // --------------------------------------------------------- rollback
-
-    /// Puts the copy back and restarts both daemons, then records how that
-    /// went. The caller holds the gate. `cause` says why, in the words a
-    /// device is shown; `at_boot` makes the restart wait for the user
-    /// manager first ([`BOOT_WAIT`]).
+    /// Restores the copy, restarts both daemons, and records the result. The
+    /// caller holds the gate. `cause` is the reason in the words a device is
+    /// shown. `at_boot` makes the restart wait for the user manager first
+    /// ([`BOOT_WAIT`]).
     fn roll_back(
         &self,
         state: &WatchdogState,
@@ -919,8 +905,9 @@ impl Watchdog {
             Err(step) => {
                 let message = format!("{cause} During the rollback, {step}");
                 let detail = encode_detail(reason, &message);
-                // The flag first: it is what keeps the warning up, and what
-                // tells a restart after a crash here not to restore again.
+                // The flag is written first. It keeps the warning on every
+                // card, and after a crash here it stops startup recovery from
+                // restoring again.
                 if let Err(err) = self.store.write_rollback_failed_flag(&RollbackFailedFlag {
                     request_id: state.request_id.clone(),
                     serial: state.serial,
@@ -947,8 +934,8 @@ impl Watchdog {
         }
     }
 
-    /// The restore itself. `Err` carries the device-facing words for the
-    /// step that failed; the cause, which may name paths, is logged here.
+    /// `Err` carries the device-facing words for the step that failed. The
+    /// underlying error, which may name paths, is only logged.
     fn restore(&self, at_boot: bool) -> Result<(), String> {
         if let Err(err) = self.restore_files() {
             tracing::error!(error = %err, "watchdog: restoring the previous build's files failed");
@@ -1001,7 +988,7 @@ impl Watchdog {
     }
 
     /// Waits up to [`BOOT_WAIT`] for the operator's user manager to answer.
-    /// Returns whether it did; the caller restarts either way.
+    /// The caller restarts whatever this returns.
     fn wait_for_user_manager(&self) -> bool {
         let started = self.clock.now_ms();
         loop {
@@ -1018,8 +1005,6 @@ impl Watchdog {
             self.clock.pause(BOOT_POLL);
         }
     }
-
-    // --------------------------------------------------------- snapshot
 
     /// Copies the live managed files into `previous/`, replacing any older
     /// copy only once the new one is complete. Runs before `watchdog.json`
@@ -1052,8 +1037,6 @@ impl Watchdog {
         }
         Ok(())
     }
-
-    // ---------------------------------------------------------- helpers
 
     fn append(
         &self,
@@ -1097,15 +1080,12 @@ fn restart_failed_sentence(label: &str) -> String {
     )
 }
 
-// ------------------------------------------------------------ build id
-
 /// The build id the install will serve. A bundle carrying `pwa/` replaces
-/// the managed app, so its id can come only from the bundle's own
-/// `pwa/sw.js`; with none there (or none readable in it) the answer is
-/// `None`, never the live build, which the install is about to take away. A
-/// bundle with no `pwa/` leaves the live app served, so its id is the live
-/// `sw.js`'s. `None` means no device can commit, and the install rolls back
-/// at its deadline.
+/// the managed app, so its id comes only from the bundle's own `pwa/sw.js`.
+/// With no readable id there the answer is `None`, never the live build,
+/// which the install replaces. A bundle with no `pwa/` leaves the live app
+/// served, so its id is the live `sw.js`'s. `None` means no device can
+/// commit, and the install rolls back at its deadline.
 pub fn candidate_build(bundle: &Path, carries_pwa: bool, live_pwa_dir: &Path) -> Option<String> {
     if carries_pwa {
         return sw_js_in_bundle(bundle).and_then(|text| find_build_id(&text));
@@ -1171,14 +1151,14 @@ mod tests {
         path
     }
 
-    /// Property: a bundle that carries `pwa/` but no `pwa/sw.js` has no
-    /// candidate build: the install replaces the app, so the live id would
+    /// A bundle that carries `pwa/` but no `pwa/sw.js` has no candidate
+    /// build, because the install replaces the app and the live id would
     /// name a build no device will be served. A bundle with no `pwa/` reads
-    /// the live one, and one with its own `sw.js` reads that.
+    /// the live id, and one with its own `sw.js` reads that.
     ///
     /// Mutation: fall through to the live `sw.js` when the bundle carries
-    /// `pwa/` but no `sw.js` (the code before this fix). Run: the first
-    /// assertion reads the live id and fails.
+    /// `pwa/` but no `sw.js`. Run: the first assertion reads the live id and
+    /// fails.
     #[test]
     fn a_pwa_bundle_without_sw_js_has_no_candidate_build() {
         let dir = tempfile::tempdir().unwrap();
@@ -1227,8 +1207,8 @@ mod tests {
         );
     }
 
-    /// Property: a detail stored by an earlier updater, in the old wording
-    /// with semicolons, still splits into its reason and its text.
+    /// A detail stored by an earlier updater, in the older wording with
+    /// semicolons, still splits into its reason and its text.
     ///
     /// Mutation: have `decode_detail` return `(None, detail)` always. Run:
     /// the reason is lost.
@@ -1245,8 +1225,8 @@ mod tests {
         );
     }
 
-    /// Property: a restart command that overruns its limit is reported as a
-    /// failure promptly, not waited out.
+    /// A restart command that overruns its limit is reported as a failure
+    /// at the limit, not waited out.
     ///
     /// Mutation: in `run_bounded`, never check the limit. Run: the call
     /// waits out the 30-second command, returns `Ok`, and `unwrap_err`

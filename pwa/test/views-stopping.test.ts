@@ -35,11 +35,9 @@ const pill = (root: HTMLElement, id: string) =>
   root.querySelector(`[data-model="${id}"] .statepill`) as HTMLElement;
 
 test('a resident with a stop in flight says so, rather than reading as running', () => {
-  // The kill freezes, signals, thaws and polls until the unit is positively
-  // gone, so the phone can be looking at this row for the whole of it. A row
-  // that still says `Running` through a kill the server already accepted is
-  // the kill switch appearing not to have worked, which is the failure this
-  // system fears most.
+  // Freeze, signal, thaw and exit polling can take time. Show Stopping
+  // after acceptance so the operator does not mistake the delay for a failed
+  // kill switch while the server confirms termination.
   const root = render([row({ stopping: true })]);
   const p = pill(root, 'tunel-2f3a');
   expect(p.getAttribute('data-state')).toBe('stopping');
@@ -47,9 +45,8 @@ test('a resident with a stop in flight says so, rather than reading as running',
 });
 
 test('a stopping row keeps the filled dot, because it has not stopped yet', () => {
-  // The dot is filled for a live state and a hollow ring otherwise, so the
-  // two differ by shape as well as by colour. A resident being killed is
-  // still up: a hollow dot would claim the death this side cannot confirm.
+  // Shape must distinguish live from ended as well as colour. Until
+  // termination is confirmed, a hollow dot would make an unsupported claim.
   const root = render([row({ stopping: true })]);
   const p = pill(root, 'tunel-2f3a');
   expect(p.className).toContain('is-live');
@@ -57,10 +54,9 @@ test('a stopping row keeps the filled dot, because it has not stopped yet', () =
 });
 
 test('a stopping row stays under Running, wherever the record has got to', () => {
-  // The mark outlives the record's own move: the kill confirms, the state is
-  // written, and the clear follows. A publish landing in between carries
-  // `stopped` and a stop still in flight, and filing that under Stopped would
-  // drop the row out from under the operator's finger mid-kill.
+  // A snapshot can arrive after stopped state is written but before the
+  // stopping flag clears. Keep that row in Running until completion so it
+  // cannot move beneath the operator's finger during the stop.
   const root = render([
     row({ id: 'live-1', state: 'running', stopping: true }),
     row({ id: 'settling-1', state: 'stopped', stopping: true }),
@@ -76,26 +72,23 @@ test('a stopping row stays under Running, wherever the record has got to', () =>
 });
 
 test('a stop that will not finish says what is holding it, in the server’s words', () => {
-  // Without it, a kill that is working slowly and a kill switch that is
-  // broken look identical from the phone. The sentence is passed through
-  // rather than mapped to one chosen here: the server is the only side that
-  // looked at the unit.
+  // A slow stop otherwise looks identical to a broken kill switch. Preserve
+  // the server's note because only the server inspected the unit.
   const root = render([row({ stopping: true, stopping_note: 'waiting for a child process to exit' })]);
   const note = root.querySelector('[data-model="tunel-2f3a"] [data-stopping-note]') as HTMLElement;
   expect(note.textContent).toContain('waiting for a child process to exit');
 });
 
 test('a row with nothing holding it up grows no note at all', () => {
-  // The negative half of the test above: an unconditional line would pass it
-  // while putting a blank sentence under every session on the screen.
+  // Positive-only coverage would accept an unconditional empty note under
+  // every session. Check absence when no explanation is supplied.
   const root = render([row({ stopping: true }), row({ id: 'quiet-1', state: 'stopped' })]);
   expect(root.querySelector('[data-model="tunel-2f3a"] [data-stopping-note]')).toBeNull();
   expect(root.querySelector('[data-model="quiet-1"] [data-stopping-note]')).toBeNull();
 });
 
 test('a row nobody is stopping is untouched by any of this', () => {
-  // The field is absent on every server that predates it, and absent must be
-  // exactly what every build before this one drew.
+  // Older servers omit the flag. Absence must preserve ordinary rendering.
   const root = render([row()]);
   const p = pill(root, 'tunel-2f3a');
   expect(p.getAttribute('data-state')).toBe('running');
@@ -103,9 +96,8 @@ test('a row nobody is stopping is untouched by any of this', () => {
 });
 
 test('a lost link still refuses to make a live claim about a stopping row', () => {
-  // What this device last heard may be stale, so the pill reads as history.
-  // `Stopping…` is a claim about right now and must not survive the link
-  // that would have carried its outcome.
+  // After link loss, the last state may be stale. Do not present Stopping
+  // as current without the connection that would report its outcome.
   const root = document.createElement('div');
   renderModelList(root, [row({ stopping: true })], 'reconnecting', h,
     undefined, undefined, NOW, listView());
@@ -113,40 +105,28 @@ test('a lost link still refuses to make a live claim about a stopping row', () =
 });
 
 test('a removal refused by an attached process does not tell the operator to stop it', () => {
-  // The record already says `stopped`; the refusal comes from a shim still
-  // connected to it. Answering with the sentence for a running session sends
-  // the operator to a Stop they have already used, and contradicts the label
-  // on the row beside it.
+  // An attached shim can block removal of an already stopped resident.
+  // Telling the operator to stop it again would contradict the row and offer
+  // an action already completed.
   const f = { modelId: 'm1', state: 'acknowledged' as const, result: 'attached' };
   const text = forgetStatusText(f, 'tunel');
   expect(text).toBe('A process is still attached. Wait for it to stop.');
   expect(text).not.toContain('Stop it first');
-  // A halt, not a pending state: nothing more is coming to change it.
+  // This response ends the request; no pending outcome will replace it.
   expect(forgetBannerClass(f)).toBe('is-halt');
 });
 
-// ## The other screen: the conversation's own header
-//
-// Everything above is the list row, which has drawn `Stopping…` since the flag
-// existed. The complaint the tests below answer is that the header did not, so
-// the row and the header disagreed for as long as the kill took.
-//
-// **This is the shallow half of that claim, and it is not the instrument.** The
-// header's state is composed from the activity row up in `app.ts`, and every
-// assertion here hands `renderSession` a flag by hand — so a build where
-// `app.ts` never reads `row.stopping` passes every line below with the
-// operator's screen unchanged. What these check is that the pill is drawn from
-// the flag rather than from the state word, which no walkthrough can isolate
-// because a real stop moves both at once. The end-to-end half is the
-// `stopping-in-the-header` story in
-// `pwa/test/walkthrough/stories-stop.test.ts`.
+// The header must agree with the list's stopping state. These tests supply
+// `stopping` directly, so they isolate rendering but cannot detect a missing
+// activity-row projection in the app. A real stop changes both flag and state
+// together, which cannot isolate flag precedence. The `stopping-in-the-header`
+// story in `walkthrough/stories-stop.test.ts` checks the full path.
 
 const session = (over: Partial<SessionState> = {}): SessionState => ({
   mode: 'running', stateWord: 'running', frames: [], gap: null, stop: null,
   resume: null, chat: null, ...over,
 });
 
-/** The pill in the session header, or null where the header draws none. */
 const headerPill = (root: HTMLElement) =>
   root.querySelector('.state-slot .statepill') as HTMLElement | null;
 
@@ -156,13 +136,11 @@ test('a running session being killed says Stopping… in its own header', () => 
 
   const p = headerPill(root);
   expect(p, 'a kill was in flight and the header drew no pill at all').not.toBeNull();
-  // The word as well as the attribute: `data-state` is what a machine reads
-  // and the label is what the operator does, and a pill carrying the right
-  // attribute over the wrong text is the same disagreement one layer down.
+  // Check visible text as well as `data-state`; a correct attribute can
+  // coexist with a stale operator-facing label.
   expect(p!.getAttribute('data-state')).toBe('stopping');
   expect(p!.textContent).toBe('Stopping…');
-  // Filled, not hollow — the resident is still up, and the row beside it is
-  // drawn the same way. The two screens agreeing is the whole point.
+  // Keep the live dot until termination, matching the list row.
   expect(p!.className).toContain('is-live');
   expect(p!.querySelector('.dot')!.className).not.toContain('is-hollow');
 });
@@ -177,18 +155,16 @@ test('the header is silent for a running session with no kill in flight', () => 
 });
 
 test('a session with no activity row yet is not drawn as stopping', () => {
-  // `stopping` absent means *no row to read it from*, not a kill. A default of
-  // true would put `Stopping…` over every freshly launched resident for as
-  // long as the map took to catch up.
+  // A missing activity row leaves `stopping` absent. Defaulting to true
+  // would label every new resident Stopping until its map arrives.
   const root = document.createElement('div');
   renderSession(root, 'm1', session({ stateWord: 'running', stopping: undefined }), h);
   expect(headerPill(root)).toBeNull();
 });
 
 test('the header pill is drawn from the flag, not from the state word', () => {
-  // The two move together in a real stop, so this is the only layer that can
-  // say which one the header reads. `handing-off` already drew a pill without
-  // the flag; with the flag it must say `Stopping…`, the way the row does.
+  // Real stops change state and flag together. Supply them independently
+  // here to prove `stopping` overrides a state that already displays a pill.
   const root = document.createElement('div');
   renderSession(root, 'm1', session({ stateWord: 'handing-off' }), h);
   expect(headerPill(root)!.getAttribute('data-state')).toBe('handing-off');
@@ -198,9 +174,8 @@ test('the header pill is drawn from the flag, not from the state word', () => {
 });
 
 test('the header pill clears when the kill is over', () => {
-  // Same shell, two renders: the header is refreshed in place rather than
-  // rebuilt, so a pill appended once and never removed would pass a test that
-  // only ever rendered the stopping state.
+  // Render twice in the reused shell. Testing only stopping would accept
+  // an implementation that appends the pill but never clears it.
   const root = document.createElement('div');
   renderSession(root, 'm1', session({ stateWord: 'running', stopping: true }), h);
   expect(headerPill(root)).not.toBeNull();

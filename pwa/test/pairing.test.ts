@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
-// The pairing screens: the code screen a never-paired device opens on, and
-// the paste fallback. The network is a set of stubs, so these tests decide
-// what the screen draws and what it asks, never whether a server answers.
+// Network stubs limit these tests to rendering and request behaviour. They
+// do not establish that a server accepts pairing by code or paste.
 import { test, expect, vi } from 'vitest';
 import {
   renderPairing, isStandalone, randomCode, formatCode, retryDelay, PAIR_LINK_NAME, PAIR_RETRY_MAX_MS,
@@ -13,19 +12,17 @@ import type { PairedState } from '../src/store.js';
 const KEY = 'ab'.repeat(32);
 const PAIRED: PairedState = { serverPubHex: KEY, deviceId: 'dev-1', wsUrl: 'wss://h/ws' };
 
-/** A promise the test settles by hand. */
 function later<T>() {
   let resolve!: (v: T) => void; let reject!: (e: unknown) => void;
   const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
   return { promise, resolve, reject };
 }
 
-/** Lets every queued promise reaction run. */
+/** Advance the promise reactions used by the pairing flow. */
 async function settle(): Promise<void> {
   for (let i = 0; i < 20; i++) await Promise.resolve();
 }
 
-/** Stubs that record each code request and leave it for the test to answer. */
 function harness(over: Partial<PairingDeps> = {}) {
   const asks: { key: string; code: string; sent: () => void; answer: ReturnType<typeof later<PairedState>> }[] = [];
   const pauses: number[] = [];
@@ -57,7 +54,7 @@ test('a code is six digits drawn from crypto.getRandomValues, with no digit favo
   expect(randomCode()).toMatch(/^\d{6}$/);
   expect(spy).toHaveBeenCalled();
   spy.mockRestore();
-  // A draw at or above the largest multiple of a million is drawn again.
+  // Reject draws outside a whole number of million-value ranges to avoid bias.
   const limit = Math.floor(2 ** 32 / 1e6) * 1e6;
   const draws = [limit, 2 ** 32 - 1, 482913, 7];
   const fill = (a: Uint32Array) => { a[0] = draws.shift()!; return a; };
@@ -134,7 +131,7 @@ test('a request the server held resets the wait', async () => {
     asks[i]!.answer.reject(new PairRefusedError('no_session'));
   }
   await settle();
-  // Held, then lost: the computer was at its pairing step.
+  // Simulate connection loss after the computer reached its pairing step.
   asks[3]!.sent();
   asks[3]!.answer.reject(new Error('closed during pairing'));
   await settle();
@@ -155,7 +152,7 @@ test('a pairing the app could not store says so and asks again', async () => {
     await settle();
     asks[0]!.answer.resolve(PAIRED);
     await settle();
-    // P3, with nothing technical on the phone.
+    // Keep storage diagnostics out of the phone's failure sentence.
     expect(root.querySelector('[data-pair-status]')!.textContent).toBe('Pairing failed. Try again.');
     expect(text(root)).not.toContain('storage is full');
     expect(asks).toHaveLength(2);
@@ -169,8 +166,8 @@ test('a pairing the app could not store says so and asks again', async () => {
   }
 });
 
-// P3 on the code screen: once the computer approves, Pairing… while the app
-// stores the pairing and opens. Mutation: drop that line; the status is empty.
+// Show Pairing… while storage and app startup are pending.
+// Mutation: drop that line; the status is empty.
 test('an approval says Pairing… while the app opens', async () => {
   const entered = later<void>();
   const { root, deps, asks } = harness({ onPaired: vi.fn(() => entered.promise) });
@@ -214,7 +211,8 @@ test('the paste screen: a name first, then the computer text, then Pair', async 
   (root.querySelector('[data-pair-fallback]') as HTMLButtonElement).click();
   await h.settled;
   expect(deps.abandon).toHaveBeenCalled();
-  // The code request in flight is abandoned, and its late answer changes nothing.
+  // Switching to paste abandons the code request. A late approval must not
+  // enter the app through the discarded flow.
   asks[0]!.answer.resolve(PAIRED);
   await settle();
   expect(deps.onPaired).not.toHaveBeenCalled();
@@ -254,7 +252,7 @@ test('the typed name is what the pairing carries', async () => {
   expect(deps.onPaired).toHaveBeenCalledWith(PAIRED);
 });
 
-// P0. Mutation: drop the standalone check; a code request goes out from the
+// Mutation: drop the standalone check; a code request goes out from the
 // tab and the code screen is drawn.
 test('a Safari tab shows P0 and sends nothing, and the paste route stays reachable', async () => {
   const { root, deps } = harness({ standalone: () => false });
@@ -277,7 +275,6 @@ test('the Home Screen app runs the code loop', async () => {
   expect(asks).toHaveLength(1);
 });
 
-// The default reads the platform: the media query, or iOS's own flag.
 test('isStandalone reads display-mode and navigator.standalone', () => {
   const nav = navigator as Navigator & { standalone?: boolean };
   const mm = window.matchMedia;
@@ -294,7 +291,9 @@ test('isStandalone reads display-mode and navigator.standalone', () => {
   }
 });
 
-// P3 on the paste screen. Mutation: put the error's message back in the
+// Paste pairing uses a fixed failure sentence and records technical details
+// only in diagnostics.
+// Mutation: put the error's message back in the
 // status; the second assertion fails.
 test('the paste screen says Pairing… and then Pairing failed. Try again., and nothing technical', async () => {
   const diagnostic = vi.spyOn(console, 'warn').mockImplementation(() => {});

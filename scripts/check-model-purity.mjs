@@ -1,77 +1,50 @@
 #!/usr/bin/env node
 
-// `pwa/src/model/` is a pure state model: given the current state and an
-// event, it returns the next state. It must not reach the DOM, the transport,
-// storage, or the clock — not because impurity is inelegant, but because the
-// whole point of extracting it from `app.ts` is that its behaviour can be
-// asserted by calling a function with a value, with no daemon booted and no
-// document mounted. A single `Date.now()` or `document.querySelector` inside
-// it makes a test either non-deterministic or dependent on a browser, and the
-// module quietly stops being the thing it was extracted to be.
+// The pure state model in `pwa/src/model/` maps a state and event to the next
+// state. DOM, transport, storage and clock access would make its function-only
+// tests depend on a browser, daemon or nondeterministic input.
 //
-// TypeScript cannot express that constraint. `noImplicitAny` and friends have
-// nothing to say about which globals a module touches, and `import type` is
-// erased at compile time rather than enforced as a boundary. So this is a
-// textual gate, run at every `make check`: mask every comment, string,
-// template literal and regex literal in each file under the scan root, then
-// apply two rules to what is left.
+// TypeScript's type checks do not restrict global access or require imports
+// to be type-only. This textual gate masks comments and literal text, then
+// checks imports and global references in the remaining code.
 //
-//   1. An import whitelist. Every static specifier, every side-effect import
-//      and every dynamic `import(...)` must resolve inside the model tree, or
-//      be one of the value-import entries in `ALLOWED_ALWAYS` (pure data,
-//      pure types, pure arithmetic), or be `../conn.js` / `../views/types.js`
-//      reached by an `import type` in full. A mixed `import { type A, B }` is
-//      a violation: it emits a real runtime import of a module that owns a
-//      WebSocket. The rule is a whitelist and not a denylist on purpose —
-//      `../store.js` looks innocent from here, and the IndexedDB it reaches
-//      lives in a file this checker never opens.
+//   1. Import whitelist: static, side-effect and dynamic imports must resolve
+//      inside the model tree or to an allowed entry. The `ALLOWED_ALWAYS`
+//      entries permit value imports of pure data, types and arithmetic.
+//      The `ALLOWED_TYPE_ONLY` entries require a whole `import type` statement.
+//      A mixed `import { type A, B }` emits a runtime import and is refused
+//      for those entries. Importing `../conn.js` for value loads connection
+//      code and its storage and codec dependencies into the model.
+//      A whitelist prevents indirect effects through
+//      unscanned dependencies, such as IndexedDB access via `../store.js`.
 //
-//      The `ALLOWED_ALWAYS` entries are not merely trusted on that
-//      description. What Rule 1 grants them is a value import, which means
-//      the model tree can call into them, which means their own purity is
-//      exactly as load-bearing as the model tree's — so the source files
-//      those specifiers resolve to (found by trying `.ts`/`.tsx`/`.mts`
-//      next to the resolved path) are scanned by both rules below, the same
-//      as every file under the scan root. A pure module living outside the
-//      model tree is therefore admitted by measurement, not by where it
-//      happens to sit in the directory listing. `../conn.js` and `../views/types.js`
-//      are not: they are reachable only through `import type`, which erases
-//      at compile time and reaches nothing at runtime, so there is nothing
-//      for a value-import or global-reference rule to find there.
+//      Scan the `.ts`/`.tsx`/`.mts` source of every `ALLOWED_ALWAYS` dependency
+//      with both rules too: the model can execute those modules at runtime.
+//      Type-only dependencies need no scan because their imports are erased.
 //
-//   2. A global-reference scan, for the impure globals this app actually
-//      touches. Reported only when the identifier is neither a member access
-//      (`entry.location` is a property, not the global) nor a name the file
-//      itself declares.
+//   2. Global-reference scan: report impure global identifiers unless they are
+//      member accesses (`entry.location`) or names declared in the file.
 //
-// Deliberately not ported from `scripts/check-registry-closures.mjs`: its
-// masker. That one is for Rust, where a string cannot contain code. A
-// TypeScript template literal can — `` `${`${x}`}` `` nests backticks inside
-// `${}` inside a backtick — and a masker that loses track of that desyncs and
-// blanks the rest of the file, at which point the gate reports clean on source
-// that plainly violates. The masker below tracks template nesting with a
-// recursive scan rather than a flat "find the next backtick", and it
-// distinguishes a regex literal from a division by the preceding token.
+// The Rust masker in `scripts/check-registry-closures.mjs` cannot parse code
+// inside TypeScript templates. Nested backticks in `` `${`${x}`}` `` require
+// recursive scanning. Searching for the next backtick can instead mask the
+// rest of the file and miss violations. The preceding token distinguishes
+// regex literals from division.
 //
-// Known limits, stated rather than discovered later:
+// Known limits:
 //
-// - `Date` in a *type* position (`readonly at: Date`) is reported. That is a
-//   false positive textually and arguably not one in substance: a pure state
-//   model should carry epoch numbers, not live objects. If a legitimate need
-//   appears, this is where to fix it.
-// - Parameter collection is a heuristic over arrow functions, `function`
-//   declarations, `catch` bindings and `const`/`let`/`var` declarators. A
-//   parameter it fails to see, named after a global, is reported as a
-//   violation — loud, not silent.
-// - Declared names are collected per *file*, not per scope. One parameter
-//   named `document` anywhere in a file therefore silences every `document`
-//   in it. That is the one failure direction here that is quiet, and it is
-//   the price of not writing a scope resolver; shadowing a global's name in
-//   a module whose whole purpose is not to touch that global is the sort of
-//   thing review should catch anyway.
-// - A specifier assembled at runtime (`import(someVar)`) is reported as a
-//   violation, because a whitelist that cannot read the specifier cannot
-//   approve it.
+// - The scan reports `Date` in type positions (`readonly at: Date`) too.
+//   Model state should store epoch numbers. A legitimate need for Date types
+//   would require refining this rule.
+// - Binding collection is heuristic. A missed parameter named after a global
+//   produces a false positive.
+// - Declared names are collected per file, not per scope. A parameter named
+//   `document` suppresses all references to that name in the file, including
+//   actual global references. Of these binding-collection failures, only
+//   over-collection silently suppresses violations. This tradeoff avoids a
+//   scope resolver, so review must check global-name shadowing.
+// - Runtime-built specifiers (`import(someVar)`) are refused because the
+//   whitelist cannot resolve their targets.
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -79,70 +52,41 @@ import { fileURLToPath } from 'node:url';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-// Optional first argument overrides the scan root; the fixtures use it to
-// point the same checker at a directory that is not the real model tree.
+// Fixtures override the scan root to test this checker outside the model tree.
 const scanRoot = process.argv[2]
   ? resolve(process.cwd(), process.argv[2])
   : join(repoRoot, 'pwa', 'src', 'model');
 
-// Allowed as a value import without being inside the model tree — but not
-// unconditionally: the driver below scans the source each of these resolves
-// to with the same two rules as everything under the scan root, so "pure
-// data and pure types with no runtime reach" is measured here, not merely
-// asserted the way granting the specifier alone would be.
-// `../views/reader-span.js` and the limits it reads are here for a reason
-// worth stating: the run of file windows the reader holds has rules — what
-// abuts what, which edge has run out, what a jump throws away — and both the
-// state model and the view that draws it apply the same ones. Two
-// implementations of that is two things to keep in step, and the one that
-// drifts is silent. They sit beside the reader because the reader is what
-// applies them on every scroll; they touch no DOM, and this checker measures
-// that rather than taking it on trust, by scanning them exactly as it scans
-// the model tree.
+// Value-import exceptions outside the model tree must pass the same scans.
+// The reader span and limits modules share window-adjacency, exhausted-edge
+// and jump-discard rules between model and view, avoiding divergent copies.
+// They live beside the reader that applies them on scroll, but must stay
+// independent of the DOM.
 const ALLOWED_ALWAYS = [
   '../frame-body.js', '../state.js', '../views/reader-span.js', '../views/reader-limits.js',
 ];
-// Allowed only through `import type …` in full — importing these for value
-// pulls in a module that owns a connection, a renderer, or a live codec.
-//
-// `../wire.js` is on this list rather than `ALLOWED_ALWAYS` because it is two
-// things in one file: the shapes that travel on the link, which are erased at
-// compile time and cost a model file nothing, and the encoder that puts them
-// there, which constructs a `TextEncoder` at module scope. A model slice that
-// names a wire shape is describing what arrived; one that imported the codec
-// for value would be doing the connection's job.
+// Require whole `import type` statements to avoid loading connection,
+// renderer or codec code at runtime. In particular, `../wire.js` exports wire
+// types alongside a codec that constructs a module-scope `TextEncoder`.
+// Model modules may describe received data without loading that codec.
 const ALLOWED_TYPE_ONLY = ['../views/types.js', '../conn.js', '../wire.js'];
 
 const allowedAlwaysPaths = new Set(ALLOWED_ALWAYS.map((s) => resolve(scanRoot, s)));
 const allowedTypeOnlyPaths = new Set(ALLOWED_TYPE_ONLY.map((s) => resolve(scanRoot, s)));
 
-// Impure globals. `Math.random` is written dotted because the bare `Math` is
-// pure; every other entry is a whole identifier.
-//
-// `globalThis` heads the list because without it the rest of the list is
-// optional. `isMemberAccess` declines to report anything preceded by a dot —
-// correctly, since `entry.location` is a property — so in
-// `globalThis.fetch(...)` the `fetch` is suppressed as a member access and, if
-// `globalThis` itself were unwatched, nothing at all would be reported. Every
-// global below is reachable that way, so a model file could hold the DOM and
-// the network through `globalThis.*` alone and this gate would print clean.
-// Found by review, not by the fixtures; `fail-global-this/` now pins it.
-//
-// `self`, `top`, `parent` and `frames` are the same defect, not four more
-// tokens: each is a holder object that reaches every global above it while the
-// member-access rule suppresses whatever is read through it. `self` is the one
-// that matters most here — it is the standard global alias inside a service
-// worker, and this repository's own `pwa/src/sw.ts` is written against it, so
-// it is the alias a model module is most likely to acquire by copy-paste.
-//
-// `frames` is deliberately included despite being a common identifier in this
-// codebase (`SessionState.frames`, `TraceCache.frames(channel)`). Those are
-// member accesses and are suppressed by the dot rule; a `frames` bound by a
-// parameter or a declarator — including every destructuring form, which was
-// probed rather than assumed before this token was added — is suppressed as a
-// declared local. `pass-destructured-frames/` pins that, so a later change to
-// the locals collection cannot quietly turn this token into a false positive
-// across the trace modules and get the gate interpreted out of the way.
+// Check `Math.random` as a dotted name because other Math operations are pure.
+// Check global objects too: the member-access exemption suppresses `fetch` in
+// `globalThis.fetch(...)`, so ignoring `globalThis` would permit network and
+// DOM access. The `fail-global-this/` fixture checks that failure.
+// The aliases `self`, `top`, `parent` and `frames` permit the same bypass.
+// Service-worker code in `pwa/src/sw.ts` uses `self`, making copied code a
+// plausible source of that alias in model modules.
+// Keep `frames` despite its common use as a local name. Member accesses such
+// as `SessionState.frames` and `TraceCache.frames(channel)` are exempt, as are
+// parameter and variable bindings, including destructuring. Probes of the
+// destructuring forms reported no violations before this entry was added.
+// The fixture `pass-destructured-frames/` fails if binding collection starts
+// reporting those bindings, which could lead maintainers to disable the rule.
 const GLOBAL_TOKENS = [
   'globalThis',
   'self',
@@ -167,13 +111,8 @@ const GLOBAL_TOKENS = [
 ];
 const DOTTED_GLOBAL_TOKENS = ['Math.random'];
 
-// ---------------------------------------------------------------------------
-// Masking
-// ---------------------------------------------------------------------------
-
-// A `/` right after one of these starts a regex literal, not a division.
-// After anything that produces a value — an identifier, a number, `)`, `]` —
-// it is a division.
+// Treat `/` after these keywords as a regex opener. Treat it after a value
+// token (an identifier, number, `)` or `]`) as division.
 const REGEX_PRECEDING_KEYWORDS = new Set([
   'return',
   'typeof',
@@ -196,17 +135,10 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'extends',
 ]);
 
-// Blanks every comment, string, template-literal text and regex literal,
-// replacing each masked character with a space and preserving newlines, so the
-// result has the same length and line structure as the input. An index or a
-// line number computed on the masked copy is therefore valid against the
-// original — that is what lets a violation be reported at its real `path:line`
-// while every pattern only ever runs against masked text.
-//
-// The *expressions* inside a template's `${…}` are deliberately left
-// unmasked: they are code, and `` `${Date.now()}` `` is exactly the kind of
-// impurity this gate exists to catch. Only the literal text around them, the
-// backticks and the `${`/`}` delimiters are blanked.
+// Preserve length and newline positions while masking comments and literals,
+// so violation offsets still identify the original source lines. Leave code
+// inside template substitutions unmasked to catch effects in expressions such
+// as `` `${Date.now()}` ``. Mask the surrounding text and delimiters.
 function maskSource(src) {
   const n = src.length;
   const out = src.split('');
@@ -227,7 +159,7 @@ function maskSource(src) {
         k++;
         break;
       }
-      if (c === '\n') break; // unterminated; stop at the line end
+      if (c === '\n') break; // An unclosed quote must not mask subsequent lines.
       k++;
     }
     blank(i, k);
@@ -259,13 +191,13 @@ function maskSource(src) {
       k++;
     }
     if (!closed) return i;
-    while (k < n && /[a-z]/.test(src[k])) k++; // flags
+    while (k < n && /[a-z]/.test(src[k])) k++;
     blank(i, k);
     return k;
   }
 
   function maskTemplate(i) {
-    blank(i, i + 1); // opening backtick
+    blank(i, i + 1);
     let k = i + 1;
     while (k < n) {
       const c = src[k];
@@ -280,13 +212,11 @@ function maskSource(src) {
       }
       if (c === '$' && src[k + 1] === '{') {
         blank(k, k + 2);
-        // Scan the substitution as code — nested templates, strings, comments
-        // and object literals inside it are handled by the same machinery, so
-        // a `}` belonging to an object literal or an inner template does not
-        // end the substitution.
+        // Recurse so an object literal or nested template's `}` does not end
+        // this substitution. Strings and comments inside it remain masked.
         const end = scanCode(k + 2, true);
         if (end >= n) return n;
-        blank(end, end + 1); // the `}` closing the substitution
+        blank(end, end + 1);
         k = end + 1;
         continue;
       }
@@ -296,8 +226,8 @@ function maskSource(src) {
     return k;
   }
 
-  // Walks code. With `stopAtCloseBrace`, returns the index of the `}` that
-  // closes the enclosing template substitution (depth 0), without consuming it.
+  // With `stopAtCloseBrace`, return the substitution's depth-zero closing
+  // brace without consuming it, so the caller can mask that delimiter.
   function scanCode(start, stopAtCloseBrace) {
     let i = start;
     let depth = 0;
@@ -384,16 +314,11 @@ function maskSource(src) {
   return out.join('');
 }
 
-// ---------------------------------------------------------------------------
-// Declared locals
-// ---------------------------------------------------------------------------
-
 const IDENT_RE = /[A-Za-z_$][A-Za-z0-9_$]*/g;
 
-// Keywords whose `keyword (…) { … }` shape is identical to a method
-// declaration. Binding their parenthesised contents would be actively harmful:
-// `if (document) { … }` would register `document` as a declared local and
-// suppress every reference to it in the file.
+// Control-flow syntax can resemble a method declaration. Treating
+// `if (document) { … }` as a method would bind `document` and suppress every
+// reference to that global in the file.
 const NOT_A_METHOD_NAME = new Set([
   'if',
   'else',
@@ -432,9 +357,8 @@ const NOT_A_METHOD_NAME = new Set([
   'declare',
 ]);
 
-// Index of the bracket closing the one at `open`, counting depth across all
-// three bracket kinds. Only ever called on masked text, where no bracket
-// inside a string or a comment survives to be counted.
+// Call only on masked text, so brackets in strings and comments cannot affect
+// the depth count across all three bracket kinds.
 function matchingClose(text, open) {
   let depth = 0;
   for (let i = open; i < text.length; i++) {
@@ -461,11 +385,10 @@ function matchingOpenBackwards(text, close) {
   return -1;
 }
 
-// Every identifier in a destructuring pattern is taken as bound. That
-// over-collects (`const { a: b } = x` yields both `a` and `b`), which can only
-// suppress a report, never invent one — and a file that destructures a name
-// like `location` out of something has to have got that something from an
-// import or a global this gate already sees.
+// Taking every destructuring identifier as bound over-collects: `const { a: b }`
+// registers both `a` and `b`. This can suppress a report, but cannot create a
+// false positive. Imports and globals supplying the destructured value are
+// checked separately.
 function addPatternNames(text, names) {
   for (const m of text.matchAll(IDENT_RE)) names.add(m[0]);
 }
@@ -487,7 +410,6 @@ function addParamNames(paramText, names) {
 
   for (let part of parts) {
     part = part.trim().replace(/^\.\.\./, '').trim();
-    // Strip modifiers a parameter property may carry.
     part = part.replace(/^(?:public|private|protected|readonly)\s+/g, '').trim();
     if (part === '') continue;
     if (part[0] === '{' || part[0] === '[') {
@@ -499,14 +421,13 @@ function addParamNames(paramText, names) {
   }
 }
 
-// Names the file itself binds: declarators, parameters, catch bindings and
-// import bindings. Anything in here is not the global of the same name.
+// Binding collection is file-wide, so a local name suppresses global-reference
+// reports even outside the binding's actual scope.
 function declaredLocals(masked) {
   const names = new Set();
 
-  // `const` / `let` / `var`, including destructuring and comma-separated
-  // declarators. The walk skips type annotations and initialisers by moving to
-  // the next top-level `,` or the terminating `;`/`)`.
+  // Collect destructured and comma-separated declarations too. Skip type
+  // annotations and initialisers to the next top-level `,` or closing `;`/`)`.
   const declRe = /\b(?:const|let|var)\s+/g;
   let m;
   while ((m = declRe.exec(masked)) !== null) {
@@ -524,7 +445,6 @@ function declaredLocals(masked) {
         names.add(id[0]);
         i += id[0].length;
       }
-      // Advance to the next top-level `,` (another declarator) or stop.
       let depth = 0;
       let sawComma = false;
       while (i < masked.length) {
@@ -545,7 +465,6 @@ function declaredLocals(masked) {
     }
   }
 
-  // `function name(params)` and `function* name(params)`.
   const fnRe = /\bfunction\s*\*?\s*[A-Za-z0-9_$]*\s*(?:<[^>]*>)?\s*\(/g;
   while ((m = fnRe.exec(masked)) !== null) {
     const open = m.index + m[0].length - 1;
@@ -553,32 +472,23 @@ function declaredLocals(masked) {
     addParamNames(masked.slice(open + 1, close), names);
   }
 
-  // Method *parameters*: `advanceGap(channel: string, frames: Frame[]): void {`
-  // binds `frames`, and a body that then reads `frames` is reading the
-  // parameter, not the global. `function` declarations and arrows are covered
-  // above; this is the method form.
-  //
-  // The method *name* is deliberately **not** bound. Binding it suppressed the
-  // name file-wide, so a method named after a watched global hid every genuine
-  // reference to that global in the same file:
+  // Collect method parameters, such as `frames` in
+  // `advanceGap(channel: string, frames: Frame[]): void {`, as local bindings.
+  // Do not bind the method name: file-wide suppression would hide the global
+  // `fetch` call in this example:
   //
   //     export class Bad {
   //       fetch(url: string): Promise<Response> { return fetch(url); }
   //     }
   //
-  // reported clean. The earlier justification for binding it was
-  // `TraceCache.frames(channel)` in `pwa/src/cache.ts` — but this gate's scan
-  // root is `pwa/src/model/`, and `cache.ts` is a file it never opens. That was
-  // a symptom visible only through a whole-tree diagnostic run, never a real
-  // false positive, and it was not worth buying with a file-wide suppression.
-  // Model modules are plain exported functions — no classes, no `this` — so a
-  // method named `frames` inside `model/` is not a case to protect; if one ever
-  // appears it now fails loud, which is the right direction for this gate.
+  // A method named `frames` can therefore produce a false positive. Model
+  // modules use plain functions, so prefer reporting that case to suppressing
+  // real global references. The `TraceCache.frames(channel)` method in
+  // `pwa/src/cache.ts` is outside the scan root and needs no exemption.
   //
-  // A method is distinguished from a plain call by what follows the closing
-  // paren: a `{`, optionally behind a `: ReturnType`. Control-flow keywords are
-  // excluded, because `if (document) {` has the same shape and binding its
-  // contents would silently suppress a real violation.
+  // Recognize methods by a `{` after the closing parenthesis and optional
+  // return type. Exclude control-flow keywords so `if (document) {` cannot
+  // register `document` as a binding and suppress a real violation.
   const methodRe =
     /(?:^|[\n{;}])[ \t]*(?:(?:public|private|protected|readonly|static|async|get|set|override|abstract)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>()]*>)?\s*\(/g;
   while ((m = methodRe.exec(masked)) !== null) {
@@ -588,8 +498,7 @@ function declaredLocals(masked) {
     let k = close + 1;
     while (k < masked.length && /\s/.test(masked[k])) k++;
     if (masked[k] === ':') {
-      // Skip a return-type annotation, but only as far as the next `{`; if a
-      // `;` or `=` comes first this was not a method body.
+      // A `;` or `=` before the body opener rules out a method body.
       while (k < masked.length && masked[k] !== '{' && masked[k] !== ';' && masked[k] !== '=') k++;
     }
     if (masked[k] !== '{') continue;
@@ -597,7 +506,6 @@ function declaredLocals(masked) {
     methodRe.lastIndex = open + 1;
   }
 
-  // `catch (e)`.
   const catchRe = /\bcatch\s*\(/g;
   while ((m = catchRe.exec(masked)) !== null) {
     const open = m.index + m[0].length - 1;
@@ -605,7 +513,7 @@ function declaredLocals(masked) {
     addParamNames(masked.slice(open + 1, close), names);
   }
 
-  // Arrow functions, found from the `=>` backwards: `(a, b) =>`,
+  // Find arrow parameters backwards from `=>`, including `(a, b) =>`,
   // `(a: X): Y =>`, and the parenthesis-free `x =>`.
   for (let i = 0; i + 1 < masked.length; i++) {
     if (masked[i] !== '=' || masked[i + 1] !== '>') continue;
@@ -619,7 +527,7 @@ function declaredLocals(masked) {
       let p = k;
       while (p >= 0 && /\s/.test(masked[p])) p--;
       if (p >= 0 && masked[p] === ':') {
-        // A return-type annotation: the parameter list is the `)` before it.
+        // A return type follows the parameter list's closing parenthesis.
         let q = p;
         while (q >= 0 && masked[q] !== ')') q--;
         if (q >= 0) {
@@ -627,7 +535,7 @@ function declaredLocals(masked) {
           if (open >= 0) addParamNames(masked.slice(open + 1, q), names);
         }
       } else {
-        names.add(word); // single unparenthesised parameter
+        names.add(word);
       }
       continue;
     }
@@ -637,7 +545,6 @@ function declaredLocals(masked) {
     }
   }
 
-  // Import bindings: a locally bound name is not the global of that name.
   const importRe = /\bimport\b(?!\s*\()([^;=]*?)\bfrom\b/g;
   while ((m = importRe.exec(masked)) !== null) {
     addPatternNames(m[1].replace(/\btype\b/g, ' '), names);
@@ -646,17 +553,13 @@ function declaredLocals(masked) {
   return names;
 }
 
-// ---------------------------------------------------------------------------
-// Rule 2 — the import whitelist
-// ---------------------------------------------------------------------------
-
 function insideScanRoot(p) {
   const rel = relative(scanRoot, p);
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
 }
 
 function specifierAllowed(file, spec, typeOnly) {
-  if (!spec.startsWith('.')) return false; // bare package or node builtin
+  if (!spec.startsWith('.')) return false;
   const resolved = resolve(dirname(file), spec);
   if (insideScanRoot(resolved)) return true;
   if (ALLOWED_ALWAYS.includes(spec) || allowedAlwaysPaths.has(resolved)) return true;
@@ -664,17 +567,15 @@ function specifierAllowed(file, spec, typeOnly) {
   return false;
 }
 
-// A match found in the original text is real code only if the same keyword
-// survives in the masked copy at the same index — otherwise it sits inside a
-// comment or a string.
+// Require the keyword at its original offset in the mask to exclude matches
+// inside comments or strings.
 function isLiveAt(masked, index, keyword) {
   return masked.startsWith(keyword, index);
 }
 
 function checkImports(file, src, masked, report) {
-  // `import … from '…'` / `export … from '…'`. The middle is bounded by `;`
-  // and `=` so a preceding statement without a specifier cannot run on into
-  // the next statement's `from`.
+  // Bound the import/export clause by `;` and `=` so a preceding statement
+  // without a specifier cannot match the next statement's `from`.
   const staticRe = /\b(import|export)\b(?!\s*\()([^;=]*?)\bfrom\s*(['"])([^'"\n]*)\3/g;
   let m;
   while ((m = staticRe.exec(src)) !== null) {
@@ -691,7 +592,6 @@ function checkImports(file, src, masked, report) {
     }
   }
 
-  // Side-effect import: `import './x.js';`.
   const bareRe = /\bimport\s*(['"])([^'"\n]*)\1/g;
   while ((m = bareRe.exec(src)) !== null) {
     if (!isLiveAt(masked, m.index, 'import')) continue;
@@ -700,14 +600,13 @@ function checkImports(file, src, masked, report) {
     }
   }
 
-  // Dynamic `import(...)`. Never type-only — it is a runtime load by
-  // definition — so the type-only entries are not available to it.
+  // Dynamic imports load code at runtime, so type-only exceptions cannot apply.
   const dynRe = /\bimport\s*\(/g;
   while ((m = dynRe.exec(src)) !== null) {
     if (!isLiveAt(masked, m.index, 'import')) continue;
     const open = m.index + m[0].length - 1;
-    // Bracket-match on the masked copy so a `)` inside the specifier string
-    // cannot end the call early, then read the specifier from the original.
+    // Match brackets on the mask so a specifier string's `)` cannot end the
+    // call early. Read the argument from the unmasked source.
     const close = matchingClose(masked, open);
     const arg = src.slice(open + 1, close).trim();
     const lit = /^(['"])([^'"]*)\1$/.exec(arg);
@@ -721,13 +620,8 @@ function checkImports(file, src, masked, report) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Rule 3 — the global-reference scan
-// ---------------------------------------------------------------------------
-
-// True when the identifier at `idx` is the property half of a member access:
-// `entry.location`, `entry?.location`. A spread (`...location`) is a real
-// reference and is not excluded here.
+// Exempt properties such as `entry.location` and `entry?.location`, but keep
+// spread operands (`...location`) as actual references.
 function isMemberAccess(masked, idx) {
   let j = idx - 1;
   while (j >= 0 && /\s/.test(masked[j])) j--;
@@ -735,8 +629,7 @@ function isMemberAccess(masked, idx) {
   return !(j - 1 >= 0 && masked[j - 1] === '.');
 }
 
-// Modifiers a declaration may carry between the opener and the member name;
-// `readonly location: string` is still a property key.
+// Declaration modifiers do not turn property keys into global references.
 const MEMBER_MODIFIERS = new Set([
   'readonly',
   'public',
@@ -750,10 +643,9 @@ const MEMBER_MODIFIERS = new Set([
   'async',
 ]);
 
-// True when the identifier is a key in an object literal, an object type, or
-// an interface body — `{ location: string }`, or a member on its own line.
-// Requires both the trailing `:`/`?:` and a preceding `{`, `,`, `;` or line
-// break, so a ternary's `flag ? Date : other` is not swallowed by this.
+// Exempt object and interface keys, including members on their own lines.
+// Require `:`/`?:` after the key and `{`, `,`, `;` or a line break before it,
+// so a ternary expression such as `flag ? Date : other` remains checked.
 function isPropertyKey(masked, start, end) {
   let k = end;
   while (k < masked.length && /[ \t]/.test(masked[k])) k++;
@@ -804,10 +696,6 @@ function checkGlobals(file, src, masked, report) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Driver
-// ---------------------------------------------------------------------------
-
 function listTsFiles(dir) {
   const out = [];
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
@@ -829,27 +717,18 @@ function lineAt(src, index) {
 
 const displayRoot = relative(process.cwd(), scanRoot) || '.';
 
-// `pwa/src/model/` does not exist until the modules are extracted into it, and
-// the gate runs from the first commit onwards. An absent root is nothing to
-// check, not a crash.
+// Permit absent scan roots so the checker can run before model files exist.
 if (!existsSync(scanRoot) || !statSync(scanRoot).isDirectory()) {
   console.log(`${displayRoot} does not exist; nothing to check`);
   process.exit(0);
 }
 
-// `allowedAlwaysPaths` holds each `ALLOWED_ALWAYS` specifier resolved as an
-// *import target* — `.js`, TypeScript convention for an ESM-style specifier
-// the compiler rewrites to `.ts` at resolution time. The file that specifier
-// actually names on disk is the sibling with a TS extension, found here
-// rather than assumed, so a specifier that stops resolving to a real file is
-// a loud failure below rather than a silently-skipped scan.
-//
-// Only attempted against the *real* model tree (no `argv[2]` override). The
-// purity fixtures point this checker at
-// a lone `a.ts` to probe one rule in isolation; they were never meant to have
-// a `frame-body.ts` next to them, and a fixture is not where this checker's
-// own dependency-purity coverage is proven — the mutation drill in the round
-// that added this (see the ledger) is.
+// Resolve TypeScript source behind ESM `.js` specifiers. A missing dependency
+// source must fail the scan rather than silently escape it.
+// Only scan these dependencies with the real model root. Fixtures override
+// `argv[2]` with isolated files and need no sibling dependencies. Adding
+// `Date.now()` to `parseActivity()` in `pwa/src/frame-body.ts` was reported
+// as a global-reference violation by the real-root scan.
 function sourceFileFor(jsResolvedPath) {
   for (const ext of ['.ts', '.tsx', '.mts']) {
     const candidate = jsResolvedPath.replace(/\.m?js$/, ext);
@@ -873,12 +752,9 @@ if (!process.argv[2]) {
 const files = [...listTsFiles(scanRoot), ...dependencyFiles];
 const violations = [];
 
-// Every rule below matches against the masked copy and reports the line it
-// found in the original. That is only sound while the two are the same length
-// with newlines in the same places. A masker that desyncs does not report a
-// wrong line, it blanks the rest of the file and reports *clean* — the exact
-// failure that makes a textual gate worse than no gate. So the invariant is
-// asserted per file rather than reasoned about.
+// Assert alignment for every file: offsets must identify the same source line
+// in the original and mask. Masking errors can also blank remaining code and
+// hide violations, so reject length or newline-position differences.
 function assertMaskAligned(src, masked, shown) {
   let bad = masked.length !== src.length;
   if (!bad) {

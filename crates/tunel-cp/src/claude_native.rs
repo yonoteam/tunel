@@ -1,5 +1,5 @@
-//! The two Claude transcript facts the pick-up import reads: whether an id
-//! is a plain path component, and the harness's own timestamp format.
+//! Two checks the pick-up import applies to a Claude transcript: whether an id
+//! is a single path component, and how to parse the harness's timestamps.
 
 pub fn component(value: &str) -> bool {
     !value.is_empty()
@@ -9,8 +9,8 @@ pub fn component(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// `2026-08-14T13:22:46.236Z` in ms since the epoch, or `None` for anything
-/// else. Strict about the shape: a time that cannot be read is not guessed.
+/// Parses `2026-08-14T13:22:46.236Z` as milliseconds since the epoch. Any
+/// other shape returns `None` rather than an approximate time.
 pub fn timestamp_ms(raw: &str) -> Option<u64> {
     fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
         let y = if m <= 2 { y - 1 } else { y };
@@ -41,8 +41,8 @@ pub fn timestamp_ms(raw: &str) -> Option<u64> {
     if time.next().is_some() || hh > 23 || mm > 59 || ss > 60 {
         return None;
     }
-    // Whatever precision the harness writes, read as milliseconds: padded when
-    // it is coarser, truncated when it is finer.
+    // The fraction is read as milliseconds at any precision: a shorter one is
+    // padded with zeros, a longer one truncated.
     let mut ms = 0i64;
     for i in 0..3 {
         let digit = frac.as_bytes().get(i).copied().unwrap_or(b'0');

@@ -31,11 +31,10 @@ interface ContextLike {
   addEventListener(type: 'statechange', listener: () => void): void;
 }
 
-/** Dispatched once on `window` when a capture's `getUserMedia` settles, granted
- *  or refused. On iOS that is the moment the microphone permission sheet goes
- *  away, and the sheet takes the keyboard with it without any `visualViewport`
- *  event reaching the page — so the session column, locked to the viewport,
- *  listens for this to look again. */
+/** Dispatch on `window` when `getUserMedia` resolves or rejects. On iOS,
+ * closing the microphone permission sheet also dismisses the keyboard
+ * without a `visualViewport` event. The viewport-locked session column
+ * listens for this event to remeasure its available space. */
 export const MEDIA_SETTLED_EVENT = 'tunel-media-settled';
 
 function announceMediaSettled(): void {
@@ -64,8 +63,8 @@ function timeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-/** Gesture-sensitive creation, resume and permission request happen before
- * this function returns its promise and therefore before its first await. */
+/** Create and resume the context and request permission synchronously
+ * before returning the promise, while the initiating gesture is still active. */
 export function startPcmCapture(
   onChunk: (bytes: Uint8Array) => void,
   injected?: CapturePlatform,
@@ -107,12 +106,12 @@ export function startPcmCapture(
       if (cleanupPromise) return cleanupPromise;
       settled = true;
       cleanupPromise = (async () => {
-        try { node?.disconnect(); } catch { /* already disconnected */ }
-        try { source?.disconnect(); } catch { /* already disconnected */ }
+        try { node?.disconnect(); } catch { /* Continue cleanup if already disconnected. */ }
+        try { source?.disconnect(); } catch { /* Continue cleanup if already disconnected. */ }
         for (const track of stream?.getTracks() ?? []) {
-          try { track.stop(); } catch { /* already stopped */ }
+          try { track.stop(); } catch { /* Continue cleanup if already stopped. */ }
         }
-        try { await context.close(); } catch { /* closing must not leak tracks */ }
+        try { await context.close(); } catch { /* Tracks must be stopped even if closing the context fails. */ }
       })();
       return cleanupPromise;
     };

@@ -4,31 +4,23 @@ import path from 'node:path';
 
 const CSS_PATH = path.join(__dirname, '../public/app.css');
 
-// Mobile Safari treats the first tap on an element with an active :hover
-// rule as a hover, not a tap: it applies the hover state and swallows the
-// tap, so the control needs a second tap to actually activate. Every
-// :hover rule in app.css therefore has to sit inside an
-// `@media (hover: hover)` block, which is true only on a device that can
-// actually hover. This reads the real stylesheet bytes — not a copy edited
-// for the test — so a :hover rule added later without the guard fails here
-// too, not just the seven known today.
+// Mobile Safari can consume the first tap as hover activation, requiring a second tap
+// to activate the control. Restrict stylesheet hover rules to `@media (hover: hover)`
+// so touch controls activate on the first tap. Read the shipped stylesheet to include
+// future rules.
 test('every :hover rule in app.css is scoped to a real pointer', () => {
   const css = readFileSync(CSS_PATH, 'utf8');
   const unguarded = findUnguardedHoverRules(css);
   expect(unguarded).toEqual([]);
 });
 
-// Returns one description per `:hover` that is not inside an `@media`
-// block whose own condition contains `hover: hover`. Comments are blanked
-// to spaces (same length, so character offsets and line numbers stay true
-// to the original) before scanning, so a `:hover` mentioned only in prose —
-// this file's own guard comment, for instance — is never counted as a rule.
+// Blank comments with equal-length spaces to preserve offsets and line numbers while
+// excluding prose mentions of `:hover`.
 function findUnguardedHoverRules(css: string): string[] {
   const blanked = css.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
 
-  // The byte ranges of every @media block whose condition contains
-  // `hover: hover`, found by brace depth rather than the first `}` — a rule
-  // inside the block has its own closing brace before the block's real end.
+  // Track nested braces because a rule's closing brace precedes its enclosing media
+  // block's closing brace.
   const guardedRanges: Array<[number, number]> = [];
   const mediaRe = /@media\s*([^{]*)\{/g;
   let m: RegExpExecArray | null;
@@ -58,24 +50,17 @@ function findUnguardedHoverRules(css: string): string[] {
   return unguarded;
 }
 
-// iOS Safari zooms the page into any focused field whose font size is below
-// 16px, and does not zoom back out once the field blurs — the operator's
-// next tap is then spent on the browser's own zoom handling instead of
-// reaching the control underneath it. Every focusable field (input,
-// textarea, select) in app.css must therefore set a font size of at least
-// 16px if it sets one at all. This reads the real stylesheet bytes — not a
-// copy edited for the test — so a field added later below 16px fails here
-// too, not just the two known today.
+// iOS Safari zooms focused fields with font sizes below 16px and can retain that zoom
+// after blur. The next tap can then operate browser zoom instead of the control. Check
+// the shipped stylesheet so new input, textarea and select rules also obey the minimum.
 test('every focusable field in app.css sets a font size of at least 16px', () => {
   const css = readFileSync(CSS_PATH, 'utf8');
   const undersized = findUndersizedFocusableFields(css);
   expect(undersized).toEqual([]);
 });
 
-// Returns one description per `font-size` declaration below 16px whose
-// enclosing rule's selector targets a focusable field (input, textarea or
-// select as a real selector component, not merely as a substring of a class
-// name like `.multi-select`). Comments are blanked first, same as above.
+// Match element selectors rather than class-name substrings such as `.multi-select`.
+// Blank comments as in the hover scanner.
 function findUndersizedFocusableFields(css: string): string[] {
   const blanked = css.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
 
@@ -86,8 +71,6 @@ function findUndersizedFocusableFields(css: string): string[] {
     const size = parseFloat(m[1] ?? '');
     if (size >= 16) continue;
 
-    // The declaration's own rule is bounded by the nearest `{` before it and
-    // the selector is whatever sits between that and the previous `}`.
     const braceStart = blanked.lastIndexOf('{', m.index);
     if (braceStart === -1) continue;
     const boundary = blanked.lastIndexOf('}', braceStart);
@@ -101,9 +84,9 @@ function findUndersizedFocusableFields(css: string): string[] {
   return undersized;
 }
 
-// Operator, 2026-10-27: "the colours are different (lighter) from the black
-// background". The browser chrome and the install splash take these, so each
-// is the app's own ground in its scheme.
+// Browser chrome and the installation splash use these colors. Match the app background
+// in each color scheme to avoid a lighter border around the page.
+// Lighter surrounding colors were visible against the black app background.
 test('the theme colour and the splash background are the app ground', () => {
   const html = readFileSync(path.join(__dirname, '../public/index.html'), 'utf8');
   const meta = (scheme: 'light' | 'dark'): string | null => {

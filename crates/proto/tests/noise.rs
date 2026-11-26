@@ -75,20 +75,18 @@ fn xx_carries_payload_and_agrees_on_hash_after_msg2() {
     let mut ini = Handshake::xx_initiator(&ini_kp.private).unwrap();
     let mut res = Handshake::xx_responder(&res_kp.private).unwrap();
 
-    // msg1: initiator -> responder
     let m1 = ini.write_payload(&[]).unwrap();
     assert!(res.read_payload(&m1).unwrap().is_empty());
-    // msg2: responder -> initiator
     let m2 = res.write_payload(&[]).unwrap();
     assert!(ini.read_payload(&m2).unwrap().is_empty());
 
-    // Channel binding: both sides must see the SAME hash after msg2.
+    // The device's proof of possession signs this hash, so both sides must
+    // hold the same value after message 2.
     let h_ini = ini.handshake_hash();
     let h_res = res.handshake_hash();
     assert_eq!(h_ini, h_res, "handshake hash must match after msg2");
     assert_eq!(h_ini.len(), 32);
 
-    // msg3: initiator -> responder, carrying an encrypted payload
     let payload = b"token-and-pop-go-here";
     let m3 = ini.write_payload(payload).unwrap();
     assert_eq!(res.read_payload(&m3).unwrap(), payload);

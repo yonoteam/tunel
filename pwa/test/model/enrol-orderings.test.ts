@@ -1,19 +1,10 @@
-// Every ordering of a bounded set of enrolment steps, folded through `apply`
-// from a device whose earlier key was never echoed and whose operator has
-// just submitted a new PIN (attempt 1, busy). The steps are those the shell
-// reports for two attempts, the submit's and a resend's, with the server's
-// echo for each send and each send's deadline. The rules under test are the
-// ones the ceremony depends on: one outcome per attempt, so a step for an
-// attempt that is not the current one, or for one that has already ended,
-// never changes the ceremony; and a resend is refused while an attempt is in
-// flight.
+// Enumerate two enrolment attempts' shell events, echoes and deadlines.
+// Outcomes may apply only to the current busy attempt, and resending while
+// busy must do nothing. Effects are inspected without execution.
 //
-// The earlier unsent key is what lets a resend start attempt 2 without
-// attempt 1 first saving a key, so a leftover step from attempt 1 can land
-// while attempt 2 is waiting within four steps.
-//
-// What is inspected: the state either side of each step. Effects are never
-// executed and no event is supplied in answer to one.
+// An older unsent key permits resend attempt 2 without attempt 1 saving a
+// key first. This exposes stale attempt-1 events during attempt 2 within
+// four steps.
 import { test, expect } from 'vitest';
 import { apply, initialState, type AppEvent } from '../../src/model/app-model.js';
 import { deployKeyRestored } from '../../src/model/deploy.js';
@@ -45,9 +36,7 @@ const NUMBERS: readonly EventNo[] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 const ATTEMPT_STEPS: readonly EventNo[] = [1, 2, 4, 5, 8, 9];
 const SEQUENCES = orderings(NUMBERS, 4);
 
-/** Folds every sequence, calling `check` only across steps whose event is one
- *  of `across`. Returns how many steps it checked, so a test whose guard is
- *  never met cannot pass by checking nothing. */
+/** The helper counts checked steps so an unmet event guard cannot pass without assertions. */
 function everyOrdering(
   across: readonly EventNo[],
   check: (before: AppState, after: AppState, where: string, event: AppEvent, effects: readonly unknown[]) => void,
@@ -73,8 +62,7 @@ test('the start is attempt 1 in flight, and the sequences are every ordering of 
 
 test('E1: a step for an attempt that is not the current one leaves the ceremony alone', () => {
   let guarded = 0;
-  // The case the rule is for: attempt 1's deadline running out while
-  // attempt 2's send is the one waiting for its echo.
+  // Require coverage of attempt 1 expiring while attempt 2 awaits its echo.
   let leftoverWhileWaiting = 0;
   everyOrdering(ATTEMPT_STEPS, (before, after, where, event, effects) => {
     const attempt = (event as { attempt: number }).attempt;
@@ -115,8 +103,8 @@ test('E3: a resend while an attempt is in flight changes nothing and sends nothi
     expect(effects, where).toEqual([]);
   });
   expect(busy).toBeGreaterThan(0);
-  // And it does start attempt 2 once attempt 1 has ended, so the guard is not
-  // simply refusing every resend.
+  // Also require a successful resend after attempt 1 ends, so rejecting all
+  // resends cannot pass.
   expect(started).toBeGreaterThan(0);
 });
 

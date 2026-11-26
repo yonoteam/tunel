@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
-// Finished native children, end to end through the real control plane, tunnel,
-// phone connection, paging protocol and view. Durable native records are used
-// where a story needs a precisely shaped tree; native ingestion itself is
-// covered by the harness replay tests.
+// Exercise paging and rendering through real daemons and phone connections.
+// Seed durable native records for exact tree shapes. Harness replay tests
+// separately cover native ingestion.
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';

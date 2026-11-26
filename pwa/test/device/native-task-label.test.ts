@@ -1,6 +1,6 @@
-// Real server + WebKit proof of the native task identity presentation. Native
-// metadata is a durable fixture, not a live Codex claim; native_adapter.rs
-// separately proves Hume's versioned raw metadata becomes this projection.
+// Check native task labels against a real server in WebKit. Durable metadata
+// is seeded as a fixture. The `native_adapter.rs` test checks projection of
+// Hume’s versioned raw metadata. This story does not invoke live Codex.
 import { test, expect, afterEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -64,10 +64,10 @@ runIf('Codex task labels lead nicknames and duplicate task labels open distinct 
       mkdirSync(control, { recursive: true });
       writeFileSync(path.join(control, 'native.json'), JSON.stringify({ records }));
     });
-    // Startup has now materialized the NativeStore bindings. Complete the
-    // fixture's trace-ingestion side effects only while CP is stopped, just
-    // as production ingestion writes source activity and byte accounting.
-    // Otherwise the row claims epoch-zero activity despite holding a receipt.
+    // Startup materializes the NativeStore bindings before trace accounting is
+    // seeded. Write activity time and byte count only while the control plane is
+    // stopped, matching ingestion side effects. Otherwise a row with a receipt
+    // reports epoch-zero activity.
     await stack.withControlPlaneStopped(({ registryPath, traceDir }) => {
       const projected = JSON.parse(readFileSync(registryPath, 'utf8')) as Record<string, any>;
       for (const row of rows) {
@@ -112,7 +112,8 @@ runIf('Codex task labels lead nicknames and duplicate task labels open distinct 
     }
     for (const colorScheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme });
-      // Two frames to start the scheme's transitions, then every finite one finished.
+      // Draw two frames to start color-scheme transitions, then wait for finite
+      // animations to finish before capturing geometry and screenshots.
       await page.evaluate(async () => {
         await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         await Promise.all(document.getAnimations()
@@ -134,11 +135,10 @@ runIf('Codex task labels lead nicknames and duplicate task labels open distinct 
     for (const row of rows.slice(0, 2)) {
       await page.locator(`[data-open-spawned-child="${row.id}"]`).tap();
       await page.locator(`[data-session="${row.id}"]`).waitFor();
-      // A mounted session is not a delivered tail. Wait on the record using
-      // the device suite's normal semantic readiness primitive, then assert
-      // the exact child's contents immediately (never retry the tap or seed
-      // the browser cache). Full-suite diagnosis measured the receipt arriving
-      // after the old expect.poll default deadline, intact on the same route.
+      // A mounted session can precede delivery of its tail. Wait for the exact child
+      // receipt without retrying the tap or seeding browser cache. Under full-suite
+      // load the intact receipt arrived on the same route after the old
+      // `expect.poll` default deadline.
       const receipt = `Completed task receipt belonging only to ${row.name}.`;
       await screen.waitForText(receipt);
       expect(await page.locator(`[data-session="${row.id}"] [data-tail]`).innerText()).toContain(receipt);

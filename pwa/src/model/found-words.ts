@@ -1,6 +1,7 @@
 import type { FoundTranscriptRefusal } from './types.js';
 
-// pwa/src/model/found-words.ts — operator-directed copy (2026-10-27: "no semicolons and try to be less verbose", match the existing messages)
+// Keep messages concise and free of semicolons, consistent with the existing
+// interface messages.
 export const FOUND_LABEL = 'Claude Code · found running';
 export const FOUND_HINT = 'Read-only';
 export const FOUND_READ_ONLY = 'Started outside tunel. Read-only.';

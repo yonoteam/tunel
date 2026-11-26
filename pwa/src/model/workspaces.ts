@@ -3,25 +3,20 @@ import type {
 } from './types.js';
 import { nativeMeasuredActive, nativeTerminal, spawnedPresentation } from './lifecycle-facts.js';
 
-/** Immediate children, in activity-map order. `dir` is deliberately not
- *  consulted: a native child's reported cwd is metadata, not ancestry. */
+/** The function preserves activity-map order. Derive ancestry from parent ids, never
+ * a native child's cwd, which is metadata only. */
 export function directChildren(rows: readonly ActivityRow[], parentId: string): ActivityRow[] {
   return rows.filter((row) => row.parent_id === parentId);
 }
 
-/** Immediate children for the Spawned list: newest activity first, so the
- *  child the operator just caused to exist is the one at the top. The quantity
- *  is the row's own `last_activity` — never display text and never the order
- *  the activity map happened to arrive in. Ties fall back to name and then id,
- *  so two children that last spoke in the same instant draw in one stable
- *  order rather than swapping places between publishes. */
+/** The function orders newest child activity first using `last_activity`, not display
+ * text or activity-map arrival order. Break ties by name and id so rows
+ * cannot exchange positions between publishes. */
 export function spawnedChildrenByRecency(rows: readonly ActivityRow[], parentId: string): ActivityRow[] {
   return byRecency(directChildren(rows, parentId));
 }
 
-/** The same order applied to rows a caller has already selected — the pane
- *  draws whatever children it is handed, so it sorts them itself rather than
- *  trusting the order of its argument. Returns a copy. */
+/** Sort a copy because Spawned callers may supply selected rows in any order. */
 export function byRecency(rows: readonly ActivityRow[]): ActivityRow[] {
   return [...rows].sort((a, b) =>
     (b.last_activity - a.last_activity)
@@ -29,8 +24,7 @@ export function byRecency(rows: readonly ActivityRow[]): ActivityRow[] {
     || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
-/** All extant descendants in breadth-first order, robust to malformed cycles
- *  and duplicate ids in a newer server's activity map. */
+/** Traverse breadth-first, tolerating cycles and duplicate ids in activity maps. */
 export function descendants(rows: readonly ActivityRow[], parentId: string): ActivityRow[] {
   const byParent = new Map<string, ActivityRow[]>();
   for (const row of rows) {
@@ -54,9 +48,9 @@ export function descendants(rows: readonly ActivityRow[], parentId: string): Act
   return found;
 }
 
-/** Every descendant depth-first, each with its depth below `parentId`, in the
- *  order a nested list reads: a child, then everything under it, then the
- *  next child. Same cycle and duplicate tolerance as `descendants`. */
+/** Traverse depth-first with depth relative to `parentId`, visiting each child
+ * before its descendants and next sibling. Tolerate cycles and duplicate ids
+ * as in `descendants`. */
 export function descendantTree(
   rows: readonly ActivityRow[], parentId: string,
 ): { row: ActivityRow; depth: number }[] {
@@ -81,21 +75,18 @@ export function descendantTree(
   return out;
 }
 
-/** What the dot beside a spawned child means. Three answers, not two: green
- *  is measured active, red is measured over, and `unknown` is the honest
- *  third — a state this build does not know, or a native row whose harness
- *  has not said — drawn neutral rather than red, because red would be a
- *  claim nobody measured. A native row's outer `state` is never read here. */
+/** Green means measured active and red means measured terminal. Unknown
+ * states or missing native lifecycle evidence stay neutral rather than
+ * asserting termination. Native status never uses the outer `state`. */
 export type SpawnedStatus = 'active' | 'inactive' | 'unknown';
 
 export function spawnedStatus(row: ActivityRow): SpawnedStatus {
   return spawnedPresentation(row.execution_kind, row.state, row.native_state);
 }
 
-/** Groups only top-level residents by the server's opaque workspace key.
- *  Labels and directory paths are presentation data and never participate in
- *  identity. Descendants follow their parent chain even if their own workspace
- *  metadata differs. */
+/** Group top-level residents by opaque server workspace ids. Labels and paths
+ * are presentation data, never identity. Descendants follow parent links even
+ * when their own workspace metadata differs. */
 export function groupWorkspaces(rows: readonly ActivityRow[]): WorkspaceGroup[] {
   const roots = rows.filter((row) => row.parent_id === undefined);
   const grouped = new Map<string, ActivityRow[]>();
@@ -107,17 +98,15 @@ export function groupWorkspaces(rows: readonly ActivityRow[]): WorkspaceGroup[] 
 
   return [...grouped.entries()].map(([id, residents]) => {
     const childIds = new Set<string>();
-    // Finished sub-agents leave the map; the server still counts them on the
-    // parent row (`finished_children`), and the landing counts them with the
-    // live ones. A finished child's own finished children ride with it when
-    // it is listed, so they are not in any map row and are not counted here.
+    // Finished children are absent from the map but counted by their parent's
+    // `finished_children`. Include them with visible children. Descendants of
+    // those finished children appear only in later listings and are not counted here.
     let finished = 0;
     for (const resident of residents) {
       finished += resident.finished_children ?? 0;
       for (const child of descendants(rows, resident.id)) {
         finished += child.finished_children ?? 0;
-        // A found Claude Code is listed in its owner's Spawned pane, so it is
-        // counted with what that pane lists.
+        // Include found Claude Code processes because the Spawned pane lists them.
         if (child.origin === 'tunel-spawned' || child.origin === 'native' || child.origin === 'found') {
           childIds.add(child.id);
         }
@@ -137,14 +126,11 @@ export function groupWorkspaces(rows: readonly ActivityRow[]): WorkspaceGroup[] 
   });
 }
 
-/** Route density uses all extant top-level rows, including stopped ones:
- *  their workspace still exists and needs a route back into its resident.
- *  One resident is the card itself; any more are listed on the card, however
- *  many there are. A third resident used to fold the card into counts behind
- *  a separate chooser page, and the operator, verbatim: "it is not clear when
- *  that new page shows up (why wasn't it there when there were 2 residents?)
- *  ... It would have been better to add the third resident to the landing
- *  page." */
+/** The route includes stopped top-level rows because they still require navigation.
+ * A sole resident opens directly. Adding a third resident opened a separate
+ * chooser even though two residents were inline, making the navigation
+ * change unexpected. Keep multiple residents inline on the landing card at
+ * any count, including the third. */
 export function workspaceRoute(workspace: WorkspaceGroup): WorkspaceRoute {
   if (workspace.totalTopLevel === 1 && workspace.residents[0]) {
     return { kind: 'direct', modelId: workspace.residents[0].id };
@@ -152,9 +138,9 @@ export function workspaceRoute(workspace: WorkspaceGroup): WorkspaceRoute {
   return { kind: 'inline', modelIds: workspace.residents.map((resident) => resident.id) };
 }
 
-/** Pure client-side projection of measured native controls. This decides only
- *  whether a control may be offered; the control plane still fences every
- *  signed request against its current row, generation, and measured adapter. */
+/** Project measured capabilities into offered controls. The control plane
+ * still validates each signed request against current row, generation, and
+ * adapter measurements. */
 export function nativeControls(row: ActivityRow, hasDescendants?: boolean): NativeControls {
   const native = row.execution_kind === 'native';
   const state = row.native_state ?? row.state;
@@ -181,22 +167,19 @@ export function nativeControls(row: ActivityRow, hasDescendants?: boolean): Nati
   };
 }
 
-/** The Spawned pane's row for an owner's unidentified channel: records from
- *  its harness that no sub-agent could be keyed for. It opens like any child,
- *  read-only, on `native-unattributed/<owner>` rather than a trace of its own.
- *  The prefix cannot collide with a real id, which never contains a colon. */
+/** Open unidentified harness records read-only on
+ * `native-unattributed/<owner>`. Prefix the synthetic conversation id with
+ * a colon-containing string because real resident ids cannot contain colons. */
 const UNIDENTIFIED_PREFIX = 'unidentified:';
 
 export function unidentifiedChildId(ownerId: string): string {
   return `${UNIDENTIFIED_PREFIX}${ownerId}`;
 }
 
-/** The owner an unidentified row belongs to, or nothing for any other id. */
 export function unidentifiedOwnerOf(id: string): string | undefined {
   return id.startsWith(UNIDENTIFIED_PREFIX) ? id.slice(UNIDENTIFIED_PREFIX.length) : undefined;
 }
 
-/** The channel a conversation id is read from. */
 export function conversationChannel(id: string): string {
   const owner = unidentifiedOwnerOf(id);
   return owner !== undefined ? `native-unattributed/${owner}` : `trace/${id}`;

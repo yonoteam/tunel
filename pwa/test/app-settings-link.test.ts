@@ -1,13 +1,7 @@
 // @vitest-environment jsdom
-//
-// Settings opens whatever the link is doing. Tapping the gear while the app
-// is still connecting used to throw out of the handler (the device-list ask
-// went straight to a transport that did not exist yet), so the screen never
-// opened. What it asks for on the way in is owed until the link is up, and
-// asked on the next `live`.
-//
-// The connection is a double that, like the real `Conn`, answers `false` /
-// `null` for a send it has no link to carry.
+// Settings must open while connecting without sending through a missing transport.
+// Retain unsent device-list and usage requests and send them on the next `live` event.
+// The connection double returns `false` or `null` for these sends until a link exists.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { ConnEvent } from '../src/conn.js';
 import { generateDeviceKeys } from '../src/identity.js';
@@ -99,7 +93,7 @@ test('Settings opens while connecting, and the device list is asked for and draw
   const drawn = root.querySelector('[data-device="dev-1"]');
   expect(drawn?.textContent).toContain('iPad');
 
-  // Owed once: a later reconnect asks nothing more on its own.
+  // Clear the retained request after sending so later reconnects do not repeat it.
   mocks.onCb!({ kind: 'status', state: 'reconnecting' });
   mocks.onCb!({ kind: 'status', state: 'live' });
   expect(mocks.listCarried).toBe(1);
@@ -125,9 +119,9 @@ test('a list owed to a Settings screen that was closed is not asked for', async 
   expect(mocks.listCarried).toBe(0);
 });
 
-// Rename with no link: Save keeps the field open with the typed text, and
-// nothing reads as renamed. Mutation: have `onRenameDevice` in `app.ts`
-// return nothing on a failed send; the editor closes.
+// A failed rename send must retain the typed field and old device name.
+// Mutation: return nothing from `onRenameDevice` in `app.ts` after a failed send.
+// The editor closes, failing the editor-visibility assertion.
 test('Save with no link keeps the rename field open with the typed name', async () => {
   const root = await start();
   mocks.onCb!({ kind: 'status', state: 'reconnecting' });

@@ -1,8 +1,5 @@
-//! `Cp::resume_resident` and the signed `resume` frame that reaches it.
-//!
-//! Mirrors the harness shape `tests/browse.rs` already uses: a launcher
-//! double standing in for systemd, and `Cp::open`, which touches the
-//! registry and the trace store but binds no socket.
+//! Test resume and signed-frame dispatch with launcher doubles in place of
+//! systemd. One-shot fixtures open the registry and trace store without sockets.
 
 #[path = "support/group.rs"]
 mod owned_group;
@@ -18,8 +15,8 @@ use tunel_cp::testing::{self, deliver_and_settle, CpBuilder, TestCp};
 
 const FAKE_CLAUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-claude.sh");
 
-/// Waits until the holder scan sees `bin` resumed onto `session_id` — the
-/// stand-in has exec'd, so the refusal under test has something to find.
+/// Wait for the stand-in's exec before testing holder refusal, so the scan
+/// can match the harness binary and complete session-id argument.
 #[track_caller]
 fn held_in_proc(session_id: &str, bin: &str) {
     proto::testing::wait("the stand-in to show as holding the session", || {
@@ -27,13 +24,8 @@ fn held_in_proc(session_id: &str, bin: &str) {
     })
 }
 
-/// Records the `LaunchSpec` it was handed instead of starting anything, so a
-/// test can see exactly what a resume asked the launcher to do without the
-/// production code needing to expose that at all.
-///
-/// `last_launch_spec` lives here rather than on a wrapper around `Cp`: the
-/// launcher is the thing that was asked, so it is the honest place for a
-/// record of what it was asked.
+/// The launcher records launch requests at the launcher boundary without
+/// starting processes or adding inspection methods to production `Cp`.
 struct RecordingLauncher {
     last: Mutex<Option<LaunchSpec>>,
 }
@@ -60,11 +52,8 @@ impl ResidentLauncher for RecordingLauncher {
     }
 }
 
-/// Fails every launch, standing in for a broken relaunch attempt — a stale
-/// unit still occupying the name, a resource limit, systemd refusing the
-/// unit file. Its `liveness` answer is fixed per instance so a test can drive
-/// each of the three readings the failure branch's `StartupDeadlinePassed`
-/// event can receive.
+/// Simulate launch errors such as an occupied unit name, exhausted resources
+/// or systemd refusal. Fix liveness per instance to exercise each failure outcome.
 struct FailingLauncher {
     liveness: Liveness,
 }
@@ -84,12 +73,8 @@ impl ResidentLauncher for FailingLauncher {
     }
 }
 
-/// The control plane under test, built through `CpBuilder::open` (registry and
-/// trace store touched, no socket bound), with the recording launcher double
-/// handed back separately: `Cp` only ever holds its launcher behind
-/// `Arc<dyn ResidentLauncher>`, so a test that wants to see what was launched
-/// has to keep its own handle on the concrete double rather than recover one
-/// from `Cp`.
+/// The helper keeps a concrete launcher handle for inspection because `Cp`
+/// stores it behind `Arc<dyn ResidentLauncher>`.
 fn harness() -> (TestCp, Arc<RecordingLauncher>) {
     let launcher = Arc::new(RecordingLauncher {
         last: Mutex::new(None),
@@ -98,10 +83,8 @@ fn harness() -> (TestCp, Arc<RecordingLauncher>) {
     (cp, launcher)
 }
 
-/// A resident under a launcher whose every launch fails, for exercising the
-/// registry write `resume_resident` makes on a launch failure. Returns the
-/// bare `Arc<Cp>` rather than `TestCp`: nothing here needs `last_launch_spec`,
-/// and `Cp::registry_state` is what these tests read instead.
+/// The helper uses one-shot `Cp::open` to inspect registry changes on launch
+/// failure without the recording launcher or socket fixture.
 fn harness_with_failing_launcher(liveness: Liveness) -> (Arc<Cp>, PathBuf, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let builder = CpBuilder::new(tmp.path()).launcher(Arc::new(FailingLauncher { liveness }));
@@ -109,20 +92,14 @@ fn harness_with_failing_launcher(liveness: Liveness) -> (Arc<Cp>, PathBuf, tempf
     (builder.open(), registry_path, tmp)
 }
 
-/// Inserts a resident record directly, bypassing `start_resident` entirely:
-/// these tests are about what `resume_resident` does with a record already on
-/// disk, not about how one gets there.
-///
-/// Session ids may repeat across tests: the scan requires the harness binary's
-/// own name at `argv[0]` and the id as a whole argument, so one test's tooling
-/// cannot be read as another test's live session.
+/// Bypass launch to test resume of existing records. The holder scan matches
+/// the harness binary at `argv[0]` and the complete session-id argument, so
+/// unrelated tooling mentioning an id cannot hold that session.
 fn register(cp: &TestCp, model_id: &str, state: ResidentState, session_id: Option<&str>) {
     register_at(&cp.cfg.registry_path, model_id, state, session_id);
 }
 
-/// The same insert `register` does, taking a registry path directly rather
-/// than a `TestCp` — for the launch-failure tests, which drive a bare `Cp`
-/// with no `RecordingLauncher` behind it.
+/// The helper accepts a registry path for failure tests that use a bare `Cp`.
 fn register_at(
     registry_path: &Path,
     model_id: &str,
@@ -142,11 +119,7 @@ fn register_stopped(cp: &TestCp, model_id: &str, session_id: Option<&str>) {
     register(cp, model_id, ResidentState::Stopped, session_id);
 }
 
-/// The same insert with a harness named, for the tests about a resident that
-/// is not Claude. Kept separate rather than widening `register`: every other
-/// test in this file is about a rule that has nothing to do with which harness
-/// the record is, and reading `Harness::ClaudeCode` at forty call sites would
-/// suggest it does.
+/// Tests use explicit harness selection only when their behavior depends on it.
 fn register_with_harness(
     cp: &TestCp,
     model_id: &str,
@@ -196,8 +169,7 @@ fn register_handed_off(cp: &TestCp, model_id: &str, session_id: Option<&str>) {
     register(cp, model_id, ResidentState::HandedOff, session_id);
 }
 
-/// A resident that was stopped is the whole point of the feature: it must come
-/// back on its own session rather than as a fresh, contextless model.
+/// Resume the existing session to retain its conversation context.
 #[test]
 fn resuming_a_stopped_resident_relaunches_it_on_its_own_session() {
     let (cp, launcher) = harness();
@@ -210,8 +182,7 @@ fn resuming_a_stopped_resident_relaunches_it_on_its_own_session() {
     assert_eq!(spec.prompt, None);
 }
 
-/// The composer on a stopped session sends the operator's first message with
-/// the relaunch, which is what makes typing feel like picking the work back up.
+/// The stopped-session composer sends its first message with the relaunch.
 #[test]
 fn a_resume_carries_the_first_message_as_the_prompt() {
     let (cp, launcher) = harness();
@@ -225,9 +196,8 @@ fn a_resume_carries_the_first_message_as_the_prompt() {
     assert_eq!(spec.resume.as_deref(), Some("sess-prompt-1"));
 }
 
-/// Without a session id there is nothing to resume, and relaunching anyway
-/// would start a brand-new unattended model in the project directory while
-/// telling the phone its work had been picked back up.
+/// Without a session id, launching would start a new unattended conversation
+/// while falsely reporting that existing work had resumed.
 #[test]
 fn a_resident_that_never_reported_a_session_is_not_resumed() {
     let (cp, launcher) = harness();
@@ -240,7 +210,7 @@ fn a_resident_that_never_reported_a_session_is_not_resumed() {
     );
 }
 
-/// Resuming something already running would put two models on one transcript.
+/// Resuming something already running would put two writers on one transcript.
 #[test]
 fn a_running_resident_is_not_resumed_again() {
     let (cp, launcher) = harness();
@@ -259,10 +229,8 @@ fn resuming_an_unknown_model_is_not_found() {
     assert_eq!(cp.resume_resident("nope-0000", None).unwrap(), "not-found");
 }
 
-/// The defect this round exists to remove. A session handed to a terminal that
-/// has since been closed is an ordinary stopped session: nothing is writing its
-/// transcript, and refusing it left the operator with no way back in from the
-/// phone at all.
+/// Once its terminal closes, a handed-off session has no transcript writer
+/// and must be available for pick-up from the phone.
 #[test]
 fn a_handed_off_resident_whose_terminal_has_closed_is_picked_up() {
     let (cp, launcher) = harness();
@@ -274,24 +242,14 @@ fn a_handed_off_resident_whose_terminal_has_closed_is_picked_up() {
     assert_eq!(spec.resume.as_deref(), Some("sess-handoff-closed-1"));
 }
 
-// `resume_resident` itself writes no trace marker on a pick-up. It records
-// what the pick-up owes the trace — `Registry::apply` does that, under the
-// registry lock, in the same save as the state — and the daemon writes it.
-// This file's `harness()` is a bare `Cp::open`: no adapter socket, no accept
-// loop, no real process, and the drain declines to run on it, which is the
-// same refusal a one-shot `tunel-cp resume` gets. `tests/alerts.rs` carries
-// the marker tests instead, against a real daemon and a real second `Cp::open`
-// handle standing in for the one-shot CLI, which is the shape a handoff and
-// its pick-up always run in.
+// The daemon alone appends trace marks. Resume queues a mark atomically
+// with the state through `Registry::apply`. One-shot `Cp::open` has no
+// adapter listener and does not drain marks. Delivery tests in `tests/alerts.rs`
+// use a daemon plus a separate one-shot handle to exercise that division.
 
-/// A pick-up records what it owes the trace even where nothing can write it,
-/// which is the property that lets the transition and the record of it happen
-/// in different processes.
-///
-/// The mark is `picked_up` and not `resumed` because the record was
-/// `HandedOff`: `Launched` is the only transition that can tell a session
-/// coming back from a terminal from one coming back from a stop, since by the
-/// time a harness speaks the from-state is gone.
+/// Queue `MarkKind::PickedUp` even in the one-shot process, for the daemon
+/// to append. The `Launched` transition from `HandedOff` distinguishes pick-up
+/// from ordinary resume before a harness message replaces that source state.
 #[test]
 fn a_pick_up_leaves_its_mark_owed_on_the_record_for_the_daemon_to_write() {
     let (cp, _launcher) = harness();
@@ -315,9 +273,8 @@ fn a_pick_up_leaves_its_mark_owed_on_the_record_for_the_daemon_to_write() {
     );
 }
 
-/// The pairing case, and the reason the two marks are different words: a
-/// session coming back from a plain stop was never held by a terminal, so
-/// nothing about it is a pick-up.
+/// A launch from `Stopped` queues `MarkKind::Resumed`, distinguishing it
+/// from pick-up after a terminal handoff.
 #[test]
 fn a_resume_from_a_plain_stop_owes_the_trace_a_resume_and_not_a_pick_up() {
     let (cp, _launcher) = harness();
@@ -338,11 +295,8 @@ fn a_resume_from_a_plain_stop_owes_the_trace_a_resume_and_not_a_pick_up() {
     );
 }
 
-/// The one case the operator asked to keep refusing: a terminal really is
-/// attached, and resuming would put two writers on one transcript. It is
-/// answered as `in-use` — the same word an ordinary stopped session with a
-/// stray terminal gets — because it is the same fact, and it resolves when the
-/// terminal closes.
+/// A terminal still holding the session would create a second transcript
+/// writer. Refuse as `in-use` until it closes, as for an already stopped session.
 #[test]
 fn a_handed_off_resident_whose_terminal_is_open_is_refused_as_in_use() {
     let (cp, launcher) = harness();
@@ -364,8 +318,8 @@ fn a_handed_off_resident_whose_terminal_is_open_is_refused_as_in_use() {
     assert!(launcher.last_launch_spec().is_none());
 }
 
-/// A kill still in flight is not a completed handover: the resident may be
-/// alive, and its own word says so rather than borrowing another state's.
+/// An unconfirmed handoff kill may leave the resident alive. Refuse with
+/// `handing-off` until that operation settles.
 #[test]
 fn a_handoff_still_in_flight_is_refused_under_its_own_word() {
     let (cp, launcher) = harness();
@@ -383,9 +337,8 @@ fn a_handoff_still_in_flight_is_refused_under_its_own_word() {
     assert!(launcher.last_launch_spec().is_none());
 }
 
-/// Death is unproven, so a relaunch could be the second writer. Refused under a
-/// word of its own rather than as `failed`, which would read as the server
-/// having tried.
+/// Unconfirmed death makes resume unsafe because it could add a transcript
+/// writer. Return `unreachable`, distinguishing refusal from a failed attempt.
 #[test]
 fn an_unreachable_resident_is_not_picked_up() {
     let (cp, launcher) = harness();
@@ -403,8 +356,8 @@ fn an_unreachable_resident_is_not_picked_up() {
     assert!(launcher.last_launch_spec().is_none());
 }
 
-/// The desk's pick-up says what to do in the operator's words, and keeps why
-/// beneath it for whoever reads the whole chain.
+/// The error gives the desk caller the required action and retains the
+/// second-writer explanation in the error chain.
 #[test]
 fn a_desk_pick_up_of_an_unreachable_resident_says_stop_it_first() {
     let (cp, launcher) = harness();
@@ -421,7 +374,6 @@ fn a_desk_pick_up_of_an_unreachable_resident_says_stop_it_first() {
     assert!(launcher.last_launch_spec().is_none());
 }
 
-/// `Starting` and `Running` are different facts and no longer share a word.
 #[test]
 fn a_starting_resident_is_refused_separately_from_a_running_one() {
     let (cp, _launcher) = harness();
@@ -445,13 +397,8 @@ fn a_starting_resident_is_refused_separately_from_a_running_one() {
     );
 }
 
-/// A launch failure does not prove the unit is down — a stale unit still
-/// holding the name from a previous attempt is exactly what makes a launch
-/// fail — so the registry write on failure runs the same
-/// `StartupDeadlinePassed` event reconciliation uses, read from what the
-/// launcher can actually see rather than forced to `Stopped` regardless of
-/// evidence. A launcher that can confirm the unit gone settles the record
-/// `Stopped`, which is what authorizes a retry pick-up or a `forget`.
+/// A launch error does not establish death: an old unit occupying the name
+/// may cause it. Only confirmed absence permits `Stopped`, retry or forget.
 #[test]
 fn a_launch_failure_the_launcher_confirms_gone_settles_stopped() {
     let (cp, registry_path, _tmp) = harness_with_failing_launcher(Liveness::Gone);
@@ -472,13 +419,8 @@ fn a_launch_failure_the_launcher_confirms_gone_settles_stopped() {
     );
 }
 
-/// The launcher could not read the unit at all, so the record settles
-/// `Unreachable` rather than `Stopped` — the same distinction `Unreachable`
-/// exists for everywhere else: a probe that could not tell must not be read
-/// as confirmed death. `Unreachable` refuses both a retry pick-up and a
-/// `forget`; a `Stop` is still available to clear it, so this is not a dead
-/// end, but it is a user-visible state the earlier code never produced
-/// here (that code force-wrote `Stopped` on every launch failure).
+/// An unreadable unit is `Unreachable`, which blocks retry and forget
+/// because death is unconfirmed. Stop remains available to establish absence.
 #[test]
 fn a_launch_failure_the_launcher_cannot_read_settles_unreachable() {
     let (cp, registry_path, _tmp) =
@@ -500,12 +442,8 @@ fn a_launch_failure_the_launcher_cannot_read_settles_unreachable() {
     );
 }
 
-/// The launcher can still see the unit alive despite the reported launch
-/// error — plausible when a stale unit from a previous attempt is what made
-/// the launch fail in the first place. `StartupDeadlinePassed` treats
-/// "alive and silent" as not yet decided, so the record stays `Starting`
-/// rather than being written off; the next reconciliation re-evaluates it
-/// once the deadline has genuinely passed.
+/// A launch error can coexist with a live unit occupying the name. Leave
+/// that silent unit `Starting` for reconciliation rather than declaring it stopped.
 #[test]
 fn a_launch_failure_the_launcher_still_sees_it_alive_stays_starting() {
     let (cp, registry_path, _tmp) = harness_with_failing_launcher(Liveness::Alive);
@@ -526,21 +464,16 @@ fn a_launch_failure_the_launcher_still_sees_it_alive_stays_starting() {
     );
 }
 
-/// Refuses a session with a live process attached, documented in
-/// `Cp::resume`'s bail arm as "two processes on one session corrupt the
-/// transcript". `HandedOff` and `Stopped` are the two resting states that
-/// reach this same liveness check —
-/// `a_handed_off_resident_whose_terminal_is_open_is_refused_as_in_use` pins
-/// it for `HandedOff`, and this test pins it for `Stopped`.
+/// Both `HandedOff` and `Stopped` must check for a live transcript writer.
+/// The handed-off holder test covers the first, and this test covers the second.
 #[test]
 fn a_resident_whose_session_still_has_a_live_process_is_not_resumed() {
     let (cp, launcher) = harness();
     let session_id = "resume-in-use-test-session-3f2a";
     register_stopped(&cp, "proj-aaaa", Some(session_id));
 
-    // Stands in for a forgotten `claude --resume <session_id>` left open in a
-    // terminal: the configured harness binary, with the session id as one of
-    // its arguments, which is what the /proc scan looks for.
+    // The stand-in matches a terminal left open with the harness binary
+    // and session id as a complete argument, as required by the `/proc` scan.
     let holder = Group::spawn(
         std::process::Command::new(FAKE_CLAUDE)
             .arg("--resume")
@@ -555,13 +488,9 @@ fn a_resident_whose_session_still_has_a_live_process_is_not_resumed() {
     drop(holder);
 }
 
-/// A resident the operator stopped is stale by construction — that gap is the
-/// whole point of resuming it — so its record is already past every deadline
-/// (here, the fixed zero `register` seeds every record with). The `Starting`
-/// write is what restarts the clock reconciliation ages by; without it the
-/// next pass sees a `Starting` record long past the startup deadline with no
-/// shim connected yet, and answers on the launcher alone while the resident is
-/// actually coming up.
+/// Reset `state_since` when resuming an old stopped record. Otherwise the
+/// next sweep could treat its new `Starting` state as overdue before the shim
+/// reconnects. The fixture uses zero to ensure that an omitted stamp is detected.
 #[test]
 fn a_resumed_resident_survives_reconciliation_before_its_shim_reconnects() {
     let (cp, _launcher) = harness();
@@ -577,15 +506,9 @@ fn a_resumed_resident_survives_reconciliation_before_its_shim_reconnects() {
     );
 }
 
-/// A `resume` frame as it reaches the control plane: `tunneld` has already
-/// checked the signature over the envelope, and the payload it covers is the
-/// JSON string these tests vary.
-///
-/// A payload naming no `issued_at` is stamped with the clock here: a command
-/// that says nothing about when it was signed is refused as stale by both
-/// daemons, so an unstamped one never reaches this end and a fixture without
-/// one would be exercising the freshness check rather than the field it varies.
-/// A payload that sets the field keeps what it set.
+/// The boundary has verified the signature over the payload string, not
+/// the outer frame. Add `issued_at` only when absent so freshness refusal
+/// does not conceal the field validation under test.
 fn resume_frame(payload: serde_json::Value) -> proto::frame::Frame {
     let mut payload = payload;
     if let Some(obj) = payload.as_object_mut() {
@@ -607,30 +530,17 @@ fn resume_frame(payload: serde_json::Value) -> proto::frame::Frame {
     }
 }
 
-/// A body signed for one action must not be usable as another. The handler
-/// reads the action from inside the signed payload, and this is what proves
-/// it: a payload whose inner action is `launch` must not resume anything when
-/// it arrives wearing a `resume` frame's kind.
-///
-/// The payload names a `model_id` for a resident that is genuinely registered
-/// and resumable (`proj-aaaa`, stopped, with a session) rather than an absent
-/// one: were the inner action check to be deleted, `resume_resident` would
-/// have everything it needs to actually resume it. That is what makes both
-/// assertions below load-bearing — an earlier version of this test named no
-/// `model_id`, under which a deleted check still routed to `resume_resident("")`
-/// and came back `not-found`, so the launcher assertion held regardless of
-/// whether the action was ever checked.
-///
-/// Observed on the ack and on the launcher, not on the registry: the resume is
-/// carried out on a worker thread, and `testing::deliver` returns before it
-/// has reached the registry, so a registry read taken straight afterwards
-/// would say nothing about whether the action was checked — exactly the gap
-/// that let the equivalent check for `launch` pass once while checking
-/// nothing. Waiting for the worker via `testing::wait_for_inbound_workers`
-/// before asserting is what makes this test actually observe the refusal
-/// instead of assuming it: with the wait removed, or with the inner check it
-/// verifies deleted, both assertions below fail, which is how this was
-/// confirmed to be a real test rather than one that cannot fail.
+/// The unsigned frame kind cannot authorize an action different from the
+/// signed payload's action. Name a genuinely resumable resident so deleting
+/// the action check would launch it, rather than failing for an unrelated id.
+/// Wait for the inbound worker before checking acknowledgements and launcher
+/// calls: an immediate registry read could pass before the worker runs.
+/// An earlier version of this test named no `model_id`, under which a deleted
+/// check still routed to `resume_resident("")` and came back `not-found`, so the
+/// launcher assertion held regardless of whether the action was ever checked.
+/// With the wait removed, or with the inner check it verifies deleted, both
+/// assertions below fail, which is how this was confirmed to be a real test
+/// rather than one that cannot fail.
 #[test]
 fn a_body_signed_for_a_launch_is_refused_as_a_resume() {
     let (cp, launcher) = harness();
@@ -649,9 +559,8 @@ fn a_body_signed_for_a_launch_is_refused_as_a_resume() {
         })),
     );
 
-    // Not even an ack: a payload asking for something else is not a resume
-    // this server has been asked to answer, so there is nothing to answer it
-    // with.
+    // A cross-action payload receives no `resume_ack` because it is not an
+    // authorized resume request.
     assert_eq!(
         link.bodies("resume_ack"),
         Vec::<serde_json::Value>::new(),
@@ -663,19 +572,10 @@ fn a_body_signed_for_a_launch_is_refused_as_a_resume() {
     );
 }
 
-// --- Which harness a record is, on the paths that name one -----------------
-
-/// The line `tunel-cp handoff` prints is what the operator types. A hardcoded
-/// `claude --resume` against a Codex thread id sends them to a harness that has
-/// never heard of it, and the mistake is only visible once they have already
-/// closed the session down — the kill happens before the line is printed.
-///
-/// **`codex resume <id>` is an assumption, not a measured fact.** The id is the
-/// right one: `thread.id` and `thread.sessionId` are the same string on a
-/// persisted thread, so the registry stores what `codex resume` takes as its
-/// first positional argument. What nothing has yet shown is that `codex resume`
-/// accepts it at all. This test pins the string the daemon emits so the day
-/// that is measured, one assertion moves rather than an investigation starting.
+/// Handoff prints the terminal command after stopping the unit. Sending a
+/// Codex thread id to Claude would strand the operator at the wrong harness.
+/// The Codex CLI help measured on 27 August 2026 accepts a UUID session id
+/// for `codex resume`. This test checks the emitted command, not CLI execution.
 #[test]
 fn a_codex_handoff_names_the_command_that_actually_opens_that_thread() {
     let (cp, _launcher) = harness();
@@ -693,8 +593,8 @@ fn a_codex_handoff_names_the_command_that_actually_opens_that_thread() {
     );
 }
 
-/// The other half, and the one that would otherwise be broken silently by a
-/// per-harness command: a Claude record still gets the line it always got.
+/// Check Claude too so choosing a per-harness command cannot replace
+/// its `--resume` form with Codex's positional form.
 #[test]
 fn a_claude_handoff_is_unchanged() {
     let (cp, _launcher) = harness();
@@ -706,11 +606,8 @@ fn a_claude_handoff_is_unchanged() {
     );
 }
 
-/// The refusal path names a command too, and it is the one the operator reads
-/// when the handoff could *not* confirm the kill — the moment they are most
-/// likely to go and open the session by hand. A refusal naming `claude
-/// --resume` for a Codex thread is the same defect as the success path's, in
-/// the place it does the most damage.
+/// A handoff whose kill is unconfirmed must still name the record's harness
+/// in its error. Otherwise a manual recovery command targets the wrong harness.
 #[test]
 fn a_codex_handoff_that_cannot_confirm_the_kill_still_names_codex() {
     let tmp = tempfile::tempdir().unwrap();
@@ -766,10 +663,8 @@ fn a_codex_handoff_that_cannot_confirm_the_kill_still_names_codex() {
     );
 }
 
-/// A pick-up has to relaunch the binary the record is, not the one the config
-/// happens to call its default. Getting this wrong is invisible from the
-/// phone: the row goes to `starting`, a resident really does come up, and it
-/// is the wrong program on the wrong thread id.
+/// Choose the record's harness on pick-up. A launch of the configured default
+/// could appear successful while running the wrong program with that session id.
 #[test]
 fn a_codex_resume_relaunches_the_codex_binary() {
     let launcher = Arc::new(RecordingLauncher {
@@ -795,8 +690,7 @@ fn a_codex_resume_relaunches_the_codex_binary() {
     assert_eq!(spec.harness_bin, "/nonexistent/codex");
 }
 
-/// The complement, which is what catches a change that hands every relaunch
-/// the same binary.
+/// Check both harnesses so always relaunching one binary cannot pass.
 #[test]
 fn a_claude_resume_still_relaunches_the_claude_binary() {
     let launcher = Arc::new(RecordingLauncher {
@@ -816,14 +710,9 @@ fn a_claude_resume_still_relaunches_the_claude_binary() {
     assert_eq!(spec.harness_bin, "/nonexistent/claude");
 }
 
-/// The whole point of the field on the wire: a phone that signs
-/// `harness: "codex"` gets a Codex resident. Without this the operator taps
-/// Codex, a resident starts, and nothing anywhere says it is the wrong harness
-/// — the ack says `started`, the row appears, and the trace is Claude's.
-///
-/// Asserted on the registry *and* on the spec, because they are two different
-/// hardcodings in two different places and either one alone leaves the other
-/// silently wrong.
+/// Inspect both the launch spec and the registry. Either can independently
+/// default to Claude despite a signed Codex selection, breaking the current
+/// launch or later handoffs and resumes.
 #[test]
 fn a_launch_signed_for_codex_starts_a_codex_resident() {
     let tmp = tempfile::tempdir().unwrap();
@@ -870,9 +759,8 @@ fn a_launch_signed_for_codex_starts_a_codex_resident() {
     );
 }
 
-/// A phone built before the field existed signs no harness at all, and the
-/// harness it meant is the only one that existed. This is the compatibility
-/// half, and it is what a defaulting mistake in the *other* direction breaks.
+/// Payloads predating harness selection omit the field and require Claude
+/// Code as the compatibility default.
 #[test]
 fn a_launch_naming_no_harness_starts_a_claude_resident() {
     let tmp = tempfile::tempdir().unwrap();
@@ -908,10 +796,8 @@ fn a_launch_naming_no_harness_starts_a_claude_resident() {
     assert_eq!(spec.harness_bin, "/nonexistent/claude");
 }
 
-/// The same shape `resume_frame` builds, for the other kind. The signature is
-/// not checked at this seam — `tunneld` does that — so what this exercises is
-/// the handler reading the harness out of the signed payload rather than off
-/// the frame around it, which nothing signed.
+/// Signature verification belongs to `tunneld`. This fixture tests reading
+/// the harness from the signed payload rather than the unsigned outer frame.
 fn launch_frame(payload: serde_json::Value) -> proto::frame::Frame {
     proto::frame::Frame {
         kind: "launch".into(),
@@ -919,7 +805,6 @@ fn launch_frame(payload: serde_json::Value) -> proto::frame::Frame {
     }
 }
 
-/// Confirms nothing stopped, so `handoff` takes its refusal branch.
 struct FailingStopLauncher;
 
 impl ResidentLauncher for FailingStopLauncher {
@@ -937,17 +822,10 @@ impl ResidentLauncher for FailingStopLauncher {
     }
 }
 
-/// The keyboard-holder scan reads the *record's* harness, not the config's
-/// default. With the record's harness ignored, a Codex thread is scanned for
-/// under Claude's binary name, which nothing running Codex will ever match —
-/// so the check answers "free" for every Codex session, always.
-///
-/// **This is a weakening, not protection.** Even read correctly, the scan wants
-/// the thread id as a whole argument of a process whose `argv[0]` is the Codex
-/// binary; `codex resume` reached through its picker or with `--last` puts no
-/// thread id in argv at all. What is pinned here is that the check consults the
-/// right binary — the narrow case where the id was typed out is the only one it
-/// can see.
+/// Select the record's harness binary for holder scans. Scanning for Claude
+/// would miss a running Codex session. The scan still matches only ids present
+/// as complete argv arguments. Picker and `--last` resumes omit the id and
+/// therefore remain undetectable by this check.
 #[test]
 fn the_keyboard_holder_scan_reads_the_records_own_harness() {
     let fixture = FAKE_CLAUDE;
@@ -956,9 +834,8 @@ fn the_keyboard_holder_scan_reads_the_records_own_harness() {
     });
     let cp = CpBuilder::new_temp_with(|b| {
         b.launcher(launcher.clone())
-            // Deliberately crossed: the *only* binary name a live process here
-            // can match is the one declared for Codex, so a scan that reaches
-            // for `claude_bin` finds nothing and reports the session free.
+            // Only the configured Codex binary matches the stand-in. Using
+            // `claude_bin` would incorrectly report that the session is free.
             .claude_bin("/nonexistent/claude")
             .codex_bin(fixture)
     });
@@ -989,8 +866,6 @@ fn the_keyboard_holder_scan_reads_the_records_own_harness() {
     assert!(launcher.last_launch_spec().is_none());
 }
 
-/// A server whose sandbox is missing: every launch is refused as the sandbox
-/// being unavailable, and nothing is left running.
 struct NoSandboxLauncher;
 
 impl ResidentLauncher for NoSandboxLauncher {
@@ -1012,10 +887,9 @@ impl ResidentLauncher for NoSandboxLauncher {
     }
 }
 
-/// A pick-up from the phone on a server whose sandbox cannot be used is
-/// answered with its own word, so the phone can say what to do about it,
-/// and the record is settled exactly as any failed pick-up's: confirmed
-/// gone, so `Stopped`, ready for a pick-up once the desk has fixed it.
+/// The daemon reports `sandbox-unavailable` so the phone can explain desk
+/// repair. It keeps the stopped record available for another pick-up after the
+/// repair.
 #[test]
 fn a_pick_up_without_a_sandbox_is_answered_with_its_own_word() {
     let cp = CpBuilder::new_temp_with(|b| b.launcher(Arc::new(NoSandboxLauncher)));
@@ -1049,10 +923,9 @@ fn a_pick_up_without_a_sandbox_is_answered_with_its_own_word() {
 const SANDBOX_SENTENCE: &str =
     "The sandbox on the server is missing or out of date. Run the installer again at the desk.";
 
-/// A server whose sandbox can be taken away and given back: while `refusing`
-/// every launch is refused as the sandbox being unavailable and nothing is
-/// started. A refused unit's probes are answered from `refused_liveness` in
-/// order, the last answer repeating. A launch it let through reads as alive.
+/// The launcher simulates sandbox loss and repair. Refused-unit probes consume
+/// configured liveness answers, repeating the final one. Accepted launches
+/// report alive.
 struct SwitchedSandboxLauncher {
     refusing: std::sync::atomic::AtomicBool,
     refused_liveness: Mutex<std::collections::VecDeque<Liveness>>,
@@ -1108,7 +981,6 @@ impl ResidentLauncher for SwitchedSandboxLauncher {
     }
 }
 
-/// A control plane under `launcher` that may launch into `<tmp>/root/proj`.
 fn launching_harness(
     launcher: Arc<SwitchedSandboxLauncher>,
 ) -> (TestCp, PathBuf, tempfile::TempDir) {
@@ -1147,13 +1019,9 @@ fn names_in_registry(cp: &TestCp) -> Vec<String> {
         .collect()
 }
 
-/// The operator's ruling for a refused launch: free the name. A launch the
-/// sandbox refused started nothing, and the launcher confirms the unit gone,
-/// so its row goes, and the same name launches once the sandbox is back.
-///
-/// Mutation: skip the removal after a confirmed-gone launch error. Run: the
-/// row is still in the registry and the second launch is refused as the name
-/// already in use.
+/// Remove a sandbox-refused launch only after confirming the unit gone,
+/// freeing its name for a later launch. Omitting removal was shown to retain
+/// the row and reject the retry as a name conflict.
 #[test]
 fn a_refused_launch_frees_its_name_for_the_next_launch() {
     let launcher = SwitchedSandboxLauncher::new(Liveness::Gone);
@@ -1179,11 +1047,9 @@ fn a_refused_launch_frees_its_name_for_the_next_launch() {
     assert_eq!(names_in_registry(&cp), vec!["reporter".to_string()]);
 }
 
-/// The row is the stop target, so only a unit the launcher confirms gone
-/// gives it up, on a probe of its own. Here the probe that settles the
-/// failed launch reads the unit gone, and the one asked before the removal
-/// cannot read it: the row stays, and the phone is still told why the launch
-/// was refused.
+/// The daemon retains the row as a stop target if the removal-time probe cannot
+/// confirm absence, even when an earlier probe reported gone. The refusal must
+/// still explain the launch failure.
 ///
 /// Mutation: remove the row whatever the launcher answers. Run: the row is
 /// gone.
@@ -1202,18 +1068,13 @@ fn a_refused_launch_the_launcher_cannot_confirm_gone_keeps_its_row() {
     assert_eq!(names_in_registry(&cp), vec!["reporter".to_string()]);
 }
 
-/// The operator's ruling for a refused pick-up: keep the history. The record
-/// goes back to the state, label and stamp it had before the pick-up, never
-/// to "Never started", and the trace keeps the pick-up's own line and gains
-/// one stopped line saying why it did not come back. The held period the
-/// pick-up owed stays owed. Both resting states a pick-up starts from are
-/// checked, a refusal that is not the sandbox's reads as the failed start it
-/// is, and a native child of the session is told its owner failed in the
-/// same transaction.
-///
-/// Mutations, each caught here: apply the startup-deadline event instead of
-/// the restore (the handed-off state and the label are wrong); drop
-/// `owe_native_owner_outcome` from the restore (the child has no debt).
+/// Restore the pre-pick-up state, label and timestamp after a confirmed
+/// failed launch. Preserve the pending held-period import and the pick-up mark,
+/// then queue one stopped mark with the failure reason. Record a native owner's
+/// `Failed` outcome in the same transaction. Test both source states and sandbox
+/// and other start failures. Applying the startup-deadline event instead of
+/// restoration was shown to change the handed-off state and label incorrectly.
+/// Omitting `owe_native_owner_outcome` was shown to lose the child's pending outcome.
 #[test]
 fn a_refused_pick_up_keeps_the_sessions_state_label_and_history() {
     struct Case {

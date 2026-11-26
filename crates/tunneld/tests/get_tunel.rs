@@ -1,4 +1,5 @@
-//! Signed local downloads with recording package and privilege boundaries.
+//! These tests exercise signed local downloads while recording package and privilege
+//! operations.
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt as _};
 use std::path::{Path, PathBuf};
@@ -195,7 +196,7 @@ fi
             "tunel-wg-helper",
             "tunel-sandbox",
         ] {
-            // Ordinary automatic fixture copies. Never change the shared hard link.
+            // Copy fixture programs without modifying the shared hard link.
             fs::copy(
                 binary.parent().unwrap().join(name),
                 tree.join("target/release").join(name),
@@ -665,8 +666,8 @@ fn relative_prefix_update_keeps_the_same_configs_and_identity_without_questions(
     f.assets();
     let name = "relative prefix";
     let prefix = f.root.join(name);
-    // Seed the caller's installation using an absolute path so this test
-    // independently reaches the update boundary on the old bootstrap.
+    // Seed the installation with an absolute prefix so a relative first-install failure
+    // cannot mask the relative update case.
     let mut first = f.command();
     first.arg("--yes").env("PREFIX", &prefix);
     assert!(f.run(first).status.success());

@@ -1,12 +1,13 @@
-//! Resolve possible path links from fresh disk state, without retaining an index.
+//! Resolves candidate path links against the disk on every request, without
+//! keeping an index.
 //!
-//! Lexical spellings choose which question to ask; [`crate::read::resolve`]
-//! remains the interpreter that decides whether a hit is inside the file root.
+//! Lexical normalisation only chooses which path to look up.
+//! [`crate::read::resolve`] decides whether that path is inside the file root.
 use std::path::{Path, PathBuf};
 
 use proto::payload::ResolvedPath;
 
-/// Bound one suffix search's work, independently of the number of candidates.
+/// Bounds one suffix search's work, independently of the number of candidates.
 /// Host measurements on 12 November 2026, using this Rust walk and 32 absent
 /// suffix candidates in an optimized probe, with the skip list below:
 ///
@@ -19,11 +20,13 @@ use proto::payload::ResolvedPath;
 /// | same | 100k | 100000/163.360 | 100000/303.392 |
 /// | same | 150k | 150000/247.731 | 150000/471.044 |
 ///
-/// The largest measured cap fits comfortably inside one third of the phone's
-/// 10000 ms answer deadline. Incomplete walks never decide uniqueness.
+/// The largest measured cap took under half a second, within one third of the
+/// phone's 10000 ms answer deadline. A walk that stops at the cap never
+/// decides that a match is unique.
 pub const RESOLVE_WALK_MAX_ENTRIES: usize = 150_000;
 
-/// Exactly the skip list used when the walk was measured. Exact requests still reach files in these dirs.
+/// The skip list used when the walk was measured. Only the suffix walk skips
+/// these directories. An exact spelling still resolves a file inside them.
 pub const RESOLVE_SKIP_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -53,7 +56,8 @@ pub enum ResolveReason {
     Outside,
 }
 
-/// Remove a trailing `:N`, `:N-M`, or `:N:C`, without interpreting filenames.
+/// Removes a trailing `:N`, `:N-M` or `:N:C`, without interpreting the file
+/// name.
 pub fn strip_line_suffix(s: &str) -> &str {
     let Some((head, tail)) = s.rsplit_once(':') else {
         return s;
@@ -77,8 +81,9 @@ pub fn strip_line_suffix(s: &str) -> &str {
 
 type Resolution = (Option<String>, ResolveReason);
 
-/// Resolve candidates in order, with at most one bounded, fresh walk per call.
-/// A refused root answers no links, just as a refused session read does.
+/// Resolves the candidates in order, with at most one bounded walk per call.
+/// A root that `read::session_root` refuses yields no links, as a refused
+/// session read does.
 pub fn resolve_candidates(root: &Path, candidates: &[String]) -> Vec<Resolution> {
     let Ok(root) = crate::read::session_root(root) else {
         return vec![(None, ResolveReason::Unreadable); candidates.len()];
@@ -110,9 +115,9 @@ pub fn resolve_candidates(root: &Path, candidates: &[String]) -> Vec<Resolution>
             results[index] = answer_for(&root, &path);
             continue;
         }
-        // An absolute spelling is tried here by its root-relative tail, as
-        // before; a relative one is normalised against the git root itself,
-        // so its `..` may not climb above that root.
+        // An absolute spelling is tried here by its root-relative tail. A
+        // relative one is normalised against the git root, so its `..` may
+        // not climb above that root.
         let git_spelling = if candidate.starts_with('/') {
             requested.as_deref()
         } else {
@@ -142,8 +147,9 @@ pub fn resolve_candidates(root: &Path, candidates: &[String]) -> Vec<Resolution>
         return results;
     }
 
-    // Two spellings suffice to prove ambiguity. Nothing about one call is
-    // reused by the next: a file created between draws changes the answer.
+    // Two matches are enough to show ambiguity, so each candidate stops
+    // collecting at two. Nothing is reused by the next call, because a file
+    // created between draws changes the answer.
     let mut hits: Vec<Vec<PathBuf>> = vec![Vec::new(); pending.len()];
     let pending: Vec<(usize, &str)> = pending
         .iter()
@@ -174,9 +180,9 @@ pub fn resolve_candidates(root: &Path, candidates: &[String]) -> Vec<Resolution>
 }
 
 /// Remove `.` and empty components and apply `..` lexically, keeping a
-/// leading `/`. A `..` with nothing left to remove climbs above where the
-/// spelling starts, and the answer is `None`. This decides only the spelling;
-/// `read::resolve` stays the one check of where it lands on disk.
+/// leading `/`. A `..` with nothing left to remove climbs above the start of
+/// the spelling, and the result is `None`. This decides only the spelling.
+/// `read::resolve` remains the only check of where it lands on disk.
 fn normalise(spelling: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     for part in spelling.split('/') {
@@ -232,8 +238,9 @@ fn suffix_candidate(candidate: &str) -> bool {
 }
 
 fn suffix_matches(relative: &Path, candidate: &str) -> bool {
-    // A non-UTF-8 parent does not make a second matching file disappear.
-    // Only converting the unique answer requires a wire-carriable spelling.
+    // Components are compared as `OsStr`, so a match under a non-UTF-8 parent
+    // still counts towards ambiguity. Only the unique answer must convert to a
+    // spelling the wire can carry.
     let mut components = relative.components().rev();
     candidate
         .rsplit('/')

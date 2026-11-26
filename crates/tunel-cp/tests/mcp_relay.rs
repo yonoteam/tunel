@@ -183,8 +183,8 @@ fn any_codex_version_that_names_itself_first_is_admitted() {
 
 #[test]
 fn a_named_codex_first_line_is_admitted_however_much_noise_follows_it() {
-    // Stderr is merged into the probe's output, and an update that warns at
-    // length after its version line must not lose the tools for it.
+    // Version detection must tolerate long warnings after the version line because stderr
+    // shares the probe output.
     for noise in [300, 70_000] {
         let output = format!("codex-cli 0.162.1\n{}", "W".repeat(noise));
         let (dir, codex) = fake_codex_version(&output, "true");
@@ -197,7 +197,6 @@ fn a_named_codex_first_line_is_admitted_however_much_noise_follows_it() {
             "refused a named first line followed by {noise} bytes of noise"
         );
     }
-    // No complete first line inside the bound is still refused.
     let (dir, codex) = fake_codex_version(&format!("codex-cli {}", "9".repeat(300)), "true");
     assert!(!mcp::codex_mcp_supported_with_home_parent(
         codex.to_str().unwrap(),
@@ -225,7 +224,7 @@ fn binaries_whose_first_line_does_not_name_codex_disable_config_and_relay() {
         "unrecognized 0.157.0",
         "codex-cli",
         "",
-        // The other harness, answering truthfully, is not Codex.
+        // A truthful Claude version response must not enable Codex tools.
         "2.1.296 (Claude Code)",
     ] {
         let (dir, codex) = fake_codex_version(output, "true");
@@ -415,8 +414,7 @@ fn relay_replies_pending_without_waiting_for_a_long_operation_to_finish() {
         )
         .unwrap();
         writer.write_all(b"\n").unwrap();
-        // The mock durable operation stays queued until after the relay caller
-        // has received the pending id.
+        // Keep the durable operation queued until the relay caller receives its pending id.
         finish_rx.recv().unwrap();
     });
 

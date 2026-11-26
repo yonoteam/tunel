@@ -1,13 +1,6 @@
-//! The helper answered over its real socket, by its real binary.
-//!
-//! Every test here runs the compiled `tunel-wg-helper`, not a function call
-//! into its library: what is being checked is that a request arriving on a
-//! socket produces the right answer and the right side effects, and half of
-//! the ways this can be wrong (a mis-parsed envelope, a check skipped in the
-//! wiring, a reply that never gets written) are invisible to a unit test.
-//!
-//! `wg` is a stub script the test writes. That is the only seam — the config,
-//! the registry and the socket are all real files handled by the real code.
+//! Run the compiled helper over its real socket to check envelope parsing,
+//! validation order, reply delivery and side effects that library tests cannot
+//! exercise. Only `wg` is stubbed. The config, registry and socket use real files.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -20,8 +13,7 @@ const PEER_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 const PEER_B: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
 
 fn helper_bin() -> PathBuf {
-    // The same convention the other integration suites use: the test binary
-    // lives beside the crate's own binaries.
+    // The integration binary is beside the crate binaries, possibly under `deps`.
     let mut p = std::env::current_exe().expect("test exe");
     p.pop();
     if p.ends_with("deps") {
@@ -30,9 +22,8 @@ fn helper_bin() -> PathBuf {
     p.join("tunel-wg-helper")
 }
 
-/// A stub `wg`. Prints a fixed `allowed-ips` table for `show`, and appends
-/// every `set` invocation to a file so a test can assert what root was asked
-/// to run.
+/// The stub records `set` invocations so tests can check the privileged
+/// commands issued. The `show` result is fixed independently of those calls.
 fn write_wg_stub(dir: &Path, table: &str) -> PathBuf {
     let stub = dir.join("wg-stub.sh");
     let calls = dir.join("wg-calls.txt");
@@ -86,12 +77,10 @@ impl Drop for Stack {
     }
 }
 
-/// Boots the real helper against temporary everything.
 fn boot(table: &str) -> Stack {
     boot_in(tempfile::tempdir().unwrap(), table)
 }
 
-/// `boot`, with every file the helper touches in `tmp`.
 fn boot_in(tmp: tempfile::TempDir, table: &str) -> Stack {
     let dir = tmp.path().to_path_buf();
     let keys = Keys::generate();
@@ -142,14 +131,11 @@ fn boot_in(tmp: tempfile::TempDir, table: &str) -> Stack {
         .spawn()
         .expect("spawn the helper");
 
-    // Readiness is the helper's own word that it listens, not the socket
-    // file. `UnixListener::bind` is `bind()` then `listen()`, and the path
-    // exists from `bind()`: a connect in between is refused, which is what a
-    // wait on `socket.exists()` let through under load. The helper logs
-    // `wg helper listening` (to stdout) only after `bind_socket` returns.
-    // The thread keeps draining the pipe for the helper's whole life, so a
-    // full pipe can never block it, and passes every line on to the test's
-    // own output.
+    // Wait for the listening log, not the socket path. The path exists after
+    // `bind()` but before `listen()`, so checking existence allowed refused
+    // connections under load. The log follows `bind_socket` returning.
+    // Keep draining stdout for the helper's lifetime so a full pipe cannot block
+    // it, and forward lines to the test output for diagnosis.
     let (listening_tx, listening) = std::sync::mpsc::channel::<()>();
     let stdout = child.stdout.take().expect("the helper's stdout");
     std::thread::spawn(move || {
@@ -162,8 +148,8 @@ fn boot_in(tmp: tempfile::TempDir, table: &str) -> Stack {
         }
     });
 
-    // Built before the wait so a helper that never binds is killed by `Drop`
-    // when the wait panics, rather than outliving the test.
+    // Construct the guard before waiting so a readiness panic kills the helper
+    // through `Drop` rather than leaving it running.
     let mut stack = Stack {
         _dir: tmp,
         dir,
@@ -187,7 +173,7 @@ fn boot_in(tmp: tempfile::TempDir, table: &str) -> Stack {
 }
 
 impl Stack {
-    /// A well-formed request, signed the way the control plane signs one.
+    /// Sign the payload as the phone does before the tunnel daemon forwards it.
     fn request(&self, ip: &str, last_seen_at: u64) -> serde_json::Value {
         let payload = serde_json::json!({
             "action": "revoke_device",
@@ -227,13 +213,9 @@ impl Stack {
     }
 }
 
-/// The whole happy path: the peer leaves the interface *and* the file, and
-/// the answer names the key that went.
-///
-/// Both halves are asserted because either alone is a way to be wrong that
-/// looks like success — a peer removed from the file but not the interface
-/// keeps carrying traffic until the next reboot, and one removed from the
-/// interface but not the file comes back on the next `wg-quick up`.
+/// Check both removal effects: deleting only the config block leaves traffic
+/// flowing until restart, while removing only the live peer restores it on
+/// the next `wg-quick up`. Also check the reply identifies the removed key.
 #[test]
 fn a_verified_request_removes_the_peer_from_the_interface_and_the_file() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n{PEER_B}\t10.7.0.3/32\n"));
@@ -255,11 +237,8 @@ fn a_verified_request_removes_the_peer_from_the_interface_and_the_file() {
     assert!(after.contains("ListenPort = 51820"));
 }
 
-/// A signature by the wrong key is refused, and **nothing runs**.
-///
-/// The second half is the one that matters. A helper that checked the
-/// signature after shelling out would already have removed a peer by the time
-/// it decided the request was forged.
+/// Check that refusal of a forged signature causes no `wg` removal or config
+/// change. Verification after removal would disconnect the peer before refusing.
 #[test]
 fn a_forged_signature_is_refused_before_anything_runs() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
@@ -281,8 +260,8 @@ fn a_forged_signature_is_refused_before_anything_runs() {
     assert!(std::fs::read_to_string(&s.conf).unwrap().contains(PEER_A));
 }
 
-/// A device may only revoke itself: a signature by A over "revoke A" put in
-/// an envelope naming B is refused.
+/// The signed target must match the envelope target. Enrolment of the signing
+/// device does not permit changing the target after signing.
 #[test]
 fn one_devices_signature_cannot_revoke_another() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
@@ -293,8 +272,7 @@ fn one_devices_signature_cannot_revoke_another() {
     assert_eq!(wg_calls(&s.dir), "");
 }
 
-/// A key that verifies but signs a payload for a different action is refused.
-/// A signature is authority to do one thing, not authority in general.
+/// A valid signature for another action must not authorize revocation.
 #[test]
 fn a_payload_signed_for_another_action_is_refused() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
@@ -310,8 +288,6 @@ fn a_payload_signed_for_another_action_is_refused() {
     assert_eq!(wg_calls(&s.dir), "");
 }
 
-/// An address the live interface does not hold is `unknown-address`, and
-/// nothing is touched.
 #[test]
 fn an_address_no_peer_holds_is_unknown() {
     let s = boot(&format!("{PEER_B}\t10.7.0.3/32\n"));
@@ -321,9 +297,8 @@ fn an_address_no_peer_holds_is_unknown() {
     assert!(std::fs::read_to_string(&s.conf).unwrap().contains(PEER_A));
 }
 
-/// The server's own tunnel address is refused, and refused *before* the
-/// interface is even consulted. It is the route the operator reaches the
-/// machine on.
+/// Protect the address the operator uses to reach the machine. Refuse it
+/// before querying the interface.
 #[test]
 fn the_servers_own_address_is_never_removable() {
     let s = boot(&format!("SERVERKEY=\t10.7.0.1/32\n{PEER_A}\t10.7.0.2/32\n"));
@@ -332,11 +307,8 @@ fn the_servers_own_address_is_never_removable() {
     assert_eq!(wg_calls(&s.dir), "");
 }
 
-/// A peer enrolled *after* the record was last used belongs to a different
-/// device: the address was freed and reissued. Refused.
-///
-/// `PEER_B`'s block in `conf_text` is dated far in the future, so a request
-/// carrying an ordinary `last_seen_at` cannot be about it.
+/// A newer peer enrolment indicates address reuse by another device.
+/// The `PEER_B` block is dated far in the future relative to `last_seen_at`.
 #[test]
 fn a_peer_enrolled_after_the_record_is_refused() {
     let s = boot(&format!("{PEER_B}\t10.7.0.3/32\n"));
@@ -349,9 +321,9 @@ fn a_peer_enrolled_after_the_record_is_refused() {
     assert!(std::fs::read_to_string(&s.conf).unwrap().contains(PEER_B));
 }
 
-/// The same peer, asked for by a record last seen *after* it was enrolled, is
-/// removed. Without this the test above would pass against a helper that
-/// refused everything.
+/// The test checks that the helper allows removal when the record is newer than
+/// enrolment, so the address-reuse test cannot pass against a helper that
+/// refuses all removals.
 #[test]
 fn the_same_peer_comes_out_for_a_record_newer_than_its_enrolment() {
     let s = boot(&format!("{PEER_B}\t10.7.0.3/32\n"));
@@ -360,12 +332,11 @@ fn the_same_peer_comes_out_for_a_record_newer_than_its_enrolment() {
     assert!(!std::fs::read_to_string(&s.conf).unwrap().contains(PEER_B));
 }
 
-/// A failing `wg set` is reported, and the config is left alone — the file
-/// must never say a peer is gone while the interface still carries it.
+/// The helper keeps the config block when live removal fails. Otherwise the
+/// config would report removal while the peer still carried traffic.
 #[test]
 fn a_failing_wg_leaves_the_config_untouched() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
-    // Rewrite the stub so `set` fails.
     std::fs::write(
         s.dir.join("wg-stub.sh"),
         format!(
@@ -378,7 +349,6 @@ fn a_failing_wg_leaves_the_config_untouched() {
     assert!(std::fs::read_to_string(&s.conf).unwrap().contains(PEER_A));
 }
 
-/// An unreadable config is `conf-failed`, and again nothing has run.
 #[test]
 fn an_unreadable_config_is_conf_failed() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
@@ -388,9 +358,8 @@ fn an_unreadable_config_is_conf_failed() {
     assert_eq!(wg_calls(&s.dir), "");
 }
 
-/// Garbage gets one word back and no narration. The sender is not the
-/// operator, and a parser that explains its own failures to an
-/// unauthenticated caller is a probe.
+/// Malformed input must not expose parser diagnostics to an unauthenticated
+/// sender. It receives only the `bad-signature` refusal.
 #[test]
 fn an_unparseable_request_is_refused_without_explanation() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
@@ -400,10 +369,8 @@ fn an_unparseable_request_is_refused_without_explanation() {
     assert_eq!(wg_calls(&s.dir), "");
 }
 
-/// The socket lands 0660, exactly.
-///
-/// `mode & 0o060 != 0` would pass for 0666, which is every account on the
-/// machine. The whole mode is asserted.
+/// Assert the full mode: checking only group bits would also accept 0666,
+/// which allows every account on the machine to connect.
 #[test]
 fn the_socket_is_group_only() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
@@ -413,18 +380,10 @@ fn the_socket_is_group_only() {
     assert_eq!(mode, 0o660, "socket mode was {mode:o}");
 }
 
-/// A stranger's request, self-consistent in every respect, is refused.
-///
-/// This is the attack the registry lookup exists for, and it is *not* the
-/// forged-signature test above: there the signature was by one key while the
-/// envelope named another, so it failed arithmetic. Here the signature, the
-/// payload and the `sign_pub` all agree with each other perfectly. The only
-/// thing wrong with the request is that the key signing it belongs to no
-/// enrolled device — which nothing in the request itself can reveal, and only
-/// this helper's own copy of the registry can settle.
-///
-/// Mutation: verify against `req.sign_pub` instead of the registry. Every
-/// other test in this file still passes; this one fails.
+/// Unlike the forged-signature case, the payload, signature and envelope key
+/// agree. Only a registry lookup can show the signing key is unenrolled.
+/// Mutation: verify against `req.sign_pub` instead of the registry. Every other
+/// test in this file still passed. This test failed.
 #[test]
 fn a_self_consistent_request_from_an_unenrolled_key_is_refused() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
@@ -450,14 +409,9 @@ fn a_self_consistent_request_from_an_unenrolled_key_is_refused() {
     assert!(std::fs::read_to_string(&s.conf).unwrap().contains(PEER_A));
 }
 
-/// One enrolled device revoking **another** is the whole point of the
-/// feature, and it must work.
-///
-/// The operator taps a row on their phone to remove a device that is not the
-/// phone in their hand. So the key signing the request belongs to the
-/// *requester*, and the device named in it is the *target*, and the two are
-/// different by construction. A helper that required them to be the same
-/// would refuse every real revoke while passing every other test here.
+/// The operator normally revokes another device from their phone. Requiring
+/// the requester's key to identify the target would refuse that operation
+/// while the self-revocation tests still passed.
 #[test]
 fn an_enrolled_device_may_revoke_a_different_enrolled_device() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
@@ -481,15 +435,11 @@ fn an_enrolled_device_may_revoke_a_different_enrolled_device() {
     assert!(!std::fs::read_to_string(&s.conf).unwrap().contains(PEER_A));
 }
 
-/// The target named in the envelope must be the target that was signed.
-///
-/// The envelope is assembled by the control plane; the payload is what the
-/// operator's phone put its key to. A signed approval to remove one device
-/// must not be usable to remove a different one by rewriting the envelope
-/// around it.
-///
-/// Mutation: drop the `device_id` comparison inside the signed payload. Every
-/// other test still passes; this one fails.
+/// The tunnel daemon assembles the envelope, while the phone signs the
+/// payload. Rewriting the envelope must not retarget the signed removal.
+/// Mutation: remove the signed `device_id` comparison. This test and
+/// `one_devices_signature_cannot_revoke_another` fail because both send an
+/// envelope target that differs from the signed target.
 #[test]
 fn the_envelope_cannot_retarget_a_signed_approval() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
@@ -511,23 +461,17 @@ fn the_envelope_cannot_retarget_a_signed_approval() {
     assert_eq!(wg_calls(&s.dir), "");
 }
 
-/// A bind that cannot happen names the syscall and the path it failed on.
+/// A real install failed with only `Permission denied (os error 13)`, omitting
+/// the syscall and path needed to diagnose directory permissions. Its bounding
+/// set included `CAP_DAC_READ_SEARCH`, which grants traverse but not write.
+/// Reproduce the permission failure with mode bits because this test has no
+/// capabilities to drop. Both failures must name the syscall and socket path.
 ///
-/// This is the failure the helper's first real install produced, and the whole
-/// of what reached the journal was `Error: Permission denied (os error 13)` --
-/// no syscall, no path, and therefore nothing pointing at the mode of the
-/// directory the socket goes in, which was the answer. The cause there was a
-/// capability (`CAP_DAC_READ_SEARCH` grants traverse, never write); the cause
-/// reproduced here is the ordinary permission bits, because a test cannot drop
-/// a capability it was never given. What is being asserted is the same thing
-/// either way: the message the operator reads when the bind is refused.
+/// Skip under root: `CAP_DAC_OVERRIDE` permits binding in a 0500 directory,
+/// after which the helper would remain in its accept loop.
 ///
-/// Skipped as root, which is the reverse of the usual reason: `CAP_DAC_OVERRIDE`
-/// comes free with uid 0, so a 0500 directory does not refuse root and the
-/// helper would bind happily and then sit in its accept loop for ever.
-///
-/// Mutation: drop the `.with_context` from the bind's `?`. Every other test in
-/// this file still passes; this one fails on both assertions.
+/// Mutation: remove the bind's `.with_context`. Every other test in this file
+/// still passed. This test failed on both diagnostic assertions.
 #[test]
 fn a_bind_that_cannot_happen_names_the_syscall_and_the_path() {
     if unsafe { libc::geteuid() } == 0 {
@@ -538,8 +482,7 @@ fn a_bind_that_cannot_happen_names_the_syscall_and_the_path() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_path_buf();
 
-    // Enough config for the helper to reach `bind_socket` at all: it reads
-    // both keys, and refuses to start without them, before it binds anything.
+    // Supply both required keys so startup reaches the bind being tested.
     let registry = dir.join("registry.json");
     std::fs::write(&registry, r#"{"devices":{}}"#).unwrap();
     let config = dir.join("tunneld.toml");
@@ -552,10 +495,9 @@ fn a_bind_that_cannot_happen_names_the_syscall_and_the_path() {
     )
     .unwrap();
 
-    // r-x------: readable and traversable, so `path.exists()` answers and the
-    // helper gets as far as the bind, and not writable, so the bind is the
-    // step that fails. The same shape as the real /etc/tunel/state, where the
-    // directory is 0710 and root is neither its owner nor in its group.
+    // Mode 0500 permits `path.exists()` but prevents socket creation. This
+    // reproduces the directory-write failure of a 0710 production state directory
+    // that root neither owns nor shares a group with.
     let closed = dir.join("closed");
     std::fs::create_dir(&closed).unwrap();
     let mut perms = std::fs::metadata(&closed).unwrap().permissions();
@@ -572,8 +514,8 @@ fn a_bind_that_cannot_happen_names_the_syscall_and_the_path() {
         .spawn()
         .expect("spawn the helper");
 
-    // A helper that *did* bind would never exit, so the wait is bounded and
-    // running out of it is the failure it looks like rather than a hung suite.
+    // Bound the wait because a helper that unexpectedly binds will accept
+    // connections indefinitely instead of exiting.
     let status = proto::testing::try_wait_past(
         proto::testing::PROCESS_START,
         "the helper to exit after failing to bind",
@@ -598,19 +540,15 @@ fn a_bind_that_cannot_happen_names_the_syscall_and_the_path() {
     );
 }
 
-/// The helper's rewrite of `wg0.conf` waits for the lock every writer of that
-/// file takes. Without it, a removal racing a `tunneld add-device` reads the
-/// file before the new block is appended and writes it back without it, and
-/// the new device's peer is gone from the file while its tunnel still works,
-/// until the next `wg-quick up` silently drops it.
+/// Without the shared config lock, removal could read before an `add-device`
+/// append and replace the file without the new peer. That peer would keep its
+/// live tunnel until `wg-quick up`, then unexpectedly lose it.
 #[test]
 fn a_removal_waits_for_the_wg_conf_lock() {
-    // On tmpfs, because the section under the lock ends in two fsyncs (the
-    // rewritten file and its directory), and on a disk-backed temp directory
-    // those were measured taking up to 2.4s while other tests were writing
-    // heavily — longer than the wait for the answer below. This test is about
-    // the order of lock and rewrite, not about durability, which tmpfs makes
-    // free.
+    // Use tmpfs to test lock ordering independently of disk fsync latency.
+    // The locked replacement fsyncs the file and directory, measured taking up
+    // to 2.4s on disk under concurrent test writes, exceeding the answer wait.
+    // This test checks ordering, not durability.
     let s = boot_in(tmpfs_tempdir(), &format!("{PEER_A}\t10.7.0.2/32\n"));
     let held = tunel_wg_helper::wg_lock::try_hold(&s.conf).expect("the lock is free");
     let lock = tunel_wg_helper::wg_lock::lock_path(&s.conf);
@@ -629,10 +567,9 @@ fn a_removal_waits_for_the_wg_conf_lock() {
         let _ = tx.send(line);
     });
 
-    // The kernel lists a process blocked in `flock` as a `->` entry on the
-    // lock file's inode. Seeing the helper there is what proves it reached the
-    // lock rather than merely not having answered yet; a helper that skips the
-    // lock never appears and answers instead, which fails this wait at once.
+    // A `->` entry for the helper in `/proc/locks` proves it reached `flock`,
+    // rather than merely delaying its reply. Skipping the lock produces a reply
+    // and fails this wait immediately.
     proto::testing::wait("the helper to block on the wg0.conf lock", || {
         if let Ok(line) = rx.try_recv() {
             return Err(format!(
@@ -663,10 +600,10 @@ fn a_removal_waits_for_the_wg_conf_lock() {
     assert!(!std::fs::read_to_string(&s.conf).unwrap().contains(PEER_A));
 }
 
-/// A temporary directory on tmpfs: the session's runtime directory, or
-/// `/dev/shm` where that is absent or cannot be written (inside a resident it
-/// is mounted read-only). Checked against the socket path limit, since the
-/// helper's socket is bound inside it.
+/// The function uses the tmpfs directory named by `XDG_RUNTIME_DIR`, falling
+/// back to `/dev/shm` when the runtime directory is absent or unwritable. A
+/// resident mounts the runtime directory read-only. Check the socket path
+/// length because the helper binds within the temporary directory.
 fn tmpfs_tempdir() -> tempfile::TempDir {
     let candidates = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -683,7 +620,7 @@ fn tmpfs_tempdir() -> tempfile::TempDir {
             }
         })
         .unwrap_or_else(|| panic!("no writable tmpfs directory: {}", refused.join("; ")));
-    // `sun_path` holds 108 bytes including the terminating NUL.
+    // The `sun_path` field holds 108 bytes including the terminating NUL.
     let socket = tmp.path().join("h.sock");
     assert!(
         socket.as_os_str().len() < 108,
@@ -693,9 +630,8 @@ fn tmpfs_tempdir() -> tempfile::TempDir {
     tmp
 }
 
-/// Whether `/proc/locks` shows `pid` blocked waiting for a lock on `path`'s
-/// inode. A blocked waiter is listed as `N: -> FLOCK ADVISORY WRITE <pid>
-/// <maj>:<min>:<inode> <start> <end>`.
+/// Recognize the blocked-waiter format in `/proc/locks`:
+/// `N: -> FLOCK ADVISORY WRITE <pid> <maj>:<min>:<inode> <start> <end>`.
 fn blocked_on(path: &Path, pid: u32) -> Result<bool, String> {
     use std::os::unix::fs::MetadataExt;
     let ino = std::fs::metadata(path)

@@ -1,17 +1,7 @@
-//! The desk's three commands, driven as the operator drives them: the built
-//! binary, a rendered config, a real registry file on disk.
-//!
-//! Two things are faked and nothing else. `wg` is a stub script — the same
-//! seam `tunel-wg-helper`'s own protocol test uses, and for the same reason:
-//! a WireGuard interface is not something a test may create. And the daemon's
-//! desk socket is a listener the test binds itself, because what is being
-//! checked is that this command *speaks* on it, not what the daemon does with
-//! what it hears.
-//!
-//! Everything else is real. In particular the registry is read and written by
-//! `tunneld`'s own `Registry`, under its own cross-process lock, so a test
-//! that says a record went is saying the file the daemon reads no longer
-//! holds it.
+//! Run the built desk commands against rendered config and a real registry. Stub `wg` to
+//! avoid modifying a WireGuard interface. A test listener records desk-socket requests,
+//! isolating the command protocol from daemon behavior. Registry reads and writes still use
+//! `Registry` and its cross-process lock.
 
 #[path = "common/install.rs"]
 mod installer_fixture;
@@ -22,9 +12,8 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// Renders a tunneld.toml into `dir` via the installer's dry run — the same
-/// fixture `wg_enroll_cli.rs` uses, copied rather than imported because a
-/// module shared between integration tests is a second compilation of it.
+/// Render through the installer’s dry run. This fixture is local because integration
+/// targets compile shared modules separately.
 fn render_config(dir: &Path) {
     let dir = installer_fixture::relative(dir);
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -44,22 +33,19 @@ fn render_config(dir: &Path) {
         .status()
         .expect("run install.sh");
     assert!(status.success());
-    // The installer's dry run writes no state directory; the sockets and the
-    // registry all live in one, and every command below names it.
+    // The dry run does not create the state directory required by the registry and sockets.
     std::fs::create_dir_all(dir.join("state")).unwrap();
 }
 
-/// A signing key of the right shape whose first 16 hex characters are
-/// `head` — the fingerprint the phone would print for it.
+/// Return a 64-character signing key whose first 16 characters are `head`, the fingerprint
+/// displayed by the phone.
 fn sign_pub(head: &str) -> String {
     assert_eq!(head.len(), 16);
     format!("{head}{}", "0".repeat(48))
 }
 
-/// Writes a registry holding `devices`, in the on-disk shape `Registry`
-/// reads. Written as JSON rather than through `enroll` because enrolment
-/// needs a token and a Noise handshake, and what these tests are about is
-/// what the desk does with a record that already exists.
+/// Write existing registry records directly to isolate desk operations from token issuance
+/// and the Noise handshake required by enrolment.
 fn write_registry(path: &Path, devices: serde_json::Value) {
     std::fs::write(
         path,
@@ -69,8 +55,8 @@ fn write_registry(path: &Path, devices: serde_json::Value) {
     .unwrap();
 }
 
-/// A `wg` stub. Appends every invocation to `log`, and answers
-/// `show <iface> allowed-ips` with `table` verbatim.
+/// The stub records invocations and returns `table` verbatim for `show <iface>
+/// allowed-ips`.
 fn wg_stub(dir: &Path, table: &str) -> PathBuf {
     let log = dir.join("wg.log");
     let table_path = dir.join("allowed-ips.txt");
@@ -104,12 +90,8 @@ fn wg_calls(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// A stand-in for the running daemon's desk socket: takes one connection,
-/// answers it, and hands the request line back on the join.
-///
-/// **Bounded**, because the interesting failure is a revoke that never dials
-/// at all: a blocking accept would turn that into a test that hangs for ever
-/// instead of one that says which assertion went.
+/// The helper bounds the accept so a revoke that never dials fails instead of hanging
+/// the test. Return the received request when the thread joins.
 fn fake_admin_socket(path: &Path) -> std::thread::JoinHandle<Option<String>> {
     let path = installer_fixture::relative(path);
     assert!(path.is_relative(), "socket path must be relative: {path:?}");
@@ -148,9 +130,8 @@ fn stdout_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
-/// `devices` prints one line per enrolment, keyed by the fingerprint the
-/// operator reads off the phone — and it prints the two fields that decide
-/// whether the phone could have done it instead, even when they say nothing.
+/// The device listing must include the full displayed fingerprint, last-seen time and
+/// tunnel address, including missing values that require desk removal.
 #[test]
 fn devices_prints_a_row_per_enrolment_with_the_fingerprint_the_phone_shows() {
     let dir = installer_fixture::scratch().unwrap();
@@ -190,15 +171,14 @@ fn devices_prints_a_row_per_enrolment_with_the_fingerprint_the_phone_shows() {
     );
     let stdout = stdout_of(&out);
 
-    // The live row: a readable date, the tunnel address, and the fingerprint
-    // whole. The date is asserted exactly — a stamp nobody checks is a stamp
-    // that can be a year out and still look like a date.
+    // Check the exact UTC date, since malformed timestamp conversion can still produce
+    // plausible date text.
     assert!(
         stdout.contains("1111222233334444  iphone  enrolled 2025-08-24 01:46 UTC  last seen 2025-09-04 15:33 UTC  tunnel 10.7.0.5"),
         "the live device's row is wrong: {stdout}"
     );
-    // The dead August record: never seen, no tunnel. Both said out loud,
-    // because together they are why the phone sends this row to the desk.
+    // A never-seen record with no tunnel address requires desk removal. Both missing fields
+    // must be explicit.
     assert!(
         stdout.contains("aaaabbbbccccdddd  the dead one  enrolled 2025-07-31 22:13 UTC  last seen never  tunnel unknown"),
         "the unseen device's row is wrong: {stdout}"
@@ -226,9 +206,8 @@ fn an_empty_registry_says_so_rather_than_printing_nothing() {
     );
 }
 
-/// The whole desk revoke, in order: the peer leaves the interface and the
-/// config file, the identity leaves the registry, and the running daemon is
-/// told to hang up on it.
+/// Desk revocation removes the live peer and config block, then the registry identity, then
+/// asks the daemon to close the connection.
 #[test]
 fn a_desk_revoke_takes_the_peer_the_identity_and_the_connection() {
     let dir = installer_fixture::scratch().unwrap();
@@ -273,9 +252,8 @@ fn a_desk_revoke_takes_the_peer_the_identity_and_the_connection() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // The interface. The key came from `wg show`, not from the config file:
-    // the file is what the server intends and the interface is what carries
-    // traffic.
+    // Resolve the key from `wg show`: live interface state determines which peer carries
+    // traffic, even if the config differs.
     assert!(
         wg_calls(dir.path())
             .iter()
@@ -283,8 +261,7 @@ fn a_desk_revoke_takes_the_peer_the_identity_and_the_connection() {
         "the peer was never removed from the interface: {:?}",
         wg_calls(dir.path())
     );
-    // The file, so it does not come back on the next `wg-quick up` — and only
-    // this peer's block.
+    // Remove only the target config block so `wg-quick up` cannot restore the revoked peer.
     let conf_after = std::fs::read_to_string(&wg_conf).unwrap();
     assert!(
         !conf_after.contains("PEERKEY="),
@@ -294,13 +271,11 @@ fn a_desk_revoke_takes_the_peer_the_identity_and_the_connection() {
         conf_after.contains("OTHER=") && conf_after.contains("[Interface]"),
         "the other peer went with it: {conf_after}"
     );
-    // The identity, read back through the daemon's own reader.
     let reg = tunneld::registry::Registry::load_or_create(&registry).unwrap();
     assert!(
         reg.device("dev-live").is_none(),
         "the enrolment is still in the registry"
     );
-    // The connection.
     let asked = admin.join().unwrap().expect("the desk socket was dialled");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(asked.trim()).unwrap(),
@@ -309,10 +284,9 @@ fn a_desk_revoke_takes_the_peer_the_identity_and_the_connection() {
     );
 }
 
-/// The dead August enrolment: a record that has never been seen since the
-/// tunnel address was recorded. The phone refuses this one and sends the
-/// operator here, so here it has to finish — with the peer named as the
-/// operator's own next step.
+/// A record with no saved tunnel address cannot be revoked from the phone. Desk removal
+/// must delete its identity and name the peer-removal command the operator still needs to
+/// run.
 #[test]
 fn a_record_with_no_tunnel_address_is_still_removed_and_says_what_is_left() {
     let dir = installer_fixture::scratch().unwrap();
@@ -358,8 +332,7 @@ fn a_record_with_no_tunnel_address_is_still_removed_and_says_what_is_left() {
         stdout.contains("tunneld wg-revoke"),
         "the instruction must name the command that finishes it: {stdout}"
     );
-    // Nothing was touched on the interface: this record names no address, so
-    // there is nothing here to guess at.
+    // Without a recorded address, do not guess which interface peer to remove.
     assert!(
         wg_calls(dir.path()).is_empty(),
         "a record with no address must not send this command hunting: {:?}",
@@ -376,10 +349,8 @@ fn a_record_with_no_tunnel_address_is_still_removed_and_says_what_is_left() {
     );
 }
 
-/// A record whose address the live interface no longer holds. The peer step
-/// is already true — an earlier revoke or a `wg-revoke` did it — so the desk
-/// carries on, exactly as a phone revoke does. Otherwise there would be a row
-/// nothing could ever clear.
+/// An absent live peer already satisfies the peer-removal step. Continue with identity
+/// removal and socket closure, or the registry row could never be cleared.
 #[test]
 fn a_peer_the_interface_no_longer_holds_does_not_stop_the_revoke() {
     let dir = installer_fixture::scratch().unwrap();
@@ -397,7 +368,6 @@ fn a_peer_the_interface_no_longer_holds_does_not_stop_the_revoke() {
             "last_seen_at": 1_757_000_000_000u64,
         }]),
     );
-    // The interface holds somebody else entirely; nothing answers for .5.
     let wg_conf = dir.path().join("wg0.conf");
     std::fs::write(&wg_conf, "[Interface]\nAddress = 10.7.0.1/24\n").unwrap();
     let stub = wg_stub(dir.path(), "OTHER=\t10.7.0.6/32\n");
@@ -437,9 +407,8 @@ fn a_peer_the_interface_no_longer_holds_does_not_stop_the_revoke() {
     assert!(admin.join().unwrap().is_some(), "the daemon was not told");
 }
 
-/// The fingerprint is compared whole. A prefix that identifies exactly one
-/// record is still refused: what the operator compared by eye is the whole
-/// string, and a search that succeeds on part of it is a different act.
+/// The command requires the full fingerprint the operator compared, even when a prefix
+/// uniquely identifies one record.
 #[test]
 fn a_prefix_of_a_fingerprint_is_not_a_match() {
     let dir = installer_fixture::scratch().unwrap();
@@ -455,12 +424,9 @@ fn a_prefix_of_a_fingerprint_is_not_a_match() {
         "last_seen_at": 1_757_000_000_000u64,
     }]);
     write_registry(&registry, devices);
-    // A real config file and a real peer block, so that a refusal here is the
-    // fingerprint being refused and nothing else. Left at its default this
-    // command reads /etc/wireguard/wg0.conf, which fails for its own reasons
-    // and would let a prefix match pass this test unnoticed — measured, not
-    // supposed: with the exact comparison replaced by `starts_with`, this test
-    // still passed until the file was named.
+    // Provide a real config and peer block so a fingerprint mistake cannot be masked by an
+    // unrelated `/etc/wireguard/wg0.conf` read failure. With the comparison changed to
+    // `starts_with`, this test was measured to pass until the fixture file was specified.
     let wg_conf = dir.path().join("wg0.conf");
     std::fs::write(
         &wg_conf,
@@ -508,9 +474,9 @@ fn a_prefix_of_a_fingerprint_is_not_a_match() {
     );
 }
 
-/// `wg-revoke` names a peer by key and takes it off both the interface and
-/// the file — the half of `wg-enroll` that was missing, and the command the
-/// dead-record instruction points the operator at.
+/// Resolve the requested IP through the live interface, then remove that peer by key from
+/// the interface and config. This is the command named in the desk-only record
+/// instructions.
 #[test]
 fn wg_revoke_by_ip_removes_the_peer_the_interface_names() {
     let dir = installer_fixture::scratch().unwrap();

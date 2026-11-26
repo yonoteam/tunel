@@ -7,10 +7,9 @@ import {
   fakeTransport, pairedConn, serverSend, clientReader, readReader, controlRecord,
 } from './helpers/conn-fixture.js';
 
-// A fake-timer test that fails part-way never reaches its own restore.
+// Restore real timers even when a test fails before its own cleanup.
 afterEach(() => { vi.useRealTimers(); });
 
-// ---------- found Claude Code conversations ----------
 
 const FOUND_ID = 'found/owner-1/4242-987654321';
 function foundAnswer(body: Record<string, unknown>): Frame {
@@ -21,9 +20,11 @@ function foundAnswer(body: Record<string, unknown>): Frame {
   };
 }
 
-// Operator, 2026-10-27: the found conversation "updates while
-// open", so this ask goes out every few seconds. Quantity: the frame on the
-// wire — its kind, its body, and that the envelope names no session.
+// Found conversations are polled while open. Keep their id and cursor in the request
+// body without naming a resident in the frame envelope.
+// A found conversation must update while open. The `FOUND_REFRESH_MS` interval in
+// `views/found-conversation.ts` controls repeated requests. This test inspects the wire
+// request, not polling cadence.
 test('a found_transcript ask carries its cursor and the found id in the body alone', () => {
   const { conn, sent, serverSession } = pairedConn();
   const frames = readReader(sent, serverSession, 'found_transcript');
@@ -55,7 +56,6 @@ test('a found_transcript answer with seq 0 is applied above gap detection', () =
   const answers = events.filter((e) => e.kind === 'found-transcript');
   expect(answers).toHaveLength(1);
   expect(answers[0]).toMatchObject({ kind: 'found-transcript', foundId: FOUND_ID, nonce, cursor: 'after' });
-  // Nothing below the answer path saw it.
   expect(cache.frames('control').map((f) => f.seq)).toEqual([5]);
   expect(cache.lastSeq('control')).toBe(5);
   expect(events.slice(before).map((e) => e.kind)).toEqual(['found-transcript']);

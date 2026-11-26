@@ -1,35 +1,19 @@
 #!/usr/bin/env node
 
-// `deploy/*.service` is a pile of claims that nothing executes.
+// This gate checks unit-file text without booting root units. Runtime checks
+// are still needed: the helper's first install failed because
+// `CAP_DAC_READ_SEARCH` grants read and traversal, but not the write access
+// needed to bind its socket. The journal reported only
+// `Permission denied (os error 13)`.
 //
-// `make check` boots no root unit -- it cannot, root is not available to it --
-// so every hardening line in those files is unproven until an install runs,
-// and the first install is where they get read for the first time. That is not
-// hypothetical: `tunel-wg-helper.service` shipped with
-// `CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH`, which grants read
-// and traverse but never write, so the helper's own `bind` returned EACCES on
-// every start of the first real install and the journal said
-// `Permission denied (os error 13)` and nothing else.
+// Keep each expectation independent of the checked unit, with a comment
+// naming the failure it prevents. Deriving the expected capability set from
+// the unit itself would accept every edit, including incorrect ones.
 //
-// Most of what those units claim needs a booted unit to check. Some of it does
-// not: whether the line is still there, and still says what the comment beside
-// it says it says. That is what this gate checks -- a table of
-// `(unit, directive, expectation)` rows, each with a comment naming the
-// failure it would have caught. It is a textual check on purpose, the same
-// shape as `check-model-purity.mjs` and `check-registry-closures.mjs`: no
-// argv, one summary line, `file:line: rule: detail` per violation, exit 1.
-//
-// What it deliberately does NOT do is re-derive the right answer from the unit
-// it is checking. A row here is a *second* statement of an intention, written
-// where an edit to the unit file has to disagree with it. A checker that read
-// the capability set out of the unit and then asserted the unit had that set
-// would pass against any edit at all.
-//
-// The root half of this claim -- that the shipped bounding set is actually
-// enough to bind a socket in a 0710 directory root neither owns nor is in the
-// group of -- is in `smoke-root.sh`, which needs root and a namespace. Neither
-// half replaces the other: this one catches an edit, that one catches a wrong
-// reading of what a capability grants.
+// The capability probe in `smoke-root.sh` requires root and a namespace. It
+// checks socket creation in a 0710 directory where root is neither owner nor
+// group member. That verifies capability behavior. This table detects edits
+// that disagree with the intended settings.
 
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -38,13 +22,8 @@ import { fileURLToPath } from 'node:url';
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const deployDir = join(repoRoot, 'deploy');
 
-// ---------------------------------------------------------------------------
-// Expectations. Each returns { ok, detail } given the list of values a
-// directive was assigned in one unit file (systemd allows repeats; see
-// `parseUnit`).
-// ---------------------------------------------------------------------------
+// Test all assignments of a directive, including repeats, as `{ ok, detail }`.
 
-/** The directive appears exactly once, with exactly this value. */
 const equals = (want) => ({
   describe: `= ${want}`,
   test: (values) =>
@@ -59,13 +38,9 @@ const equals = (want) => ({
 });
 
 /**
- * The whitespace-separated tokens across every assignment of the directive are
- * exactly this set, order-independent.
- *
- * Order-independent because systemd does not care. Set-exact rather than
- * "contains" because the interesting failures here are additions: a third
- * `ReadWritePaths` entry, a fourth capability. A `contains` check would pass
- * against a unit that had grown the whole filesystem back.
+ * Ignore token order, as systemd does, but require the exact set across all
+ * assignments. A contains-only check would accept extra writable paths or
+ * capabilities, including access to the whole filesystem.
  */
 const exactlyTokens = (...want) => ({
   describe: `= exactly {${want.join(' ')}}`,
@@ -86,12 +61,8 @@ const exactlyTokens = (...want) => ({
 });
 
 /**
- * The directive is absent from the whole file.
- *
- * Half this table is absences, and they are not filler. A setting deliberately
- * left out reads to the next person exactly like a setting nobody thought of,
- * so "someone helpfully adds it" is the likeliest edit these files will ever
- * see -- and in several cases below the added line is worse than useless.
+ * Check intentional omissions too. Adding a seemingly useful directive can
+ * prevent a unit from starting or imply confinement that systemd cannot apply.
  */
 const absent = () => ({
   describe: 'is absent',
@@ -101,9 +72,7 @@ const absent = () => ({
   }),
 });
 
-// ---------------------------------------------------------------------------
-// The table. One comment per row, naming the failure it would have caught.
-// ---------------------------------------------------------------------------
+// Keep a comment per row naming the failure the expectation prevents.
 
 const HELPER = 'tunel-wg-helper.service';
 const TUNNELD = 'tunneld.service';
@@ -111,260 +80,192 @@ const CP = 'tunel-cp.service';
 const UPDATED = 'tunel-updated.service';
 
 const CLAIMS = [
-  // --- tunel-wg-helper.service: the unit whose first real install failed ---
-
-  // Would have caught the bug that commissioned this gate. The unit shipped
-  // `CAP_NET_ADMIN CAP_DAC_READ_SEARCH`; the socket is created inside a 0710
-  // directory owned by `tunneld`, where root is neither owner nor group, so
-  // the create is a capability question and read-and-traverse answers it
-  // wrongly -- `UnixListener::bind` returned EACCES on every start. CAP_CHOWN
-  // is the syscall right after it: handing the socket to group `tunneld`,
-  // which root cannot do without it either.
+  // Socket creation in `tunneld`'s 0710 directory needs `CAP_DAC_OVERRIDE`
+  // because root is neither owner nor group member. Using `CAP_DAC_READ_SEARCH`
+  // instead caused `UnixListener::bind` to fail with EACCES on every start.
+  // The subsequent group change to `tunneld` also requires `CAP_CHOWN`.
   {
     unit: HELPER,
     directive: 'CapabilityBoundingSet',
     expect: exactlyTokens('CAP_NET_ADMIN', 'CAP_DAC_OVERRIDE', 'CAP_CHOWN'),
   },
 
-  // Would have caught a half-applied fix: the round that widened the bounding
-  // set editing one line and not the other, leaving the unit stating two
-  // different capability sets with nothing to say which is the intent. The two
-  // are the same set by construction in this unit.
+  // Require the ambient set to match the bounding set so an edit cannot leave
+  // the two capability declarations inconsistent.
   {
     unit: HELPER,
     directive: 'AmbientCapabilities',
     expect: exactlyTokens('CAP_NET_ADMIN', 'CAP_DAC_OVERRIDE', 'CAP_CHOWN'),
   },
 
-  // Would have caught a relaxation to `full` or `true`. The reach of
-  // CAP_DAC_OVERRIDE is bounded above DAC rather than by it -- a capability
-  // cannot override a read-only mount -- so `strict` plus the two paths below
-  // is the whole boundary on what this process can write. Without it, the one
-  // capability the helper needs to create its socket is a capability to
-  // rewrite any root-owned file on the machine.
+  // Reject relaxation to `full` or `true`: `CAP_DAC_OVERRIDE` bypasses file
+  // modes but cannot override read-only mounts. Strict protection and the
+  // writable-path exceptions prevent writes to other root-owned files.
   { unit: HELPER, directive: 'ProtectSystem', expect: equals('strict') },
 
-  // Would have caught a third path added to make some future step work -- the
-  // same edit as loosening ProtectSystem, spelled differently. The helper
-  // writes exactly two directories: the WireGuard config it rewrites after
-  // removing a peer, and the state directory its socket lives in.
-  //
-  // Would also have caught `/etc/wireguard` narrowed to the file
-  // `/etc/wireguard/wg0.conf`. The helper takes the lock every writer of that
-  // config shares, `wg0.conf.lock`, which it creates beside the config the
-  // first time it runs. With only the file writable, that create fails and
-  // every phone revoke answers `conf-failed`, so the entry must be the whole
-  // directory.
+  // Reject extra paths that widen write access beyond the WireGuard config
+  // and socket directories. Keep `/etc/wireguard` writable as a directory:
+  // the helper creates the shared `wg0.conf.lock` beside the config. Allowing
+  // only `wg0.conf` makes lock creation fail and revokes answer `conf-failed`.
   {
     unit: HELPER,
     directive: 'ReadWritePaths',
     expect: exactlyTokens('/etc/wireguard', '/etc/tunel/state'),
   },
 
-  // Would have caught this being dropped while the capability set stayed wide.
-  // A process holding CAP_DAC_OVERRIDE that can also gain privileges through
-  // an exec is a different process from the one this unit describes.
+  // Prevent a process holding `CAP_DAC_OVERRIDE` from gaining more privileges
+  // through exec.
   { unit: HELPER, directive: 'NoNewPrivileges', expect: equals('true') },
 
-  // Would have caught `read-only` creeping in from tunel-updated.service,
-  // which needs it and this unit does not. Every resident's working directory
-  // is under the operator's home and CAP_DAC_OVERRIDE ignores the mode bits on
-  // all of them, so home being invisible here rather than merely unwritable is
-  // part of what holds this process to the two paths above.
+  // Reject `read-only`, which would expose home contents to reads despite
+  // file modes because the helper holds `CAP_DAC_OVERRIDE`. Unlike the
+  // updater, this helper needs no user bus or resident files under home.
   { unit: HELPER, directive: 'ProtectHome', expect: equals('true') },
 
-  // Would have caught AF_INET being added. This is the one process on the box
-  // holding CAP_NET_ADMIN; AF_NETLINK is how `wg` reaches the kernel and
-  // AF_UNIX is this helper's own socket, and nothing here has any business
-  // opening a socket to the network itself.
+  // Reject network socket families for this `CAP_NET_ADMIN` helper. WireGuard
+  // uses `AF_NETLINK` to reach the kernel, and the helper listens on `AF_UNIX`.
   {
     unit: HELPER,
     directive: 'RestrictAddressFamilies',
     expect: exactlyTokens('AF_UNIX', 'AF_NETLINK'),
   },
 
-  // --- tunneld.service: the network-facing daemon ---
-
-  // Would have caught the `User=`/`Group=` lines being dropped, which is not a
-  // failure to start -- it is tunneld running as root. This is the daemon that
-  // terminates the phone's Noise session, so it is the process an attacker
-  // would want to be, and every other statement about it ("cannot read
-  // /etc/wireguard", "cannot open a resident's file, which is why the preview
-  // descriptor is handed to it already open") is a statement about this
-  // account.
+  // Dropping the user assignment runs the network-facing Noise endpoint as
+  // root. Its inability to read WireGuard config or resident files depends
+  // on this account and the filesystem restrictions.
   { unit: TUNNELD, directive: 'User', expect: equals('tunneld') },
+  // Keep the matching group rather than inheriting a different group's access.
   { unit: TUNNELD, directive: 'Group', expect: equals('tunneld') },
 
-  // Would have caught a capability being granted here. The whole reason
-  // `tunel-wg-helper` exists as a separate root unit is that tunneld runs
-  // without CAP_NET_ADMIN and cannot read /etc/wireguard; a capability line on
-  // this unit deletes that reason while leaving the helper in place looking
-  // like it still holds.
+  // Reject ambient grants that bypass the separate root helper's role:
+  // `tunneld` must lack `CAP_NET_ADMIN` and access to `/etc/wireguard`.
   { unit: TUNNELD, directive: 'AmbientCapabilities', expect: absent() },
+  // Reject a capability grant here for the same separation from the root helper.
   { unit: TUNNELD, directive: 'CapabilityBoundingSet', expect: absent() },
 
-  // Would have caught `ProtectHome` being relaxed. `tunneld` cannot open a
-  // resident's file -- that is why `preview` hands it an already-open
-  // descriptor over its own socket rather than a path. Relaxing this line
-  // makes the whole descriptor-passing mechanism look like machinery guarding
-  // nothing, which is exactly how it would get deleted.
+  // Prevent opening resident files directly. Preview passes an already-open
+  // descriptor over its socket because `tunneld` cannot open those paths.
   { unit: TUNNELD, directive: 'ProtectHome', expect: equals('true') },
+  // Prevent writes outside the daemon's explicit writable paths.
   { unit: TUNNELD, directive: 'ProtectSystem', expect: equals('strict') },
 
-  // Would have caught the widening to all of the prefix that the unit's own
-  // comment says was rejected. The prefix holds root-executed helpers, the CA
-  // and the config; only `state/` is the daemon's to write.
+  // Reject write access to the whole prefix, which also holds root-executed
+  // helpers, the CA and config. The daemon may write only `state/`.
   { unit: TUNNELD, directive: 'ReadWritePaths', expect: equals('__PREFIX__/state') },
 
-  // Would have caught the floor under registry.json coming off. That file
-  // holds every enrolled device record and every unexpired enrolment token,
-  // and a token read out of it can be redeemed for full watch and stop rights.
-  // The two sensitive files set 0600 explicitly; this is what stops a *future*
-  // file in that directory landing world-readable by default.
+  // Prevent future state files from being world-readable by default, beyond
+  // the sensitive files that explicitly set 0600. The `registry.json` contents
+  // include enrolled devices and unexpired tokens redeemable for watch and stop rights.
   { unit: TUNNELD, directive: 'UMask', expect: equals('0077') },
 
-  // Would have caught `PartOf` being dropped as a duplicate of `BindsTo`. They
-  // are not the same claim: BindsTo stops tunneld when the tunnel goes away,
-  // PartOf brings it back when the tunnel is *restarted*. Without PartOf a
-  // `systemctl restart wg-quick@wg0` leaves the daemon down, and the only
-  // route to the machine to notice is the tunnel it is not serving.
+  // Stop `tunneld` when the WireGuard unit goes away.
   { unit: TUNNELD, directive: 'BindsTo', expect: equals('wg-quick@wg0.service') },
+  // Preserve restart propagation as well as stop propagation. Without `PartOf`,
+  // restarting WireGuard leaves the daemon down and the phone cannot reconnect.
   { unit: TUNNELD, directive: 'PartOf', expect: equals('wg-quick@wg0.service') },
 
-  // --- tunel-cp.service: a USER unit, where the system-unit habits are wrong ---
-
-  // Would have caught `User=`/`Group=` copied down from tunneld.service. A
-  // user unit runs as its manager's user by construction and systemd refuses
-  // one that names an account -- so this is the control plane, and therefore
-  // the kill switch, failing to start at all.
+  // A user unit already runs as its manager's user. Copying `User=` from a
+  // system unit can prevent startup, disabling the control plane and Stop.
   { unit: CP, directive: 'User', expect: absent() },
+  // A copied `Group=` has the same user-manager startup risk.
   { unit: CP, directive: 'Group', expect: absent() },
 
-  // Would have caught the three mount-namespace settings being added as
-  // "hardening". A user manager can only build a mount namespace where
-  // unprivileged user namespaces are permitted; where they are not, systemd
-  // reports the property on the unit and runs it unconfined. Adding them buys
-  // a setting that looks like a boundary and is not -- and this machine needs
-  // `kernel.apparmor_restrict_unprivileged_userns=0` set by hand after every
-  // reboot, so "where they are not" is its ordinary state.
+  // User-manager mount confinement requires unprivileged user namespaces.
+  // Where those are prohibited, systemd can report these properties while
+  // leaving the process unconfined. Do not imply an enforced write boundary.
+  // On the development host, permission requires setting
+  // `kernel.apparmor_restrict_unprivileged_userns=0` after every reboot.
   { unit: CP, directive: 'ProtectSystem', expect: absent() },
+  // Avoid an unenforced home restriction when user namespaces are prohibited.
   { unit: CP, directive: 'ProtectHome', expect: absent() },
+  // Avoid an unenforced temporary-directory namespace for the same reason.
   { unit: CP, directive: 'PrivateTmp', expect: absent() },
 
-  // Would have caught an `OOMScoreAdjust=-1000` added here in the belief that
-  // it protects the stop path. A user unit may raise its own score and may not
-  // lower it below its manager's, so the line either does nothing or fails the
-  // unit; the inversion is done from the other side, by launching every
-  // resident at 1000.
+  // A user unit cannot lower its OOM score below its manager's. A negative
+  // adjustment can do nothing or prevent startup. Give residents a score of
+  // 1000 instead to make them preferable OOM victims to the Stop process.
   { unit: CP, directive: 'OOMScoreAdjust', expect: absent() },
 
-  // Would have caught the two settings that keep the kill switch answering
-  // while a resident misbehaves being tuned away. MemoryLow is a reclaim
-  // floor: under pressure the kernel takes pages from the residents in this
-  // slice before it takes them from here, and a control plane that is swapping
-  // is a control plane that is not answering the stop. CPUWeight is the other
-  // half -- residents are launched below this, and the ratio is what decides
-  // who runs when the machine is busy.
+  // Preserve reclaim protection so resident memory pressure does not force the
+  // control plane to swap and delay Stop requests.
   { unit: CP, directive: 'MemoryLow', expect: equals('512M') },
+  // Preserve CPU priority over residents: relative weights determine CPU
+  // allocation under load and keep Stop responsive.
   { unit: CP, directive: 'CPUWeight', expect: equals('200') },
 
-  // Would have caught the trace store and the registry losing their floor.
-  // They are as sensitive as the traces they carry; the state directory is
-  // 0700 for the same reason.
+  // Keep trace-store and registry files private by default, matching the state
+  // directory's 0700 protection for sensitive traces.
   { unit: CP, directive: 'UMask', expect: equals('0077') },
 
-  // Would have caught `multi-user.target` copied from the system units. A user
-  // manager has no multi-user.target, so the unit would be enabled into
-  // nothing: the control plane does not come back after a reboot, and the
-  // first anyone knows of it is that the kill switch is down.
+  // A user manager has no `multi-user.target`. Copying that system-unit target
+  // prevents startup after reboot and leaves Stop unavailable.
   { unit: CP, directive: 'WantedBy', expect: equals('default.target') },
 
-  // --- tunel-updated.service: root, and the one that installs software ---
-
-  // Would have caught the "harden this further" edit its own comment warns
-  // about. `ProtectHome=true` makes /run/user EMPTY rather than read-only, and
-  // this daemon restarts tunel-cp over the operator's user bus, which lives
-  // there. Every install step before that restart would succeed and the one
-  // step whose whole job is putting the new code into service would fail --
-  // an operator sees "the deploy completed" while tunel-cp keeps running the
-  // old binary.
+  // The updater restarts `tunel-cp` through the operator's bus under `/run/user`.
+  // Setting `ProtectHome=true` hides that bus and makes the restart fail after
+  // the files have been installed, leaving old code running until recovery.
+  // A deploy can appear complete while `tunel-cp` still runs the old binary.
+  // Completion requires restarting `tunel-cp` with the installed binary.
   { unit: UPDATED, directive: 'ProtectHome', expect: equals('read-only') },
+  // Keep root writes restricted to install targets and managed state directories.
   { unit: UPDATED, directive: 'ProtectSystem', expect: equals('strict') },
 
-  // Would have caught a capability added for a step that does not need one --
-  // restarting units over D-Bus/logind needs nothing beyond UID 0 itself,
-  // which is the usual guess. These four are what writing and renaming
-  // root-owned files under ReadWritePaths costs, and nothing more.
+  // Reject capabilities beyond those needed to write and rename root-owned
+  // files under `ReadWritePaths`. Unit restarts over D-Bus/logind require UID 0,
+  // without an additional service-management capability.
   {
     unit: UPDATED,
     directive: 'CapabilityBoundingSet',
     expect: exactlyTokens('CAP_DAC_OVERRIDE', 'CAP_CHOWN', 'CAP_FOWNER', 'CAP_FSETID'),
   },
 
-  // Would have caught the writable set growing past the two install targets
-  // the bundle allowlist names. This is a root daemon that takes its
-  // instructions from a phone; what it may write is the shape of what a deploy
-  // can do.
+  // Reject writable paths beyond the bundle's binary and PWA install targets,
+  // limiting what a phone-approved root install can change.
   {
     unit: UPDATED,
     directive: 'ReadWritePaths',
     expect: exactlyTokens('/usr/local/bin', '__PREFIX__/pwa'),
   },
 
-  // Would have caught AF_INET being added to a root daemon. It binds only Unix
-  // sockets, and both its restart commands speak D-Bus over one.
+  // Reject network socket families. The updater listens on Unix sockets, and
+  // both restart commands use Unix-socket D-Bus connections.
   { unit: UPDATED, directive: 'RestrictAddressFamilies', expect: equals('AF_UNIX') },
 
-  // Would have caught the trust store and the staged bundles becoming readable
-  // by another account. `pinned_signers` lives here, and it is what decides
-  // whose signature installs software as root.
+  // Prevent other accounts from reading staged bundles or the trust store,
+  // whose `pinned_signers` authorize root installs.
   { unit: UPDATED, directive: 'StateDirectoryMode', expect: equals('0700') },
 
-  // Would have caught `RuntimeDirectoryMode=0700` added as the natural copy of
-  // the line above -- and it is the wrong one here. tunneld must traverse this
-  // directory to reach card.sock and the operator must traverse it to reach
-  // stage.sock; the per-socket modes are what gate each one. A 0700 runtime
-  // directory blocks both traversals before either mode matters, and the
-  // failure surfaces only at the desk as "cardlink won't connect".
+  // Do not copy the state directory's 0700 mode here: `tunneld` must traverse
+  // the runtime directory to reach `card.sock`, and the operator must reach
+  // `stage.sock`. Their socket modes restrict access separately. Blocking
+  // traversal instead prevents cardlink and staging connections.
   { unit: UPDATED, directive: 'RuntimeDirectoryMode', expect: absent() },
 
-  // Would have caught either directory being renamed. This daemon has no toml
-  // config: every socket and store path is a CLI flag with a compiled-in
-  // default, and those defaults are exactly what StateDirectory= and
-  // RuntimeDirectory= resolve to. Renaming one here moves the directory and
-  // leaves the daemon looking for its sockets and its trust store at the old
-  // path, with the unit reading as though it had been kept in step.
+  // Do not rename the state directory independently of compiled CLI defaults.
+  // There is no TOML config to redirect the daemon to the renamed trust store.
   { unit: UPDATED, directive: 'StateDirectory', expect: equals('tunel-updated') },
+  // Keep the runtime directory aligned with compiled socket-path defaults too,
+  // or the daemon will look for sockets at the wrong paths.
   { unit: UPDATED, directive: 'RuntimeDirectory', expect: equals('tunel-updated') },
 
-  // Would have caught a `User=` added to "harden" it. Running as root is what
-  // makes this daemon unimpersonable by a resident, which runs as the
-  // operator: nothing a resident can start runs as this account. A service
-  // account here would be one the operator -- and therefore any resident --
-  // could become.
+  // Preserve root identity so a resident running as the operator cannot
+  // impersonate the updater. Do not substitute a service account that the
+  // operator, and therefore residents, can assume.
   { unit: UPDATED, directive: 'User', expect: absent() },
+  // Keep the root group rather than substituting a service account's group.
   { unit: UPDATED, directive: 'Group', expect: absent() },
 ];
 
-// ---------------------------------------------------------------------------
-// Parsing.
-// ---------------------------------------------------------------------------
-
-const MALFORMED = ' malformed'; // a key no directive can have, so it cannot collide
+const MALFORMED = ' malformed'; // The leading space prevents collision with a trimmed key.
 
 /**
- * Parses one unit file into `key -> [{ value, line, section }]`.
+ * Flatten sections only while each key occurs in one section. The caller
+ * rejects cross-section keys so a `[Service]` expectation cannot accidentally
+ * accept an `[Install]` value. Report that as a checker limitation.
  *
- * Flat across sections, with a check below that no key appears in two of them.
- * These files have no such key today, and if one ever appears the flattening
- * would silently answer a row about `[Service]` with a value from `[Install]`.
- * That is a failure of this gate rather than of the unit, so it is reported in
- * those words rather than as a directive violation.
- *
- * Repeats are kept rather than collapsed. systemd appends for a repeated list
- * directive, and `exactlyTokens` unions them, so a second `ReadWritePaths=`
- * line widening the writable set is caught rather than shadowed by a
- * last-one-wins read.
+ * Preserve repeated assignments because systemd appends repeated list values.
+ * Testing all values catches a second `ReadWritePaths=` line that widens
+ * access and would be hidden by a last-assignment-only parser.
  */
 function parseUnit(text) {
   const directives = new Map();
@@ -374,10 +275,8 @@ function parseUnit(text) {
   for (let i = 0; i < lines.length; i++) {
     let line = lines[i];
     const lineNo = i + 1;
-    // A trailing backslash continues onto the next line, and systemd joins the
-    // two with a space. Nothing in deploy/ uses one today; a row asserting an
-    // exact set against a continued directive would read only its first line
-    // without this, and report the rest of the set missing.
+    // Join backslash continuations with a space as systemd does. Otherwise an
+    // exact-token check would incorrectly report continued values as missing.
     while (line.endsWith('\\') && i + 1 < lines.length) {
       line = `${line.slice(0, -1)} ${lines[++i]}`;
     }
@@ -401,10 +300,6 @@ function parseUnit(text) {
   return directives;
 }
 
-// ---------------------------------------------------------------------------
-// Run.
-// ---------------------------------------------------------------------------
-
 const violations = [];
 const report = (file, line, rule, detail) => violations.push({ file, line, rule, detail });
 
@@ -412,9 +307,8 @@ const unitFiles = readdirSync(deployDir)
   .filter((n) => n.endsWith('.service'))
   .sort();
 
-// Every unit file in deploy/ is parsed, whether a row names it or not: an
-// unparsable line is a unit systemd will refuse, and the file this gate never
-// reads is the file it can never speak about.
+// Parse units without table rows too, so malformed lines and unsupported
+// cross-section keys cannot escape checking.
 const parsed = new Map();
 for (const name of unitFiles) {
   const shown = relative(process.cwd(), join(deployDir, name));
@@ -449,9 +343,8 @@ for (const name of unitFiles) {
 for (const claim of CLAIMS) {
   const unit = parsed.get(claim.unit);
   if (!unit) {
-    // A row naming a file that is not there is a renamed or deleted unit.
-    // Skipping it silently is how this table would rot into passing against
-    // nothing at all.
+    // Fail on missing units so renames or deletions cannot silently remove
+    // coverage from the expectation table.
     report(
       relative(process.cwd(), join(deployDir, claim.unit)),
       1,

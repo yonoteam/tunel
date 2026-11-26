@@ -15,8 +15,8 @@ path = "src/bin/tunel-resident.rs"
 
 [dependencies]
 proto = { path = "../proto" }
-# The policy format `tunel-sandbox` reads, rendered by the same code that
-# parses it. The library half only: no mount code.
+# The library half of `tunel-sandbox` only, without its mount code, so the
+# policy is rendered by the same code that parses it.
 tunel-sandbox = { path = "../tunel-sandbox" }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -31,27 +31,24 @@ hex = { workspace = true }
 base64 = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
-# The Ollama cloud catalogue is read over HTTPS. Already in the tree through
-# `tunneld`, vendored there for the whole graph; no new crate.
+# Reads the Ollama cloud catalogue over HTTPS. `tunneld` already depends on it,
+# vendored for the whole graph, so this adds no crate.
 openssl = { version = "0.10", features = ["vendored"] }
-# Only pulled in by the `testing` feature below — never by the daemon or
-# resident binaries, which are inside an open security audit of exactly this
-# dependency graph.
+# Enabled only by the `testing` feature, so the `tunel-cp` and `tunel-resident`
+# binaries do not link it and the binaries' dependency graph, which is under
+# security audit, stays unchanged.
 tempfile = { workspace = true, optional = true }
 
 [features]
-# `crate::testing` is a normal (non-`#[cfg(test)]`) module, because the
-# integration tests under `tests/` are separate crates and cannot see
-# `#[cfg(test)]` items. Gating it behind a feature — rather than compiling it
-# unconditionally — keeps `tempfile` out of the production `tunel-cp` and
-# `tunel-resident` binaries; the self-referential dev-dependency below turns
-# the feature on for every `cargo test`/`cargo build --tests` without it ever
-# being a default feature of the library itself.
+# `crate::testing` is not `#[cfg(test)]`, because the integration tests under
+# `tests/` are separate crates and cannot use `#[cfg(test)]` items. The feature
+# keeps `tempfile` out of the production binaries. The self-referential
+# dev-dependency below enables it for every `cargo test` and
+# `cargo build --tests`, and it is never a default feature of the library.
 testing = ["dep:tempfile", "proto/testing"]
 
 [dev-dependencies]
-# The daemon's job is to hand the tunnel frames the tunnel will accept, so the
-# tests measure that against the tunnel's own size guard rather than against a
-# copy of its limit that could drift.
+# Tests check the daemon's frames against `tunneld`'s own size guard rather
+# than against a copy of its limit, which could drift.
 tunneld = { path = "../tunneld" }
 tunel-cp = { path = ".", features = ["testing"] }

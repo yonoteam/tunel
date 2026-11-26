@@ -1,10 +1,6 @@
-//! The version handshake, from the wire rather than from the Rust client.
-//!
-//! Every hello here is a hand-written JSON string, not a `Hello` value. A test
-//! that built the greeting out of the same type the server parses could never
-//! send the one shape that matters most — the greeting of an app that predates
-//! the version field entirely, which is the shape every enrolled phone is
-//! sending right now.
+//! These tests use literal JSON greetings to exercise wire compatibility, including
+//! legacy greetings with no version field. Serializing `Hello` would always include its
+//! current schema and miss that case.
 
 use futures_util::{SinkExt, StreamExt};
 use proto::frame::PROTO_V;
@@ -18,9 +14,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tunneld::config::Config;
 use tunneld::registry::Registry;
 
-/// How long silence has to last before an accepted handshake is believed. An
-/// accepted resume answers nothing until the client speaks, so this is the
-/// wait that says "no refusal is coming".
+/// An accepted resume sends no response until the client sends a request. Observe this
+/// interval for unexpected refusal.
 const SILENCE_WAIT: std::time::Duration = std::time::Duration::from_millis(750);
 
 #[path = "common/tls.rs"]
@@ -67,24 +62,21 @@ fn test_config(dir: &std::path::Path) -> Config {
     }
 }
 
-/// What the server said back, after a handshake the client completed
-/// correctly.
 #[derive(Debug)]
 enum Answer {
     Paired(String),
     Error(String),
-    /// The server hung up without saying anything — the failure decision 2
-    /// exists to prevent: a silent dead app instead of a message.
+    /// Closure without a message would leave the app disconnected without explaining the
+    /// version refusal.
     Closed,
-    /// The server said nothing and kept the connection. For a resume, this is
-    /// what acceptance looks like.
+    /// An accepted resume keeps the socket open without an unsolicited response.
     Silent,
 }
 
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// `None` for a closed connection, `Some(None)` for silence within `wait`.
+/// Return `None` for closure and `Some(None)` for silence within `wait`.
 #[allow(clippy::option_option)]
 async fn next_binary(ws: &mut Ws, wait: std::time::Duration) -> Option<Option<Vec<u8>>> {
     let next = async {
@@ -121,10 +113,8 @@ async fn read_answer(
     }
 }
 
-/// The XX pairing handshake, driven from a chosen greeting. Everything after
-/// the greeting is exactly what a correct client does — a real proof of
-/// possession over the real post-msg2 hash — so anything the server refuses
-/// here, it refused on the version alone.
+/// The helper keeps the XX handshake and proof of possession valid after the supplied
+/// greeting so refusal isolates version validation.
 async fn pair_saying(
     url: &str,
     hello: &str,
@@ -157,9 +147,8 @@ async fn pair_saying(
     (ws, session, answer)
 }
 
-/// The IK resume handshake, driven from a chosen greeting. Returns as soon as
-/// the server has either refused or fallen silent, so the caller can prove
-/// liveness its own way.
+/// Complete IK with the supplied greeting and return its refusal or observed silence. The
+/// caller must send a request to establish accepted-session progress.
 async fn resume_saying(
     url: &str,
     hello: &str,
@@ -177,14 +166,9 @@ async fn resume_saying(
     (ws, session, answer)
 }
 
-/// Drives the IK resume handshake as far as msg1 and reports whether the
-/// server answered it.
-///
-/// `false` means the connection was closed before msg2, which is the only
-/// shape that makes the installed client back off: `Conn.resume` resolves —
-/// and resets `backoffMs` to 500 ms — the instant it reads msg2, so a client
-/// refused *after* msg2 retries twice a second forever. Its pre-msg2 close
-/// path rejects, and the reject is what doubles the backoff.
+/// Check closure before IK msg2. Receiving msg2 resolves `Conn.resume` and resets
+/// `backoffMs` to 500 ms, so refusing afterward causes two retries per second. Closing
+/// before msg2 rejects the resume and doubles backoff.
 async fn resume_gets_msg2(url: &str, hello: &str, keys: &Keys, server_pub: &[u8]) -> bool {
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
     ws.send(Message::Text(hello.into())).await.unwrap();
@@ -208,9 +192,8 @@ fn issue_token(cfg: &Config) -> String {
         .unwrap()
 }
 
-/// The greeting every phone enrolled before this round sends: no version field
-/// at all. It must be refused with the sentence, not silently accepted and not
-/// silently dropped.
+/// A legacy greeting without a version must receive the explanatory refusal rather than
+/// silent acceptance or closure.
 #[tokio::test]
 async fn a_pairing_greeting_with_no_version_is_refused_with_the_message() {
     let dir = tempfile::tempdir().unwrap();
@@ -229,8 +212,8 @@ async fn a_pairing_greeting_with_no_version_is_refused_with_the_message() {
     served.handle.abort();
 }
 
-/// The refusal is the end of the conversation. A client left holding an open
-/// socket waits for a server that will never answer it.
+/// Close after refusal so the client does not wait for responses the server will never
+/// send.
 #[tokio::test]
 async fn a_refused_greeting_closes_the_connection() {
     let dir = tempfile::tempdir().unwrap();
@@ -255,9 +238,9 @@ async fn a_refused_greeting_closes_the_connection() {
     served.handle.abort();
 }
 
-/// A refused pairing must cost the operator nothing: the one-time token is
-/// still redeemable and no device was enrolled. Proven by pairing again with
-/// the same token from a current client, which cannot succeed if it was burned.
+/// The daemon preserves the one-time token and enrols no device on version refusal.
+/// Pair again with the same token from a current client to establish it remains
+/// redeemable.
 #[tokio::test]
 async fn a_refused_pairing_does_not_burn_the_token() {
     let dir = tempfile::tempdir().unwrap();
@@ -290,9 +273,8 @@ async fn a_refused_pairing_does_not_burn_the_token() {
     served.handle.abort();
 }
 
-/// A version older than the server's, stated explicitly, is refused with its
-/// own number in the message. Both numbers, because "out of date" without them
-/// is unfalsifiable from the operator's side.
+/// The daemon includes both client and server versions in refusal text so the
+/// operator can verify which version is outdated.
 #[tokio::test]
 async fn an_older_stated_version_is_refused_and_named() {
     let dir = tempfile::tempdir().unwrap();
@@ -318,8 +300,8 @@ async fn an_older_stated_version_is_refused_and_named() {
     served.handle.abort();
 }
 
-/// Resume is gated too, and by the same sentence — an already-enrolled phone
-/// is exactly the one that reaches this path.
+/// The daemon applies the version gate to enrolled-device resume as well as pairing,
+/// with the same explanatory refusal.
 #[tokio::test]
 async fn a_resume_from_a_stale_app_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -342,15 +324,9 @@ async fn a_resume_from_a_stale_app_is_refused() {
     served.handle.abort();
 }
 
-/// The first refusal carries the sentence; the one that comes straight back
-/// after it does not get as far as being answered.
-///
-/// Without this, a stale phone completes a full IK handshake and a registry
-/// read twice a second for as long as the operator leaves the app open,
-/// because its backoff resets on msg2 and the refusal can only be sent after
-/// msg2. Both halves are asserted here: silence the first refusal and decision
-/// 2's message never reaches anyone, so the cheap close must be the *second*
-/// answer and not the first.
+/// Send the explanatory refusal on the first stale resume, then close repeated attempts
+/// before msg2. Otherwise msg2 resets client backoff, repeating IK and registry reads twice
+/// a second. Check both responses so early closure cannot suppress the initial explanation.
 #[tokio::test]
 async fn a_refused_resume_that_comes_straight_back_is_closed_before_msg2() {
     let dir = tempfile::tempdir().unwrap();
@@ -380,10 +356,8 @@ async fn a_refused_resume_that_comes_straight_back_is_closed_before_msg2() {
     served.handle.abort();
 }
 
-/// A refusal is not a penalty served. The device that gets the sentence and
-/// then upgrades is answered on its very next attempt — the cool-off is read
-/// only on the path that was going to refuse anyway, never on the path that
-/// accepts.
+/// The daemon applies cool-off only to refusals. A device that upgrades must be
+/// accepted immediately despite its recorded stale-version attempt.
 #[tokio::test]
 async fn a_device_that_upgrades_after_being_refused_is_served_at_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -394,9 +368,8 @@ async fn a_device_that_upgrades_after_being_refused_is_served_at_once() {
     let server_pub = Keys::load(&cfg.keys_path).unwrap().noise_pub;
     let keys = Keys::generate();
 
-    // Stand in for the control plane, so the upgraded session has somewhere to
-    // send the request that proves it is genuinely live and not merely
-    // un-refused.
+    // Provide a fake control-plane listener so a forwarded request establishes progress
+    // after upgrade, beyond absence of refusal.
     let cp = tokio::net::UnixStream::connect(&cfg.unix_socket)
         .await
         .unwrap();
@@ -449,15 +422,9 @@ async fn a_device_that_upgrades_after_being_refused_is_served_at_once() {
     served.handle.abort();
 }
 
-/// A peer the registry does not hold is never noted, whatever version it
-/// states. That is what bounds the cool-off: enrolment costs a one-time token
-/// from the operator, and a fresh keypair costs nothing, so a set anyone could
-/// write to would be a way to spend the daemon's memory.
-///
-/// Both attempts are also closed before msg2 — which the unknown-key refusal
-/// already did — so the cheap close is indistinguishable from the refusal that
-/// was there before it, and tells an observer nothing new about who is
-/// enrolled.
+/// The daemon records only enrolled keys in the refusal cache. Arbitrary fresh key
+/// pairs must not consume daemon memory. Unknown keys close before msg2 on every
+/// attempt, preserving the existing observable refusal behavior.
 #[tokio::test]
 async fn an_unenrolled_key_is_never_noted() {
     let dir = tempfile::tempdir().unwrap();
@@ -482,10 +449,9 @@ async fn an_unenrolled_key_is_never_noted() {
     served.handle.abort();
 }
 
-/// The other half of the gate, and the half a check that refused everything
-/// would still fail: a client at the current version pairs, resumes, and is
-/// answered. Resume is proven live rather than merely un-refused — silence is
-/// what an accepted resume looks like, so the session is made to speak.
+/// Pair and resume a current client as a positive control against rejecting all versions.
+/// Send a request after resume because silence alone cannot establish connection-loop
+/// progress.
 #[tokio::test]
 async fn a_current_client_pairs_and_is_served() {
     let dir = tempfile::tempdir().unwrap();
@@ -496,8 +462,7 @@ async fn a_current_client_pairs_and_is_served() {
     let server_pub = Keys::load(&cfg.keys_path).unwrap().noise_pub;
     let keys = Keys::generate();
 
-    // Stand in for the control plane, so a resumed session has somewhere to
-    // send the request that proves it is alive.
+    // Provide a fake control-plane listener to observe a request from the resumed session.
     let cp = tokio::net::UnixStream::connect(&cfg.unix_socket)
         .await
         .unwrap();

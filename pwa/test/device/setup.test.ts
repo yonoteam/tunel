@@ -1,17 +1,10 @@
-// Adding a device, in real WebKit at iPhone and iPad metrics, against a real
-// `tunneld` and a real `tunneld add-device` typed into by the story
-// (`addDevice` in `../walkthrough/server.ts`, with `wg` and `tunel-updated`
-// stubbed). One story per device size walks the screens a person meets:
+// Exercise adding a device in WebKit at iPhone and iPad metrics against real
+// `tunneld add-device`, driven through `addDevice` in
+// `../walkthrough/server.ts`. The fixture stubs `wg` and `tunel-updated`.
 //
-// - P1, the code to type at the computer, and P2, the paste fallback;
-// - the device list in Settings with the device in hand renamed;
-// - K4, the deploy key's fingerprint to type at the computer.
-//
-// The code and the fingerprint are read off the page and typed at the
-// computer, as the operator does. Every step is photographed for review.
-//
-// A pass here is `confirmed in simulator (WebKit, iPhone metrics)` or iPad
-// metrics, never on a device.
+// Read pairing codes and deploy fingerprints from the page and type them at
+// the computer, then check device listing and rename. Photograph each step. A
+// pass is confirmed in simulator (WebKit, iPhone or iPad metrics).
 import { test, expect, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -28,9 +21,9 @@ const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
 const G5_ASK = "Type the code shown in your device's Tunel app:";
 
-/** Types `code` at the computer's step 5 and returns once it was answered.
- *  Typed again only when the computer found no request yet (a bare re-ask),
- *  the instant between the page's request leaving and the daemon holding it. */
+/** Retry the code only after the computer re-prompts because the page’s request
+ * has not yet reached the daemon. A bare re-prompt distinguishes that race
+ * from a completed answer. */
 async function typeCode(desk: DeskRun, code: string): Promise<void> {
   for (let attempt = 0; attempt < 20; attempt++) {
     const asks = desk.count(G5_ASK);
@@ -70,7 +63,6 @@ for (const [label, suffix, device] of [
     desk.type('');
     await desk.waitFor('Step 5 of 6. Pairing.');
 
-    // P1.
     await screen.open({ unpaired: true });
     await screen.waitForText('Pair this device.');
     await screen.waitForText('Type this code on the computer:');
@@ -79,7 +71,8 @@ for (const [label, suffix, device] of [
     await screen.assertNoOverflow();
     await screen.shot('p1-code', { fullPage: false });
 
-    // P2, then back to P1 by reopening the app, which draws a new code.
+    // Reopening after the paste fallback returns to code pairing and generates a
+    // fresh code.
     await screen.page.locator('[data-pair-fallback]').tap();
     await screen.waitForSelector('[data-pairing="paste"]');
     await screen.waitForText('Name this device');
@@ -93,16 +86,15 @@ for (const [label, suffix, device] of [
     await screen.reload();
     const code = await shownCode(screen);
 
-    // The code typed at the computer pairs the page.
     await typeCode(desk, code);
     await desk.waitFor('Paired as iPad.');
     await screen.page.waitForSelector('[data-pairing]', { state: 'detached', timeout: ACTION_TIMEOUT });
     await screen.waitForSelector('[data-open-settings]');
     expect(enrolledNames(stack.dir)).toEqual(['iPad']);
 
-    // The device list: the name from the computer and "This device", then
-    // Rename. Opened the moment the gear is drawn, linked or not: Settings
-    // opens at once and asks for the list once the link is up.
+    // Open Settings as soon as the gear appears, even before link readiness.
+    // Settings must open immediately and request its device list once the link
+    // connects.
     await screen.page.locator('[data-open-settings]').first().tap();
     await screen.waitForSelector('[data-device] [data-this-one]', 20_000);
     await screen.page.locator(DEVICES).first().scrollIntoViewIfNeeded();
@@ -124,7 +116,6 @@ for (const [label, suffix, device] of [
     expect(enrolledNames(stack.dir)).toEqual(['Work iPad']);
     await screen.shot('renamed', { of: DEVICES });
 
-    // Step 6 and K4.
     await desk.waitFor('Set one up now? (yes/no)');
     desk.type('yes');
     await desk.waitFor('Type the fingerprint shown on the device:');

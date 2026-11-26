@@ -6,33 +6,26 @@ import {
 } from '../src/wire.js';
 
 const REPO = path.resolve(__dirname, '../..');
+const constants = JSON.parse(readFileSync(path.join(REPO, 'crates/proto/tests/constants.json'), 'utf8'));
 
 test('a greeting names the schema this client speaks, on both paths', () => {
-  // Both, because the version gates pairing as well as resuming: a phone
-  // pairing fresh from a stale cached bundle reaches the same refusal, and a
-  // version sent on one path only would let it through to fail later on a
-  // frame the server could not read.
+  // Both greetings carry the schema version so the server rejects a stale
+  // cached app before it sends an undecodable frame, even when pairing afresh.
   expect(JSON.parse(encodeHello('pair'))).toEqual({ op: 'pair', v: PROTO_V });
   expect(JSON.parse(encodeHello('resume'))).toEqual({ op: 'resume', v: PROTO_V });
 });
 
 test('this client speaks the same schema version the server does', () => {
-  // The one assertion that can fail for the reason this whole round exists:
-  // two hand-maintained numbers, in two languages, that must be equal. Read
-  // from the Rust source rather than mirrored here, because a mirror is the
-  // duplication rather than a check on it.
-  const rust = readFileSync(path.join(REPO, 'crates/proto/src/frame.rs'), 'utf8');
-  const m = /pub const PROTO_V: u16 = (\d+);/.exec(rust);
-  expect(m, 'PROTO_V not found in crates/proto/src/frame.rs').not.toBeNull();
-  expect(Number(m![1])).toBe(PROTO_V);
+  // Read the server's version from the file Rust generates
+  // (`crates/proto/tests/constants.json`). Copying it into this test would add
+  // another manually maintained number instead of checking the two implementations.
+  expect(constants.proto_v).toBe(PROTO_V);
 });
 
 test('an error message is readable from the frozen shape alone', () => {
-  // The refusal an out-of-date app is shown rides this message, and that app
-  // knows nothing else about the wire. So `message` has to carry the whole
-  // sentence — including both version numbers, which the client cannot supply
-  // because it does not know the server's — and a server that adds fields
-  // beside it must not make the sentence unreadable.
+  // An out-of-date app can decode only this frozen error shape. The `message`
+  // must include the complete refusal and both versions, since the client has
+  // no other source for the server's version. Extra fields must not prevent decoding.
   const sentence = 'This app is out of date and the server will not talk to it. '
     + 'Force-close it and open it again to get the current version. '
     + 'server v2 · this app v1';
@@ -63,8 +56,8 @@ test('a heartbeat is not something the view has to redraw for', () => {
     v: 1, channel: 'control', seq: 1, ts: 1,
     type: 'heartbeat', content_type: 'application/json', body: {},
   };
-  // It says the link is alive and nothing else. The connection state is
-  // surfaced separately, as heartbeat-ok / heartbeat-lost.
+  // Connection state is reported separately through `heartbeat-ok` and
+  // `heartbeat-lost`, so the liveness frame needs no view redraw.
   expect(frameAffectsView(beat)).toBe(false);
 });
 
@@ -77,7 +70,6 @@ test('everything else a channel carries does affect the view', () => {
 });
 
 test('a heartbeat on some other channel is not the liveness ping', () => {
-  // The rule is about the control channel's own ping, not the word.
   const odd: Frame = {
     v: 1, channel: 'trace/m1', seq: 1, ts: 1,
     type: 'heartbeat', content_type: 'application/json', body: {},
@@ -86,23 +78,20 @@ test('a heartbeat on some other channel is not the liveness ping', () => {
 });
 
 test('a read answer is not a record the view redraws for', () => {
-  // Delivered to one device rather than published, and drawn by the one screen
-  // that asked for it from the state the connection's own event produces. A
-  // blanket redraw on top of that is a full re-render of the app for every
-  // page of a rail scrub — on the screen whose whole purpose is redrawing
-  // under a moving finger — and it is what takes a half-typed path out of the
-  // path field, which survives a re-render of its own screen and not a rebuild
-  // of the screen.
+  // File answers go directly to the requesting device. The connection event
+  // updates the requesting screen's state. An extra app-wide redraw for each
+  // page during rail scrubbing rebuilds the screen and clears a half-typed
+  // path, which a redraw within the existing screen preserves.
   const base = { v: 1, channel: 'control', seq: 0, ts: 1, content_type: 'application/json', body: {} };
   expect(frameAffectsView({ ...base, type: 'file_listing' } as Frame)).toBe(false);
   expect(frameAffectsView({ ...base, type: 'file_window' } as Frame)).toBe(false);
 });
 
 test('an update-channel frame redraws — a new deploy card must not sit silently unrendered', () => {
-  // Mutation: add 'deploy_card' (or 'deploy_result' / 'deploy_fingerprint') to
-  // the control-channel exclusion list in `frameAffectsView` — this fails,
-  // because the exemption is stated as "channel !== 'control'" and a card the
-  // operator has not been shown is the exact failure this property guards.
+  // Mutation: move the type exclusions ahead of the `frame.channel !== 'control'`
+  // check in `frameAffectsView` and add `deploy_card`, `deploy_result` or
+  // `deploy_fingerprint`. This test must fail: update-channel frames would
+  // also be excluded, leaving the deploy card undisplayed.
   const base = { v: 1, channel: 'update', seq: 1, ts: 1, content_type: 'application/json', body: {} };
   for (const type of ['deploy_card', 'deploy_result', 'deploy_fingerprint']) {
     expect(frameAffectsView({ ...base, type } as Frame)).toBe(true);
@@ -110,8 +99,6 @@ test('an update-channel frame redraws — a new deploy card must not sit silentl
 });
 
 test("the exemption is the control channel's own answers, not the words", () => {
-  // Same rule the heartbeat exemption follows: a trace record that happened to
-  // be named this way is a record, and the session screen redraws for it.
   const base = { v: 1, channel: 'trace/m1', seq: 3, ts: 1, content_type: 'application/json', body: {} };
   expect(frameAffectsView({ ...base, type: 'file_listing' } as Frame)).toBe(true);
   expect(frameAffectsView({ ...base, type: 'file_window' } as Frame)).toBe(true);

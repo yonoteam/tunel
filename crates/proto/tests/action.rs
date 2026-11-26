@@ -1,19 +1,18 @@
 //! What a signed payload is allowed to say.
 //!
-//! Two shapes are asserted here that the untyped readers permitted:
+//! Two shapes are refused here:
 //!
-//! * a signed command whose **target arrives outside the signature** — the
-//!   readers fell back to the unsigned outer routing field when the payload
-//!   named no model, so a signed payload with no target at all was a command
-//!   that could be pointed anywhere in transit. There is no fallback to
-//!   express here, and an absent target is a refusal;
-//! * an absent target read as `""` rather than as a refusal, which is what
-//!   `unwrap_or_default()` did on `resume` and `forget`.
+//! * a signed command whose **target is outside the signature**. A reader
+//!   that fell back to the unsigned outer routing field when the payload named
+//!   no model would let a frame with no signed target be pointed at any
+//!   resident in transit. `SignedAction` has no such fallback, and an absent
+//!   target is a refusal.
+//! * an absent target read as `""` rather than refused, which is what
+//!   `unwrap_or_default()` produces.
 //!
-//! Every assertion here has been watched failing: first against the absent
-//! parser, then one at a time against a parser mutated to do what the untyped
-//! readers did — default the target, round an unknown mode up to the stronger
-//! stop, ignore a surplus field.
+//! Each assertion was shown failing against a parser mutated to default the
+//! target, to map an unknown mode to the stronger stop, or to ignore a
+//! surplus field.
 
 use proto::action::{ActionError, Compact, SetHarnessModel, SignedAction, StopMode};
 use proto::link::RefusalReason;
@@ -92,7 +91,8 @@ fn dictation_context_ceiling_counts_utf8_bytes_on_each_side() {
     }
 }
 
-/// The bytes a signature actually covers: the payload as one JSON string.
+/// The payload as one JSON string, which is the exact byte sequence a
+/// signature covers.
 fn signed(payload: serde_json::Value) -> String {
     payload.to_string()
 }
@@ -120,8 +120,8 @@ fn a_stop_carries_its_target_and_its_nonce() {
     };
     assert_eq!(stop.model_id, "tunel-a1b2");
     assert_eq!(stop.nonce, "n1");
-    // Absent mode is the stronger stop, which is what every client that
-    // omits the field has always been given.
+    // An absent mode reads as the stronger stop, which is what a client that
+    // omits the field has always received.
     assert_eq!(stop.mode, StopMode::Stop);
 }
 
@@ -167,9 +167,9 @@ fn an_approval_response_may_carry_a_reply_and_a_suggestion() {
         panic!("parsed as the wrong action");
     };
     assert_eq!(answer.reply.as_deref(), Some("the second one"));
-    // The offer is carried through unread: the control plane forwards only an
-    // offer equal to one the request itself made, and comparing it means
-    // holding the shape the harness sent rather than a reading of it.
+    // The suggestion is kept as unparsed JSON. The control plane forwards it
+    // only when it equals an offer the request itself made, and that
+    // comparison needs the exact shape the harness sent.
     assert_eq!(
         answer.suggestion,
         Some(serde_json::json!({"type": "rule", "rule": "Bash(ls:*)"}))
@@ -178,11 +178,11 @@ fn an_approval_response_may_carry_a_reply_and_a_suggestion() {
 
 #[test]
 fn a_card_level_note_travels_in_its_own_field_and_not_inside_the_reply() {
-    // The note is what the operator wrote about a whole multi-question card.
-    // It has a field of its own because `reply` is a single joined string that
-    // the harness adapters take apart at `", "` to decide which tapped label
-    // answered which question — a sentence riding in `reply` is cut at its
-    // commas, and a fragment equal to an option's label is filed as a choice.
+    // The note is the operator's text about a whole multi-question card. It
+    // has its own field because `reply` is one joined string that the harness
+    // adapters split at `", "` to match each tapped label to its question. A
+    // sentence placed in `reply` would be split at its commas, and a fragment
+    // equal to an option's label would be recorded as a choice.
     let SignedAction::ApprovalResponse(answer) = parse(serde_json::json!({
         "action": "approval_response",
         "model_id": "m1", "request_id": "r1", "decision": "answer",
@@ -198,10 +198,11 @@ fn a_card_level_note_travels_in_its_own_field_and_not_inside_the_reply() {
 
 #[test]
 fn an_answer_from_a_phone_that_predates_the_note_field_still_parses() {
-    // The app and the server ship in one bundle, so a new phone against an old
-    // server cannot happen — but a payload signed before the field existed is
-    // ordinary, and it must read as "no note" rather than as a malformed
-    // answer the operator would have to send again.
+    // The app and the server ship in one bundle, so a newer app never meets an
+    // older server. A payload signed by an app built before the `note` field
+    // existed is still valid input, and it must parse as having no note
+    // rather than be refused as malformed, which would make the operator
+    // answer again.
     let SignedAction::ApprovalResponse(answer) = parse(serde_json::json!({
         "action": "approval_response",
         "model_id": "m1", "request_id": "r1", "decision": "answer",
@@ -215,10 +216,10 @@ fn an_answer_from_a_phone_that_predates_the_note_field_still_parses() {
 
 #[test]
 fn an_unreadable_decision_word_is_not_refused_here() {
-    // A word this control plane cannot read is a malfunction, not a decision,
-    // and it is answered further in with an `invalid` ack that leaves the card
-    // pending. Refusing it at the parse would replace an answerable card with
-    // silence.
+    // A decision word the control plane cannot read is a malfunction, not a
+    // decision. The control plane answers it with an `invalid` ack and leaves
+    // the card pending. Refusing it at parse would replace that answerable
+    // card with no answer.
     let SignedAction::ApprovalResponse(answer) = parse(serde_json::json!({
         "action": "approval_response",
         "model_id": "m1", "request_id": "r1", "decision": "perhaps", "nonce": "n1"
@@ -350,10 +351,9 @@ fn resident_names_have_a_protocol_character_limit() {
 #[test]
 fn the_action_word_is_readable_without_matching_every_variant() {
     // A payload signed for one action must not be re-kinded into another, so
-    // the handler compares what it is against what arrived. That comparison
-    // needs the word back out of the parsed value.
-    // Each nonce differs, so reading one action's nonce for another's is
-    // visible here rather than hidden by a shared literal.
+    // the handler compares the parsed action's word against the frame kind.
+    // Each nonce differs, so returning one action's nonce for another fails
+    // here instead of matching a shared literal.
     for (payload, word) in [
         (
             serde_json::json!({"action": "stop", "model_id": "m", "nonce": "n-stop"}),
@@ -402,8 +402,8 @@ fn the_signed_envelope_is_read_from_its_payload_string() {
 
 #[test]
 fn a_stop_with_no_target_inside_the_signature_is_refused() {
-    // The whole point of the type: there is no outer field to fall back to,
-    // so a signed stop that names nothing stops nothing.
+    // `SignedAction` has no outer field to fall back to, so a signed stop
+    // that names no target is refused instead of stopping anything.
     let err = refused(serde_json::json!({"action": "stop", "nonce": "n1"}));
     assert!(
         err.to_string().contains("model_id"),
@@ -430,9 +430,8 @@ fn an_approval_response_missing_any_required_field_is_refused() {
 
 #[test]
 fn an_absent_target_is_a_refusal_and_never_an_empty_one() {
-    // `resume` and `forget` read the target from inside the signature, which
-    // is right, and then defaulted an absent one to `""`, which is not: the
-    // command went on to run against a session id nobody signed for.
+    // A target defaulted to `""` would run the command against a session id
+    // nobody signed for.
     for action in ["resume", "forget"] {
         let err = refused(serde_json::json!({"action": action, "nonce": "n1"}));
         assert!(
@@ -476,8 +475,8 @@ fn a_field_of_the_wrong_type_is_refused() {
                            "request_id": "r", "decision": true, "nonce": "n"}),
         serde_json::json!({"action": "approval_response", "model_id": "m",
                            "request_id": "r", "decision": "answer", "reply": 7, "nonce": "n"}),
-        // `"true"` is the shape that mattered: the untyped read asked for a
-        // bool, got a string, and quietly took the default.
+        // An untyped read that asks for a bool and finds the string `"true"`
+        // takes the default without reporting an error.
         serde_json::json!({"action": "launch", "path": "/p", "create": "true", "nonce": "n"}),
         serde_json::json!({"action": "launch", "path": ["/p"], "nonce": "n"}),
         serde_json::json!({"action": "resume", "model_id": "m", "prompt": 7, "nonce": "n"}),
@@ -490,9 +489,9 @@ fn a_field_of_the_wrong_type_is_refused() {
 #[test]
 fn an_unknown_field_in_a_signed_payload_is_refused() {
     // A field the signer wrote and the server ignored changes the meaning of
-    // what was signed, so an unread field in signed bytes is a refusal — and
-    // only in signed bytes. The envelope and every read path stay lenient,
-    // which is what lets the protocol grow without a version bump.
+    // what was signed, so an unknown field in signed bytes is refused. Only
+    // signed bytes are strict. The envelope and every read path accept unknown
+    // fields, which lets the protocol add fields without a version bump.
     for payload in [
         serde_json::json!({"action": "stop", "model_id": "m", "nonce": "n", "force": true}),
         serde_json::json!({"action": "approval_response", "model_id": "m", "request_id": "r",
@@ -511,9 +510,9 @@ fn an_unknown_field_in_a_signed_payload_is_refused() {
 
 #[test]
 fn a_mode_nobody_recognises_is_refused_rather_than_read_as_the_stronger_stop() {
-    // The untyped read matched `"interrupt"` and sent everything else to the
-    // stronger stop, so a client asking for a mode this server does not have
-    // was answered by killing the resident outright.
+    // Mapping every word but `"interrupt"` to the stronger stop would kill
+    // the resident outright when a client asked for a mode this server does
+    // not have.
     for word in ["pause", "Interrupt", "", "soft"] {
         let err = refused(
             serde_json::json!({"action": "stop", "model_id": "m", "mode": word, "nonce": "n"}),
@@ -546,8 +545,8 @@ fn a_payload_that_is_not_an_object_is_refused() {
 fn a_field_written_twice_in_the_signed_bytes_is_refused() {
     // Reading a signed payload through `serde_json::Value` keeps the last of
     // two identical keys and discards the first, so two different targets
-    // under one signature would resolve silently to one of them. Parsing the
-    // signed bytes themselves refuses instead of choosing.
+    // under one signature would resolve to one of them without an error.
+    // Parsing the signed bytes directly refuses the payload instead.
     let err = SignedAction::from_payload_str(
         r#"{"action":"stop","model_id":"m1","model_id":"m2","nonce":"n"}"#,
     )
@@ -557,13 +556,12 @@ fn a_field_written_twice_in_the_signed_bytes_is_refused() {
 
 #[test]
 fn an_envelope_with_no_payload_string_is_refused() {
-    // Nothing here verifies a signature — that is the caller's job — but a
-    // body with no payload string has no signed bytes to read at all.
+    // The caller verifies the signature, not this parser. A body with no
+    // payload string has no signed bytes to read.
     for body in [
         serde_json::json!({"sig": "abc"}),
-        // An object under `payload` is not what was signed: the signature
-        // covers a string, so a body carrying anything else has no signed
-        // bytes, however much it looks like a command.
+        // The signature covers a string, so an object under `payload` is not
+        // signed bytes, even when it has the fields of a command.
         serde_json::json!({"payload": {"action": "stop", "model_id": "m", "nonce": "n"},
                            "sig": "abc"}),
         serde_json::json!(null),
@@ -579,14 +577,14 @@ fn an_envelope_with_no_payload_string_is_refused() {
 
 // ------------------------------------------------- why a refusal was refused
 
-// A refused payload also has to say *which class* of malformation it was, in
-// the closed words a refusal record carries. Both enforcers ask that question
-// of the same error, so there is one answer per payload however many processes
-// read it.
+// A refused payload must also report which class of malformation it was, as
+// one of the closed words a refusal record carries. Both enforcers classify
+// the same error type, so each payload gets one class whichever process reads
+// it.
 
-/// Every class, and the payload shape it is the true account of. A reason is
-/// read back out of a durable trace months later, so a payload filed under the
-/// wrong one describes a fault that did not happen.
+/// Each class, paired with the payload shape that produces it. A reason is
+/// read back from a durable trace long after the event, so a payload recorded
+/// under the wrong class describes a fault that did not happen.
 #[test]
 fn each_class_of_malformation_is_reported_under_its_own_reason() {
     for (payload, reason, why) in [
@@ -630,15 +628,14 @@ fn each_class_of_malformation_is_reported_under_its_own_reason() {
     }
 }
 
-/// The trap this classifier is built around, and the reason the action word is
-/// settled from the bytes before `serde`'s sentence is read at all.
+/// `serde` reports an unreadable action and an unreadable stop `mode` in
+/// *identical* words, both "unknown variant `…`". The classifier therefore
+/// reads the action word from the bytes before it reads `serde`'s message.
 ///
-/// `serde` reports an action it cannot read and a stop `mode` it cannot read in
-/// *identical* words — both are "unknown variant `…`". A classifier that went
-/// by that sentence alone would file a stop asking for a mode this server does
-/// not have as a command this server does not have: a fault about the wrong
-/// field entirely, in a record the operator cannot check against the payload
-/// because the payload is deliberately not carried.
+/// A classifier that used the message alone would record a stop asking for an
+/// unsupported mode as an unknown command. That names the wrong field, in a
+/// record the operator cannot check against the payload, because the record
+/// deliberately does not carry the payload.
 #[test]
 fn an_unreadable_mode_is_a_wrong_type_and_never_an_unknown_action() {
     for word in ["pause", "Interrupt", "", "soft"] {
@@ -657,16 +654,16 @@ fn an_unreadable_mode_is_a_wrong_type_and_never_an_unknown_action() {
              read, not a command it does not have"
         );
     }
-    // The other half of the pair: the same sentence, and here it really is the
-    // action.
+    // The same message, where the action is the unknown variant.
     let err = refused(serde_json::json!({"action": "pause", "nonce": "n"}));
     assert!(err.to_string().starts_with("unknown variant"), "{err}");
     assert_eq!(err.reason(), RefusalReason::UnknownAction);
 }
 
-/// A body with no signed bytes at all is not a payload that would not parse,
-/// and both are refusals the operator sees. There is nothing in it to classify,
-/// so it is the class that is true of anything unreadable.
+/// A body with no signed bytes differs from a payload that fails to parse,
+/// but the operator sees both as refusals. It contains nothing to classify,
+/// so it is reported as `Malformed`, the class that holds for any unreadable
+/// input.
 #[test]
 fn a_body_with_no_signed_bytes_reports_malformed() {
     for body in [
@@ -679,9 +676,9 @@ fn a_body_with_no_signed_bytes_reports_malformed() {
     }
 }
 
-/// A refusal names a class and never a field, because on a surplus field the
-/// field name *is* the sender's own bytes and the record is read by the
-/// operator. The sentence stays on the machine that already holds the payload.
+/// A refusal names a class and never a field. The name of a surplus field is
+/// text the sender chose, and the operator reads the refusal record. The
+/// error message stays on the machine that already holds the payload.
 #[test]
 fn no_class_carries_any_text_the_sender_chose() {
     let err = refused(serde_json::json!({
@@ -696,8 +693,9 @@ fn no_class_carries_any_text_the_sender_chose() {
 
 #[test]
 fn a_launch_naming_no_harness_is_a_claude_launch() {
-    // An older phone signs a payload with no harness field. Refusing it would
-    // strand every enrolled device that has not taken the new build.
+    // An app built before the `harness` field signs a payload without it.
+    // Refusing that payload would block launches from every enrolled device
+    // that has not updated its app.
     let payload = r#"{"action":"launch","path":"/srv/p","nonce":"n1"}"#;
     match SignedAction::from_payload_str(payload).expect("parses") {
         SignedAction::Launch(l) => assert_eq!(l.harness, proto::harness::Harness::ClaudeCode),
@@ -707,8 +705,8 @@ fn a_launch_naming_no_harness_is_a_claude_launch() {
 
 #[test]
 fn a_launch_naming_codex_carries_it_out_of_the_signed_bytes() {
-    // Read from inside the signature, beside path and create — never from the
-    // frame around it, which nothing signed.
+    // The harness is read from inside the signature, beside `path` and
+    // `create`, never from the unsigned frame around it.
     let payload = r#"{"action":"launch","path":"/srv/p","harness":"codex","nonce":"n1"}"#;
     match SignedAction::from_payload_str(payload).expect("parses") {
         SignedAction::Launch(l) => assert_eq!(l.harness, proto::harness::Harness::Codex),
@@ -743,7 +741,7 @@ fn a_launch_carries_provider_and_model_as_written() {
 
 #[test]
 fn a_launch_naming_an_unknown_provider_still_parses() {
-    // Refused later, on the launch path, with a reason the phone can show.
+    // The launch path refuses it later, with a reason the phone can show.
     let payload = r#"{"action":"launch","path":"/srv/p","provider":"openrouter","nonce":"n1"}"#;
     match SignedAction::from_payload_str(payload).expect("parses") {
         SignedAction::Launch(l) => assert_eq!(l.provider.as_deref(), Some("openrouter")),
@@ -764,8 +762,8 @@ fn a_preview_names_the_file_it_wants_shown() {
 
 #[test]
 fn a_preview_that_names_no_target_is_refused() {
-    // An absent required field is a refusal, never an empty string: a
-    // defaulted target runs against a path nobody signed for.
+    // An absent required field is refused, never read as an empty string,
+    // because a defaulted target would run against a path nobody signed for.
     assert!(
         serde_json::from_str::<SignedAction>(r#"{"action":"preview","path":"a.pdf"}"#).is_err()
     );
@@ -784,9 +782,9 @@ fn a_preview_payload_is_closed_like_every_other_signed_one() {
 
 #[test]
 fn a_preview_may_omit_its_nonce() {
-    // Unlike every other signed action, a preview's nonce is optional: it
-    // mints a URL rather than acknowledging a command, so there is nothing
-    // for the token to correlate against.
+    // A preview's nonce is optional, unlike every other signed action's. A
+    // preview mints a URL rather than acknowledging a command run against the
+    // resident, so no in-flight request needs a correlation token.
     let SignedAction::Preview(preview) =
         parse(serde_json::json!({"action":"preview","model_id":"m1","path":"docs/report.pdf"}))
             .expect("a preview naming its target needs no nonce")
@@ -798,9 +796,10 @@ fn a_preview_may_omit_its_nonce() {
     assert_eq!(preview.nonce, None);
 }
 
-/// An installed app that predates the PDF-only preview still signs `scripts`,
-/// and the signed set refuses unknown fields. So the field stays readable:
-/// such a payload parses as an ordinary preview, and nothing acts on the flag.
+/// An installed app built before previews became PDF-only still signs
+/// `scripts`, and signed actions refuse unknown fields. The field therefore
+/// still parses: such a payload reads as an ordinary preview, and nothing acts
+/// on the flag.
 #[test]
 fn an_old_signed_preview_with_scripts_true_is_accepted() {
     for scripts in [true, false] {
@@ -837,8 +836,9 @@ fn a_compact_action_round_trips_under_its_own_wire_word() {
 
 #[test]
 fn a_compact_payload_refuses_a_field_nobody_signed_for() {
-    // `deny_unknown_fields`, like every other signed action: a field the signer
-    // wrote and the server ignored changes the meaning of what was signed.
+    // Like every other signed action this one is `deny_unknown_fields`: a
+    // field the signer wrote and the server ignored changes the meaning of
+    // what was signed.
     assert!(SignedAction::from_payload_str(
         r#"{"action":"compact","model_id":"m","nonce":"n","mode":"hard"}"#
     )
@@ -847,8 +847,8 @@ fn a_compact_payload_refuses_a_field_nobody_signed_for() {
 
 #[test]
 fn a_compact_payload_missing_its_target_is_refused_not_defaulted() {
-    // The field that decides whose conversation is discarded is not one to
-    // default.
+    // `model_id` selects whose conversation is discarded, so it is never
+    // defaulted.
     assert!(SignedAction::from_payload_str(r#"{"action":"compact","nonce":"n"}"#).is_err());
 }
 
@@ -864,9 +864,9 @@ fn a_compact_carries_the_nonce_its_acknowledgement_quotes() {
 
 #[test]
 fn compact_names_itself_and_no_other_action_names_it() {
-    // The re-kinding guard upstream compares this word against the frame kind,
-    // so two actions answering the same word would let a payload signed for one
-    // be delivered as the other.
+    // The re-kinding check compares this word against the frame kind, so two
+    // actions with the same word would let a payload signed for one be
+    // delivered as the other.
     assert_eq!(
         SignedAction::Compact(Compact {
             model_id: "m".into(),
@@ -899,8 +899,9 @@ fn a_set_harness_model_action_round_trips_under_its_own_wire_word() {
 
 #[test]
 fn a_set_harness_model_payload_refuses_a_field_nobody_signed_for() {
-    // `deny_unknown_fields`, like every other signed action: a field the signer
-    // wrote and the server ignored changes the meaning of what was signed.
+    // Like every other signed action this one is `deny_unknown_fields`: a
+    // field the signer wrote and the server ignored changes the meaning of
+    // what was signed.
     assert!(SignedAction::from_payload_str(
         r#"{"action":"set_harness_model","model_id":"m","harness_model":"opus","nonce":"n","effort":"high"}"#
     )
@@ -909,8 +910,9 @@ fn a_set_harness_model_payload_refuses_a_field_nobody_signed_for() {
 
 #[test]
 fn a_set_harness_model_payload_missing_its_target_is_refused_not_defaulted() {
-    // The field that decides *whose* terms change is not one to default: an
-    // empty resident id is a command signed against a session nobody named.
+    // `model_id` selects whose harness model changes, so it is never
+    // defaulted. An empty resident id would apply a signed command to a
+    // session nobody named.
     assert!(SignedAction::from_payload_str(
         r#"{"action":"set_harness_model","harness_model":"opus","nonce":"n"}"#
     )
@@ -919,10 +921,9 @@ fn a_set_harness_model_payload_missing_its_target_is_refused_not_defaulted() {
 
 #[test]
 fn a_set_harness_model_payload_missing_the_model_is_refused_not_defaulted() {
-    // The other half of the same rule, and the half only this action has. A
-    // defaulted `harness_model` is an empty string, and an empty string is a
-    // model name the operator never chose being carried to a harness under
-    // their signature.
+    // Only this action has a second field under the same rule. A defaulted
+    // `harness_model` is an empty string, a model name the operator never
+    // chose, which would reach the harness under the operator's signature.
     assert!(SignedAction::from_payload_str(
         r#"{"action":"set_harness_model","model_id":"m","nonce":"n"}"#
     )
@@ -942,9 +943,9 @@ fn a_set_harness_model_carries_the_nonce_its_acknowledgement_quotes() {
 
 #[test]
 fn set_harness_model_names_itself_and_no_other_action_names_it() {
-    // The re-kinding guard upstream compares this word against the frame kind,
-    // so two actions answering the same word would let a payload signed for one
-    // be delivered as the other.
+    // The re-kinding check compares this word against the frame kind, so two
+    // actions with the same word would let a payload signed for one be
+    // delivered as the other.
     let switch = SignedAction::SetHarnessModel(SetHarnessModel {
         model_id: "m".into(),
         harness_model: "opus".into(),
@@ -1117,7 +1118,8 @@ fn launch_models_reads_its_row_nonce_and_stamp() {
     };
     assert_eq!(ask.harness, proto::harness::Harness::Codex);
     assert_eq!(ask.provider.as_deref(), Some("ollama"));
-    // And it writes back the bytes it was read from.
+    // Serializing the parsed action reproduces a payload that parses to the
+    // same value.
     let again = serde_json::to_string(&action).unwrap();
     assert_eq!(SignedAction::from_payload_str(&again).unwrap(), action);
 }
@@ -1133,7 +1135,8 @@ fn launch_models_naming_no_harness_is_the_claude_row() {
     };
     assert_eq!(ask.harness, proto::harness::Harness::ClaudeCode);
     assert_eq!(ask.provider, None);
-    // The default row is kept off the wire, as `Launch` keeps it off.
+    // The default Claude row omits `harness` and `provider` when serialized,
+    // as `Launch` does.
     let written = serde_json::to_string(&action).unwrap();
     assert!(
         !written.contains("harness") && !written.contains("provider"),
@@ -1143,9 +1146,9 @@ fn launch_models_naming_no_harness_is_the_claude_row() {
 
 #[test]
 fn launch_models_refuses_an_empty_nonce_and_an_unknown_field() {
-    // An empty nonce spends nothing, and a command that spends nothing is not
-    // single-use: unsigned in effect, a captured frame would be a replayable
-    // stream of harness starts.
+    // An empty nonce spends nothing, so a command carrying one is not
+    // single-use. Each replay of a captured frame would start the harness
+    // again.
     let empty = refused(serde_json::json!({
         "action": "launch_models", "nonce": "", "issued_at": 5
     }));
@@ -1156,6 +1159,88 @@ fn launch_models_refuses_an_empty_nonce_and_an_unknown_field() {
     assert_eq!(surplus.reason(), RefusalReason::UnknownField);
     let absent = refused(serde_json::json!({ "action": "launch_models", "issued_at": 5 }));
     assert_eq!(absent.reason(), RefusalReason::MissingField);
+}
+
+// ---------------------------------------------------------------------------
+// One part of a whole-file save.
+
+fn write_file_payload() -> serde_json::Value {
+    serde_json::json!({
+        "action": "write_file", "model_id": "tunel-a1b2", "path": "src/a.rs",
+        "upload_id": "0a1b2c", "part": 1, "parts": 3, "base_sha256": "a".repeat(64),
+        "text": "fn main() {}\r\n", "nonce": "w-1", "issued_at": 5
+    })
+}
+
+#[test]
+fn write_file_reads_every_field_from_the_signature() {
+    let action = parse(write_file_payload()).expect("a write_file part parses");
+    assert_eq!(action.name(), "write_file");
+    assert_eq!(action.nonce(), "w-1");
+    assert_eq!(action.issued_at(), 5);
+    let SignedAction::WriteFile(part) = &action else {
+        panic!("a write_file parsed as another action: {action:?}");
+    };
+    assert_eq!(part.model_id, "tunel-a1b2");
+    assert_eq!(part.path, "src/a.rs");
+    assert_eq!(part.upload_id, "0a1b2c");
+    assert_eq!((part.part, part.parts), (1, 3));
+    assert_eq!(part.text, "fn main() {}\r\n");
+    let again = serde_json::to_string(&action).unwrap();
+    assert_eq!(SignedAction::from_payload_str(&again).unwrap(), action);
+}
+
+/// The checks across fields are made at parse, so `tunneld` and the control
+/// plane refuse the same payload, as `malformed`, before any nonce is spent.
+#[test]
+fn write_file_refuses_a_part_past_its_count_and_a_badly_shaped_id_or_hash() {
+    let with = |field: &str, value: serde_json::Value| {
+        let mut p = write_file_payload();
+        p[field] = value;
+        p
+    };
+    for (why, payload) in [
+        ("part equal to parts", with("part", serde_json::json!(3))),
+        ("no parts at all", {
+            let mut p = with("parts", serde_json::json!(0));
+            p["part"] = serde_json::json!(0);
+            p
+        }),
+        (
+            "an empty upload id",
+            with("upload_id", serde_json::json!("")),
+        ),
+        (
+            "an upload id that is not hex",
+            with("upload_id", serde_json::json!("xyz")),
+        ),
+        (
+            "an upload id in capitals",
+            with("upload_id", serde_json::json!("0A1B")),
+        ),
+        (
+            "an upload id over 64",
+            with("upload_id", serde_json::json!("a".repeat(65))),
+        ),
+        (
+            "a short hash",
+            with("base_sha256", serde_json::json!("a".repeat(63))),
+        ),
+        (
+            "a hash in capitals",
+            with("base_sha256", serde_json::json!("A".repeat(64))),
+        ),
+        ("an empty nonce", with("nonce", serde_json::json!(""))),
+    ] {
+        let err = refused(payload);
+        assert_eq!(err.reason(), RefusalReason::Malformed, "{why}: {err}");
+    }
+    assert!(parse(with("upload_id", serde_json::json!("a".repeat(64)))).is_ok());
+    let surplus = refused(with("mode", serde_json::json!("append")));
+    assert_eq!(surplus.reason(), RefusalReason::UnknownField);
+    let mut absent = write_file_payload();
+    absent.as_object_mut().unwrap().remove("base_sha256");
+    assert_eq!(refused(absent).reason(), RefusalReason::MissingField);
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,8 +1272,8 @@ fn every_signed_action_but_preview_refuses_an_empty_nonce() {
     }
 }
 
-/// The one exception, kept: a preview mints a URL rather than acknowledging a
-/// command, and an app that signs none must still be able to ask for one.
+/// `preview` is the exception: it mints a URL rather than acknowledging a
+/// command, and an app that signs no nonce must still be able to request one.
 #[test]
 fn preview_still_parses_with_no_nonce_and_with_an_empty_one() {
     let mut absent = signed_payloads::minimal("preview");

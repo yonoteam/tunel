@@ -1,14 +1,13 @@
 // @vitest-environment jsdom
-// An installed deploy's card came back, a refused re-approval kept it, and the
-// refusal line was replayed on every open. The operator's words:
-// "I approved the deployment. But another one (or the same one) appeared. I
-// approved that one as well, but it said “Refused. This request was already
-// approved once. An approval is single-use.” I force closed the app because
-// that card was not leaving. I opened it again and the card was gone but the
-// message in grey remains."
-//
-// The condition: the deploy carried the build the phone was already running,
-// so the app confirmed without reloading and its card stayed in memory.
+// A deploy with an unchanged app build confirms without reloading, leaving
+// the card in memory. Retaining it after install permits another approval,
+// which is refused as single-use. Replaying that refusal without its card
+// can then leave an undismissible status line after reload.
+// After approval, a deploy card appeared again, possibly the same one. Approval was
+// refused because the request had already been approved and approval is single-use.
+// The card persisted until a force-close and reopen, which removed it but left the
+// grey refusal line.
+// Keep the installed card absent and prevent its refusal from replaying alone.
 import { test, expect, vi } from 'vitest';
 import {
   initialDeploy, cardReceived, resultReceived, approving, approved, installedDrawn, installedExpired,
@@ -30,11 +29,12 @@ const busy = { request_id: REQ, serial: 62, outcome: 'refused', message: 'The pr
 const h = { onDeployApprove: vi.fn() } as never;
 
 // Mutation: in `resultReceived`, keep the card for an `installed` result of its
-// own request (empty `SETTLES_REQUEST`); the card comes back with its slide.
+// own request (empty `SETTLES_REQUEST`); the card is displayed again with its
+// approval slider.
 test('an installed request leaves its card, and the line is drawn alone', () => {
   let s = cardReceived(initialDeploy, card).state;
   s = approved(approving(s));
-  // The restarted tunneld's ring, asked from 0 on the reconnect.
+  // Reconnect requests the restarted `tunneld` ring from zero.
   s = resultReceived(s, awaiting).state;
   expect(s.card?.request_id).toBe(REQ);
   // The phone already runs the candidate build: it confirms without a reload.
@@ -44,13 +44,11 @@ test('an installed request leaves its card, and the line is drawn alone', () => 
   s = resultReceived(s, installed).state;
   expect(s.card).toBeNull();
   expect(s.approvedRequest).toBeNull();
-  // The green line is the status line, as for a device connecting later.
   const line = renderDeployStatus(visibleResult(s)! as never)!;
   expect(line.querySelector('[data-deploy-result="installed"]')).not.toBeNull();
   s = installedExpired(installedDrawn(s).state, REQ);
   expect(visibleResult(s)).toBeNull();
   expect(s.card).toBeNull();
-  // The same for the other outcomes that end a request.
   for (const outcome of ['rolled_back', 'rollback_failed']) {
     let t = approved(approving(cardReceived(initialDeploy, card).state));
     t = resultReceived(t, { ...installed, outcome }).state;
@@ -59,12 +57,11 @@ test('an installed request leaves its card, and the line is drawn alone', () => 
   }
 });
 
-// Mutation: drop `approvedRequest: null` from the refused branch; the card's
-// clock is then a no-op and the card stays for ever.
+// Retaining `approvedRequest` after refusal disables card expiry forever.
 test('a refused approval lets the card leave by its own clock again', () => {
   let s = approved(approving(cardReceived(initialDeploy, card).state));
   s = resultReceived(s, busy).state;
-  // A refusal that can be retried keeps the card, with the line on it.
+  // Retain the card for retryable refusals and show the refusal on it.
   expect(s.card?.request_id).toBe(REQ);
   expect(s.approvedRequest).toBeNull();
   const ctx = { result: visibleResult(s)!, verifying: false, pinError: false, checking: false, now: 2_000, previous: null };
@@ -73,29 +70,27 @@ test('a refused approval lets the card leave by its own clock again', () => {
   expect(deployCardExpired(s, REQ).card).toBeNull();
 });
 
-// Mutation: drop the `s.lapsed === result.request_id` branch; the clock that
-// ran out during the approval is never heard again and the card stays.
-// Mutation: keep `result` in that branch; a grey line with no × is left.
+// Apply deferred expiry when approval is refused. Ignoring `s.lapsed`
+// retains the card indefinitely. Keeping `result` leaves an undismissible line.
 test('a card whose clock ran out while its approval was out leaves on the refusal', () => {
   let s = approved(approving(cardReceived(initialDeploy, card).state));
   s = deployCardExpired(s, REQ);
   expect(s.card?.request_id).toBe(REQ);
   s = resultReceived(s, refused).state;
-  // The card simply leaves: no card, and no grey line without a × in its place.
   expect(s.card).toBeNull();
   expect(s.result).toBeNull();
   expect(visibleResult(s)).toBeNull();
 });
 
-// Mutation: drop the guard at the top of `resultReceived` that ignores a
-// refusal for a card this device does not hold; the grey line comes back.
+// Accepting a refusal without its displayed card restores an undismissible
+// status line on replay.
 test('a refusal replayed after a reload, or for another device, draws nothing', () => {
-  // The restarted tunneld's ring: 1 awaiting, 2 installed, 3 refused, no card.
+  // Replay after restart can include awaiting, installed and refused results
+  // without a card.
   let s: DeployState = { ...initialDeploy, installedSeen: [REQ] };
   for (const b of [awaiting, installed, refused]) s = resultReceived(s, b).state;
   expect(s.card).toBeNull();
   expect(visibleResult(s)).toBeNull();
-  // A device holding another card is not told about this refusal either.
   const other = cardReceived(initialDeploy, { ...card, request_id: 'other', serial: 61 }).state;
   expect(resultReceived(other, refused).state).toBe(other);
 });

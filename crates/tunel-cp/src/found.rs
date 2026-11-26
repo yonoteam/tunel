@@ -1,27 +1,27 @@
 //! Claude Code processes a resident started by itself.
 //!
 //! A resident can run Claude Code with an ordinary shell command. That process
-//! lives inside the resident's own unit, but nothing tunel launched is
-//! attached to it, so it was invisible. This module reads `/proc` for a list
-//! of a unit's pids and says which of them are Claude Code sessions worth
-//! showing. It only reads; where the pids come from is the launcher's
-//! business.
+//! runs inside the resident's own unit, but no shim tunel launched is attached
+//! to it, so without this module the phone would not show it. This module
+//! reads `/proc` for a list of a unit's pids and reports which of them are
+//! Claude Code sessions to show. It only reads `/proc`. The launcher supplies
+//! the pids.
 //!
 //! The classifier is a heuristic on the command line, measured against the
-//! builds actually seen running:
+//! builds observed running:
 //!
 //! - the installed build: `argv[0]` is `~/.local/bin/claude`, and the
 //!   executable is under `~/.local/share/claude/versions/<version>`;
 //! - a pinned build copied elsewhere: `argv[0]` is
 //!   `.../claude-code/<version>`, and `comm` is the version number, so `comm`
-//!   identifies nothing;
+//!   cannot identify the program;
 //! - an npm install run through `node` or `bun`, where the script path is
 //!   `argv[1]`.
 //!
 //! The environment a resident passes down (`CLAUDECODE=1`,
 //! `CLAUDE_CODE_ENTRYPOINT`) is inherited by every child of a Claude process,
-//! shells and greps included, so it identifies nothing either and is not read
-//! for classification.
+//! shells and greps included, so it cannot identify Claude either and is not
+//! read for classification.
 
 use std::path::{Path, PathBuf};
 
@@ -29,16 +29,16 @@ use std::path::{Path, PathBuf};
 /// `/`, so a found id cannot be mistaken for one.
 pub const FOUND_ID_PREFIX: &str = "found/";
 
-/// The most of a process's `cmdline` or `environ` that is read. The process
-/// belongs to a resident, which decides how large both are, and the scan runs
-/// inside the daemon. A normally started process fits: exec's own limit on
-/// argv and environment together defaults to this size. Past it, a command
-/// line is not judged to be Claude and an environment is not trusted to name
-/// the default directory.
+/// The most of a process's `cmdline` or `environ` that is read. The resident
+/// controls the size of both, and the scan runs inside the daemon. A normally
+/// started process fits, because exec's default limit on argv and environment
+/// together is this size. A longer command line is not classified as Claude,
+/// and a longer environment is treated as unreadable
+/// ([`TranscriptMode::CustomConfigDir`]).
 pub const MAX_PROC_LIST_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Up to [`MAX_PROC_LIST_BYTES`] of `path`, or `None` if it cannot be read or
-/// is longer than that.
+/// Reads `path`, or returns `None` if it cannot be read or is longer than
+/// [`MAX_PROC_LIST_BYTES`].
 fn read_bounded(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut raw = Vec::new();
@@ -50,18 +50,18 @@ fn read_bounded(path: &Path) -> Option<Vec<u8>> {
     (raw.len() as u64 <= MAX_PROC_LIST_BYTES).then_some(raw)
 }
 
-/// Where a found process keeps its conversation, as far as its command line
-/// and environment say.
+/// Where a found process writes its conversation, as stated by its command
+/// line and environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptMode {
     /// The default projects directory under the operator's home.
     Default,
-    /// `CLAUDE_CONFIG_DIR` points somewhere else; tunel does not follow it.
-    /// Also what an environment that could not be read means: the default
-    /// directory is then a guess, and a guess is not where a transcript is
-    /// read from.
+    /// `CLAUDE_CONFIG_DIR` names another directory, which tunel does not
+    /// follow. An environment that could not be read also maps here, because
+    /// the default directory would then be a guess, and tunel does not read a
+    /// transcript from a guessed directory.
     CustomConfigDir,
-    /// `--no-session-persistence`: nothing is written at all.
+    /// `--no-session-persistence`: the process writes no transcript.
     NotPersisted,
 }
 
@@ -69,8 +69,8 @@ pub enum TranscriptMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundProcess {
     pub pid: i32,
-    /// `/proc/<pid>/stat` field 22. Together with the pid it names this
-    /// process and no later one that reuses the number.
+    /// `/proc/<pid>/stat` field 22. Together with the pid it identifies this
+    /// process and no later process that reuses the pid.
     pub start_time: u64,
     pub session_uuid: Option<String>,
     pub cwd: Option<PathBuf>,
@@ -79,8 +79,8 @@ pub struct FoundProcess {
 
 /// Whether a command line is a Claude Code session.
 ///
-/// `argv[0]` counts when its basename is `claude` or its path has a
-/// `claude-code/` or `claude/versions/` segment. `argv[1]` is judged the same
+/// `argv[0]` matches when its basename is `claude` or its path has a
+/// `claude-code/` or `claude/versions/` segment. `argv[1]` is tested the same
 /// way only when `argv[0]` is `node` or `bun`, so `grep claude notes.txt` is
 /// not a session. A `--version` or `--help` run is not a session either.
 pub fn looks_like_claude(argv: &[String]) -> bool {
@@ -101,15 +101,16 @@ fn names_claude(arg: &str) -> bool {
     if basename(arg) == "claude" {
         return true;
     }
-    // A leading `/` makes a relative path's first segment a segment too.
+    // Prefixing `/` lets the segment match also apply to a relative path's
+    // first segment.
     let rooted = format!("/{arg}");
     rooted.contains("/claude-code/") || rooted.contains("/claude/versions/")
 }
 
 /// The session a command line names, from `--session-id` or `--resume`, in
 /// either the two-argument or the `=` spelling. Only a canonical lowercase
-/// uuid is accepted: the value later becomes a file name, and anything else
-/// is "no session id".
+/// uuid is accepted, because the value later becomes a file name. Any other
+/// value is treated as no session id.
 pub fn session_uuid(argv: &[String]) -> Option<String> {
     let mut args = argv.iter().skip(1);
     while let Some(arg) = args.next() {
@@ -138,8 +139,8 @@ fn is_canonical_uuid(s: &str) -> bool {
 /// [`TranscriptMode::CustomConfigDir`] when `environ` (NUL-separated, as in
 /// `/proc/<pid>/environ`) sets a non-empty `CLAUDE_CONFIG_DIR`;
 /// [`TranscriptMode::NotPersisted`] when argv has `--no-session-persistence`.
-/// An environment that could not be read is not this function's input: the
-/// scan answers [`TranscriptMode::CustomConfigDir`] for it, never `Default`.
+/// The caller handles an environment that could not be read: the scan maps it
+/// to [`TranscriptMode::CustomConfigDir`], never `Default`.
 pub fn transcript_mode(argv: &[String], environ: &[u8]) -> TranscriptMode {
     let custom = environ
         .split(|&b| b == 0)
@@ -166,7 +167,7 @@ fn stat_fields(proc_root: &Path, pid: i32) -> Option<(i32, u64)> {
     Some((ppid, start))
 }
 
-/// `/proc/<pid>/stat` field 22, or None if the pid is gone.
+/// `/proc/<pid>/stat` field 22, or `None` if the process no longer exists.
 pub fn start_time(proc_root: &Path, pid: i32) -> Option<u64> {
     stat_fields(proc_root, pid).map(|(_, start)| start)
 }
@@ -175,7 +176,7 @@ fn argv_of(proc_root: &Path, pid: i32) -> Option<Vec<String>> {
     let raw = read_bounded(&proc_root.join(pid.to_string()).join("cmdline"))?;
     let raw = raw.strip_suffix(&[0]).unwrap_or(&raw);
     if raw.is_empty() {
-        // A zombie or a kernel thread: no command line to judge.
+        // A zombie or a kernel thread has an empty command line.
         return None;
     }
     Some(
@@ -185,12 +186,12 @@ fn argv_of(proc_root: &Path, pid: i32) -> Option<Vec<String>> {
     )
 }
 
-/// Every Claude-looking pid among `pids` (the unit's processes), minus the
-/// exclusions: the unit's main process and its direct children (that is the
-/// resident's own harness, already shown as the resident), and any process
-/// whose parent itself looks like Claude (a session's own helpers, which
-/// would otherwise be shown twice). A pid gone mid-read is skipped, not an
-/// error.
+/// Every pid among `pids` (the unit's processes) whose command line looks like
+/// Claude, with two exclusions. The unit's main process and its direct
+/// children are excluded, because that is the resident's own harness, already
+/// shown as the resident. A process whose parent also looks like Claude is
+/// excluded, because it is a session's helper and would otherwise be shown
+/// twice. A process that exits during the read is skipped, not an error.
 pub fn found_in_unit(proc_root: &Path, pids: &[i32], main_pid: i32) -> Vec<FoundProcess> {
     pids.iter()
         .filter(|&&pid| pid != main_pid)
@@ -207,20 +208,22 @@ fn found_one(proc_root: &Path, pid: i32, main_pid: i32) -> Option<FoundProcess> 
     if !looks_like_claude(&argv) {
         return None;
     }
-    // An unreadable parent is not evidence that it is Claude: show the row.
+    // An unreadable parent is not evidence that the parent is Claude, so the
+    // process is shown.
     if argv_of(proc_root, ppid).is_some_and(|parent| looks_like_claude(&parent)) {
         return None;
     }
     let dir = proc_root.join(pid.to_string());
     let cwd = std::fs::read_link(dir.join("cwd")).ok();
-    // An empty environment is a real answer; one that cannot be read (or is
-    // past the cap) is not, and must not read as the default directory.
+    // An empty environment is a valid reading. One that cannot be read, or
+    // is over the cap, must not be treated as the default directory.
     let mode = match read_bounded(&dir.join("environ")) {
         Some(environ) => transcript_mode(&argv, &environ),
         None => TranscriptMode::CustomConfigDir,
     };
-    // Everything above was read from whatever process held this number; if
-    // it is not the one first seen, none of it describes `start`.
+    // The reads above went to whichever process held this pid at the time. If
+    // the start time changed, the pid was reused and the reads describe a
+    // different process.
     if start_time(proc_root, pid)? != start {
         return None;
     }
@@ -233,13 +236,14 @@ fn found_one(proc_root: &Path, pid: i32, main_pid: i32) -> Option<FoundProcess> 
     })
 }
 
-/// `found/<owner>/<pid>-<start_time>`.
+/// Builds `found/<owner>/<pid>-<start_time>`.
 pub fn found_id(owner: &str, p: &FoundProcess) -> String {
     format!("{FOUND_ID_PREFIX}{owner}/{}-{}", p.pid, p.start_time)
 }
 
 /// The inverse of [`found_id`]: `(owner, pid, start_time)`. Only the exact
-/// spelling `found_id` produces is accepted.
+/// form that `found_id` produces is accepted, so leading zeros and signs are
+/// refused.
 pub fn parse_found_id(id: &str) -> Option<(&str, i32, u64)> {
     let rest = id.strip_prefix(FOUND_ID_PREFIX)?;
     let (owner, tail) = rest.split_once('/')?;
@@ -264,17 +268,18 @@ mod tests {
 
     const U: &str = "0f8e2c4a-91b7-4d3e-a5c6-7b8d9e0f1a2b";
 
-    // Operator, 2026-10-25: "the resident isatools has launched several Claude
-    // Code processes … they are not detected by tunel." Quantity: the
-    // classifier's verdict per measured argv.
+    // Several Claude Code processes launched by a resident were not detected by tunel.
+    // The installed executable path must identify a Claude session.
+    // Regression: Claude Code processes a resident started from a shell were
+    // not detected. Each argv in these tests is one measured on a running
+    // build.
     #[test]
     fn the_installed_claude_looks_like_claude() {
         assert!(looks_like_claude(&argv(&["/home/u/.local/bin/claude"])));
     }
 
-    // Operator, 2026-10-25: "the resident isatools has launched several Claude
-    // Code processes … they are not detected by tunel." Quantity: the
-    // classifier's verdict per measured argv.
+    // Several Claude Code processes launched by a resident were not detected by tunel. A
+    // versioned installed executable path must identify a Claude session.
     #[test]
     fn a_versioned_build_looks_like_claude() {
         assert!(looks_like_claude(&argv(&[
@@ -282,9 +287,8 @@ mod tests {
         ])));
     }
 
-    // Operator, 2026-10-25: "the resident isatools has launched several Claude
-    // Code processes … they are not detected by tunel." Quantity: the
-    // classifier's verdict per measured argv.
+    // Several Claude Code processes launched by a resident were not detected by tunel. A
+    // pinned build copied outside the install directory must identify a Claude session.
     #[test]
     fn the_isatools_pinned_build_looks_like_claude() {
         assert!(looks_like_claude(&argv(&[
@@ -294,9 +298,8 @@ mod tests {
         ])));
     }
 
-    // Operator, 2026-10-25: "the resident isatools has launched several Claude
-    // Code processes … they are not detected by tunel." Quantity: the
-    // classifier's verdict per measured argv.
+    // Several Claude Code processes launched by a resident were not detected by tunel. A
+    // Claude CLI script launched through Node or Bun must identify a Claude session.
     #[test]
     fn a_node_launched_cli_looks_like_claude() {
         let cli = "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js";
@@ -310,9 +313,9 @@ mod tests {
         ])));
     }
 
-    // Operator, 2026-10-25: "the resident isatools has launched several Claude
-    // Code processes … they are not detected by tunel." Quantity: the
-    // classifier's verdict for a program that merely names Claude second.
+    // Several Claude Code processes launched by a resident were not detected by tunel. A
+    // Claude path in an argument must identify a session only after Node or Bun.
+    // A program that takes `claude` as its first argument is not a session.
     #[test]
     fn a_second_argument_counts_only_after_node_or_bun() {
         assert!(!looks_like_claude(&argv(&["grep", "claude", "f"])));
@@ -323,18 +326,16 @@ mod tests {
         ])));
     }
 
-    // Operator, 2026-10-25: "the resident isatools has launched several Claude
-    // Code processes … they are not detected by tunel." Quantity: the
-    // classifier's verdict for a run that is not a session.
+    // Several Claude Code processes launched by a resident were not detected by tunel.
+    // Version and help commands must be excluded from found sessions.
     #[test]
     fn version_and_help_runs_are_not_found() {
         assert!(!looks_like_claude(&argv(&["claude", "--version"])));
         assert!(!looks_like_claude(&argv(&["claude", "--help"])));
     }
 
-    // Operator, 2026-10-25: "the resident isatools has launched several Claude
-    // Code processes … they are not detected by tunel." Quantity: the
-    // classifier's verdict for programs that are not Claude.
+    // Several Claude Code processes launched by a resident were not detected by tunel.
+    // Other programs and an empty command line must be excluded from found sessions.
     #[test]
     fn other_programs_are_not_claude() {
         assert!(!looks_like_claude(&argv(&["/x/node", "sleep"])));
@@ -344,7 +345,6 @@ mod tests {
         assert!(!looks_like_claude(&[]));
     }
 
-    // Quantity: the session id read off each accepted spelling.
     #[test]
     fn session_uuid_reads_both_spellings_of_both_flags() {
         let claude = "/home/u/.local/bin/claude";
@@ -360,7 +360,8 @@ mod tests {
         assert_eq!(session_uuid(&argv(&[claude, "-p", "hi"])), None);
     }
 
-    // Quantity: whether a value that is not a canonical uuid is accepted.
+    // The session id becomes a file name, so a path or a non-canonical uuid
+    // must be rejected.
     #[test]
     fn a_session_id_that_is_not_a_uuid_is_none() {
         let claude = "/home/u/.local/bin/claude";
@@ -388,7 +389,6 @@ mod tests {
         assert_eq!(session_uuid(&argv(&[claude, "--resume"])), None);
     }
 
-    // Quantity: the mode read from each environment and command line.
     #[test]
     fn a_custom_config_dir_and_no_persistence_are_told_apart() {
         let claude = argv(&["/home/u/.local/bin/claude"]);
@@ -414,7 +414,6 @@ mod tests {
         );
     }
 
-    // Quantity: the parts read back from a minted id.
     #[test]
     fn found_ids_round_trip() {
         let p = FoundProcess {

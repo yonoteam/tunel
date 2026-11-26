@@ -1,13 +1,7 @@
 // @vitest-environment jsdom
-//
-// The Weekly limits group, driven through the app's own `run()`.
-//
-// Operator: "Can we make tunel track the weekly session limits for both
-// harnesses in the settings page? With a similar circle that we use for
-// compaction?" — checked "When Settings opens", with a "Check again" button.
-//
-// The connection is a double (its own tests live in conn.test.ts); the real
-// settings view draws, so what is asserted is the operator's screen.
+// Exercise the real Settings view through `run()` with a connection double.
+// Settings shows weekly limits for both harnesses using rings like the compaction
+// gauge, checking on open and through the Check again button.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { ConnEvent } from '../src/conn.js';
 import { generateDeviceKeys } from '../src/identity.js';
@@ -97,10 +91,9 @@ test('a refused check draws the refusal sentence, cancels the deadline, and neve
   expect(group.textContent).toContain('it was signed too long ago — send it again');
   expect(mocks.cancelUsageDeadline).toHaveBeenCalledTimes(1);
   expect(button(root).textContent).toBe('Check again');
-  // Had the connection's deadline fired anyway, the refusal stays.
+  // A late deadline event must not replace an already displayed refusal.
   mocks.onCb!({ kind: 'usage-limits-unanswered' });
   expect(group.textContent).not.toContain('No answer came back');
-  // Check again asks again.
   button(root).click();
   expect(mocks.sendUsageLimits).toHaveBeenCalledTimes(2);
   expect(button(root).textContent).toBe('Checking…');

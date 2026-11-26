@@ -1,0 +1,18 @@
+{
+  "app_interface_deadline_ms": 2000,
+  "app_max_redirects": 3,
+  "app_probe_timeout_ms": 2000,
+  "app_query_deadline_ms": 5000,
+  "app_ready_deadline_ms": 20000,
+  "app_ready_poll_ms": 50,
+  "app_start_deadline_ms": 10000,
+  "app_stop_grace_ms": 10000,
+  "app_stop_margin_ms": 5000,
+  "generator": "crates/tunel-cp/tests/constants.rs",
+  "max_global_running_residents": 16,
+  "ollama_catalog_timeout_ms": 4000,
+  "ollama_timeout_ms": 3000,
+  "private_tmp_query_deadline_ms": 5000,
+  "regenerate": "TUNEL_UPDATE_CONSTANTS=1 cargo test -p tunel-cp --test constants",
+  "usage_deadline_ms": 10000
+}

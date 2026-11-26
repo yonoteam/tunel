@@ -1,4 +1,5 @@
-//! Rule bytes/rollback are exercised without privileged installer execution.
+//! These tests exercise tmpfiles rule bytes and rollback without running a privileged
+//! installer.
 #[path = "common/install.rs"]
 mod installer_fixture;
 use std::os::unix::fs::PermissionsExt as _;
@@ -189,8 +190,9 @@ fn operator_candidate_access_is_checked_before_managed_installation() {
         &bin.join("dirname"),
         "#!/bin/sh\nprintf '%s\\n' \"${1%/*}\"\n",
     );
-    // Even old code or a bypassed access check stops here before uid lookup,
-    // AppArmor checks, backups or managed writes. No real id/runuser is used.
+    // Make the stub fail before UID lookup, AppArmor checks, backups or managed writes even
+    // if candidate access validation is bypassed. Neither real `id` nor real `runuser`
+    // runs.
     installer_fixture::executable(
         &bin.join("id"),
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ID_CALLS\"\ncase \"$*\" in '-u') echo 0;; 'tunel-fixture-operator') exit 0;; '-gn tunel-fixture-operator') exit 97;; *) exit 98;; esac\n",

@@ -1,12 +1,12 @@
-//! thread/tokenUsage/updated -> ContextUsage
+//! Projection of `thread/tokenUsage/updated` into `ContextUsage`.
 
 use super::*;
 
 #[test]
 fn occupancy_comes_from_last_and_never_from_total() {
-    // `total` is cumulative across the whole thread and passes any window
-    // long before the window is actually full. A gauge built on it would
-    // read a healthy session as overflowing.
+    // The figure `total` is cumulative across the whole thread and exceeds any window
+    // long before the context is full. A gauge computed from it would show a
+    // session with room left as overflowing.
     let usage = project_token_usage(
         "m",
         &json!({
@@ -38,10 +38,10 @@ fn occupancy_comes_from_last_and_never_from_total() {
 
 #[test]
 fn a_null_context_window_still_reports_what_was_used() {
-    // A null window means there is no percentage to compute, not that
-    // nothing happened. Sending nothing here would make "reported without
-    // a window" indistinguishable from "never reported", and the phone
-    // says a different sentence for each.
+    // A null window means no percentage can be computed, not that no tokens
+    // were used. Sending no message here would make "reported without a
+    // window" indistinguishable from "never reported", and the phone shows a
+    // different sentence for each.
     let usage = project_token_usage(
         "m",
         &json!({
@@ -70,8 +70,8 @@ fn a_null_context_window_still_reports_what_was_used() {
 
 #[test]
 fn no_usage_figure_at_all_reports_nothing() {
-    // Distinct from a null window: here there is no `last.totalTokens` to
-    // read at all, so there is nothing to report and nothing to guess.
+    // Unlike a null window, a missing `last.totalTokens` leaves no figure to
+    // report, so the projection returns `None`.
     let usage = project_token_usage(
         "m",
         &json!({

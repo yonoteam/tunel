@@ -10,8 +10,8 @@ use proto::payload::{
 
 const SLIM_TEXT_BYTES: usize = 96;
 
-/// Build an answer from one already-annotated registry snapshot. Nothing in
-/// this function reaches the registry, which lets its caller drop the lock
+/// Builds an answer from one already-annotated registry snapshot. The function
+/// does not read the registry, so the caller can release the registry lock
 /// before serialization and queueing.
 pub fn answer(rows: &[ModelRow], request: FinishedChildrenRequest) -> FinishedChildrenAnswer {
     match request {
@@ -137,9 +137,10 @@ fn ids_answer(rows: &[ModelRow], nonce: String, ids: &[String]) -> FinishedChild
             continue;
         }
 
-        // Slim only when this row cannot fit by itself (beside the required
-        // absent/retry entries). If it fits alone, the earlier fitting rows
-        // keep their place and this later one is retried.
+        // A row is slimmed only when it does not fit in a frame by itself,
+        // beside the required absent and retry entries. A row that fits alone
+        // stays a retry entry, so the earlier rows already placed keep their
+        // place.
         let mut alone = entries
             .iter()
             .enumerate()

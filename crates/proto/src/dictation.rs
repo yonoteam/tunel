@@ -1,9 +1,10 @@
-//! Bounded, non-durable dictation messages. PCM travels in packet bodies on
-//! dedicated sockets, never on the ordered control link.
+//! Bounded, non-durable dictation messages. Send PCM in packet bodies on
+//! dedicated sockets to keep it off the ordered control link.
 //!
-//! `request_id` correlates a phone's UI only. After ingress admission, every
-//! server/service operation uses the server-generated `ingress_id`; the control
-//! plane retains the immutable device/request/resident binding from Start.
+//! The field `request_id` correlates the phone UI only. After ingress admission,
+//! all server and service operations use the server-generated `ingress_id`.
+//! The control plane retains the immutable device/request/resident binding
+//! from `Start`.
 
 use crate::frame::Frame;
 use crate::payload::ServerPayload;
@@ -20,7 +21,7 @@ pub const DICTATION_MAX_PCM_BYTES: usize = DICTATION_PCM_SAMPLE_RATE_HZ
     * DICTATION_PCM_CHANNELS
     * DICTATION_PCM_SAMPLE_BYTES
     * DICTATION_MAX_SECONDS;
-/// The serialized packet envelope, including `header` and `body_len`.
+/// Limit the serialized envelope, including both `header` and `body_len`.
 pub const DICTATION_MAX_HEADER_BYTES: usize = 49_152;
 pub const DICTATION_MAX_BODY_BYTES: usize = 65_536;
 pub const DICTATION_CHUNK_MS: u64 = 500;
@@ -83,8 +84,9 @@ pub enum DictationIngress {
         device_id: String,
         #[serde(deserialize_with = "nonempty")]
         request_id: String,
-        /// The original signed bytes so CP independently verifies and spends
-        /// the command. The outer frame never chooses its resident binding.
+        /// The frame holds the original signed bytes for the control plane's
+        /// independent verification and nonce spending. Never select the resident
+        /// from the unsigned outer frame.
         frame: Box<Frame>,
     },
     Chunk {
@@ -240,8 +242,8 @@ fn invalid_packet(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Write one bounded packet. The length comes from the body itself; callers
-/// cannot provide a conflicting declaration. Validate before writing any bytes.
+/// Derive the declared length from the body so callers cannot supply a
+/// conflicting length. Validate bounds before writing any bytes.
 pub fn write_packet<W: Write, H: Serialize>(
     writer: &mut W,
     header: &H,
@@ -265,9 +267,9 @@ pub fn write_packet<W: Write, H: Serialize>(
     writer.write_all(body)
 }
 
-/// Read exactly one packet, rejecting declared lengths before allocating their
-/// buffers. Truncation is `UnexpectedEof`; invalid/oversized input is
-/// `InvalidData`. Errors contain fixed metadata, never context or transcript.
+/// The function rejects declared lengths before allocating buffers. Truncation
+/// returns `UnexpectedEof`. Invalid or oversized input returns `InvalidData`. Errors
+/// contain fixed metadata, never context or transcript.
 pub fn read_packet<R: Read, H: DeserializeOwned>(
     reader: &mut R,
     max_header: usize,

@@ -1,16 +1,11 @@
 // @vitest-environment jsdom
 //
-// The protocol a walkthrough phone's fetch negotiates with the stack's
-// `tunneld`, observed rather than assumed.
-//
-// `phone.ts` installs an HTTP/1.1-only dispatcher because Node's fetch over
-// HTTP/2 could leave a worker spinning in native code, allocating without
-// bound, after dictation aborted its uploads
-// (seen on 10 November 2026). That failure is rare
-// and needs CPU contention, so it cannot be the test. What can is the
-// precondition it needs: an `h2` connection. This reads the ALPN protocol off
-// every TLS connection the fetch layer opens, from undici's own diagnostics
-// channel, which Node's bundled fetch and the npm package both publish on.
+// The HTTP/1.1 dispatcher in `phone.ts` prevents an HTTP/2 failure observed
+// under CPU contention on 10 November 2026: aborting dictation uploads could
+// leave a worker allocating in native code without a bound. The failure is too
+// rare for a regression test, so this checks its prerequisite instead: no TLS
+// connection opened by fetch may negotiate `h2`. Both bundled and npm undici
+// publish the ALPN result on the diagnostics channel.
 import { test, expect } from 'vitest';
 import diagnostics from 'node:diagnostics_channel';
 import type { TLSSocket } from 'node:tls';
@@ -33,16 +28,14 @@ runIf("the phone's fetch to the stack negotiates HTTP/1.1, never h2", async () =
     try {
       const phone = new Phone(stack);
       await phone.open();
-      // The app's own route, through the fetch the phone installed: a relative
-      // path resolved against the stack's HTTPS origin, as a page would.
+      // Resolve the relative path against the stack origin through the installed fetch.
       const response = await fetch('/server-key');
       expect(response.ok).toBe(true);
       await response.arrayBuffer();
     } finally {
       diagnostics.unsubscribe('undici:client:connected', onConnected);
     }
-    // At least one connection was seen, so an empty list cannot pass as
-    // "nothing negotiated h2".
+    // Require a connection so the protocol assertion cannot pass on an empty list.
     expect(negotiated.length).toBeGreaterThan(0);
     expect(negotiated.every((protocol) => protocol === 'http/1.1'), `negotiated: ${JSON.stringify(negotiated)}`)
       .toBe(true);

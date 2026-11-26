@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-//
-// A Claude Code process a resident started with a shell command, opened from
-// its owner's Spawned pane. Operator, 2026-10-27, on what opening one shows:
+// Operator, on what opening one shows:
 // "A conversation, drawn like a session (messages, tool calls), read-only";
 // and that it "updates while open".
+// Show a resident-started Claude process from its owner's Spawned pane
+// as a read-only conversation that updates while open.
 import { test, expect, vi, beforeEach } from 'vitest';
 import {
   FoundFollow, FOUND_MAX_PAGES, FOUND_REFRESH_MS, renderFoundConversation,
@@ -43,10 +43,9 @@ const state = (over: Partial<FoundConversationState> = {}): FoundConversationSta
   foundId: ID, ownerId: 'owner-1', pages: [], unanswered: false, followEnd: 0, live: true, tooLarge: 0, ...over,
 });
 
-/** The shell around a follow, as `app.ts` wires it: the model's ask state
- *  (`AppState.foundAsk`) is folded through `apply`, and the effects it
- *  returns for the found screen are handed to the follow. `ask` returns the
- *  nonce an ask went out under, or `null` for no link. */
+// Match `app.ts`: fold `AppState.foundAsk` through `apply` and route
+// found-screen effects to the follow. The ask returns its nonce or
+// `null` when no link exists.
 function shell(ask: (cursor: FoundCursor) => string | null, every: FoundFollowDeps['every'], changed?: () => void) {
   let app: AppState = initialState;
   let f: FoundFollow | null = null;
@@ -79,10 +78,9 @@ function shell(ask: (cursor: FoundCursor) => string | null, every: FoundFollowDe
   };
 }
 
-/** A follow over a recorded link and an injected clock: `asks` is every ask in
- *  order, `tick()` is one `FOUND_REFRESH_MS` passing, `answer` answers the
- *  newest ask (or a named one) with the cursor kind that ask was sent under,
- *  and `unanswered` is that ask's deadline passing. */
+// Record asks in order and inject the refresh clock. Each tick advances
+// one `FOUND_REFRESH_MS` interval. Answers retain the selected ask's
+// cursor kind, and `unanswered` simulates that ask's deadline.
 function follow(opts: { link?: boolean; id?: string } = {}) {
   const asks: { nonce: string; cursor: FoundCursor }[] = [];
   let timer: (() => void) | null = null;
@@ -115,14 +113,10 @@ function follow(opts: { link?: boolean; id?: string } = {}) {
   };
 }
 
-/** Every record drawn, as its text, in screen order. */
 const drawn = (root: HTMLElement): string[] =>
   Array.from(root.querySelectorAll('[data-found-tail] [data-line]')).map((n) => n.textContent ?? '');
 
-// ---------- drawn like a session ----------
-
-// Quantity: the rows drawn for an assistant text block and a tool_use block,
-// by the same data- attributes the session conversation draws them with.
+// Compare assistant and tool rows with the session's data attributes.
 test('a found transcript page draws the same message and tool-call rows a session draws', () => {
   const records = [say('Reading the config first.'), bash('cat config.toml')];
   const found = document.createElement('div');
@@ -142,7 +136,8 @@ test('a found transcript page draws the same message and tool-call rows a sessio
   expect(found.querySelector('[data-found-tail] .tbubble')?.textContent).toBe('Reading the config first.');
 });
 
-// Operator, 2026-10-27: "read-only". Quantity: each control's selector finds nothing.
+// Found conversations are read-only.
+// Read-only conversations must expose no mutation controls.
 test('the found screen carries no composer, stop slider, gauge, model chevron or approval card', () => {
   const root = document.createElement('div');
   const approval = {
@@ -163,7 +158,7 @@ test('the found screen says it is read-only in its own words', () => {
   renderFoundConversation(root, state(), h);
   expect(root.querySelector('[data-found-read-only]')?.textContent).toBe(FOUND_READ_ONLY);
   expect(root.textContent).not.toContain('No measured direct-input route');
-  // A found row has no measured execution scope; no scope sentence is drawn.
+  // Found rows supply no verified execution scope, so omit scope claims.
   expect(root.textContent).not.toContain('files root');
   expect(root.querySelector('[data-native-scope-copy]')).toBeNull();
 });
@@ -176,8 +171,7 @@ test.each(FOUND_TRANSCRIPT_REFUSALS)('a %s answer shows its sentence', (word) =>
   expect(root.querySelector('[data-found-refusal]')?.querySelector('.s-main')?.textContent).toBe(FOUND_REFUSAL[word]);
 });
 
-// A word this build has no sentence for draws `unreadable`'s: the closed
-// list can grow on the server before the app learns the new word.
+// Use the unreadable fallback for refusal words added by a newer server.
 test('an unknown refusal word draws the unreadable sentence', () => {
   const root = document.createElement('div');
   const t = follow();
@@ -187,11 +181,9 @@ test('an unknown refusal word draws the unreadable sentence', () => {
   expect(root.querySelector('[data-found-refusal] .s-main')?.textContent).toBe(FOUND_REFUSAL.unreadable);
 });
 
-// A dismissal lasts for the page's lifetime, so it is keyed by what it says
-// about this row — the row and the word — not by the ask that carried it: a
-// refusal the follow keeps asking past arrives again under each new ask, and a
-// key per ask would bring a dismissed line back five seconds later. Quantity:
-// the refusal line's presence across re-asks, and for another word.
+// Key dismissal by row and refusal word for the page lifetime.
+// A nonce key would redisplay a dismissed persistent failure on
+// every refresh request. A different refusal must still appear.
 test('a dismissed failure stays dismissed while the screen keeps asking, and another word shows', () => {
   const root = document.createElement('div');
   const t = follow({ id: 'found/owner-1/4242-dismiss' });
@@ -215,9 +207,8 @@ test('a state refusal carries no dismiss control', () => {
   expect(root.querySelector('[data-found-refusal="gone"] [data-dismiss]')).toBeNull();
 });
 
-// A session with no id, or saved where tunel cannot read it, stays that way
-// for as long as the process runs: asking again every refresh changes nothing.
-// Quantity: the asks sent after the refusal.
+// The `no_session_id` and `not_saved` refusals persist for the process
+// lifetime. Repeated refresh requests cannot resolve them.
 test.each(['no_session_id', 'not_saved'] as const)('a %s answer stops the screen asking', (word) => {
   const t = follow();
   t.answer(page(0, 0, [], { refused: word }));
@@ -226,7 +217,7 @@ test.each(['no_session_id', 'not_saved'] as const)('a %s answer stops the screen
   t.f.tick();
   expect(t.asks).toHaveLength(1);
   expect(t.f.state.refused).toBe(word);
-  // The process exiting still says so, as it does on any open screen.
+  // Process exit must still replace a persistent refusal with `gone`.
   t.f.rowGone();
   expect(t.f.state.refused).toBe('gone');
 });
@@ -243,9 +234,8 @@ test('a row that stopped asking on a lasting refusal asks again when it goes and
   expect(t.asks.at(-1)!.cursor).toEqual({ after: 100 });
 });
 
-// The rest may clear: a transcript not written yet, a busy reader, a file that
-// could not be read this time, or an ask nobody answered. Quantity: the asks
-// sent on the ticks after each.
+// The `no_transcript_yet`, `busy`, `unreadable` and unanswered results
+// can be transient, so continue requesting after them.
 test.each(['no_transcript_yet', 'busy', 'unreadable'] as const)('a %s answer keeps the screen asking', (word) => {
   const t = follow();
   t.answer(page(0, 0, [], { refused: word }));
@@ -264,7 +254,7 @@ test('an unanswered ask keeps the screen asking', () => {
   expect(t.asks).toHaveLength(2);
 });
 
-// Quantity: the "Loading…" line beside a refusal while the next ask is out.
+// A retry must not add loading status beside an existing refusal.
 test('a refusal on screen is not joined by a loading line while the screen asks again', () => {
   const root = document.createElement('div');
   const t = follow();
@@ -274,17 +264,15 @@ test('a refusal on screen is not joined by a loading line while the screen asks 
   renderFoundConversation(root, t.f.state, h);
   expect(root.querySelector('[data-found-refusal="no_transcript_yet"]')).not.toBeNull();
   expect(root.querySelector('[data-found-pending]')).toBeNull();
-  // A first ask with nothing on screen still says it is loading.
+  // Keep loading status for the initial request with no content or refusal.
   const fresh = follow();
   const other = document.createElement('div');
   renderFoundConversation(other, fresh.f.state, h);
   expect(other.querySelector('[data-found-pending]')).not.toBeNull();
 });
 
-// ---------- updates while open ----------
-
-// Operator, 2026-10-27: "updates while open". Quantity: the records
-// drawn grow without reopening.
+// Found conversations must update while open.
+// An open conversation must refresh without requiring it to be reopened.
 test('an open found screen asks for what came after its last page on a timer', () => {
   const root = document.createElement('div');
   const t = follow();
@@ -297,7 +285,7 @@ test('an open found screen asks for what came after its last page on a timer', (
   t.answer(page(100, 160, [say('second')]));
   renderFoundConversation(root, t.f.state, h);
   expect(drawn(root).map((s) => s.includes('second'))).toEqual([false, true]);
-  // Appended once: the next tick asks after the new end, not again.
+  // Advance the cursor so the next request cannot duplicate the append.
   t.tick();
   expect(t.asks.at(-1)!.cursor).toEqual({ after: 160 });
   t.answer(page(160, 160, []));
@@ -359,7 +347,7 @@ test('answers are applied by the cursor kind of their own ask', () => {
   t.answer(page(500, 900, [say('tail')]));
   t.f.earlier();
   const before = t.asks.at(-1)!;
-  // The body looks like an append; the ask it answers was for history.
+  // Classify by the request's history cursor, not an append-shaped response.
   t.answer(page(200, 500, [say('older')]), before.nonce);
   expect(t.f.state.pages.map((p) => p.from)).toEqual([200, 500]);
   expect(t.f.state.followEnd).toBe(900);
@@ -380,7 +368,7 @@ test('closing the found screen, the row disappearing, or a gone answer stops ask
   left.tick();
   expect(left.asks).toHaveLength(1);
   expect(left.cancelled).toBe(true);
-  // Decision 7: what is drawn stays, and the screen says it is no longer running.
+  // Retain the drawn transcript when reporting that the process ended.
   const root = document.createElement('div');
   renderFoundConversation(root, left.f.state, h);
   expect(drawn(root)).toHaveLength(1);
@@ -463,7 +451,7 @@ test('scrolling back to the bottom after history resets to the tail and resumes 
   t.f.earlier();
   t.answer(page(900, 1000, [say('history')]));
   expect(t.f.state.live).toBe(false);
-  // The view reports the bottom; the follow resets.
+  // The view reports reaching the bottom. The follow owns the tail reset.
   renderFoundConversation(root, t.f.state, h);
   const tail = root.querySelector('[data-found-tail]') as HTMLElement;
   Object.defineProperty(tail, 'scrollHeight', { configurable: true, value: 1000 });
@@ -560,12 +548,9 @@ test('a later page patches the screen without rebuilding it', () => {
   expect(drawn(root)).toHaveLength(2);
 });
 
-// ---------- prompts and harness context ----------
-
-// Operator, 2026-10-27: prompts typed into a found session are drawn "As
-// prompts, unmarked" — not as the operator's own messages, and not folded away
-// as context. Quantity: the drawn row's role, its classes, its label, and the
-// absence of a context disclosure.
+// Draw prompts typed into a found session as unmarked prompts.
+// Typed found-session prompts must remain visible without operator-message
+// styling or a context disclosure. They were not sent from this phone.
 test('a prompt typed into a found session draws as a prompt without the operator\'s own styling', () => {
   const root = document.createElement('div');
   const typed = {
@@ -582,12 +567,10 @@ test('a prompt typed into a found session draws as a prompt without the operator
   expect(root.querySelector('[data-found-tail] [data-tool="context"]')).toBeNull();
 });
 
-// Operator, 2026-10-27: a found session opens to "A conversation, drawn like a
-// session". The session view folds what the harness put into its own
-// conversation (a finished background task's notification, a slash command's
-// echo) as context, so the found view does too: only a record the server says
-// was typed is a prompt. Quantity: the context disclosure drawn, and no prompt
-// row.
+// A found session opens as a conversation, using the session view's presentation.
+// Treat harness-generated user records, including task notifications
+// and slash-command echoes, as context just as the session view does.
+// Only the server's typed marker identifies a prompt.
 test.each([
   ['says it was not typed', { typed: false }],
   ['does not say', {}],
@@ -641,13 +624,10 @@ test('a found row that comes back while its screen is open resumes from the end'
   expect(t.f.state.live).toBe(true);
 });
 
-// The server answers `gone` from a live process check, while the row leaves
-// the activity map only at the control plane's next scan — in a release
-// build, many refreshes later. Every render in between calls `rowBack()`,
-// because the row is still listed (app.ts). Reading that as the row having
-// come back emptied the screen and asked again, answered `gone` again, in a
-// loop until the scan ran; the screen then read "No longer running." over
-// nothing. Quantity: the pages kept and the asks sent after the `gone`.
+// A live process check can return `gone` before the next activity scan
+// removes the row. Rendering that still-listed row calls `rowBack()`.
+// It must not reset pages or restart requests until an actual disappearance
+// and return, or each refresh would clear content and receive `gone` again.
 test('a gone answer while the row is still listed keeps what was drawn and asks nothing more', () => {
   const root = document.createElement('div');
   const t = follow();
@@ -660,7 +640,8 @@ test('a gone answer while the row is still listed keeps what was drawn and asks 
   expect(t.asks).toHaveLength(sent);
   expect(t.f.state.refused).toBe('gone');
   expect(t.f.state.pages).toHaveLength(1);
-  // Then the scan drops the row: still the drawn page, and still no ask.
+  // A later activity scan removing the row must also preserve pages
+  // and keep requests stopped.
   t.f.rowGone();
   renderFoundConversation(root, t.f.state, h);
   expect(drawn(root)).toHaveLength(1);

@@ -1,15 +1,11 @@
 // @vitest-environment jsdom
-//
-// When the gears turn. Operator, verbatim: "change those messages to a little
-// animation of two engines rotating in just above the text-box on the right.
-// This does not apply to the messages that say 'thinking' but that one can
-// actually read the content and see the model's thoughts, only to those that
-// say 'unrecognised message' and that actually represent the model thinking."
-//
-// The rule: the session is running and the newest record that draws something
-// or is a thinking signal is a thinking signal; a `result` always ends it. A
-// Codex reasoning start may race just ahead of the control plane's successful-
-// delivery echo for the same prompt, which must not hide that current signal.
+// Animate hidden thinking signals, not readable thought content. The session
+// must be running and its latest drawable record or thinking signal must be a
+// thinking signal. A `result` ends the animation. Codex reasoning may start
+// before the delivered-prompt echo arrives. That echo must not hide the signal.
+// Content-free thinking signals appeared as unrecognised messages. Replace them
+// with two rotating gears just above the composer's right side, while keeping
+// readable thinking content visible as text.
 import { test, expect } from 'vitest';
 import { isThinkingNow } from '../../src/views/session-tail.js';
 import type { SessionState } from '../../src/views/session-parts.js';
@@ -113,4 +109,19 @@ test('a record holding only a signal inside a wrapper draws nothing and is walke
   const body = measured('claude assistant empty thinking');
   const frames = [at(1, measured('claude system/thinking_tokens')), at(2, { type: 'imported', role: 'assistant', message: body.message })];
   expect(isThinkingNow('m1', state(frames))).toBe(true);
+});
+
+// Interrupt kills and relaunches a Codex process, so Codex cannot report
+// turn completion. The control plane's `interrupted` marker is then the only
+// boundary. Match serialized `MarkerBody` in `crates/tunel-cp/src/lifecycle.rs`:
+// flat `type`, `subtype` and `state_since`, with no `reason` for this subtype.
+const interruptedMark = { type: 'tunel', subtype: 'interrupted', state_since: 3 };
+
+test('gears stop at the interrupted mark', () => {
+  const frames = [
+    at(1, operator('think-slowly')),
+    at(2, measured('codex reasoning item/started')),
+    at(3, interruptedMark),
+  ];
+  expect(isThinkingNow('m1', state(frames, { harness: 'codex', stateWord: 'running' }))).toBe(false);
 });

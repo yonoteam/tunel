@@ -1,27 +1,11 @@
 // @vitest-environment jsdom
+// Verify chat receipts through the app's connection callback and rendered session
+// state. A missed receipt replayed as history must update the same state as a live
+// receipt. Multiple sends for one model must retain separate outcomes.
 //
-// A chat the control plane could not deliver used to leave the phone with
-// nothing: a line in the server's log, and a screen that looked exactly like
-// a model thinking. `chat_ack` fixes that server-side; this is the other
-// half — that the app actually reads the ack and marks the message, the same
-// way `app-notify.test.ts` checks the app reads a `notify_state` rather than
-// merely that a view function can be handed one by hand.
-//
-// Two properties beyond "an ack marks the message" are load-bearing enough to
-// get their own tests: an ack the device only catches up on later (a gap
-// closed after a reconnect) must reach the same handling a live one does, and
-// two sends in flight for one model must not let one's ack answer for the
-// other. Neither is reachable without the mock's `sendChat` actually handing
-// back a nonce, which is why it mints one below rather than returning void.
-//
-// `Conn` is mocked so the ack can be driven directly, with no transport or
-// crypto in the way; `renderModelList` and `renderSession` are mocked so the
-// state the app hands each can be read off the call, the same pattern
-// `app-notify.test.ts` uses for the list. The mock's `sendChat` mints a real
-// per-call nonce (a counter, not crypto — this is a correlation test, not a
-// security one) and hands it back, the same as the real `Conn` does, because
-// the misattribution test only means anything if two sends actually produce
-// two different nonces.
+// Mock transport and views to exercise this wiring directly. Return distinct counter
+// nonces from `sendChat` so stale-receipt tests exercise correlation without requiring
+// cryptographic randomness.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
@@ -57,7 +41,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../src/dictation.js', () => ({
   DictationController: class {
-    pointerDown(...args: unknown[]): void { mocks.dictationPointers.push(args); }
+    tap(...args: unknown[]): void { mocks.dictationPointers.push(args); }
     accept(event: ConnEvent): void { mocks.dictationAccepted.push(event); }
     cancelForNavigation(): void {}
     belongsTo(): boolean { return true; }
@@ -67,7 +51,7 @@ vi.mock('../src/dictation.js', () => ({
 
 vi.mock('../src/conn.js', () => ({
   Conn: class {
-    // What the cache pushed off a channel's front; nothing here tracks gaps.
+    // Gap tracking is outside this connection mock.
     noteEvicted(): void {}
     on(cb: (e: ConnEvent) => void): void { mocks.onCb = cb; }
     resume(): Promise<void> { return Promise.resolve(); }
@@ -132,15 +116,12 @@ beforeEach(() => {
   mocks.linkDown = false;
   mocks.renderWorkspaces.mockClear();
   mocks.renderSession.mockClear();
-  // app.ts coalesces a `frame` event's render onto a scheduled tick (see
-  // render-schedule.ts) rather than painting once per WebSocket message —
-  // faking the clock is how a test gets past that tick.
+  // Use the fake clock to execute the render scheduled by `render-schedule.ts`.
   vi.useFakeTimers();
 });
 
 afterEach(() => { vi.useRealTimers(); });
 
-// Every app a test opens is stopped after it (see the helper).
 const opened = stopsAppsAfterEach();
 
 function ownerAndNativeModelsFrame(generation: number, seq: number): Frame {
@@ -215,43 +196,36 @@ function chatAck(modelId: string, nonce: string, delivered: boolean, reason: str
   };
 }
 
-/** A frame arriving live, the way most of the control channel does. */
-// Each delivery runs the coalesced render's frame and nothing more. Running
-// every timer would also fire each send's receipt deadline, so every send would
-// already read as delivery unknown by the time its ack was delivered.
+// Advance only the scheduled render. Running all timers would expire the receipt
+// deadline before the acknowledgement arrives.
 function deliver(cache: TraceCache, frame: Frame): void {
   cache.append(frame);
   mocks.onCb!({ kind: 'frame', frame });
   vi.advanceTimersToNextFrame();
 }
 
-/** A frame arriving as part of a gap's catch-up instead — what the
- *  connection sends once this device asks for a span of a channel it missed,
- *  rather than seeing the frame the moment the server published it. The live
- *  path and this one have to reach the same state changes; this is the
- *  helper the catch-up test uses to prove it, driven directly rather than by
- *  actually reproducing a reconnect. */
+/** Deliver a history event directly to test the gap catch-up path without a real
+ * reconnect.
+ */
 function deliverAsCatchUp(cache: TraceCache, frame: Frame): void {
   mocks.onCb!({ kind: 'history', channel: frame.channel, frames: [frame] });
   vi.advanceTimersToNextFrame();
 }
 
-/** The handlers app.ts built — the same object it hands both views, so
- *  either mock's call yields it. Read off the list, which renders first. */
+/** Both views receive the same handlers. Read the workspace render, which occurs first.
+ */
 function handlers(): Handlers {
   const call = mocks.renderWorkspaces.mock.calls.at(-1);
   if (!call) throw new Error('the workspace landing never rendered');
   return call[2] as Handlers;
 }
 
-/** The state the session screen was last handed. */
 function sessionState(): SessionState {
   const call = mocks.renderSession.mock.calls.at(-1);
   if (!call) throw new Error('the session screen never rendered');
   return call[2] as SessionState;
 }
 
-/** The nth chat this test has sent so far, nonce included. */
 function nthSent(i: number): { modelId: string; text: string; nonce: string; nativeGeneration?: number } {
   const sent = mocks.sentChat[i];
   if (!sent) throw new Error(`only ${mocks.sentChat.length} chat(s) sent so far, asked for #${i}`);
@@ -274,15 +248,15 @@ async function openOnModel(id: string): Promise<{ h: Handlers; cache: TraceCache
   return { h, cache };
 }
 
-test('the app binds the composer gesture once and routes direct dictation results to its controller', async () => {
+test('the app binds the composer tap once and routes direct dictation results to its controller', async () => {
   const { h } = await openOnModel('m1');
   const shell = document.createElement('section');
   const input = document.createElement('textarea');
   const button = document.createElement('button');
   const status = document.createElement('div');
-  const target = { shell, input, button, status };
+  const target = { kind: 'composer' as const, shell, input, button, status };
   const event = new Event('pointerdown') as PointerEvent;
-  h.onDictationPointerDown?.('m1', target, event);
+  h.onDictationTap?.('m1', target, event);
   expect(mocks.dictationPointers).toEqual([['m1', target, event]]);
 
   const partial: ConnEvent = {
@@ -291,8 +265,8 @@ test('the app binds the composer gesture once and routes direct dictation result
   };
   mocks.onCb!(partial);
   expect(mocks.dictationAccepted).toContain(partial);
-  // The model's deliberate no-op means the transcript is not copied into a
-  // durable app slice or handed back to the mocked session renderer.
+  // Dictation transcripts stay outside durable app state and the session renderer's
+  // input.
   expect(JSON.stringify(sessionState())).not.toContain('private transcript');
 });
 
@@ -300,19 +274,16 @@ test('the app passes Workspaces for every session opened from the landing', asyn
   const { h } = await openOnModel('direct');
   expect(sessionState().backTarget).toBe('workspaces');
 
-  // Direct and inline resident entries both open from the landing route.
   h.onBack();
   h.onOpenModel('inline');
   expect(sessionState().backTarget).toBe('workspaces');
 });
 
-// Not delivered must not look delivered.
 test('a chat_ack with delivered:false marks the message the device just sent', async () => {
   const { h, cache } = await openOnModel('m1');
   h.onSend('m1', 'are you there?');
   const sent = nthSent(0);
   expect(sent).toMatchObject({ modelId: 'm1', text: 'are you there?' });
-  // Nothing to show yet: the ack has not arrived.
   expect(sessionState().chat).toBeNull();
 
   deliver(cache, chatAck('m1', sent.nonce, false, 'resident m1 is not connected'));
@@ -323,11 +294,8 @@ test('a chat_ack with delivered:false marks the message the device just sent', a
   });
 });
 
-// The wiring behind `applyChatAck`'s own `parseAck` call: a `chat_ack` with
-// no `model_id` at all matches nothing, even though its nonce is a real
-// pending send — `outstanding.get(nonce)` would succeed if the body reached
-// that far, which is what makes this a genuine exercise of the check rather
-// than something the map lookup would also have caught on its own.
+// Use a valid outstanding nonce with no `model_id` so this tests the acknowledgement
+// validator rather than a failed nonce lookup.
 test('a chat_ack with no model_id is ignored, and the send is still genuinely outstanding', async () => {
   const { h, cache } = await openOnModel('m1');
   h.onSend('m1', 'are you there?');
@@ -341,9 +309,8 @@ test('a chat_ack with no model_id is ignored, and the send is still genuinely ou
   });
   expect(sessionState().chat).toBeNull();
 
-  // Not silently consumed either: a well-formed ack for the same nonce
-  // still applies, which it could not if the malformed one had already
-  // taken the `outstanding` entry.
+  // A valid later receipt must still apply, proving the invalid receipt did not consume
+  // the outstanding send.
   deliver(cache, chatAck('m1', sent.nonce, false, 'resident m1 is not connected'));
   expect(sessionState().chat).toEqual({
     text: 'are you there?',
@@ -352,9 +319,8 @@ test('a chat_ack with no model_id is ignored, and the send is still genuinely ou
   });
 });
 
-// A delivered chat is confirmed the way it always was — the resident's own
-// reply landing in the trace — so the ack's only job on success is to retire
-// whatever an earlier failure left on screen.
+// Successful receipts clear earlier delivery failures. The resident's reply appears
+// separately in the trace.
 test('a chat_ack with delivered:true clears an earlier mark', async () => {
   const { h, cache } = await openOnModel('m1');
   h.onSend('m1', 'first try');
@@ -453,8 +419,7 @@ test('an independent owner with only fallback activity can open and load its Spa
   expect(sessionState().pane).toBe('spawned');
   expect(sessionState().spawnedPane?.unidentified).toBe(true);
 
-  // The row opens like a child: the unidentified channel, read-only, with
-  // Back returning to this Spawned pane.
+  // Open unidentified activity read-only and return Back to the owner's Spawned pane.
   mocks.subscriptions = [];
   handlers().onOpenSpawnedChild?.('fallback-owner', 'unidentified:fallback-owner');
   expect(mocks.subscriptions).toEqual([{
@@ -575,9 +540,8 @@ test('an owner-channel unverified source stays in owner trace, not the unidentif
   expect(sessionState().frames.some((frame) => frame.type === 'native_source_unverified')).toBe(true);
 });
 
-// A fresh send is about to become "the most recent chat" — a stale mark from
-// the one before it must not sit under the new message while its own outcome
-// is still unknown.
+// Clear the previous send's failure while the newest send has no receipt, so the old
+// failure is not attributed to the new message.
 test('sending again clears a stale mark before the new ack arrives', async () => {
   const { h, cache } = await openOnModel('m1');
   h.onSend('m1', 'first try');
@@ -588,20 +552,15 @@ test('sending again clears a stale mark before the new ack arrives', async () =>
   expect(sessionState().chat).toBeNull();
 });
 
-// A `chat_ack` missed live — a reconnect overlapping the publish, say — is
-// fetched back by the connection's own gap-catch-up machinery rather than
-// arriving as a `'frame'` event. If the app only ever reacted to the live
-// path, this ack would be re-cached and nothing else: the phone would still
-// be showing a sent message over a silent screen, which is exactly the
-// defect this whole feature exists to remove.
+// After a reconnect, gap catch-up can deliver a missed receipt as history. Ignoring
+// that path would leave a delivery failure undisplayed even though the receipt was
+// cached.
 test('a chat_ack that arrives only through catch-up still marks the message', async () => {
   const { h, cache } = await openOnModel('m1');
   h.onSend('m1', 'are you there?');
   const sent = nthSent(0);
   expect(sessionState().chat).toBeNull();
 
-  // Never delivered live — only ever caught up on, the way a device
-  // reconnecting after a blip would see it.
   deliverAsCatchUp(cache, chatAck('m1', sent.nonce, false, 'resident m1 is not connected'));
   expect(sessionState().chat).toEqual({
     text: 'are you there?',
@@ -610,10 +569,8 @@ test('a chat_ack that arrives only through catch-up still marks the message', as
   });
 });
 
-// Two chats in flight for the same model. Whichever ack answers the newer
-// send is the one the screen has to reflect — not whichever ack happens to
-// land last, and not the older send's own outcome overwriting or silently
-// clearing what the newer one says.
+// Display the latest send's outcome regardless of receipt arrival order. An older
+// failure or success must not overwrite or clear it.
 test('two sends in flight each get their own outcome, not each other\'s', async () => {
   const { h, cache } = await openOnModel('m1');
   h.onSend('m1', 'first try');
@@ -622,26 +579,21 @@ test('two sends in flight each get their own outcome, not each other\'s', async 
   const second = nthSent(1);
   expect(first.nonce).not.toBe(second.nonce);
 
-  // The older send's ack arrives after the newer one was already sent. It
-  // must not paint "first try" as undelivered over the second message.
+  // The older receipt must not attribute its failure to the newer send.
   deliver(cache, chatAck('m1', first.nonce, false, 'resident m1 is not connected'));
   expect(sessionState().chat).toBeNull();
 
-  // The newer send's own ack does apply.
   deliver(cache, chatAck('m1', second.nonce, false, 'still not connected'));
   expect(sessionState().chat).toEqual({ text: 'second try', reason: 'still not connected', nonce: second.nonce });
 
-  // And a late, stale success for the *first* send must not clear the mark
-  // the second send's own (failed) outcome just set.
+  // A stale success must not clear the newer send's failure.
   deliver(cache, chatAck('m1', first.nonce, true, null));
   expect(sessionState().chat).toEqual({ text: 'second try', reason: 'still not connected', nonce: second.nonce });
 });
 
-// Sliding Send with no link draws the same line an undelivered ack does, so
-// "the slide did nothing" cannot happen: the connection answers not sent, the
-// app marks that message undelivered for that resident, and nothing throws out
-// of the Send gesture. The words go back into the composer by the same path an
-// undelivered ack's do (`restoreUndeliveredDraft`), which reads this status.
+// A send without a link must show the same undelivered status as a failed receipt and
+// must not throw from the Send gesture. The status lets `restoreUndeliveredDraft`
+// return the text to the composer.
 test('a chat sent with no link is marked undelivered, in the sentence an undelivered ack uses', async () => {
   const { h, cache } = await openOnModel('m1');
   mocks.linkDown = true;
@@ -650,15 +602,14 @@ test('a chat sent with no link is marked undelivered, in the sentence an undeliv
   expect(status).toMatchObject({ text: 'are you there?', reason: 'try again.' });
   expect(status!.nonce).not.toBe('');
 
-  // The same sentence a reasonless undelivered ack draws, by construction.
   mocks.linkDown = false;
   h.onSend('m1', 'second');
   deliver(cache, chatAck('m1', nthSent(0).nonce, false, null));
   expect(sessionState().chat?.reason).toBe(status!.reason);
 });
 
-// The not-sent message is the newest thing this device tried for the model, so
-// an ack still owed for an older send must not overwrite or clear its line.
+// A pending receipt for an older send must not overwrite feedback for a newer attempt
+// that could not be sent.
 test('an older send answered after a not-sent one leaves the not-sent line standing', async () => {
   const { h, cache } = await openOnModel('m1');
   h.onSend('m1', 'first');
@@ -670,10 +621,8 @@ test('an older send answered after a not-sent one leaves the not-sent line stand
   expect(sessionState().chat).toMatchObject({ text: 'second', reason: 'try again.' });
 });
 
-// A send whose `chat_ack` is lost (in an outage, say) used to stay outstanding
-// forever: nothing retires it, and the session goes on looking exactly like a
-// model that received the message and is thinking about it. After long enough,
-// the phone has to stop waiting and say it does not know.
+// A lost receipt must eventually produce unknown delivery status, rather than leave the
+// screen suggesting the resident is still processing the message.
 test('a message whose receipt never arrives stops waiting for it', async () => {
   const { h } = await openOnModel('m1');
   h.onSend('m1', 'are you there?');
@@ -686,22 +635,21 @@ test('a message whose receipt never arrives stops waiting for it', async () => {
   const last = forM1.at(-1)?.[2] as SessionState | undefined;
   if (!last) throw new Error('the session screen for m1 never rendered');
   expect(last.chat).toMatchObject({ text: 'are you there?', reason: '', unknown: true });
-  // Drawn with the real view: the one line, and nothing put back in the composer.
   const row = chatFailureRow(last.chat!);
   expect(row.getAttribute('data-chat-status')).toBe('unknown');
   expect(row.textContent).toBe('Delivery unknown: "are you there?"');
-  // The words are not handed back to the composer: they may well have arrived.
+  // Do not restore the text: the message may have arrived even though its receipt did
+  // not.
   expect(last.draft ?? '').toBe('');
   const shell = document.createElement('div');
   shell.innerHTML = '<textarea data-chat></textarea>';
   restoreUndeliveredDraft(shell, last.chat);
   expect((shell.querySelector('[data-chat]') as HTMLTextAreaElement).value).toBe('');
-  // Nothing was sent again.
   expect(mocks.sentChat).toHaveLength(1);
 });
 
-// The receipt was late, not lost, and says the message never arrived: the line
-// becomes the ordinary not-delivered one, words given back, as if on time.
+// A late failure receipt replaces unknown delivery status and restores the text as an
+// on-time failure would.
 test('a not-delivered receipt after the deadline draws the ordinary line and gives the words back', async () => {
   const { h, cache } = await openOnModel('m1');
   h.onSend('m1', 'are you there?');

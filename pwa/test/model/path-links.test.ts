@@ -8,9 +8,8 @@ import { apply, initialState } from '../../src/model/app-model.js';
 import type { ResolvePathsAnswer } from '../../src/frame-body.js';
 import type { Effect, Transition } from '../../src/model/types.js';
 
-/** The two halves wired the way the shell wires them: the request half is a
- *  value replaced by each transition, the drawn-message cache is written by
- *  the effects those transitions return. */
+/** The helper matches the shell boundary: transitions replace request state, and their
+ *  effects mutate the displayed-message cache. */
 function paths() {
   const cache = new PathMessageCache();
   let state: PathLinksState = initialPathLinks;
@@ -148,8 +147,8 @@ test('mutating_a_returned_batch_cannot_change_the_pending_wire_order', () => {
   s.note('a', 1, ['one', 'two']);
   s.note('a', 2, ['two']);
   const request = s.next('a', 'batch')!;
-  // The connection copies this order when sending, before the caller changes
-  // its returned array. Positional answers still describe the sent order.
+  // Snapshot the order used on the wire before caller mutation. Positional
+  // answers still refer to that sent order.
   const wireOrder = [...request.candidates];
   request.candidates.reverse();
   s.answered('batch', {
@@ -166,12 +165,11 @@ test('the guard refuses an empty, oversized or reused nonce', () => {
   const s = pathRequested(initialPathLinks, 'a', 'n', ['README'], new Map([[1, ['README']]]));
   expect(pathRequestAllowed(s, 'b', 'n')).toBe(false);
   expect(pathRequestAllowed(s, 'b', 'm')).toBe(true);
-  // A request the guard refuses is not recorded.
   expect(pathRequested(s, 'a', 'm', ['other'], new Map([[2, ['other']]]))).toBe(s);
 });
 
-// The model's own arms: a request recorded, its answer turned into the cache
-// write, and a silence or an unsent request into the release of its messages.
+// Check composition: requests update model state, answers produce cache
+// writes, and unanswered or unsent requests release their messages.
 test('apply records a path request and answers it with effects for the cache', () => {
   const messages = new Map([[3, ['README', 'x']]]);
   const asked = apply(initialState, { kind: 'path-request', modelId: 'm', nonce: 'n', candidates: ['README', 'x'], messages });

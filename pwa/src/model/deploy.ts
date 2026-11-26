@@ -1,13 +1,9 @@
 import { parseDeployCard, parseDeployResult, type DeployTarget } from '../frame-body.js';
 import type { Transition } from './types.js';
 
-/** A build staged in quarantine, as this slice holds it — the same fields
- *  `parseDeployCard` reads off the wire, kept here rather than re-imported
- *  from `views/deploy.ts`'s `DeployCardView`: the model tree does not import
- *  a view module (`FilesState`'s own doc comment states the same rule), so
- *  the two are free to diverge the moment either side needs to, and today
- *  they are field-for-field identical by construction. `app.ts`'s render
- *  call site is where the compiler checks the two agree. */
+/** The model’s card type is independent of `DeployCardView` in
+ * `views/deploy.ts`. The model tree must not import view modules. The shell’s
+ * render call checks compatibility, allowing either type to evolve separately. */
 export interface DeployCard {
   request_id: string;
   bundle_sha256: string;
@@ -23,8 +19,8 @@ export interface DeployCard {
   previous_rollback_failed?: boolean;
 }
 
-/** What became of an install this device — or another one — approved. Mirrors
- *  `parseDeployResult`'s own output, for `DeployCard`'s reasons above. */
+/** Mirror `parseDeployResult` independently of the view type, as for
+ * `DeployCard`. Results may follow another device’s approval. */
 export interface DeployResult {
   request_id: string;
   serial: number;
@@ -35,145 +31,102 @@ export interface DeployResult {
   outstanding_rollback_failure?: boolean;
 }
 
-/** The deploy overlay's whole state: the build currently staged (if any), the
- *  fingerprint a ceremony most recently showed, what became of the last
- *  install this device approved, and this device's own PIN-attempt state.
+/** The state holds the deploy card and this device’s local key setup and PIN
+ * verification. Enrolment fingerprints answer `deploy_enroll`,
+ * independently of staged cards and results.
  *
- *  `fingerprint` is unrelated to `card`/`result` — it answers a `deploy_enroll`
- *  this device sent, not a staged build — but lives on the same slice because
- *  both are the deploy overlay's business and nothing else's.
- *
- *  `verifying`/`pinError` describe *this device's own, local* PIN attempt —
- *  nothing has necessarily left the device while `verifying` is true, and
- *  `pinError` is set without anything reaching the wire at all when the PIN
- *  fails to unwrap the stored key. They are set directly by `app.ts`'s
- *  `onDeployApprove`, not through a `ConnEvent`, because unwrapping a PIN is
- *  local, asynchronous work with no frame on either side of it — the same
- *  reason `alerts.ts`'s `pushed` is written from the composition point
- *  rather than from an event. */
+ * The `verifying` and `pinError` flags describe local, asynchronous PIN
+ * unwrapping. A failed unwrap sends no frame. The shell’s `onDeployApprove`
+ * applies these transitions directly rather than through connection events. */
 export interface DeployState {
   readonly card: DeployCard | null;
   readonly result: DeployResult | null;
   readonly fingerprint: string | null;
   readonly verifying: boolean;
   readonly pinError: boolean;
-  /** Whether this device currently holds a wrapped deploy key in storage —
-   *  read once at startup (`loadDeployKey`, applied through `deployKeyRestored`
-   *  below) and flipped the moment a fresh enrolment persists a new one
-   *  (`enrollSent`). Drives the header control's own label: a device with no
-   *  key offers to create one, a device that already has one offers to
-   *  replace it. */
+  /** Restore key presence at startup with `deployKeyRestored` and set
+   * it after persistence with `enrollKeySaved`, even if the send fails.
+   * The header offers creation without a key and replacement with one. */
   readonly hasKey: boolean;
-  /** Where the stored key is in its setup, from the marks kept beside it:
-   *  `none` (no key), `unsent` (the server has not echoed it yet),
-   *  `unconfirmed` (echoed, and the operator has not tapped Done), or `set`
-   *  (done, or a key stored by an older build, which carries no marks). */
+  /** Setup marks distinguish no key (`none`), no server echo (`unsent`),
+   * echo received before Done (`unconfirmed`) and setup complete (`set`).
+   * Older stored keys without marks count as complete. */
   readonly keyStage: KeyStage;
-  /** The stored key's public half as hex text, when the key carries one. */
+  /** Hex public text is retained only for stored keys that include it. */
   readonly keyPublicHex: string | null;
-  /** The fingerprint this device computed from its own public key. The
-   *  server's echo is only ever compared with it, never shown in its place. */
+  /** Display the locally computed fingerprint. Compare server echoes
+   * against it without replacing it. */
   readonly ownFingerprint: string | null;
-  /** True from the moment a chosen PIN is submitted — wrapping the freshly
-   *  generated key under it, saving it, and sending `deploy_enroll` — until
-   *  either a fingerprint answers it or the wait is given up on. Argon2id is
-   *  real, measurable latency, the same reason `verifying` exists for the
-   *  approve flow; this is that flow's enrolment-side twin, kept as its own
-   *  field because the two ceremonies (approve an offered build, enrol a new
-   *  key) are otherwise independent and can be mid-flight at once. */
+  /** True during key creation or resend until a fingerprint arrives or the
+   * attempt ends. Creation includes generation, PIN wrapping and saving before
+   * `deploy_enroll`. Separate from `verifying` because enrolment and build
+   * approval can run at once. */
   readonly enrollBusy: boolean;
-  /** The busy state is sending a stored key again (K10), not creating one
-   *  (K3). Read only while `enrollBusy` holds. */
+  /** Distinguish a stored-key resend from new-key creation while
+   * `enrollBusy` is true. */
   readonly enrollResend: boolean;
-  /** The Argon2id completion fraction (`0..1`) while wrapping the freshly
-   *  generated key, or `null` once wrapping has finished and the ceremony is
-   *  only waiting on the server's answer — a distinct message from "still
-   *  computing", so the header does not show a percentage frozen at 100
-   *  while it is really the network being waited on. */
+  /** Progress is a `0..1` fraction during wrapping and null while waiting for
+   * the server. A frozen 100% indicator would misdescribe network latency
+   * as ongoing derivation. */
   readonly enrollProgress: number | null;
-  /** Set on a local failure that never reached another device or the server
-   *  — wrapping itself throwing, or giving up on a fingerprint that never
-   *  arrived — and cleared the moment a fresh attempt starts. A PIN not
-   *  matching its own confirmation is caught in the view before this slice
-   *  is ever touched (see `views/deploy-enroll.ts`), the same way the digits-
-   *  only rule is enforced there rather than here. */
+  /** Local key-creation errors remain visible until a fresh attempt. The view
+   * rejects PIN confirmation mismatches and non-digit PINs before this state
+   * changes. A send failure or missing echo instead leaves the saved key
+   * available for resend. */
   readonly enrollError: string | null;
-  /** The nonce `conn.sendDeployEnroll` minted for the send currently in
-   *  flight — or `null` when no attempt has sent anything yet (still
-   *  wrapping) or the last one to send has since given up. A
-   *  `deploy_fingerprint` naming any other nonce, including a genuine but
-   *  *late* answer to a superseded attempt, is ignored rather than applied:
-   *  `conn.ts`'s own correlation (`pendingDeployEnrolls`) answers "was this
-   *  device waiting on this nonce at all", not "is this the attempt the
-   *  operator is looking at right now" — the two can diverge the instant a
-   *  second attempt starts before the first one's own answer arrives, or
-   *  once a give-up has stopped considering the first one current at all.
-   *  This is the same shape `noteApprovalAck` (`conn.ts`) already uses to
-   *  keep a decision's own ack from landing on the wrong card. */
+  /** The field holds the current send’s nonce, or null before sending and after
+   * settlement. Reject other fingerprints, including late answers to
+   * superseded attempts. The connection tracks whether a nonce was sent,
+   * but only this state establishes which attempt is currently displayed. */
   readonly pendingNonce: string | null;
-  /** Which enrolment attempt is the current one: counted up by each submit
-   *  and each resend that is not refused for an attempt already in flight.
-   *  Every outcome the shell reports names the attempt it belongs to, and
-   *  only the current attempt's outcomes, while it is still busy, change
-   *  anything: a wrap, a save, a send or a deadline left over from an attempt
-   *  the operator has moved past cannot reach the ceremony on screen. */
+  /** Increment for each accepted submit or resend. Every asynchronous
+   * outcome must name the current, still-busy attempt. Old wrap, save, send
+   * and deadline callbacks cannot change a later setup attempt. */
   readonly enrollAttempt: number;
-  /** The request this device approved on a card that carries `watchdog`,
-   *  from the moment its `deploy_response` went out until any result for
-   *  that request arrives. The updater publishes nothing between the
-   *  approval and `awaiting_commit`, which comes only after both restarts
-   *  return; without this the card would read as unapproved, slide and PIN
-   *  armed again, for that whole interval. Local to this device: another
-   *  device sees the card until the result reaches it. `null` on a card from
-   *  an older updater, which publishes no `awaiting_commit` at all. */
+  /** This flag keeps watchdog approvals pending until their result. The updater
+   * publishes nothing between approval and `awaiting_commit` after both
+   * restarts, so without this flag the slide and PIN would re-arm. This
+   * state is device-local. Other devices retain the card until a result.
+   * Older updaters without a watchdog leave this null. */
   readonly checking: string | null;
-  /** Request ids whose "Update installed" result this device has already
-   *  drawn once, oldest first, at most `INSTALLED_SEEN_KEEP`. Persisted by
-   *  the shell (`remember-installed`) and handed back at startup, so a reload
-   *  or a later connection does not show that result again. */
+  /** The shown installed-result ids are stored oldest first, capped by
+   * `INSTALLED_SEEN_KEEP`. The shell persists them through `remember-installed`
+   * so reload or reconnect does not repeat the success line. */
   readonly installedSeen: readonly string[];
-  /** The request whose installed result has arrived and has not yet been
-   *  drawn on a visible landing. Nothing is remembered and no clock runs for
-   *  it: an operator inside a conversation, or a backgrounded page, has not
-   *  seen it. Not persisted. */
+  /** The request id of an installed result awaiting display on a visible
+   * landing. Persistence and the timer wait for that display because an open
+   * conversation or background page does not show the operator the result. */
   readonly installedPending: string | null;
-  /** The request whose installed result is on screen right now, until
-   *  `installedExpired`. Not persisted: after a reload nothing is showing. */
+  /** The request id of the installed result on screen until `installedExpired`.
+   * It is not persisted, so after a reload nothing is showing. */
   readonly installedShowing: string | null;
-  /** The request this device sent an approval for, whether or not its updater
-   *  has a watchdog. Only a card nobody acted on leaves by its own clock. */
+  /** The request id this device sent an approval for, with or without a
+   * watchdog. Automatic expiry removes only unacted-on cards. */
   readonly approvedRequest: string | null;
-  /** The request whose clock ran out while a PIN was still being checked. If
-   *  that attempt fails locally, the card leaves then. */
+  /** The request id whose card expired during PIN checking or after approval.
+   * Defer removal until a failed PIN check or a refused approval. */
   readonly lapsed: string | null;
 }
 
 export type KeyStage = 'none' | 'unsent' | 'unconfirmed' | 'set';
 
-/** What the server echoed did not match the key this device sent. */
 export const KEY_MISMATCH = 'The server recorded a different key. Set up the key again.';
 
-/** Generating, wrapping or saving a new key failed on this device. */
 export const KEY_NOT_CREATED = 'The key could not be created. Try again.';
 
-/** How long the green "Update installed" result stays up after it is first
- *  drawn. Long enough to read three words and see that the deploy landed,
- *  short enough that it is gone before the operator has put the phone down;
- *  the operator ruled that it must not linger. Red and yellow results are not
- *  timed at all. */
+/** The display lifetime keeps successful installs visible briefly, as the operator requested.
+ * Allow time to read the three-word result, then clear it. Red and yellow
+ * results have no automatic timeout. */
 export const INSTALLED_VISIBLE_MS = 5000;
 
-/** How long the app waits for the server to echo a sent deploy key before
- *  offering to send it again. Generous relative to an ordinary round trip —
- *  this is a link that may be reconnecting, not a stalled request to retry
- *  aggressively — but not unbounded: a phone with no path to the server at
- *  all must eventually say so rather than leave the wait on screen with
- *  nothing behind it. */
+/** The fingerprint timeout allows reconnection time before offering to resend a deploy key.
+ * Bound the wait so an unreachable server cannot leave setup pending
+ * indefinitely. */
 export const ENROLL_FINGERPRINT_TIMEOUT_MS = 20_000;
 
-/** How many request ids are remembered. A device is shown one installed
- *  result per deploy, so a handful covers every replay a reconnect can bring
- *  back; the cap only keeps the stored list from growing for ever. */
+/** The limit caps persisted installed-result ids to prevent unbounded growth.
+ * Several recent deploys cover reconnect replays without repeating success
+ * feedback. */
 export const INSTALLED_SEEN_KEEP = 8;
 
 export const initialDeploy: DeployState = {
@@ -183,7 +136,8 @@ export const initialDeploy: DeployState = {
   approvedRequest: null, lapsed: null,
 };
 
-/** The result to draw: an installed one only while it is the one showing. */
+/** Installed results remain drawable while pending first display
+ * or currently showing. Other outcomes have no such visibility limit. */
 export function visibleResult(s: DeployState): DeployResult | null {
   const r = s.result;
   if (!r) return null;
@@ -191,15 +145,13 @@ export function visibleResult(s: DeployState): DeployResult | null {
     || s.installedPending === r.request_id ? r : null;
 }
 
-/** The timer asked for by `expire-installed` has run out. */
 export function installedExpired(s: DeployState, requestId: string): DeployState {
   return s.installedShowing === requestId ? { ...s, installedShowing: null } : s;
 }
 
-/** An installed result has arrived. It is only made drawable here: the id is
- *  remembered and the clock started by `installedDrawn`, once the line is
- *  actually on a visible landing. One already pending, showing (a replay) or
- *  seen (a reload, a later visit) changes nothing. */
+/** Defer persistence and the display timer to `installedDrawn`, which
+ * runs on a visible landing. Do not repeat results already pending, showing
+ * or persisted as seen. */
 function noteInstalled(next: DeployState, prev: DeployState, r: DeployResult): Transition<DeployState> {
   if (r.outcome !== 'installed' || prev.installedShowing === r.request_id
     || prev.installedPending === r.request_id || prev.installedSeen.includes(r.request_id)) {
@@ -208,8 +160,8 @@ function noteInstalled(next: DeployState, prev: DeployState, r: DeployResult): T
   return { state: { ...next, installedPending: r.request_id }, effects: [] };
 }
 
-/** The shell found the installed line on a visible landing. The first time,
- *  that remembers the id and starts the clock; every later call is a no-op. */
+/** Start the timer and persist the id only when the shell first draws
+ * the installed line on a visible landing. Subsequent calls do nothing. */
 export function installedDrawn(s: DeployState): Transition<DeployState> {
   const id = s.installedPending;
   if (id === null || s.result?.request_id !== id || s.result.outcome !== 'installed') {
@@ -225,17 +177,10 @@ export function installedDrawn(s: DeployState): Transition<DeployState> {
   };
 }
 
-/** Validates and applies a `deploy_card` frame, mirroring `applySnapshot` in
- *  `model/activity.ts`: `ok` reports which happened so the composition point
- *  can fan out without re-parsing, and a failure's `effects` already carries
- *  the ready-made `report-error` message.
- *
- *  A card naming a different `request_id`/`serial` than the one already held
- *  is a fresh staging attempt — a cancel-and-restage, or simply the first
- *  card of the session — and resets this device's own PIN-attempt state and
- *  whatever result was showing for the superseded request; a re-delivery of
- *  the *same* card (a reconnect replaying the ring) leaves them untouched,
- *  since neither describes anything that has changed. */
+/** Return validation status and a parse-error effect without requiring
+ * the caller to parse again. A new request id or serial replaces earlier
+ * PIN-attempt state and results. Redelivery of the same card preserves
+ * local progress because replay does not represent a new staging attempt. */
 export function cardReceived(s: DeployState, body: unknown): Transition<DeployState> & { ok: boolean } {
   const parsed = parseDeployCard(body);
   if (!parsed.ok) {
@@ -252,11 +197,9 @@ export function cardReceived(s: DeployState, body: unknown): Transition<DeploySt
       ...s, card,
       ...(isNewRequest ? { result: null, verifying: false, pinError: false, checking: null, approvedRequest: null, lapsed: null } : {}),
     },
-    // The expiry effect keeps a card nobody can approve any more off the
-    // screen when the updater never says a staged build was cancelled. It
-    // carries the card's lifetime, not its `expires_at`: the shell counts that
-    // from the moment the card arrives, so a phone clock that disagrees with
-    // the server's cannot take a live card away or keep a dead one.
+    // Expire unanswered cards even if the updater sends no withdrawal.
+    // The shell measures the lifetime from receipt rather than using the
+    // server’s absolute expiry, avoiding phone/server clock skew.
     effects: isNewRequest
       ? [{ kind: 'expire-deploy-card', request_id: card.request_id, lifetime_ms: card.expires_at - card.staged_at }]
       : [],
@@ -264,16 +207,15 @@ export function cardReceived(s: DeployState, body: unknown): Transition<DeploySt
   };
 }
 
-/** The card's lifetime ran out: it leaves the screen with nothing drawn in
- *  its place. Only a card nobody has acted on leaves: not while a PIN is being
- *  checked (it leaves afterwards if that attempt fails), not once an approval
- *  went out (it leaves afterwards if that approval is refused), and not while
- *  the install is being checked. A card already replaced is left alone. */
+/** Remove expired, unacted-on cards without replacement text. Defer
+ * removal during PIN checking, approval or install checking. A failed local
+ * PIN attempt or refused approval can then apply expiry. Ignore expiry
+ * for superseded cards. */
 export function deployCardExpired(s: DeployState, requestId: string): DeployState {
   if (s.card?.request_id !== requestId) return s;
   if (s.verifying) return { ...s, lapsed: requestId };
-  // An approval is out: the clock is noted, and the card leaves when the
-  // answer arrives if that answer leaves it (a refusal, `resultReceived`).
+  // Record expiry during approval and let a matching refusal remove
+  // the card in `resultReceived`.
   if (s.checking === requestId || s.approvedRequest === requestId) {
     return s.lapsed === requestId ? s : { ...s, lapsed: requestId };
   }
@@ -281,24 +223,15 @@ export function deployCardExpired(s: DeployState, requestId: string): DeployStat
   return { ...s, card: null, verifying: false, pinError: false };
 }
 
-/** Validates and applies a `deploy_result` frame. A refusal is applied only
- *  to the card it names: it answers an approval sent from that card, so with
- *  no card, or another one, held it is ignored. Any other result that answers
- *  a request other than the card currently on screen is decided by serial.
- *  An older one (`serial < card.serial`) is dropped: a stale answer to a
- *  superseded card must not overwrite what the operator is looking at, the
- *  same correlation `noteApprovalAck` in `conn.ts` holds an ack to. One at
- *  the card's serial or later is news about a deploy this card did not
- *  start — another device approved a newer build, or this card expired or
- *  was cancelled and another was installed — so it supersedes the card: the
- *  card is cleared and the result kept, and the app draws it as a status
- *  line. Dropping it hid every such result, the failed-rollback warning
- *  included, for as long as the stale card stayed in memory.
+/** The transition applies refusals only to the card they name. Other results for a
+ * different request supersede the card only at its serial or later. Drop
+ * older serials so stale results cannot overwrite the displayed build.
+ * Accept newer results from other devices or restaging and clear the stale
+ * card, or it could hide a failed-rollback warning.
  *
- *  With no card held the result is kept, and drawn as a status line. That is
- *  the ordinary case after a deploy: the app reloads onto the new build, the
- *  stage has been consumed, and what the replay carries is a result with no
- *  card before it. */
+ * With no card, retain applicable results as status lines. This includes
+ * a reload after deploy, when staging is consumed and replay contains
+ * only the result. */
 export function resultReceived(s: DeployState, body: unknown): Transition<DeployState> & { ok: boolean } {
   const parsed = parseDeployResult(body);
   if (!parsed.ok) {
@@ -309,19 +242,17 @@ export function resultReceived(s: DeployState, body: unknown): Transition<Deploy
     };
   }
   const result = parsed.value;
-  // The updater says the staged build is gone (cancelled or expired). It ends
-  // that card and is never drawn as a line; for any other card, or none, it
-  // changes nothing.
+  // A `withdrawn` result removes its cancelled or expired card without
+  // a status line. Ignore it for other cards or while checking this approval.
   if (result.outcome === 'withdrawn') {
     if (s.card?.request_id !== result.request_id || s.checking === result.request_id) {
       return { state: s, effects: [], ok: true };
     }
     return { state: { ...s, card: null, result: null, verifying: false, pinError: false }, effects: [], ok: true };
   }
-  // A refusal answers an approval sent from the card on screen, and only that.
-  // `tunneld` keeps every result in its ring and sends it to every device, so
-  // without this a refusal replayed after a reload, or one meant for another
-  // device, was drawn as a line with no card and no way to put it away.
+  // Refusals apply only to the matching displayed card. The ring
+  // replays results to all devices, so a refusal without its card would
+  // create a line with no dismissal control.
   if (result.outcome === 'refused' && s.card?.request_id !== result.request_id) {
     return { state: s, effects: [], ok: true };
   }
@@ -330,21 +261,17 @@ export function resultReceived(s: DeployState, body: unknown): Transition<Deploy
     const t = noteInstalled({ ...s, card: null, result, verifying: false, pinError: false, checking: null }, s, result);
     return { ...t, ok: true };
   }
-  // An outcome that settles the card's own request ends the card, and the
-  // result is drawn alone, as it is for a device that connects after the
-  // deploy. Kept, the card fell back to its approve control once the
-  // installed line was hidden, offering an installed build again.
+  // Remove cards on terminal install outcomes. Keeping the card would
+  // re-arm approval for an installed build after its success line expires.
   if (s.card && SETTLES_REQUEST.has(result.outcome)) {
     const t = noteInstalled({
       ...s, card: null, result, verifying: false, pinError: false, checking: null, approvedRequest: null, lapsed: null,
     }, s, result);
     return { ...t, ok: true };
   }
-  // A refusal is the answer to this device's approval, so the card's own
-  // lifetime may retire it again. If that lifetime ran out while the answer
-  // was awaited, the card simply leaves now, with no line in its place: a
-  // refusal drawn without its card has no × and would stay until a reload.
-  // A refusal that can be retried keeps the card until its clock runs out.
+  // Allow an unexpired refused approval to be retried. If its card
+  // lapsed while awaiting the result, remove both card and refusal. A refusal
+  // without its card has no dismissal control and would remain until reload.
   if (result.outcome === 'refused' && s.card) {
     if (s.lapsed === result.request_id) {
       return { state: { ...s, card: null, result: null, verifying: false, pinError: false, checking: null, approvedRequest: null, lapsed: null }, effects: [], ok: true };
@@ -355,36 +282,23 @@ export function resultReceived(s: DeployState, body: unknown): Transition<Deploy
   return { ...t, ok: true };
 }
 
-/** Outcomes after which nothing more happens to a request: its card is over. */
 const SETTLES_REQUEST: ReadonlySet<string> = new Set(['installed', 'rolled_back', 'rollback_failed']);
 
-/** Records the fingerprint a `deploy_enroll` ceremony was answered with, and
- *  retires the busy/progress state the enrolment ceremony was showing —
- *  this is the answer it was waiting on.
- *
- *  `nonce` is checked against `s.pendingNonce` first, and a mismatch leaves
- *  the state exactly as it was — `Conn`'s own correlation
- *  (`pendingDeployEnrolls`) only proves this device once sent the nonce
- *  being answered, not that it is still the attempt on screen. A superseded
- *  attempt's own late answer, or one arriving after a give-up cleared
- *  `pendingNonce` to `null`, must not resurrect `enrollBusy` out from under
- *  a *different* attempt that is still legitimately waiting, or show the
- *  operator a fingerprint for a key a later attempt has since overwritten in
- *  storage. Everything else about a correlated answer is record-only, like
- *  `pushResult` in `model/alerts.ts`. */
+/** The transition matches the current pending nonce before accepting a fingerprint.
+ * Connection correlation alone establishes only that this device once
+ * sent the request. A superseded or timed-out answer must not change
+ * a newer busy attempt or show a key overwritten in storage. */
 export function fingerprintReceived(s: DeployState, fingerprint: string, nonce: string): DeployState {
   if (s.pendingNonce === null || nonce !== s.pendingNonce) return s;
-  // The echo is checked against what this device computed from its own key,
-  // and only that is ever drawn. A different echo means the server holds some
-  // other key: the fingerprint it names is not shown, because showing it would
-  // invite the operator to trust it at the computer.
+  // Show only the locally computed fingerprint. A mismatched server
+  // echo identifies another key and must not invite the operator to trust it.
   if (s.ownFingerprint !== null) {
     if (fingerprint !== s.ownFingerprint) {
       return {
         ...s, fingerprint: null, enrollBusy: false, enrollProgress: null, pendingNonce: null,
         enrollError: KEY_MISMATCH, hasKey: false, keyStage: 'none',
-        // The stored key is cleared too (`forget-deploy-key`, raised beside
-        // this in `app-model.ts`), so a reload agrees with this screen.
+        // The paired `forget-deploy-key` effect in `app-model.ts` clears
+        // storage so reload agrees with this state.
         keyPublicHex: null, ownFingerprint: null,
       };
     }
@@ -393,21 +307,15 @@ export function fingerprintReceived(s: DeployState, fingerprint: string, nonce: 
       enrollBusy: false, enrollProgress: null, enrollError: null, pendingNonce: null,
     };
   }
-  // Belt and suspenders alongside the nonce check above: a matching nonce
-  // should mean `enrollError` is already null (`enrolling` clears it at the
-  // start of the very attempt whose nonce just matched), but a settled
-  // fingerprint must never share a screen with "No answer from the server
-  // yet" regardless of how that invariant might erode later.
+  // Clear errors on accepted fingerprints even in the legacy path
+  // without a local fingerprint. A successful echo must not appear beside
+  // "No answer from the server yet".
   return { ...s, fingerprint, enrollBusy: false, enrollProgress: null, enrollError: null };
 }
 
-/** What startup read from storage, with the marks a new key carries.
- *
- *  `null` is no key. A key with no public half was stored by an older build
- *  and reads as set up, as it always has. `sent` false is a key the server
- *  has not echoed, which is offered again as it is. `sent` true without
- *  `done` is the fingerprint step the operator has not finished, which is
- *  shown again with the fingerprint this device computes. */
+/** Restore older keys without public metadata as complete. A key
+ * without an echo remains available for resend. An echoed key without
+ * Done resumes the fingerprint step using the locally computed value. */
 export function deployKeyRestored(
   s: DeployState,
   stored: { public_hex?: string; sent?: boolean; done?: boolean; fingerprint?: string } | null,
@@ -422,13 +330,12 @@ export function deployKeyRestored(
   return { ...base, keyStage: 'set', fingerprint: null };
 }
 
-/** The operator tapped Done after typing the fingerprint at the computer. */
+/** Done records the operator’s desk step, without server confirmation. */
 export function deployKeyDone(s: DeployState): DeployState {
   return { ...s, keyStage: 'set', fingerprint: null, enrollError: null };
 }
 
-/** The key is saved and was not, or could not be, sent, or nothing echoed it
- *  in time. It stays on this device and is offered for sending again. */
+/** The transition retains the saved key for resend if sending fails or no echo arrives. */
 export function enrollUnsent(s: DeployState): DeployState {
   return {
     ...s, enrollBusy: false, enrollProgress: null, enrollError: null, pendingNonce: null,
@@ -436,79 +343,62 @@ export function enrollUnsent(s: DeployState): DeployState {
   };
 }
 
-/** Nothing will echo the enrolment sent under `nonce`: the server refused it.
- *  Gives exactly what the fingerprint deadline gives, and only while that
- *  enrolment is still the one being waited on, so a refusal of an attempt the
- *  operator has already left changes nothing. */
+/** A refused enrolment ends like its fingerprint deadline: retain
+ * the key for resend, but only if the nonce still identifies the busy
+ * attempt. Ignore refusals for attempts already left. */
 export function enrollUnanswered(s: DeployState, nonce: string): DeployState {
   if (!s.enrollBusy || s.pendingNonce !== nonce) return s;
   return enrollUnsent(s);
 }
 
-/** Sending the stored key again: busy until the echo, with nothing created. */
+/** A resend stays busy until its echo without generating another key. */
 export function resending(s: DeployState): DeployState {
   return {
     ...s, enrollBusy: true, enrollResend: true, enrollProgress: null, enrollError: null, fingerprint: null, pendingNonce: null,
   };
 }
 
-/** A chosen PIN has been submitted and the ceremony now has real work in
- *  flight: generating the key, wrapping it under the PIN, saving it, and
- *  sending it. Clears whatever the *previous* ceremony left behind — an
- *  error from a failed attempt, or a fingerprint from a completed one — so
- *  a device reopening the panel for a fresh attempt is not shown a stale
- *  result from the last one while this one is still running. */
+/** The transition clears the previous setup’s error or fingerprint while generating,
+ * wrapping, saving and sending a new key. A reopened panel must not show
+ * a stale result during the new attempt. */
 export function enrolling(s: DeployState): DeployState {
   return {
     ...s, enrollBusy: true, enrollResend: false, enrollProgress: 0, enrollError: null, fingerprint: null, pendingNonce: null,
   };
 }
 
-/** A chosen PIN was submitted: a new attempt, unless one is already in
- *  flight, in which case nothing changes and the shell starts no second key. */
+/** The transition prevents creation of a second key while another enrolment is busy. */
 export function enrollSubmitted(s: DeployState): DeployState {
   if (s.enrollBusy) return s;
   return { ...enrolling(s), enrollAttempt: s.enrollAttempt + 1 };
 }
 
-/** The stored key is to be sent again: a new attempt, unless one is already
- *  in flight or there is no stored public half to send. */
+/** The resend transition requires an idle attempt and a stored public key. */
 export function resendSubmitted(s: DeployState): DeployState {
   if (s.enrollBusy || s.keyPublicHex === null) return s;
   return { ...resending(s), enrollAttempt: s.enrollAttempt + 1 };
 }
 
-/** Whether an outcome reported for `attempt` may change the ceremony: it is
- *  the current attempt, and that attempt has not already ended. */
 export function enrollCurrent(s: DeployState, attempt: number): boolean {
   return s.enrollBusy && attempt === s.enrollAttempt;
 }
 
-/** The current attempt's deadline for the server's echo ran out. The same
- *  outcome a refusal of that send gives (`enrollUnanswered`): the key stays
- *  and is offered for sending again. */
+/** A fingerprint deadline and refusal have the same outcome: keep
+ * the saved key and offer to resend it. */
 export function enrollExpired(s: DeployState, attempt: number): DeployState {
   if (!enrollCurrent(s, attempt) || s.pendingNonce === null) return s;
   return enrollUnanswered(s, s.pendingNonce);
 }
 
-/** The Argon2id wrap this ceremony is running has advanced. Applied through
- *  `coalesceRerender` at the call site (`app.ts`), not on every tick — see
- *  that call site's own comment — so this itself does nothing but record the
- *  fraction. */
+/** The transition records progress only. The shell coalesces redraws through
+ * `coalesceRerender` instead of rendering each derivation callback. */
 export function enrollProgressed(s: DeployState, fraction: number): DeployState {
   return { ...s, enrollProgress: fraction };
 }
 
-/** The freshly wrapped key is saved to storage — this device now genuinely
- *  holds a key regardless of what happens next, which is why `hasKey` flips
- *  here rather than waiting for `deploy_enroll` to be sent, let alone
- *  answered: a save can succeed while the send that follows it fails (no
- *  transport), and `hasKey` describes local storage, not the network. Kept
- *  separate from `enrollSent` below for exactly that reason — the two used
- *  to be one reducer, which meant a send failure left `hasKey` wrongly
- *  `false` beside a message that, read together, claimed the key had never
- *  been created at all. */
+/** Set `hasKey` at persistence, even if the subsequent send fails.
+ * Local storage and network success are independent. Delaying this update
+ * until `enrollSent` would falsely report that a saved key was never created. */
 export function enrollKeySaved(
   s: DeployState, key?: { publicHex: string; fingerprint: string },
 ): DeployState {
@@ -518,53 +408,37 @@ export function enrollKeySaved(
   };
 }
 
-/** `deploy_enroll` is genuinely on the wire under `nonce` — the ceremony is
- *  now waiting on the server's answer rather than on Argon2id, a distinct
- *  phase the header reads off `enrollProgress` being `null` while
- *  `enrollBusy` still holds. */
+/** After sending, null progress distinguishes waiting for the server
+ * from ongoing Argon2id derivation while `enrollBusy` remains true. */
 export function enrollSent(s: DeployState, nonce: string): DeployState {
   return { ...s, enrollProgress: null, pendingNonce: nonce };
 }
 
-/** A local failure that never reached the server: wrapping itself threw, or
- *  nothing answered `deploy_enroll` before the wait was given up on. Not a
- *  server refusal — there is no such answer for this action — so this only
- *  ever comes from this device's own side.
- *
- *  Clears `pendingNonce`: once this device has given up on an attempt, an
- *  answer that still names its nonce — a genuine one, merely late — must no
- *  longer be treated as current. Without this, `fingerprintReceived`'s own
- *  nonce check would keep matching a nonce this state no longer considers
- *  live, and a stale success could resurrect `enrollBusy: false` with a
- *  fingerprint for a key a later attempt has since overwritten. */
+/** The transition applies local key-generation, wrapping or storage failure. Server
+ * refusal and missing echoes instead use `enrollUnanswered`. Clear the
+ * pending nonce so late answers cannot change a later attempt or display
+ * a fingerprint for a key since overwritten. */
 export function enrollFailed(s: DeployState, message: string): DeployState {
   return { ...s, enrollBusy: false, enrollProgress: null, enrollError: message, pendingNonce: null };
 }
 
-/** This device has just submitted a PIN and is unwrapping its deploy key —
- *  real, measurable Argon2id latency, not something to leave the approve
- *  control looking merely unresponsive. Clears any earlier PIN error: a
- *  fresh attempt gets a fresh verdict, not the last one's banner sitting
- *  underneath it. */
+/** The transition shows local Argon2id PIN verification as progress rather than an
+ * unresponsive approve control. Clear a previous PIN error for the new
+ * attempt. */
 export function approving(s: DeployState): DeployState {
   return { ...s, verifying: true, pinError: false };
 }
 
-/** The submitted PIN unwrapped the deploy key and a `deploy_response` went
- *  out. Whether the *server* accepts it arrives later, as a `deploy_result`
- *  (`resultReceived`); this retires the local verifying/error state, and on
- *  a card whose updater has a watchdog it holds `checking` for the request
- *  until that result comes. A card from an older updater keeps the old
- *  behaviour: nothing is held. */
+/** A sent approval establishes local PIN success, not server
+ * acceptance. Retire local verification and error state. Watchdog cards
+ * remain in `checking` until a result, while older updater cards do not. */
 export function approved(s: DeployState): DeployState {
   const checking = s.card?.watchdog ? s.card.request_id : null;
   return { ...s, verifying: false, pinError: false, checking, approvedRequest: s.card?.request_id ?? null };
 }
 
-/** The submitted PIN failed to unwrap this device's stored deploy key.
- *  Nothing reached the wire — `Conn.sendDeployResponse` returns `null` before
- *  ever building a frame — so this is purely local state, not a server
- *  refusal. */
+/** A failed unwrap returns null from `Conn.sendDeployResponse`
+ * before frame construction. Report a local PIN error, not server refusal. */
 export function pinFailed(s: DeployState): DeployState {
   if (s.card && s.lapsed === s.card.request_id) {
     return { ...s, card: null, verifying: false, pinError: false, lapsed: null };
@@ -572,45 +446,39 @@ export function pinFailed(s: DeployState): DeployState {
   return { ...s, verifying: false, pinError: true };
 }
 
-// ------------------------------------------------- confirming a new build
-
-/** What this connection has seen that decides whether this app confirms a
- *  deploy. Held per connection and never stored: a reload starts from
- *  `initialCommitWatch` and re-derives all of it from the replay.
+/** The watch tracks deploy confirmation per connection without persistence.
+ * Reload starts from `initialCommitWatch` and reconstructs state from replay.
  *
- *  The three conditions are the ones that make a confirmation mean "the new
- *  daemons and the new app work": the updater publishes `awaiting_commit`
- *  only after both restarts, so the connection that sees it is to the new
- *  `tunneld`; a `models` frame on it shows the new control plane answering;
- *  and the build id equal to `candidate_build` shows the new app loaded. */
+ * Confirm only after `awaiting_commit`, a `models` frame on this connection
+ * and a matching candidate build. A connection receiving `awaiting_commit`
+ * reaches the new `tunneld` because the updater publishes it after both
+ * restarts. A `models` frame on that connection shows the new control plane
+ * answering. A build id equal to `candidate_build` shows the candidate app
+ * is loaded. */
 export interface CommitWatch {
-  /** The request the updater is waiting on, as last seen on this connection,
-   *  or null once a later result settled it. */
+  /** The pending request is cleared when a subsequent result settles it. */
   readonly awaiting: { readonly request_id: string; readonly candidate_build: string } | null;
   readonly models: boolean;
-  /** A commit for `awaiting` has gone out on this connection. */
+  /** Send at most one commit for the pending request on this connection. */
   readonly committed: boolean;
-  /** This connection has already asked to move to `awaiting`'s build. */
+  /** Request candidate loading at most once on this connection. */
   readonly moved: boolean;
 }
 
 export const initialCommitWatch: CommitWatch = { awaiting: null, models: false, committed: false, moved: false };
 
-/** What the shell is asked to do. `load-candidate` is never a commit: an app
- *  on another build cannot speak for the new one. */
+/** Loading a candidate cannot confirm it. Only the candidate app
+ * can establish its own successful load. */
 export type CommitStep =
   | { kind: 'send-deploy-commit'; request_id: string }
   | { kind: 'load-candidate'; build: string };
 
-/** A new connection is live. Nothing seen on the last one counts here: a
- *  commit is owed once per qualifying connection, and the request may have
- *  settled while the link was down. */
+/** Reset confirmation on reconnect. Each qualifying connection must
+ * send its own commit, and a request may have settled during disconnection. */
 export function commitConnected(_w: CommitWatch): CommitWatch {
   return initialCommitWatch;
 }
 
-/** Folds one frame from the current connection into the watch, and says
- *  what, if anything, the shell should do because of it. */
 export function commitSaw(
   w: CommitWatch, f: { channel: string; type: string; body?: unknown }, buildId: string,
 ): { watch: CommitWatch; steps: CommitStep[] } {
@@ -630,7 +498,7 @@ export function commitSaw(
           };
         }
       } else {
-        // Any other word is the latest state, and it is not "waiting".
+        // Any other result ends the `awaiting_commit` state.
         next = { ...next, awaiting: null, committed: false, moved: false };
       }
     }
@@ -649,33 +517,30 @@ export function commitSaw(
   return { watch: next, steps };
 }
 
-/** What `moveToCandidate` needs from the page, injected so it can be tested
- *  without a browser. */
+/** Inject page operations to test candidate loading without a browser. */
 export interface CandidateEnv {
   hasController(): boolean;
-  /** `registration.update()`: with a controller, the new worker installs,
-   *  claims the page, and the app's `controllerchange` listener reloads it. */
+  /** With a controller, `registration.update()` installs a worker that
+   * claims the page. The app’s `controllerchange` listener reloads it. */
   update(): Promise<void>;
   reload(): void;
-  /** The candidate build a reload was last made for in this tab, if any. */
+  /** The environment tracks reloads per candidate in this tab to prevent loops. */
   reloadedFor(): string | null;
   markReloaded(build: string): void;
 }
 
-/** Moves an app on another build onto the candidate. With a worker, asks it
- *  to update, and the existing `controllerchange` listener reloads the page;
- *  with none (a Safari tab), reloads directly. A reload happens at most once
- *  per candidate build: a page that reloaded and is still on the old build
- *  would otherwise reload until the deadline, and nothing about that would
- *  help — the build is rolled back when nobody confirms, which is correct. */
+/** Ask a controlling service worker to update and let `controllerchange`
+ * reload the page. Without a controller, as in an uncontrolled Safari tab,
+ * reload directly. Attempt a direct reload at most once per candidate so a
+ * page still on the old build does not loop until the watchdog rolls the
+ * candidate back. */
 export async function moveToCandidate(build: string, env: CandidateEnv): Promise<void> {
   if (env.hasController()) {
     try {
       await env.update();
       return;
     } catch {
-      // Fall through to the reload: an update that could not even be asked
-      // for leaves the page where it is.
+      // If requesting an update fails, try the guarded direct reload.
     }
   }
   if (env.reloadedFor() === build) return;

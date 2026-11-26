@@ -1,6 +1,6 @@
-//! Pairing by a code, end to end: a real `tunneld`, a phone speaking the real
-//! `pair_request` handshake over `/ws`, and the desk speaking `admin.sock`.
-//! Also the server-key route the phone pins from, and the paste flow beside it.
+//! These tests exercise code pairing over `/ws` with a real daemon and desk commands
+//! over `admin.sock`. Also check the server-key route used for pinning and
+//! compatibility with paste-token pairing.
 
 use futures_util::{SinkExt, StreamExt};
 use proto::frame::{now_ms, Frame, PROTO_V};
@@ -84,7 +84,6 @@ async fn harness(seam: bool) -> Harness {
 }
 
 impl Harness {
-    /// One line to the desk socket and its one-line answer.
     async fn admin(&self, request: serde_json::Value) -> serde_json::Value {
         let mut desk = tokio::net::UnixStream::connect(self.cfg.admin_socket_path())
             .await
@@ -124,7 +123,6 @@ impl Harness {
     }
 }
 
-/// A phone that has sent its `pair_request` and is waiting for the answer.
 struct Phone {
     ws: Ws,
     session: Session,
@@ -179,7 +177,7 @@ async fn next_binary(ws: &mut Ws) -> Option<Vec<u8>> {
 }
 
 impl Phone {
-    /// The next thing the server says, or `None` when it hung up.
+    /// Return the next decrypted server message, or `None` after connection closure.
     async fn answer(&mut self) -> Option<ServerMsg> {
         let ct = tokio::time::timeout(WAIT, next_binary(&mut self.ws))
             .await
@@ -237,15 +235,13 @@ async fn the_server_key_is_served_over_https_and_never_stored() {
     assert_eq!(hex, hex::encode(&h.server_pub));
 }
 
-/// The whole flow: open at the desk, submit from the phone, a wrong code and
-/// then the right one, `Paired`, and the connection goes on as the device. The
-/// approval arrives after the handshake budget has passed, which is the proof
-/// that the wait is outside it.
+/// Delay approval past the handshake budget to establish that operator approval waits
+/// outside it. Check a wrong code, successful pairing and continued use of the paired
+/// connection.
 #[tokio::test]
 async fn a_phone_pairs_by_code_after_the_handshake_budget_has_passed() {
-    // `serve` reads the handshake budget only from this variable, and no
-    // config field overrides it. Setting it is process-wide, which is safe
-    // only because nextest runs each test in a process of its own.
+    // Only this environment variable sets the handshake budget. Its process-wide mutation
+    // is isolated because nextest runs each test in its own process.
     std::env::set_var("TUNNELD_HANDSHAKE_TIMEOUT_MS", "300");
     let h = harness(true).await;
     let session = h.open(60_000).await;
@@ -269,14 +265,12 @@ async fn a_phone_pairs_by_code_after_the_handshake_budget_has_passed() {
         Some(ServerMsg::Paired { device_id }) => assert_eq!(device_id, keys.device_id()),
         other => panic!("the phone was not told it paired: {other:?}"),
     }
-    // Recorded under the session's name, with its address already on record.
     let reg = Registry::load_or_create(&h.cfg.registry_path).unwrap();
     let dev = reg.device(&keys.device_id()).unwrap();
     assert_eq!(dev.name, "iPad");
     assert!(dev.last_ip.is_some(), "paired before the address was noted");
     drop(reg);
 
-    // The same connection is now the device's session.
     phone
         .send(&ClientMsg::SendFrame {
             frame: control("list_devices", serde_json::json!({})),
@@ -295,7 +289,6 @@ async fn a_phone_pairs_by_code_after_the_handshake_budget_has_passed() {
         }
     }
 
-    // Used once, and a close after it reports the pairing.
     assert_eq!(h.approve(&session, "482913").await["refused"], "no_session");
     let closed = h
         .admin(serde_json::json!({ "close_pairing": { "session": session } }))
@@ -328,8 +321,8 @@ async fn a_host_process_is_refused_wrong_peer_on_a_real_configuration() {
     assert_eq!(h.served.app.pairing.snapshot().unwrap().submissions, 0);
 }
 
-/// A proof over the wrong hash is refused before the session is touched: no
-/// pending request, no submission spent, no word sent back.
+/// The daemon rejects a proof over the wrong hash before consuming a submission or
+/// creating a pending request. Send no response.
 #[tokio::test]
 async fn a_forged_proof_of_possession_reaches_no_session() {
     let h = harness(true).await;
@@ -341,8 +334,6 @@ async fn a_forged_proof_of_possession_reaches_no_session() {
     assert!(!snap.pending);
 }
 
-/// A phone that reloads drops its connection, and with it its request; the
-/// same keys with a new code then go through.
 #[tokio::test]
 async fn a_closed_connection_withdraws_its_request() {
     let h = harness(true).await;
@@ -365,8 +356,6 @@ async fn a_closed_connection_withdraws_its_request() {
     ));
 }
 
-/// A close from the desk ends the phone's wait with `expired`, and the desk is
-/// told `cancelled`.
 #[tokio::test]
 async fn a_close_before_approval_cancels_and_tells_the_phone() {
     let h = harness(true).await;
@@ -384,7 +373,6 @@ async fn a_close_before_approval_cancels_and_tells_the_phone() {
     assert_eq!(h.approve(&session, "482913").await["refused"], "no_session");
 }
 
-/// The paste flow is untouched, including while a code session is open.
 #[tokio::test]
 async fn the_paste_token_pairing_still_works_beside_an_open_session() {
     let h = harness(true).await;
@@ -402,8 +390,6 @@ async fn the_paste_token_pairing_still_works_beside_an_open_session() {
     assert!(!h.served.app.pairing.snapshot().unwrap().pending);
 }
 
-/// The desk socket still takes the revoke line, and refuses what it cannot
-/// read.
 #[tokio::test]
 async fn the_desk_socket_still_answers_revoked_and_refuses_garbage() {
     let h = harness(false).await;
@@ -423,8 +409,8 @@ async fn the_desk_socket_still_answers_revoked_and_refuses_garbage() {
     assert_eq!(bad_peer["refused"], "bad_peer");
 }
 
-/// An address that could not be written is said so, not reported as a plain
-/// `paired`. Every invented address is taken first, so noting one fails.
+/// Occupy every synthetic address to force address recording to fail. Report
+/// `address_noted: false` alongside successful enrolment.
 #[tokio::test]
 async fn a_pairing_whose_address_was_not_noted_says_so() {
     let h = harness(true).await;
@@ -455,8 +441,7 @@ async fn a_pairing_whose_address_was_not_noted_says_so() {
     ));
 }
 
-/// A phone that paired and never heard it asks again with the same keys and
-/// is told `Paired` at once, rather than refused.
+/// A lost `Paired` response must be recoverable by retrying with the paired keys.
 #[tokio::test]
 async fn a_phone_that_missed_its_paired_is_told_on_asking_again() {
     let h = harness(true).await;
@@ -481,8 +466,8 @@ async fn a_phone_that_missed_its_paired_is_told_on_asking_again() {
     }
 }
 
-/// A device taken out of the registry after it paired, while its session is
-/// still open, is refused by the backstop rather than let back in.
+/// Retrying paired keys must recheck the registry. Removing the device after pairing must
+/// prevent re-entry through `Submitted::AlreadyPaired`.
 #[tokio::test]
 async fn a_revoked_device_cannot_return_through_the_backstop() {
     let h = harness(true).await;

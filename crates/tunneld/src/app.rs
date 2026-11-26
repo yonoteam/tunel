@@ -17,203 +17,129 @@ pub struct App {
     pub keys: Keys,
     pub registry_path: PathBuf,
     pub cp_tx: mpsc::Sender<TunToCp>,
-    /// A device's signed `deploy_response` or `deploy_enroll` (and, once its
-    /// signed arm in `session.rs` exists, `deploy_commit`),
-    /// bound for the updater over `card.sock`. Beside `cp_tx` for the same
-    /// reason: both are the one door out of a WebSocket connection handler
-    /// into a link this daemon keeps to another process. Always has a
-    /// receiver — either `cardlink::run`'s redial loop when `card_socket`
-    /// is configured, or its no-updater fallback when it is not, which
-    /// answers a `Response` with a refusal rather than leaving the phone to
-    /// wonder whether its approval was lost — so `ws.rs`'s `Effect::
-    /// ToUpdater` arm never blocks on an absent updater.
+    /// Forward updater commands over `card.sock`, as `cp_tx` forwards to the
+    /// control plane. The receiver always exists: either `cardlink::run` redials
+    /// the configured updater, or the fallback drains commands and refuses deploy
+    /// responses. An absent updater therefore cannot leave `Effect::ToUpdater`
+    /// waiting for a receiver to be created.
     pub updater_tx: mpsc::Sender<TunToUpdater>,
     pub direct: Mutex<HashMap<String, mpsc::Sender<ServerMsg>>>,
-    /// Dictation results belong to the exact browser connection that began
-    /// the request, not merely to its enrolled device. A phone may have the
-    /// installed app and a Safari tab open at once; routing by device alone
-    /// would hand the final to whichever connection happened to connect last.
+    /// Route dictation results to the initiating browser connection. Device-only
+    /// routing could deliver a final to a newer Safari tab instead of the installed
+    /// app that began dictation.
     pub dictation_direct: Mutex<HashMap<(String, String), mpsc::Sender<ServerMsg>>>,
-    /// Which connection asked each question the control plane will answer: a
-    /// tail, a page of history, a read, a preview, a usage check. Narrower
-    /// than [`App::direct`] for the reason `dictation_direct` is: a device
-    /// with two connections open is reachable there only through its newest,
-    /// and an answer delivered to the other one is discarded by a page that
-    /// never asked. An uncorrelated answer still takes the device route.
+    /// Correlate control-plane answers with requesting connections. Like
+    /// dictation, reads, previews and other queries must not be answered through
+    /// [`App::direct`] when a newer connection would discard the unsolicited reply.
+    /// Uncorrelated answers retain device-level routing.
     pub answers: crate::answers::AnswerRoutes,
     pub wg: crate::config::WgParams,
     pub vapid_pem: Vec<u8>,
-    /// Serializes each connection handler's load-modify-save sequence
-    /// against the registry file, so two concurrent pairings (or a pairing
-    /// racing a `SetPush`) can't interleave their read-modify-write and lose
-    /// an update (e.g. both allocating wg IP `.2`).
+    /// Serialize connection handlers' registry load-modify-save sequences so
+    /// concurrent pairings or push updates cannot overwrite each other's changes.
     ///
-    /// Deliberately NOT a cache of the `Registry` itself: `tunneld
-    /// issue-token` runs as a separate process that writes `registry.json`
-    /// directly while the daemon is running, so every guarded section must
-    /// still `Registry::load_or_create` from disk to see tokens issued
-    /// out-of-process. The mutex only orders the daemon's own connections
-    /// against each other; it says nothing about the file's on-disk state.
+    /// Reload the registry inside each guarded section. A separate `tunneld
+    /// issue-token` process writes the file while the daemon runs, so caching a
+    /// registry here would miss its tokens. This mutex serializes only this
+    /// daemon's connections, not other processes.
     pub registry_lock: Mutex<()>,
-    /// Wall-clock budget for a connection to complete its Noise handshake
-    /// (Hello → msg1 → … → session). An unauthenticated client that opens a
-    /// socket and then stalls is dropped after this, so slow-loris style
-    /// connection holding can't pin file descriptors / tasks and starve the
-    /// live watch/kill channel. Sourced from `TUNNELD_HANDSHAKE_TIMEOUT_MS`
-    /// (default 10s) in `serve`.
+    /// The time budget bounds unauthenticated Noise handshakes from Hello
+    /// through session setup. A stalled client must not retain tasks and
+    /// descriptors indefinitely and starve watch or kill traffic. The `serve`
+    /// function reads the budget from `TUNNELD_HANDSHAKE_TIMEOUT_MS`,
+    /// defaulting to 10s.
     pub handshake_timeout: std::time::Duration,
-    /// Enrolled devices whose stale-schema resume has just been refused, so
-    /// the next one from the same device can be closed cheaply. See
-    /// [`RecentRefusals`].
     pub refusals: RecentRefusals,
-    /// Count of everything `cplink` refused on the control-plane link: a
-    /// message `handle_cp` refused because it named (or, through a
-    /// mismatched frame, smuggled) the `update` channel, and a connection
-    /// `run_unix` refused at accept because the configured peer check did
-    /// not pass. The refused connection is the louder signal of the two —
-    /// it means something is actively probing the socket, not just sending
-    /// a malformed message on one already open — so both are counted the
-    /// same way rather than the connection-level case being quieter.
-    /// Test-facing and log-facing only: nothing today carries this into a
-    /// trace the operator's phone can read, because `TunToCp::Refused` is
-    /// shaped for a *device's* frame refused at the WS boundary (it is
-    /// addressed by `device_id` and its `RefusedCommand` vocabulary is the
-    /// eight signed kinds plus two unsigned ones `session.rs` validates) and
-    /// neither a forged cp-link message nor a refused connection has a
-    /// device or one of those command shapes. Giving this its own visible
-    /// trace record is real follow-on work, not done here; this counter and
-    /// the `tracing::error!` beside every increment are the honest, scoped
-    /// version of "the operator can see this happened" until that follow-on
-    /// exists.
-    pub cp_link_refusals: std::sync::atomic::AtomicU64,
-    /// The previews handed over by the control plane and the tokens that
-    /// redeem them. Empty, and never written to, on a host with no
-    /// `preview_socket` configured.
+    /// The counter records both messages rejected for the `update` channel,
+    /// including mismatched embedded frames, and connections rejected by the cp
+    /// peer check. Count connection rejection as well as malformed messages so
+    /// socket probes are recorded.
     ///
-    /// **The handoff listener is the only writer, and the types say so.** The
-    /// store's writers — `TokenStore::put`, `put_for_session` and
-    /// `HeldPreview::new` — are behind this crate's `testing` feature, which
-    /// no production build enables, so the only way a preview reaches this map
-    /// is a descriptor read off the handoff socket. That is the receiving half
-    /// of the same rule `tunel-cp` keeps on the sending half, where the raw
-    /// `SCM_RIGHTS` senders are gated so that `hand_over(VerifiedPreview)` is
-    /// the only route to the wire.
+    /// Only tests and logs expose this counter. A cp-link refusal has neither a
+    /// device id nor a device command suitable for `TunToCp::Refused`, so it has
+    /// no corresponding phone trace record. A dedicated trace record is not
+    /// implemented. Refusals are observable only through this counter and the
+    /// error logged beside each increment.
+    pub cp_link_refusals: std::sync::atomic::AtomicU64,
+    /// Production inserts previews only through the descriptor handoff listener.
+    /// The testing feature gates `TokenStore::put`, `put_for_session` and
+    /// `HeldPreview::new`. On the sender, the same restriction gates raw
+    /// `SCM_RIGHTS` APIs, leaving only `hand_over(VerifiedPreview)` in production.
+    /// An absent config key derives a handoff socket. A config constructed in
+    /// code can omit the socket, leaving this store empty.
     pub previews: crate::preview::TokenStore,
     pub dictation: crate::dictation::DictationIngressStore,
-    /// Where the root WireGuard helper is dialled when a device asks for
-    /// another device to be removed.
-    ///
-    /// Always a path, never an `Option`: an absent config key derives one (see
-    /// [`crate::config::default_wg_helper_socket_beside`]), so "off" is not a
-    /// state a config file expresses. What decides whether a revoke can remove
-    /// a peer is whether the helper is *installed* — it is a desk install,
-    /// outside the deploy bundle's allowlist — and that question is answered
-    /// by dialling, not by reading a config.
+    /// An absent helper socket key derives a path through
+    /// [`crate::config::default_wg_helper_socket_beside`], so configuration cannot
+    /// disable the helper by omitting it. Revocation depends on whether the helper
+    /// is installed, established by connecting to it. The helper requires a desk
+    /// install and is outside the deploy bundle allowlist.
     pub wg_helper_socket: PathBuf,
-    /// The ids of devices whose access has just been taken away.
+    /// Broadcast revocations to every open connection. The device-keyed
+    /// [`App::direct`] map retains only the newest sender, so closing through that
+    /// map would leave a device's other sessions active. Each connection subscribes
+    /// and checks its device id.
     ///
-    /// A broadcast rather than a lookup in [`App::direct`], and the difference
-    /// is the whole point: `direct` is keyed by device and `insert` replaces,
-    /// so a device holding two open connections has only its newest reachable
-    /// there — and a revoke that closed one of two is a revoked phone still
-    /// carrying a live session. Every connection subscribes and checks for
-    /// itself, so the unit closed is the connection rather than the entry in a
-    /// map.
-    ///
-    /// A send with no subscribers is not a failure: it is a server with no
-    /// device connected, which is the ordinary state of one at four in the
-    /// morning. The removal has already happened in the registry by then, and
-    /// a handshake from a removed identity is refused whether or not anything
-    /// heard this.
+    /// No subscribers is a valid state. The registry removal already happened,
+    /// so a subsequent handshake by the revoked device is refused regardless.
     pub revoked: tokio::sync::broadcast::Sender<String>,
-    /// Where this daemon listens for the desk's instructions — today, one
-    /// line naming a device whose open connections are to be hung up.
+    /// The state returned by [`Served`] retains the resolved desk socket path,
+    /// so callers can connect without reproducing config derivation. Desk
+    /// requests close revoked devices' connections and manage pairing sessions.
     ///
-    /// Held here rather than only in the `Config` the daemon was started from
-    /// because [`Served`] hands back this state and not that config: a caller
-    /// that has to open the door needs to be told where it is, and a path
-    /// derived at startup is one nothing else can recompute without repeating
-    /// the derivation.
-    ///
-    /// Always a path, never an `Option`, for [`App::wg_helper_socket`]'s
-    /// reason: an absent config key derives one, so "no desk door" is not a
-    /// state a configuration file expresses.
+    /// An absent config key derives a path, as for [`App::wg_helper_socket`].
+    /// Omitting the key cannot disable the desk socket.
     pub admin_socket: PathBuf,
-    /// The origin this daemon serves the app from, `https://<host>:<port>`,
-    /// as a phone reaches it. An app's origin is this host with the app's
-    /// own port (`proto::app::app_origin`).
+    /// The phone-reachable HTTPS origin. App origins use the same host with
+    /// their own port through `proto::app::app_origin`.
     pub tunel_origin: String,
-    /// The listeners giving each open app its own origin, opened when the
-    /// control plane says an app is ready and closed when it says it stopped.
+    /// Open a relay when the control plane reports an app ready, and close it
+    /// when the control plane reports the app stopped, preserving per-app origins.
     pub relays: crate::app_relay::AppRelays,
-    /// The prefix a device's tunnel address is invented from at enrolment,
-    /// when a config names one.
-    ///
-    /// `None` on every server: it is a test knob, and what it exists for is
-    /// written where it is declared ([`crate::config::Config`]). Held here
-    /// rather than read from a `Config` because the connection handler that
-    /// applies it has this state and not that file.
+    /// Tests can synthesize device tunnel addresses using this prefix. Production
+    /// configs leave it `None`. Retain it here because connection handlers receive
+    /// this state rather than the original [`crate::config::Config`].
     pub test_tunnel_address_base: Option<String>,
-    /// The pairing session a root terminal opens over the desk socket, and
-    /// the one request a phone may hold in it. See
-    /// [`crate::pairing_session`] for every guard.
+    /// Root terminals manage these sessions over the admin socket. Each session
+    /// holds at most one pending phone request. See [`crate::pairing_session`].
     pub pairing: crate::pairing_session::PairingSessions,
-    /// The signed commands already carried out, so that none of them can be
-    /// carried out a second time.
+    /// Connections share one replay log. A captured signed command can be
+    /// replayed on a new connection, so a per-session set would not prevent it.
+    /// Every [`crate::session::SessionState`] receives a reference to the log,
+    /// which takes its own lock.
     ///
-    /// One log for the whole daemon rather than one per connection: a captured
-    /// payload is replayed on a *new* connection, so a set that lived with the
-    /// session it was first seen on would refuse nothing at all. Handed to
-    /// every [`crate::session::SessionState`] at construction, and shared by
-    /// reference — the log takes its own lock.
-    ///
-    /// This is `tunneld`'s copy. The control plane keeps its own beside its
-    /// trace store and checks the subset of commands that reach it, because
-    /// the link between the two is a loopback socket with no authentication of
-    /// its own and neither process may be the only enforcer.
+    /// The control plane independently logs and checks commands forwarded to it.
+    /// The Unix socket's configurable peer check does not replace replay checks.
+    /// Neither daemon relies on the other as the sole replay enforcer.
     pub nonces: Arc<proto::freshness::NonceLog>,
 }
 
-/// How long a device stays noted after being refused for its schema version.
-///
-/// Twice the client's own reconnect ceiling (15 s), which is what makes the
-/// window worth having: a refused client ramps 0.5 s → 1 → 2 → 4 → 8 → 15 and
-/// then sits at 15, so a window shorter than that ceiling would expire between
-/// every pair of attempts and buy nothing. Two ceilings is long enough that
-/// the ramp completes inside one window, and short enough that the sentence is
-/// re-offered promptly — which matters, because a reopened app that is still
-/// stale is a fresh "first refusal" from the operator's side and the server
-/// has no way to tell it from a retry.
+/// The refusal retention window is twice the client's 15s reconnect ceiling. A
+/// shorter window could expire between retries after the 0.5s, 1s, 2s, 4s, 8s,
+/// 15s backoff ramp, so no retry would fall inside the window and be closed
+/// before msg2. This window covers the ramp but lets the schema-refusal message
+/// be sent again promptly. Reopening a stale app is a new "first refusal" for
+/// the operator, but the daemon cannot distinguish it from an automatic retry.
 const REFUSAL_COOLOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Ceiling on the noted set. Sized well above any plausible enrolment; it is a
-/// backstop, not the primary bound (see [`RecentRefusals`]).
+/// The entry cap bounds memory even if the registry exceeds the expected
+/// personal-device count. Enrolment already limits admission to this set.
 const REFUSAL_CAP: usize = 32;
 
-/// Devices told, in words, that their schema is too old — and when.
+/// Send the first schema refusal only after the Noise handshake, so its
+/// encrypted explanation cannot disclose enrolment to unauthenticated callers.
+/// The client resets backoff on msg2, however, so refusing after msg2 on every
+/// attempt would repeat a full handshake and registry read every half second.
+/// Other permanent refusals occur before msg2 and permit backoff.
 ///
-/// The refusal itself has to be sent *after* the Noise handshake completes:
-/// it is encrypted, and a check that answered earlier would tell whoever can
-/// open a socket something about who is enrolled. But the client resets its
-/// reconnect backoff the moment it reads msg2, so a client refused after msg2
-/// never backs off at all — it completes a full handshake and a registry read,
-/// is refused, and comes back half a second later, for as long as the app is
-/// open. Every other permanent refusal bails before msg2 and therefore does
-/// back off.
+/// Close recently refused devices before msg2 on subsequent attempts, allowing
+/// the client to back off after it has received the first explanation.
 ///
-/// So the *next* attempt from a device already refused is closed before msg2,
-/// which puts that client back on the retry path its own backoff already
-/// covers. The first refusal is untouched and still carries the sentence; the
-/// silence of the ones after it is only affordable because of that.
+/// Only registry-resolved keys are admitted: generating keypairs alone cannot
+/// grow the map without an operator-issued enrolment token. Also cap the map
+/// and evict the oldest entry to bound larger registries.
 ///
-/// Bounded twice over, deliberately. An entry is written only for a key the
-/// registry resolved, so no unenrolled sender can put anything here — a
-/// keypair is free, an enrolment costs a one-time token from the operator.
-/// And the map is capped on top of that, evicting the oldest, so a registry
-/// larger than expected cannot grow it without limit either.
-///
-/// `now` is passed in rather than read here, so the window can be tested
-/// without a test that sleeps.
+/// Pass `now` explicitly so tests can advance time without sleeping.
 pub struct RecentRefusals {
     seen: std::sync::Mutex<HashMap<Vec<u8>, std::time::Instant>>,
     window: std::time::Duration,
@@ -235,16 +161,12 @@ impl RecentRefusals {
         }
     }
 
-    /// Whether this key was refused recently enough that the next handshake
-    /// with it need not be completed.
     pub fn is_recent(&self, key: &[u8], now: std::time::Instant) -> bool {
         let seen = self.seen.lock().expect("refusal set poisoned");
         seen.get(key)
             .is_some_and(|at| now.duration_since(*at) < self.window)
     }
 
-    /// Records a refusal, expiring what has aged out and evicting the oldest
-    /// if the cap is still reached.
     pub fn note(&self, key: &[u8], now: std::time::Instant) {
         let mut seen = self.seen.lock().expect("refusal set poisoned");
         let window = self.window;
@@ -264,8 +186,8 @@ impl RecentRefusals {
         seen.insert(key.to_vec(), now);
     }
 
-    /// How many keys are held. Test-facing: the bound is the point of this
-    /// type, and a bound nothing counts is a bound nothing checks.
+    /// The method exposes the retained count so tests can verify the memory
+    /// bound.
     pub fn len(&self) -> usize {
         self.seen.lock().expect("refusal set poisoned").len()
     }
@@ -275,29 +197,21 @@ impl RecentRefusals {
     }
 }
 
-/// Response security headers for the PWA/HTTPS surface. `default-src 'none'`
-/// with an explicit per-directive allowlist: same-origin scripts/styles/
-/// images/workers/manifest only, same-origin `connect-src` for the `wss:`
-/// `/ws` link and the `/vapid-pub.txt` fetch, no framing, no plugins, no
-/// `base`/`form` hijacking. The document loads one external same-origin module
-/// (`/app.js`) and no inline or `eval`'d script, so `script-src 'self'` needs
-/// no `'unsafe-inline'`/`'unsafe-eval'`.
+/// Deny resources by default and allow same-origin resources needed by the
+/// PWA, including `/app.js`, `/ws` and `/vapid-pub.txt`. The app uses no inline
+/// or evaluated script, so scripts need neither `unsafe-inline` nor
+/// `unsafe-eval`. Disallow plugins, base-URL and form-action changes, and
+/// embedding the PWA.
 ///
-/// `frame-src 'self'` is the one thing this document may embed, and it is here
-/// for the preview: a file a resident wrote is served from this same origin at
-/// `/preview/<token>` and framed by the app. It admits same-origin documents
-/// only — no `blob:`, no `data:` — so what the app frames is always something
-/// this daemon served with headers of its own, never a document the page
-/// constructed for itself. `frame-ancestors 'none'` is untouched and still
-/// says nothing may frame *the app*; the two directives point in opposite
-/// directions and neither weakens the other.
+/// The `frame-src 'self'` directive permits same-origin preview documents at
+/// `/preview/<token>` with daemon-provided headers. It excludes `blob:` and
+/// `data:` documents created by page code. The `frame-ancestors 'none'`
+/// directive instead prevents other pages from embedding the PWA.
 ///
-/// An app opened from the phone is framed too, and it is cross-origin by
-/// design: it is served from this daemon's own host on a port of its own
-/// (`crate::app_relay`), so that it can never reach the origin holding this
-/// device's keys. [`security_csp`] adds that host, with any port, to
-/// `frame-src` and nothing else; which ports actually answer is the relay's
-/// business, and the phone writes the frame's sandbox only for an app port.
+/// Apps use separate ports on this host so they cannot access the origin
+/// holding device keys. The [`security_csp`] function permits this host on any
+/// HTTPS port only in `frame-src`. Relays limit listening ports, and the phone
+/// applies its app sandbox only to the app port range.
 const SECURITY_CSP: &str = "default-src 'none'; \
 script-src 'self'; \
 connect-src 'self'; \
@@ -312,9 +226,8 @@ frame-ancestors 'none'; \
 frame-src 'self'; \
 object-src 'none'";
 
-/// [`SECURITY_CSP`] with `frame-src` widened to `https://<app_host>:*`, the
-/// origins apps are served from. Built once, in [`serve`]. `None` (an origin
-/// naming no host) leaves the policy as it is.
+/// The policy allows the app host on any HTTPS port for framing. Build once in
+/// [`serve`]. If no host was parsed, retain the base policy.
 fn security_csp(app_host: Option<&str>) -> String {
     match app_host {
         Some(host) => SECURITY_CSP.replace(
@@ -339,40 +252,30 @@ async fn security_headers(
         HeaderValue::from_static("nosniff"),
     );
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
-    // Force revalidation rather than silently serving a stale app shell: the
-    // service worker owns offline caching explicitly, and no HTTP-served
-    // resource is secret (device keys live only in IndexedDB, never on the
-    // wire), so `no-cache` is a safe, explicit policy.
+    // Revalidate the app shell to avoid stale HTTP responses. The service
+    // worker controls offline caching. Device keys remain in IndexedDB and are
+    // never served as HTTP resources, so this policy does not expose them.
     h.insert("cache-control", HeaderValue::from_static("no-cache"));
     resp
 }
 
-/// The policy a preview is served under, and the reason it cannot be the
-/// app's.
+/// PDF previews have a separate policy from the PWA shell. The phone opens them
+/// as top-level documents in the engine's native PDF viewer.
 ///
-/// A preview is a PDF and nothing else, delivered by a **top-level**
-/// navigation to the engine's own viewer. The app's policy is written for the
-/// app's own shell and is not this document's to inherit, so this response
-/// carries one of its own, and it grants as little as a response can:
+/// The `default-src 'none'` directive denies scripts, fetches, fonts and workers.
+/// Resident-written bytes on the device-key origin must not gain access to
+/// `/ws` or app storage. Inline styles and `data:` images remain allowed:
+/// CSS cannot execute script, and a data URL makes no request to this origin.
+/// The `frame-ancestors 'self'` directive prevents external framing.
 ///
-/// * `default-src 'none'` — no script, no fetch, no font, no worker. The
-///   bytes are a file a *model* wrote, served from the origin that holds this
-///   device's enrolment key, so whatever an engine makes of them must not be
-///   able to reach anything, least of all `/ws` or the app's own storage.
-/// * `style-src 'unsafe-inline'` and `img-src data:` — the two concessions
-///   the policy has always carried. Inline CSS cannot execute, and `data:` is
-///   not a request to this origin.
-/// * `frame-ancestors 'self'` — nothing outside this origin may frame it.
+/// Specify `form-action` and `base-uri` explicitly because neither falls back
+/// to `default-src`.
 ///
-/// **`form-action` and `base-uri` are spelled out because neither falls back to
-/// `default-src`.** That is why [`SECURITY_CSP`] lists both.
-///
-/// **No `sandbox`, deliberately.** A CSP `sandbox` on a top-level document
-/// disables plugins in that context, which is what a PDF viewer is, and no
-/// engine in this project's test layers draws a PDF at all, so the loss would
-/// first be seen on the operator's phone. `x-content-type-options: nosniff`
-/// beside `application/pdf` is what keeps bytes that are not a PDF from being
-/// laid out as a page.
+/// Omit CSP `sandbox`: on top-level documents it disables plugins, including
+/// the native PDF viewer. On 29 August 2026, the Linux WebKit simulator rendered
+/// no native PDF in framed or top-level probes, so those tests could not
+/// detect the resulting loss of viewing on a phone. The `application/pdf`
+/// type with `nosniff` prevents non-PDF bytes from rendering as a page.
 const PREVIEW_CSP_PDF: &str = "default-src 'none'; \
 style-src 'unsafe-inline'; \
 img-src data:; \
@@ -380,14 +283,94 @@ frame-ancestors 'self'; \
 form-action 'none'; \
 base-uri 'none'";
 
-/// The media type a kind is served as.
-///
-/// `HeldPreview::kind` is a string off the handoff socket, which already
-/// refuses every kind but `pdf`. This is the second place that word is read,
-/// and it stops rather than falling back to `application/octet-stream`,
-/// because a fallback would be this daemon serving bytes it has no description
-/// for, `content-disposition: inline` telling the browser to display them, and
-/// nothing having decided that was safe.
+/// The in-app PDF viewer page. The `sandbox` directive makes the document an
+/// opaque origin by its own response, so it holds even when the page is opened
+/// without the frame's `sandbox` attribute. `frame-ancestors 'self'` lets only
+/// the app frame it. Scripts come from this origin alone.
+const VIEWER_CSP: &str = "sandbox allow-scripts; default-src 'none'; \
+script-src 'self'; \
+style-src 'unsafe-inline'; \
+img-src blob: data:; \
+frame-ancestors 'self'; \
+form-action 'none'; \
+base-uri 'none'";
+
+/// The four fixed viewer files, as (URL path, path under `pwa_dir`, is page).
+/// Nothing else is served by these routes and no directory is listed.
+const VIEWER_FILES: [(&str, &str, bool); 4] = [
+    ("/pdf-viewer.html", "pdf-viewer.html", true),
+    ("/pdf-viewer.js", "pdf-viewer.js", false),
+    ("/pdfjs/pdf.min.mjs", "pdfjs/pdf.min.mjs", false),
+    (
+        "/pdfjs/pdf.worker.min.mjs",
+        "pdfjs/pdf.worker.min.mjs",
+        false,
+    ),
+];
+
+/// Serve one viewer file with its own headers. `ServeFile` supplies
+/// `Last-Modified` and answers a matching `If-Modified-Since` with 304, and the
+/// headers are set on every answer, a 304 included.
+fn viewer_routes<S: Clone + Send + Sync + 'static>(pwa_dir: &std::path::Path) -> axum::Router<S> {
+    let mut router = axum::Router::new();
+    for (url, rel, page) in VIEWER_FILES {
+        let file = pwa_dir.join(rel);
+        router = router.route(
+            url,
+            axum::routing::get(move |req: axum::extract::Request| {
+                serve_viewer_file(file.clone(), page, req)
+            }),
+        );
+    }
+    router
+}
+
+async fn serve_viewer_file(
+    file: std::path::PathBuf,
+    page: bool,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::http::header::HeaderValue;
+    let mut resp = match tower_http::services::ServeFile::new(file)
+        .try_call(req)
+        .await
+    {
+        Ok(r) => r.map(axum::body::Body::new),
+        Err(_) => {
+            return axum::response::IntoResponse::into_response(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            );
+        }
+    };
+    if !resp.status().is_success() && resp.status() != axum::http::StatusCode::NOT_MODIFIED {
+        return resp;
+    }
+    let h = resp.headers_mut();
+    h.insert("cache-control", HeaderValue::from_static("no-cache"));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    if page {
+        h.insert(
+            "content-type",
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        h.insert(
+            "content-security-policy",
+            HeaderValue::from_static(VIEWER_CSP),
+        );
+        h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    } else {
+        h.insert("content-type", HeaderValue::from_static("text/javascript"));
+        h.insert("access-control-allow-origin", HeaderValue::from_static("*"));
+    }
+    resp
+}
+
+/// The function rejects unsupported kinds rather than serving an inline
+/// `application/octet-stream` fallback. The handoff already permits only `pdf`,
+/// but serving still requires a recognized description of the bytes.
 fn preview_content_type(kind: &str) -> Option<&'static str> {
     match kind {
         proto::payload::PREVIEW_KIND_PDF => Some("application/pdf"),
@@ -395,30 +378,24 @@ fn preview_content_type(kind: &str) -> Option<&'static str> {
     }
 }
 
-/// One byte range, resolved against a known length.
 enum Wanted {
-    /// The whole file: no `Range`, or one this daemon does not interpret.
+    /// The server ignores unsupported range syntax and serves the whole file.
     Whole,
-    /// `bytes start-end` inclusive, both inside the file.
+    /// Both byte positions are inclusive and within the file.
     Range { start: u64, end: u64 },
-    /// A `Range` that named nothing inside the file.
+    /// The server reports a valid range outside the file rather than serving
+    /// the whole file.
     Unsatisfiable,
 }
 
-/// What a `Range` header asks for, against a file of `len` bytes.
+/// Support a single `bytes=` range. Return `Wanted::Whole` for unsupported
+/// syntax, including multiple ranges. HTTP permits ignoring `Range`, and this
+/// avoids implementing multipart bodies for preview requests.
 ///
-/// Deliberately narrow. It understands the one form a viewer actually sends —
-/// a single `bytes=` range — and answers `Whole` to everything else, which is
-/// always a valid HTTP response to a request carrying a `Range`. A multi-range
-/// request would need a `multipart/byteranges` body, and inventing one to
-/// serve a preview no client asks that way of is more surface than the feature
-/// is worth.
-///
-/// `Unsatisfiable` is for a well-formed range that named nothing in the file —
-/// a start past the last byte, a zero-length suffix, any range at all against
-/// an empty file. That is the case a client must be told about rather than
-/// quietly handed the whole document: a viewer that asked for byte 10 of a
-/// ten-byte file and got all ten would splice them in at the wrong offset.
+/// Return `Wanted::Unsatisfiable` for a valid range outside the file, a
+/// zero-length suffix or a range on an empty file. Serving the whole document
+/// for an out-of-bounds request could cause a viewer to insert those bytes
+/// at the requested offset.
 fn wanted_range(header: Option<&str>, len: u64) -> Wanted {
     let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else {
         return Wanted::Whole;
@@ -430,14 +407,13 @@ fn wanted_range(header: Option<&str>, len: u64) -> Wanted {
         return Wanted::Whole;
     };
     let (from, to) = (from.trim(), to.trim());
-    // An empty file satisfies no range at all; `bytes=0-` against zero bytes
-    // has no first byte to name.
+    // Even `bytes=0-` has no first byte in an empty file.
     if len == 0 {
         return Wanted::Unsatisfiable;
     }
     let last = len - 1;
     match (from, to) {
-        // `bytes=-N`: the final N bytes, clamped to the whole file.
+        // A suffix range takes the final N bytes, clamped to the whole file.
         ("", suffix) => match suffix.parse::<u64>() {
             Ok(0) => Wanted::Unsatisfiable,
             Ok(n) => Wanted::Range {
@@ -452,8 +428,8 @@ fn wanted_range(header: Option<&str>, len: u64) -> Wanted {
             Err(_) => Wanted::Whole,
         },
         (start, end) => match (start.parse::<u64>(), end.parse::<u64>()) {
-            // A last-byte before the first is a malformed spec, not an
-            // unsatisfiable one, and a malformed `Range` is ignored.
+            // Treat reversed bounds as malformed syntax, which is ignored, rather
+            // than a valid but unsatisfiable range.
             (Ok(start), Ok(end)) if start > end => Wanted::Whole,
             (Ok(start), Ok(_)) if start > last => Wanted::Unsatisfiable,
             (Ok(start), Ok(end)) => Wanted::Range {
@@ -563,30 +539,18 @@ async fn dictation_cancel(
     }
 }
 
-/// Serves the file a token names, under [`PREVIEW_CSP_PDF`].
+/// Never log a preview token, including on failure. It authorizes access to
+/// a resident's file until expiry, while the journal retains logs longer than
+/// the token window. Refusals disclose no token, path or reason. Stream errors
+/// in [`preview_body`] may log only the I/O error, not the token, path or URL.
 ///
-/// **Nothing here logs the token, and nothing may.** The token *is* the
-/// capability — it is the only thing between a URL and a resident's file — and
-/// `tunneld` traces to a journal that outlives any window this store keeps. A
-/// log line naming it turns a ten-minute capability into a permanent one in a
-/// file nothing expires. That includes the failure paths, where the urge to
-/// say which token was refused is strongest. The refusal carries no token, no
-/// path and no reason to the caller, and the one `warn!` this route can reach —
-/// on the stream's error path in [`preview_body`] — names an I/O error and
-/// nothing else, which is what a journal may keep.
-///
-/// **The descriptor is handed to the body, and outlives this function.**
-/// `redeem` hands back a clone holding the open file; `into_reader_at` moves
-/// that `Arc<File>` into the [`crate::preview::PreviewBytes`] the body streams
-/// from, so it lives for as long as the client takes to drain the response —
-/// not for the length of one blocking read. That is deliberate and inside the
-/// store's own rule: **a response already in flight may outlive its token**,
-/// because a response cannot be truncated halfway. What the rule forbids is
-/// *stashing* one, and nothing here does — the clone is reachable only from
-/// this response's body and goes when the body does, whether it was drained,
-/// abandoned or never polled at all. The `Arc` is what makes that affordable:
-/// every request over one token shares the descriptor the handoff delivered,
-/// so concurrency multiplies readers and offsets, never open files.
+/// Move the redeemed `Arc<File>` into the response's
+/// [`crate::preview::PreviewBytes`]. In-flight responses may finish after token
+/// expiry rather than truncating midway. Keep no clone outside the response
+/// body. Dropping it releases its descriptor reference, whether the response
+/// was drained, abandoned or never polled.
+/// Concurrent requests share the handoff descriptor through `Arc` while each
+/// reader retains an independent offset.
 async fn serve_preview(
     axum::extract::State(app): axum::extract::State<Arc<App>>,
     axum::extract::Path(token): axum::extract::Path<String>,
@@ -622,8 +586,8 @@ async fn serve_preview(
         }
     };
 
-    // `into_reader_at` clamps both arguments to the verified length, so the
-    // arithmetic above cannot widen what is read even if it is wrong.
+    // The `into_reader_at` method clamps to the verified length, preventing
+    // an arithmetic error here from widening the read.
     let sent = want.min(len);
     preview_response(
         status,
@@ -634,37 +598,26 @@ async fn serve_preview(
     )
 }
 
-/// How much of a preview is read per chunk.
+/// Stream bounded chunks rather than allocating the full response. Thirty
+/// concurrent requests for a `PREVIEW_MAX_BYTES` file would otherwise reserve
+/// nearly a gibibyte in the daemon holding device keys. A HEAD request would
+/// allocate a body that hyper discards.
 ///
-/// The body is **streamed, not buffered**, and that is a bound rather than a
-/// nicety. Buffering reserves the whole response before any of it is written,
-/// so thirty concurrent requests against one entirely legitimate
-/// `PREVIEW_MAX_BYTES` token would put close to a gibibyte resident in the
-/// daemon that terminates the phone's Noise session and holds every device
-/// key — and a `HEAD` would reserve a body hyper immediately discards.
-/// Streaming makes the cost per request this constant instead of the file's
-/// length.
+/// This chunk size amortizes `spawn_blocking` overhead over each read. A
+/// maximum-size preview takes a few hundred blocking tasks.
 ///
-/// Sized to be worth a `spawn_blocking` hop: a preview at the ceiling is a few
-/// hundred of them, which is nothing beside the reads themselves.
-///
-/// Public so a test can size a file *across* it rather than against a number
-/// copied here — a chunk boundary that moved would otherwise leave the test
-/// that spans it reading a single chunk and asserting nothing.
+/// Expose the constant so tests can span a chunk boundary without copying a
+/// value that could change and leave them testing only a single chunk.
 pub const PREVIEW_CHUNK_BYTES: usize = 64 * 1024;
 
-/// A preview's bytes as a body, read a chunk at a time off a blocking thread.
-///
-/// The descriptor is an ordinary file — `receive_one` refuses anything that is
-/// not `S_ISREG`, so this cannot be a device that never ends — but a read of
-/// one still blocks, and blocking a runtime thread on it would stall every
-/// other connection this daemon is serving.
+/// Read on blocking threads so regular-file I/O cannot stall the async
+/// runtime and its other connections. The handoff requires `S_ISREG`, ruling
+/// out device descriptors that can produce bytes indefinitely.
 fn preview_body(reader: crate::preview::PreviewBytes) -> axum::body::Body {
     let chunks = futures_util::stream::try_unfold(reader, |mut reader| async move {
         let read = tokio::task::spawn_blocking(move || {
-            // Filled rather than read once: a short read is ordinary and a
-            // chunk per `read` call would make the chunk size a property of
-            // the filesystem instead of a decision here.
+            // Fill the chunk across short reads so filesystem read lengths do not
+            // determine chunk boundaries.
             let mut buf = vec![0u8; PREVIEW_CHUNK_BYTES];
             let mut filled = 0;
             while filled < buf.len() {
@@ -681,13 +634,10 @@ fn preview_body(reader: crate::preview::PreviewBytes) -> axum::body::Body {
         .await;
         let (reader, chunk) = match read {
             Ok(Ok(pair)) => pair,
-            // The one place this route logs. A failure here is invisible to
-            // the caller — the headers are already sent, so the body simply
-            // stops and hyper aborts the response — and an unreadable preview
-            // with nothing in the journal is a screen that goes blank for no
-            // recorded reason. The error is named and *only* the error: not
-            // the token, not the path, not the URL. The token is the
-            // capability, and a journal outlives every window the store keeps.
+            // Headers have already been sent, so a read failure aborts the body
+            // instead of sending a refusal. Log the error to diagnose incomplete
+            // previews, but never log the token, path or URL. The journal outlives
+            // the capability window.
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "reading a preview's bytes failed mid-response");
                 return Err(err);
@@ -706,24 +656,18 @@ fn preview_body(reader: crate::preview::PreviewBytes) -> axum::body::Body {
     axum::body::Body::from_stream(chunks)
 }
 
-/// The one refusal this route gives, for every reason it has.
+/// The function returns the same empty 404 without preview headers for unknown,
+/// expired or swept tokens and unsupported kinds. Distinct replies would reveal
+/// whether a token existed. A failed preview must be requested again from the
+/// file.
 ///
-/// Unknown token, expired token, swept token, a kind this daemon cannot serve:
-/// all 404 with an empty body and no preview headers. Telling them apart would
-/// tell a caller whether a token ever existed, and there is nothing a phone
-/// could do with the difference — a preview that will not open is re-taken from
-/// the file, not retried.
-///
-/// A read that *fails* does not arrive here and cannot: the body is streamed,
-/// so by the time a read can fail the status and headers have been sent and
-/// there is no refusal left to give. That case ends as an aborted response,
-/// logged in [`preview_body`].
+/// Stream read failures occur after headers were sent and cannot use this
+/// refusal. They abort the response and are logged in [`preview_body`].
 fn refuse() -> axum::response::Response {
     (axum::http::StatusCode::NOT_FOUND, ()).into_response()
 }
 
-/// A preview's response, with the headers it must carry set here rather than
-/// anywhere a middleware could reach.
+/// Set preview headers outside the PWA middleware so that it cannot overwrite them.
 fn preview_response(
     status: axum::http::StatusCode,
     content_type: &'static str,
@@ -737,35 +681,29 @@ fn preview_response(
     *resp.status_mut() = status;
     let h = resp.headers_mut();
     h.insert("content-type", HeaderValue::from_static(content_type));
-    // Set here because a streamed body has no length of its own to report.
-    // It is the number the read is clamped to, so the two cannot disagree —
-    // and if the file were truncated under us the stream ends short, hyper
-    // aborts the response, and the client sees a failure rather than a
-    // document that looks complete and is not.
+    // A streamed body cannot report its length. Declare the clamped read length
+    // so truncation produces a short response that hyper aborts instead of a
+    // document the client could mistake for complete.
     h.insert("content-length", HeaderValue::from(content_length));
     h.insert(
         "content-security-policy",
         HeaderValue::from_static(PREVIEW_CSP_PDF),
     );
-    // `no-store` rather than the app's `no-cache`: a preview is a capability
-    // URL over a file that is being written by a resident, so neither a shared
-    // cache nor the phone's own disk should keep a copy after the window that
-    // authorized it has closed.
+    // Use `no-store` for capability URLs over resident-written files so shared
+    // caches and phone storage do not retain copies beyond authorization expiry.
     h.insert("cache-control", HeaderValue::from_static("no-store"));
     h.insert(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    // Displayed, never downloaded, and with no filename: this daemon cannot
-    // see the path the descriptor came from, so it has no name to offer and
-    // must not invent one.
+    // Request inline viewing without inventing a filename: the daemon receives
+    // only a descriptor and does not have the source path.
     h.insert("content-disposition", HeaderValue::from_static("inline"));
-    // The URL contains the capability. A link followed out of the document
-    // would otherwise send this whole URL to whatever it navigated to as a
-    // `Referer`.
+    // Suppress `Referer` so links followed out of the document cannot disclose
+    // the capability URL.
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
-    // Said explicitly, because a viewer that pages a PDF asks first whether it
-    // may: without this it fetches the whole document instead.
+    // Advertise byte-range support so a paging PDF viewer need not fetch the
+    // entire document first.
     h.insert("accept-ranges", HeaderValue::from_static("bytes"));
     if let Some(content_range) = content_range {
         if let Ok(value) = HeaderValue::from_str(&content_range) {
@@ -775,51 +713,31 @@ fn preview_response(
     resp
 }
 
-/// How long a stop waits for work already in flight before it stops waiting.
-///
-/// Neither unit sets `TimeoutStopSec`, so systemd's default (90 s) is the
-/// outer bound on the whole stop; this is well inside it, because the only
-/// thing being waited for is a Close frame reaching a phone on a local
-/// tunnel. Past it a connection that has not taken the Close is dropped,
-/// which is the reset this drain exists to avoid — bounded, so one wedged
-/// client cannot hold a deploy's restart open until systemd kills it.
+/// The deadline bounds Close-frame delivery below systemd's default 90s stop
+/// timeout, which neither daemon unit overrides. After this wait, drop
+/// unresponsive connections even though they receive a reset. A wedged client
+/// must not delay a deploy restart until systemd kills the process.
 const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The stop signal, and the connections a stop still has to wait for.
-///
-/// **No signal handler is registered here.** Several test files call [`serve`]
-/// in-process, and installing a handler is a process-wide effect that starting
-/// a server has no business having — so `main.rs` is the one place that waits
-/// on a signal, and it fires this. A test fires it directly, which is also the
-/// only way the drain can be measured without sending the test binary a
-/// signal.
+/// Signal registration belongs to `main.rs`. Tests call [`serve`] in process,
+/// where starting a server must not install a process-wide handler. Tests
+/// trigger shutdown directly to measure draining without signalling themselves.
 #[derive(Clone)]
 pub struct Shutdown {
-    /// `true` once a stop has been asked for.
-    ///
-    /// A `watch` rather than a broadcast: a connection that subscribes *after*
-    /// the trigger fired must still see it, or a phone that reconnects during
-    /// the drain is left holding a socket nothing will ever close. Fired more
-    /// than once is the same as fired once.
+    /// The sender retains the stop value for connections subscribing after
+    /// shutdown starts. A broadcast could miss those connections and leave
+    /// their sockets open. Repeated triggers have the same effect as one.
     flag: Arc<tokio::sync::watch::Sender<bool>>,
-    /// One receiver per open WebSocket connection, held for that connection's
-    /// whole life.
-    ///
-    /// Hyper stops tracking a connection the moment its socket is upgraded —
-    /// the handler task that owns the WebSocket is spawned and nothing else in
-    /// the process knows it exists — so the HTTP drain alone would report
-    /// "drained" with every phone still attached, and the process would exit
-    /// with the Close frames queued rather than written. `closed()` on this
-    /// sender is what says the last one has gone.
+    /// Each upgraded WebSocket retains a receiver until it finishes. Hyper stops
+    /// tracking upgraded sockets, so HTTP draining alone could finish while
+    /// Close frames remain queued. The sender's `closed()` waits for every guard.
     open: Arc<tokio::sync::watch::Sender<()>>,
 }
 
 impl Shutdown {
     pub fn new() -> Self {
-        // Both initial receivers are dropped: the flag's readers all come from
-        // `subscribe`, and `open` must read as "nothing attached" until a
-        // connection attaches, or the drain would wait on a receiver nobody
-        // holds.
+        // Drop initial receivers. Connections subscribe explicitly, and the open
+        // channel must count no connections before the first guard is acquired.
         let (flag, _) = tokio::sync::watch::channel(false);
         let (open, _) = tokio::sync::watch::channel(());
         Self {
@@ -828,37 +746,30 @@ impl Shutdown {
         }
     }
 
-    /// Ask the daemon to finish. Idempotent, and safe from any thread.
+    /// Shutdown can be triggered repeatedly from any thread.
     pub fn trigger(&self) {
-        // `send_replace`, never `send`: `send` refuses — and stores nothing —
-        // when the channel has no receiver at that instant, so a stop that
-        // arrived before the serving task had been polled once would be
-        // dropped on the floor and every later `fired()` would wait for a
-        // trigger that had already been pulled. The stored value is what a
-        // later subscriber reads, and it has to survive that gap.
+        // Use `send_replace` because `send` stores nothing with no receivers.
+        // A stop before the serving task is first polled must remain available
+        // to later subscribers rather than being lost.
         self.flag.send_replace(true);
     }
 
-    /// Resolves once [`Shutdown::trigger`] has been called — **including when
-    /// it was called before this future was created**, which is why it is
-    /// `wait_for` on the current value and not `changed()`.
-    ///
-    /// Takes `self` (the type is `Clone`) so the future is `'static` and can be
-    /// handed to `with_graceful_shutdown`.
+    /// The method uses `wait_for` on the current value so a trigger before
+    /// future creation also completes the wait. A `changed()` wait would miss
+    /// it. Take a cloned `self` so the future is `'static` for
+    /// `with_graceful_shutdown`.
     pub async fn fired(self) {
         let mut rx = self.flag.subscribe();
-        // Errs only if every sender is gone, and this future holds one.
+        // This future retains a sender, so the channel cannot close during the wait.
         let _ = rx.wait_for(|stopping| *stopping).await;
     }
 
-    /// A token an open connection holds for as long as it is open. Dropping it
-    /// is what tells the drain that this connection has finished writing.
+    /// The caller holds the guard until the connection finishes writing so
+    /// draining waits for it.
     pub fn open_guard(&self) -> tokio::sync::watch::Receiver<()> {
         self.open.subscribe()
     }
 
-    /// Resolves when every guard handed out by [`Shutdown::open_guard`] has
-    /// been dropped — i.e. when no connection is still writing.
     pub async fn connections_closed(&self) {
         self.open.closed().await;
     }
@@ -870,13 +781,9 @@ impl Default for Shutdown {
     }
 }
 
-/// What both routers hand their handlers: the state connections share, and the
-/// stop signal a connection has to watch.
-///
-/// The signal is not a field of [`App`] because it belongs to a *run* of the
-/// server rather than to the state connections share — several callers build
-/// an `App` without ever serving one. `serve_preview` keeps its
-/// `State<Arc<App>>` through the [`axum::extract::FromRef`] impl below.
+/// Shutdown is separate from [`App`]: it belongs to a running server, and some
+/// callers construct app state without serving it. The `FromRef` impl lets
+/// `serve_preview` continue extracting only `State<Arc<App>>`.
 #[derive(Clone)]
 pub struct ServeState {
     pub app: Arc<App>,
@@ -894,16 +801,13 @@ pub struct Served {
     pub http_addr: SocketAddr,
     pub https_addr: SocketAddr,
     pub handle: tokio::task::JoinHandle<()>,
-    /// Fire this to stop the daemon: the two HTTP listeners drain, the HTTPS
-    /// one is told to, every open WebSocket is sent a Close frame, and
-    /// [`Served::handle`] resolves once they have gone. `main.rs` fires it
-    /// from a signal; a test fires it directly.
+    /// Trigger draining of both HTTP listeners and the HTTPS listener, sending
+    /// Close frames to WebSockets. The [`Served::handle`] completes after draining
+    /// or its deadline. The main process triggers this from signals, and tests
+    /// trigger it directly.
     pub shutdown: Shutdown,
-    /// The state the running daemon shares between connections. Handed back so
-    /// a test can ask what a sequence of connections left behind — the refusal
-    /// cool-off's bound is "an unenrolled sender writes nothing", and without
-    /// this a test can only observe that both of its attempts were closed,
-    /// which is true either way.
+    /// The app state lets tests check the schema-refusal memory bound. Closed
+    /// connections alone cannot prove that unenrolled keys inserted no entries.
     pub app: Arc<App>,
 }
 
@@ -929,8 +833,8 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
     );
     let (cp_tx, cp_rx) = mpsc::channel(1024);
     let (updater_tx, updater_rx) = mpsc::channel(1024);
-    // On the host the HTTPS listener binds, under the same certificate, so an
-    // app's origin differs from this one by its port alone.
+    // Bind relays on the HTTPS host with the same certificate so an app origin
+    // differs from the PWA origin only by port.
     let https_listen_addr: SocketAddr = cfg.https_listen.parse()?;
     let relays = crate::app_relay::AppRelays::new(
         https_listen_addr.ip(),
@@ -960,13 +864,10 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
         refusals: RecentRefusals::default(),
         cp_link_refusals: std::sync::atomic::AtomicU64::new(0),
         dictation: crate::dictation::DictationIngressStore::default(),
-        // `Clock::system` and nothing else — the injectable clock is behind the
-        // `testing` feature precisely so a daemon cannot be built with one that
-        // stops. `preview_expiry_ms` moves the *windows* rather than the clock,
-        // and is absent from every config either installer writes: it exists so
-        // a story can watch a token stop working without waiting out the
-        // minutes the shipped windows are, and a shorter shipped window is not
-        // the thing that ships.
+        // Always use `Clock::system`. The injectable clock is test-only so a
+        // stopped clock cannot prevent expiry in production. Tests shorten the
+        // token windows with `preview_expiry_ms` rather than changing the clock.
+        // Neither installer writes that override, so shipped windows remain intact.
         previews: match cfg.preview_expiry_ms {
             Some(ms) => crate::preview::TokenStore::expiring_in(
                 crate::preview::Clock::system(),
@@ -975,10 +876,9 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
             None => crate::preview::TokenStore::new(crate::preview::Clock::system()),
         },
         wg_helper_socket: cfg.wg_helper_socket_path(),
-        // Capacity, not a queue depth anybody waits on: a receiver that falls
-        // this far behind is told it lagged and re-reads, and a revoked id it
-        // missed is one whose identity is already out of the registry. Sized
-        // well above the number of connections a personal server holds.
+        // Lagging receivers reread the registry. A missed revocation id already
+        // has its identity removed there. Size the broadcast buffer above the
+        // expected concurrent connection count.
         revoked: tokio::sync::broadcast::channel(64).0,
         admin_socket: cfg.admin_socket_path(),
         tunel_origin: cfg.tunel_origin(),
@@ -991,10 +891,8 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
         )?),
     });
 
-    // Made before anything is spawned, so the trigger handed back to the
-    // caller is the one every connection and every listener is already
-    // watching — a signal that arrives in the first millisecond of a restart
-    // has to be seen by all of them, not by whichever half was built first.
+    // Create shutdown before spawning tasks so all listeners and connections
+    // observe the same trigger, including a signal immediately after startup.
     let shutdown = Shutdown::new();
     let state = ServeState {
         app: app.clone(),
@@ -1005,13 +903,9 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
         std::fs::remove_file(&cfg.unix_socket)?;
     }
     let unix = tokio::net::UnixListener::bind(&cfg.unix_socket)?;
-    // AF_UNIX sockets are created with the process umask, not with a mode
-    // that means anything about who else may connect, so `$PREFIX/state`
-    // being 0710-group-tunel-link (install.sh) buys the control plane
-    // nothing on its own: the socket file underneath still needs its own
-    // group widened before that traversal grant is worth anything. Done
-    // immediately after bind, before `run_unix` (spawned below) can accept a
-    // connection, so there's no window where the socket exists without it.
+    // The group-traversable 0710 state directory alone does not grant access
+    // to a socket created under the daemon's umask. Set the socket's group
+    // permissions before `run_unix` can accept connections.
     widen_socket_to_link_group(&cfg.unix_socket, "control-plane");
     let tcp = tokio::net::TcpListener::bind(&cfg.listen).await?;
     let addr = tcp.local_addr()?;
@@ -1039,17 +933,14 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
     let http_tcp = tokio::net::TcpListener::bind(&cfg.http_listen).await?;
     let http_addr = http_tcp.local_addr()?;
 
-    // HTTPS: `/ws` plus the static PWA directory. Browsers require a secure
-    // context for service workers / WebCrypto / install, hence HTTPS-only.
-    // Every response carries a restrictive security-header policy: the PWA
-    // holds long-lived Noise/Ed25519 private keys in IndexedDB, so a strict
-    // CSP (no cross-origin script/connect, no inline/eval script, no framing)
-    // is the primary defense against a same-origin script-injection exfil.
-    // The server's Noise public key, for a phone that pairs by code and so
-    // has no pasted payload to pin it from. It is fetched over the HTTPS
-    // origin the phone already trusts (the installed CA, over the tunnel it
-    // scanned), and `no-store` so a cache can never answer for a server whose
-    // key has since been replaced.
+    // Browsers require HTTPS for service workers, WebCrypto and installation.
+    // Protect the IndexedDB device keys against script injection with the PWA's
+    // security headers: restrict scripts and connections, disallow inline/eval
+    // scripts, and prevent embedding the PWA.
+    //
+    // Code-based pairing fetches the Noise public key over the HTTPS origin
+    // trusted through the installed CA and WireGuard tunnel. Use `no-store` so a
+    // cached key cannot refer to a server identity that has been replaced.
     let server_key = serde_json::json!({ "server_pub_hex": hex::encode(&app.keys.noise_pub) });
     let https_router = axum::Router::new()
         .route("/ws", axum::routing::get(crate::ws::ws_handler))
@@ -1058,18 +949,14 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
             csp_header,
             security_headers,
         ))
-        // AFTER the layer, and that is the whole point. `security_headers`
-        // *inserts* `content-security-policy` and `cache-control`, so a
-        // preview registered above this line is served with the app's policy
-        // and `no-cache` stamped over its own — silently, with a 200 and the
-        // right bytes. Axum wraps only what was added before `.layer`, so this
-        // route is the one response on the HTTPS surface that carries its own
-        // policy. The test in `tests/serve.rs` that reads the policy off a
-        // served response is what catches a move.
+        // Register after `.layer`: Axum wraps only earlier routes, and the PWA
+        // middleware would overwrite preview CSP and `no-store` while still serving
+        // a successful response. The served-header test in `tests/serve.rs` checks
+        // this ordering.
         .route("/preview/:token", axum::routing::get(serve_preview))
-        // After the layer too, for a narrower reason than the preview's:
-        // `security_headers` overwrites `cache-control` with `no-cache`, and
-        // this answer must be `no-store`.
+        .merge(viewer_routes(&cfg.pwa_dir))
+        // Keep this route after the layer too, since the PWA middleware would
+        // replace the required `no-store` with `no-cache`.
         .route(
             "/server-key",
             axum::routing::get(move || {
@@ -1092,47 +979,34 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
         &cfg.tls_key_path,
     )?;
     let https_handle = axum_server::Handle::new();
-    // The stop side of the same handle. `axum_server` has no
-    // `with_graceful_shutdown`: its drain is asked for through the handle,
-    // which is why this one is cloned out before the serve future takes it.
+    // Clone before passing the handle to the server. The axum-server crate
+    // requests graceful shutdown through this handle rather than a future.
     let https_stop = https_handle.clone();
-    // Bound here rather than by `axum_server`, so a port that is taken is an
-    // error from `serve` naming the address, and the daemon exits for its
-    // manager to see. Left to the crate, a failed bind is announced only to a
-    // `Handle::listening` waiter that already exists: one that arrives after
-    // the serve task has failed waits for ever, and the daemon stays up with
-    // no HTTPS listener and nothing in its log saying it is listening. The
-    // tokio bind is the one the crate itself makes, so the socket options are
-    // unchanged.
+    // Bind here so an occupied port returns an address-bearing error from
+    // `serve` and exits the daemon. If axum-server binds internally, a
+    // `Handle::listening` waiter arriving after a bind failure can wait forever,
+    // leaving a running daemon with no HTTPS listener. Use the same tokio bind
+    // as the crate to preserve socket options.
     let https_tcp = tokio::net::TcpListener::bind(https_listen_addr)
         .await
         .map_err(|e| anyhow::anyhow!("binding the https listener on {https_listen_addr}: {e}"))?;
-    // Resolves the ephemeral `:0` port the tests ask for.
     let https_addr = https_tcp.local_addr()?;
     let https_server = axum_server::from_tcp(https_tcp.into_std()?)
         .acceptor(axum_server::tls_openssl::OpenSSLAcceptor::new(tls_config))
         .handle(https_handle)
-        // With connect info, because the WebSocket handler has to know which
-        // tunnel address a device arrives on. That address is the only link
-        // between a phone's enrolment and its WireGuard peer, and removing a
-        // device fully means removing both.
+        // Supply the peer address to link enrolment with its WireGuard peer.
+        // Complete device removal needs that address to remove both identities.
         .serve(https_router.into_make_service_with_connect_info::<SocketAddr>());
 
-    // Bound before the daemon starts serving, so a preview handed over in the
-    // first moments of a restart is not refused by a socket that is not there
-    // yet. A failure to bind is logged rather than fatal: previews are one
-    // screen, and refusing to start the tunnel over one would take the
-    // operator's only link to the machine with it — which is the failure mode
-    // a bad deploy already has no way back from.
+    // Bind before serving so an early preview handoff after restart finds its
+    // socket ready. Log bind failure and continue: losing preview access must
+    // not take down the operator's tunnel connection as well.
     let preview_listener = match cfg.preview_socket.as_deref() {
         Some(path) => match crate::preview::bind(path) {
             Ok(listener) => {
-                // Named at boot because the operator's log is the only place
-                // a preview failure can be diagnosed from: there is no
-                // `preview_refused` shape on the wire, so every cause reaches
-                // a phone as the same silence. Since the path is now derived
-                // when no config names one, this line is also the only
-                // confirmation of which path was derived.
+                // Log the resolved path at boot. Preview failures have no cause-bearing
+                // wire response, so the journal is needed to diagnose a missing handoff
+                // listener and identify the path derived from an absent config key.
                 tracing::info!(path = %path.display(), "preview handoff socket bound");
                 Some(listener)
             }
@@ -1146,22 +1020,18 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
             }
         },
         None => {
-            // Not reachable from a config file: `Config::load` fills an
-            // absent `preview_socket` with the sibling of `unix_socket`. This
-            // arm is for a `Config` built in code that means to serve no
-            // previews at all.
+            // The `Config::load` function fills absent keys with a sibling of
+            // `unix_socket`. Only a config constructed in code can reach this disabled
+            // branch.
             tracing::info!("preview handoff is off (no preview_socket)");
             None
         }
     };
     let previews = app.previews.clone();
 
-    // Bound beside the preview socket, and logged the same way, for the same
-    // reason: with no shape on the wire that could report it, the operator's
-    // log is the only place a door that failed to open can be named. Not
-    // fatal either — the desk door is one command, and refusing to start the
-    // tunnel over it would take the operator's only link to the machine with
-    // it.
+    // Log admin bind failures because no wire response reports them. Continue
+    // serving the tunnel so losing desk administration does not also remove
+    // the operator's connection to the machine.
     let admin_listener = match bind_admin_socket(&app.admin_socket) {
         Ok(listener) => {
             tracing::info!(path = %app.admin_socket.display(), "desk admin socket bound");
@@ -1191,13 +1061,9 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
             None
         }
     };
-    // Named once, at startup, rather than left to be inferred from silence.
-    // This is the one place an operator reading the log can confirm what
-    // actually loaded, and there are three things to tell apart, not two: a
-    // server protected because nobody said otherwise, one protected because
-    // the config named the unit, and one deliberately unprotected. A daemon
-    // whose control plane cannot connect is diagnosed from this line — there
-    // is no refusal shape on the wire that could carry the reason instead.
+    // Log whether the peer check is defaulted, configured or disabled. A
+    // control-plane connection failure has no cause-bearing wire response, so
+    // this startup record is needed to diagnose the effective setting.
     match (cp_peer_check.as_deref(), how) {
         (Some(unit), "default") => tracing::info!(
             unit,
@@ -1208,18 +1074,13 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
             "control-plane socket peer check is off (cp_peer_check = false in the config)"
         ),
     }
-    // The two `axum::serve` futures, each already told what to drain on. They
-    // are built here rather than inline in the `select!` below because the
-    // shutdown path has to await them *after* the select has returned: a
-    // branch that owned its future would drop it the moment any other branch
-    // resolved, and a dropped listener is every open connection reset.
+    // Keep the futures outside `select!` so shutdown can await them after the
+    // selection. A future owned by a branch would be dropped when another
+    // branch completed, resetting its open connections instead of draining.
     let ws_server = axum::serve(
         tcp,
-        // Connect info here as well as on the HTTPS listener: `/ws` is routed
-        // on both, and the handler needs the tunnel address a device arrives
-        // on. An extractor a router cannot satisfy fails the request with a
-        // 500 rather than at compile time, so a listener left out here is a
-        // WebSocket that stops upgrading.
+        // Supply connect info on both WebSocket listeners. A missing peer-address
+        // extractor fails at request time with HTTP 500, preventing upgrades.
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown.clone().fired())
@@ -1229,8 +1090,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
         .into_future();
     let stop = shutdown.clone();
     let handle = tokio::spawn(async move {
-        // Pinned as locals so the `select!` can borrow them and the drain
-        // below can still await them.
+        // Pin locally so selection can borrow the futures and draining can await them.
         tokio::pin!(ws_server, ca_server, https_server);
         let stopping = tokio::select! {
             r = &mut ws_server => { tracing::error!(?r, "ws server exited"); false },
@@ -1238,32 +1098,21 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
             r = &mut https_server => { tracing::error!(?r, "https server exited"); false },
             () = crate::cplink::run_unix(cp_app, unix, cp_rx, cp_peer_check, crate::cplink::read_proc_cgroup) => { tracing::error!("cp link exited"); false },
             () = crate::dictation_link::run(dictation_store.clone(), dictation_listener, dictation_peer_check, crate::cplink::read_proc_cgroup) => { tracing::error!("dictation link exited"); false },
-            // Bundled into the same select as everything else above so that
-            // aborting `Served::handle` (what every test's teardown does)
-            // stops this task too — a separately `tokio::spawn`ed loop would
-            // outlive that abort and leak across tests. Never named a
-            // fatal exit on its own: `cardlink::run` (or its no-updater
-            // drain fallback) only returns if `updater_tx`'s every sender is
-            // dropped, which happens when `app` itself is dropped — the same
-            // shutdown condition the other branches answer to.
+            // Poll the updater loop here so aborting `Served::handle` during test
+            // teardown also stops it. A separately spawned loop would outlive the abort.
+            // With senders retained by app state, ordinary operation keeps this loop or
+            // its no-updater fallback running until the server task is dropped.
             () = crate::cardlink::run(updater_app, card_socket, updater_rx) => { tracing::error!("updater link exited"); false },
-            // In the same select as everything else for `cardlink`'s reason:
-            // aborting `Served::handle` has to stop this too, or a listener
-            // and the descriptors it is holding outlive the daemon that was
-            // asked to stop. A host with no preview socket configured parks
-            // here forever, which is what "this branch is off" looks like to
-            // a `select!`.
+            // Poll the preview listener here so aborting `Served::handle` also
+            // releases its listener and held descriptors. With no listener, this
+            // future remains pending instead of reporting an unexpected exit.
             () = serve_previews(preview_listener, previews) => { tracing::error!("preview handoff listener exited"); false },
-            // In the same select as the rest for the reason `cardlink` and the
-            // preview listener are: aborting `Served::handle` has to take this
-            // listener with it, or a socket file and the task holding it
-            // outlive the daemon a test just stopped.
+            // Poll the admin listener here so aborting `Served::handle` also stops
+            // accepting desk connections.
             () = serve_admin(admin_app, admin_listener) => { tracing::error!("desk admin listener exited"); false },
-            // The one branch that is not a failure. None of the four loops
-            // above holds queued work — each is an accept loop or a redialler,
-            // and dropping this task is all any of them needs — so what is
-            // drained here is the three servers and the connections they
-            // handed off.
+            // Only an explicit stop begins graceful draining. Dropping the link
+            // and handoff loops can discard queued commands. Drain the three HTTP
+            // servers and their upgraded connections so phones receive Close frames.
             () = stop.clone().fired() => {
                 tracing::info!("asked to stop; draining open connections");
                 true
@@ -1273,15 +1122,12 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
         if !stopping {
             return;
         }
-        // Asked through the handle because `axum_server` takes no shutdown
-        // future; the two above were told when they were built.
+        // Request HTTPS draining through its handle. The two axum servers were
+        // given shutdown futures when constructed.
         https_stop.graceful_shutdown(Some(DRAIN_DEADLINE));
-        // A moment past `DRAIN_DEADLINE` rather than exactly it: the
-        // `axum_server` half enforces the same bound from the inside, and two
-        // timers set to the same instant decide by a coin toss which of them
-        // reports. This one is the backstop under the other two, which have no
-        // bound of their own — a `with_graceful_shutdown` waits for as long as
-        // its connections take.
+        // Allow the axum-server deadline to fire before this outer timeout so
+        // simultaneous timers do not race to report completion. The outer limit
+        // also bounds the other two servers, whose graceful drain has no deadline.
         let drained = tokio::time::timeout(DRAIN_DEADLINE + std::time::Duration::from_secs(1), async {
             let (ws, ca, https) = tokio::join!(ws_server, ca_server, https_server);
             for (which, result) in [("ws", ws), ("ca http", ca), ("https", https)] {
@@ -1289,11 +1135,9 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
                     tracing::warn!(server = which, error = %err, "a listener ended in an error while stopping");
                 }
             }
-            // The listeners stop accepting long before the phones are gone:
-            // hyper hands an upgraded socket to a task of its own and stops
-            // counting it, so without this the process would exit with every
-            // Close frame written into a buffer nobody flushed — which is the
-            // reset this whole path exists to avoid.
+            // Hyper stops tracking upgraded sockets before their connection tasks
+            // finish. Wait for their guards so process exit does not discard buffered
+            // Close frames and reset the phones.
             stop.connections_closed().await;
         })
         .await;
@@ -1315,13 +1159,8 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
     })
 }
 
-/// The preview handoff listener, or a future that never finishes when there is
-/// no socket to listen on.
-///
-/// A `select!` branch needs a future either way, and `pending()` is the honest
-/// shape of "there is nothing here to serve": a branch that returned instead
-/// would report the listener as having exited on every host that never had
-/// one.
+/// Remain pending without a listener. Returning would make `select!` report
+/// an unexpected listener exit on hosts with handoff disabled or bind failure.
 async fn serve_previews(
     listener: Option<tokio::net::UnixListener>,
     previews: crate::preview::TokenStore,
@@ -1332,13 +1171,9 @@ async fn serve_previews(
     }
 }
 
-/// The instructions the desk socket takes, one per connection: hang up on a
-/// device, or run a pairing session.
-///
-/// Externally tagged, so `{"revoked": "<id>"}` reads exactly as it always has,
-/// and `deny_unknown_fields` so a misspelt key is refused rather than silently
-/// reading as an empty id: a request naming nobody would otherwise be answered
-/// `ok` while closing nothing at all.
+/// The externally tagged `{"revoked": "<id>"}` representation is compatible
+/// with desk callers. Reject unknown fields so misspelt requests cannot be
+/// acknowledged without performing the intended operation.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum AdminRequest {
@@ -1369,23 +1204,18 @@ struct ClosePairing {
     session: String,
 }
 
-/// The legacy answer shape, as the one JSON value a line carries.
 fn to_line(response: AdminResponse) -> serde_json::Value {
     serde_json::to_value(response).unwrap_or_default()
 }
 
-/// Carries out one desk request and composes its one-line answer.
 async fn answer_admin(app: &App, req: AdminRequest) -> serde_json::Value {
     use crate::pairing_session::{ApproveOutcome, CloseOutcome};
     match req {
         AdminRequest::Revoked(device_id) => {
-            // The identity is already out of the registry by the time the
-            // desk gets here: this is the third step of the same order a
-            // phone revoke runs, on its own, because the desk command is a
-            // separate process with no other way into this daemon's
-            // memory. Every connection watches the broadcast for itself,
-            // so two connections held by one device are both closed; a
-            // send with no receivers is a server nobody is connected to.
+            // The desk removed the registry identity after any required peer
+            // removal in its separate process. Broadcast this final step to close
+            // every connection for the device, including multiple connections on
+            // one phone. No subscribers means there are no connections to notify.
             let heard = app.revoked.send(device_id.clone()).unwrap_or(0);
             tracing::info!(
                 device = %device_id,
@@ -1413,9 +1243,9 @@ async fn answer_admin(app: &App, req: AdminRequest) -> serde_json::Value {
             }
         }
         AdminRequest::ApprovePairing(approve) => {
-            // The registry lock is taken first and held across the session's
-            // own, so the match, the enrolment and the request's consumption
-            // are one step that neither a close nor another pairing can split.
+            // Acquire the registry lock before the pairing-session lock and retain
+            // both through code matching, enrolment and request consumption. Neither
+            // session close nor another pairing may split that transaction.
             let _guard = app.registry_lock.lock().await;
             let mut address_noted = false;
             let outcome = app.pairing.approve(
@@ -1427,9 +1257,8 @@ async fn answer_admin(app: &App, req: AdminRequest) -> serde_json::Value {
             match outcome {
                 ApproveOutcome::Paired { device_id } => {
                     tracing::info!(device = %device_id, address_noted, "paired by a code typed at the desk");
-                    // `address_noted: false` means the device is enrolled and
-                    // its record has no tunnel address, so the desk prints the
-                    // step that finishes it.
+                    // An enrolled device with `address_noted: false` still needs its tunnel
+                    // address recorded before setup can finish.
                     serde_json::json!({ "paired": device_id, "address_noted": address_noted })
                 }
                 ApproveOutcome::WrongCode { tries_left } => {
@@ -1452,9 +1281,10 @@ async fn answer_admin(app: &App, req: AdminRequest) -> serde_json::Value {
     }
 }
 
-/// Enrols an approved request and records the tunnel address it came from, so
-/// the device's record carries its address by the time the desk is told
-/// `paired`. Called with the registry lock held.
+/// The caller holds the registry lock. Record the address before reporting
+/// pairing so desk setup can finish without another connection. Address
+/// recording may still fail after successful enrolment, reported separately
+/// through `address_noted`.
 fn enrol_paired(
     app: &App,
     name: &str,
@@ -1483,9 +1313,8 @@ fn enrol_paired(
             now,
         ),
     };
-    // Read back rather than trusted: `note_seen` declines some addresses
-    // without an error, and what the desk needs to know is whether the record
-    // now carries one.
+    // Read back the record: `note_seen` can decline an address without an
+    // error, and setup needs to know whether an address was actually stored.
     *address_noted = match noted {
         Ok(()) => crate::registry::Registry::load_or_create(&app.registry_path)
             .map(|reg| {
@@ -1501,13 +1330,9 @@ fn enrol_paired(
     Ok(device)
 }
 
-/// What the desk is told back.
-///
-/// `ok` says the id was announced to every open connection, and nothing more
-/// than that: a device with no connection open is announced to nobody, which
-/// is the ordinary state of one. The desk command that dials this has already
-/// taken the identity out of the registry by the time it gets here, so a
-/// connection that never heard is one whose next handshake fails anyway.
+/// The `ok` field acknowledges broadcasting, not delivery to a connection.
+/// There may be no subscribers. The desk has already removed the registry
+/// identity, so a device that missed the broadcast fails its next handshake.
 #[derive(serde::Serialize)]
 struct AdminResponse {
     ok: bool,
@@ -1515,40 +1340,29 @@ struct AdminResponse {
     error: Option<String>,
 }
 
-/// The request line's own cap.
-///
-/// Every real request is a few dozen bytes. The bound is here because
-/// `read_until` into a `Vec` has no ceiling of its own: a connection that
-/// sends no newline would otherwise grow this process — the one holding every
-/// device's keys — for as long as it kept writing. Root-only reachable, so
-/// this is availability rather than escalation, but the kernel's OOM killer
-/// does not confine its choice of victim to whoever connected.
+/// The byte cap bounds `read_until` allocation when a sender omits the newline.
+/// Even on the root-only admin socket, unbounded input could exhaust memory in
+/// the device-key daemon, and the OOM killer may kill a different process.
+/// Requests contain only identifiers, a bounded device name and pairing
+/// parameters, leaving ample space within this cap.
 const ADMIN_MAX_REQUEST_BYTES: u64 = 4 * 1024;
 
-/// The whole-connection deadline, bounding a caller that trickles bytes just
-/// under any single read's own progress requirement — which neither a
-/// per-read timeout nor [`ADMIN_MAX_REQUEST_BYTES`] alone catches.
+/// The deadline bounds the entire request read. A sender trickling bytes can
+/// evade a per-read timeout, while the byte cap alone cannot bound elapsed
+/// time.
 const ADMIN_CONNECTION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Binds the desk socket **owner-only**, and the mode is the whole point.
+/// The function keeps the admin socket at 0600 for the daemon owner and root.
+/// Unlike `cp.sock` and the preview socket, desk commands need no shared-group
+/// access. The state directory is traversable by `tunel-link` residents so they
+/// can stage updates. Granting those residents access to this socket would let
+/// one revoked-id request close the operator's phone sessions. A non-root desk
+/// client would require a group residents do not share.
 ///
-/// `0600`, owned by this daemon's user, and deliberately *not* widened to
-/// group `tunel-link` the way `cp.sock` and the preview socket are. Those two
-/// are widened because another account has to reach them; this one is reached
-/// only by a command run at the machine. The state directory that holds all
-/// three is group-traversable by `tunel-link` on purpose — that is how a
-/// resident reaches the updater's staging socket, which is the point of the
-/// group — so a `0660 root:tunneld` socket here would be a socket a resident
-/// can open, and one line on it (`{"revoked": <the operator's own device>}`)
-/// would hang up every phone on the server. A non-root desk tool would need a
-/// group residents are not in, and no such group exists yet.
-///
-/// The umask is forced for the bind itself rather than trusted: a unix socket
-/// is created at `0777 & !umask`, which says nothing about who may connect,
-/// and the narrowing chmod below only runs after the file already exists.
-/// Under a permissive ambient umask that window is a world-writable socket.
-/// The chmod still runs, because a mode applied only at creation is a mode
-/// that depends on a caller having set something first.
+/// Set the umask before bind: a socket starts at `0777 & !umask`, and a later
+/// chmod would leave an access window under a permissive umask. Reapply the
+/// final mode after creation so permissions do not rely solely on the
+/// process-global umask.
 fn bind_admin_socket(path: &std::path::Path) -> std::io::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -1567,11 +1381,8 @@ fn bind_admin_socket(path: &std::path::Path) -> std::io::Result<tokio::net::Unix
     Ok(listener)
 }
 
-/// Serves the desk socket, or parks for ever when there is none to serve.
-///
-/// The parking branch is [`serve_previews`]'s shape and exists for its reason:
-/// a `select!` arm needs a future either way, and one that returned would
-/// report the listener as having exited on every host where the bind failed.
+/// Remain pending if binding failed, as [`serve_previews`] does. Returning
+/// would make `select!` report an unexpected listener exit.
 async fn serve_admin(app: Arc<App>, listener: Option<tokio::net::UnixListener>) {
     let Some(listener) = listener else {
         std::future::pending::<()>().await;
@@ -1586,8 +1397,8 @@ async fn serve_admin(app: Arc<App>, listener: Option<tokio::net::UnixListener>) 
             }
         };
         let app = app.clone();
-        // One connection per task, so a caller that connects and then says
-        // nothing cannot delay the next one past its own deadline.
+        // Process each connection independently so a silent caller does not
+        // delay the next caller until its own deadline.
         tokio::spawn(async move {
             if let Err(err) = handle_admin_connection(&app, stream).await {
                 tracing::warn!(error = %err, "desk admin socket: a connection ended with an error");
@@ -1596,7 +1407,7 @@ async fn serve_admin(app: Arc<App>, listener: Option<tokio::net::UnixListener>) 
     }
 }
 
-/// One JSON line in, one JSON line out, then the connection is done.
+/// Close after one request line and one response line.
 async fn handle_admin_connection(app: &App, stream: tokio::net::UnixStream) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -1610,9 +1421,8 @@ async fn handle_admin_connection(app: &App, stream: tokio::net::UnixStream) -> a
     .await;
 
     let response = match read {
-        // A clean close before anything arrived is not a request and is not
-        // answered: `tunneld revoke` dials best-effort, and a probe that only
-        // wanted to know whether anything is listening has its answer.
+        // A clean close sends no request. Best-effort desk probes need only
+        // establish that something is listening, so do not answer them.
         Ok(Ok(0)) => return Ok(()),
         Ok(Ok(_)) if !line.ends_with(b"\n") => to_line(AdminResponse {
             ok: false,
@@ -1643,30 +1453,22 @@ async fn handle_admin_connection(app: &App, stream: tokio::net::UnixStream) -> a
     Ok(())
 }
 
-/// Group name shared with `install.sh`, which puts both `tunneld` and
-/// `tunel-cp` in it. This is the one channel between the two otherwise
-/// mutually-unreadable daemon accounts: `$PREFIX/state` is 0710 group
-/// `tunel-link` (execute only, no read — traversal to a known path, not
-/// listing), and this function grants the group access to the one file
-/// under it the control plane actually needs to open.
+/// The group name matches `install.sh`, which adds both `tunneld` and the
+/// operator account running `tunel-cp`. The group grants socket access between
+/// accounts whose private state directories are otherwise inaccessible to each
+/// other. Members can traverse known paths in the 0710 state directory without
+/// listing it. Socket permissions grant access to control-plane and handoff
+/// paths.
 const CP_LINK_GROUP: &str = "tunel-link";
 
-/// Widens a just-bound socket to group `tunel-link` at 0660, so the
-/// `tunel-cp` service user (a member of that group, per install.sh) can
-/// connect without `$PREFIX/state` granting it anything else. A unix socket
-/// inherits the process umask on creation, not a mode derived from anything
-/// meaningful, and this daemon runs under `UMask=0077` — so without this call
-/// the socket is 0600, has no group bits at all, and stays reachable only by
-/// this daemon's own user.
+/// Grant the control plane's `tunel-link` group access at mode 0660. The
+/// daemon's `UMask=0077` otherwise creates owner-only sockets even when the
+/// state directory permits group traversal.
 ///
-/// `what` names the socket in the log lines, which are the only place an
-/// operator learns that a channel they configured is unreachable.
-///
-/// Neither step is fatal on failure: a development checkout or a `DRY_RUN`
-/// install has no `tunel-link` group (`getgrnam` returns nothing) and no
-/// other account trying to reach this socket in the first place, so the
-/// daemon logs and keeps running rather than refusing to start over a
-/// cosmetic permission it doesn't need on a single-user box.
+/// Use `what` to identify an unreachable socket in logs. Permission failures
+/// are not fatal: development and dry-run installs can lack the group and use
+/// one account for both daemons. Installed multi-account servers need the
+/// logged error to diagnose failed group assignment.
 pub(crate) fn widen_socket_to_link_group(path: &std::path::Path, what: &str) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1691,13 +1493,10 @@ pub(crate) fn widen_socket_to_link_group(path: &std::path::Path, what: &str) {
             };
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
-                // The group EXISTS, so this is an installed host that meant to
-                // have this channel and does not: the socket stays owned by
-                // this daemon alone and the control plane will crash-loop on
-                // EACCES in a different journal, with nothing there naming the
-                // cause. That is an unambiguously broken install, not the
-                // benign development-box case below, so it is logged at error
-                // with the remedy rather than left as a warning to scroll past.
+                // An existing group indicates an intended shared channel. Failed group
+                // assignment leaves the control plane getting EACCES in its own journal,
+                // which cannot explain the ownership failure. Log an error with the remedy
+                // here, rather than the warning used for a missing development group.
                 tracing::error!(
                     path = %path.display(),
                     socket = what,
@@ -1722,10 +1521,9 @@ pub(crate) fn widen_socket_to_link_group(path: &std::path::Path, what: &str) {
     }
 }
 
-/// `None` on a path that isn't representable as a C string (contains a NUL
-/// byte) — not expected in practice since it comes from a config file, but
-/// `CString::new` can fail and this call site cannot propagate a `Result`
-/// without changing `serve`'s error path over a purely cosmetic step.
+/// The function rejects NUL bytes through `CString::new`. Return `None` rather
+/// than propagating a socket-permission error through server startup, matching
+/// the nonfatal permission policy.
 fn cstring_path(path: &std::path::Path) -> Option<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::CString::new(path.as_os_str().as_bytes()).ok()

@@ -1,11 +1,9 @@
-# Restrict the tunnel control/PWA ports to the WireGuard interface.
-# install.sh renders __PREFIX__ into the concrete prefix path.
+# The installer substitutes the install prefix into this template.
 [Unit]
 Description=Restrict tunel control/PWA ports to WireGuard
-# No PartOf=wg-quick@wg0.service here (unlike tunneld.service): these rules
-# match on the literal interface name "wg0", so they stay correct whether or
-# not the interface is currently up, and never need reapplying when
-# wg-quick@wg0 restarts.
+# Leave PartOf=wg-quick@wg0.service unset. The rules match the literal
+# interface name wg0 whether the interface is up or down, so an interface
+# restart does not require reapplying them.
 After=wg-quick@wg0.service
 Wants=wg-quick@wg0.service
 

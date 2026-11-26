@@ -1,6 +1,7 @@
-# No retries: a test that passes on a second try is a flake to record, not a
-# pass. The slow timeout is a backstop for a true hang only; a wait that
-# expires inside a test is the mechanism that fails fast and says why.
+# Keep retries disabled so a later pass cannot conceal a flaky failure.
+# Record a failure that passes on retry as a flake, not a pass.
+# The slow timeout stops hangs. Tests use their own bounded waits to fail
+# earlier with a diagnostic.
 [profile.default]
 retries = 0
 fail-fast = false
@@ -30,8 +31,8 @@ package(=tunneld) & binary(=get_tunel) & (
 '''
 test-group = 'bootstrap-assets'
 
-# Keep a complete machine-readable failure record even when a controller's
-# terminal capture is clipped. This resolves under target/nextest/default/.
+# Preserve a complete machine-readable failure record if terminal capture
+# is clipped. The path resolves under target/nextest/default/.
 [profile.default.junit]
 path = "junit.xml"
 store-failure-output = true

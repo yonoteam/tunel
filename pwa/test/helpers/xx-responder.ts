@@ -1,6 +1,5 @@
-// Test-only XX responder — mirrors the tunneld server handshake so tests can
-// establish a real transport Session with the client XXInitiator.
-// NOT for production use; lives outside src/ on purpose.
+// Test-only server handshake for establishing a transport session with
+// `XXInitiator`. Keep this responder outside production source.
 import { blake2s } from '@vendor/@noble/hashes/blake2.js';
 import { hmac } from '@vendor/@noble/hashes/hmac.js';
 import { chacha20poly1305 } from '@vendor/@noble/ciphers/chacha.js';
@@ -104,8 +103,8 @@ export class XXResponder {
   }
   intoSession(): Session {
     const [k1, k2] = this.ss.split();
-    // Mirror of the initiator: initiator does new Session(k1, k2) (send k1, recv k2),
-    // so the responder must swap: send k2, recv k1.
+    // The initiator sends with `k1` and receives with `k2`. The responder
+    // must reverse the keys to decrypt each other's messages.
     return new Session(k2!, k1!);
   }
   remoteStatic(): Uint8Array { return this.rs!; }

@@ -35,7 +35,7 @@ if [ ! -d "$SCRATCH_DIR" ]; then
     exit 1
 fi
 
-# Only these two exact mktemp paths belong to this script.
+# Cleanup must stay within the two paths this script allocates with `mktemp`.
 STAGE_DIR=""
 FILELIST=""
 cleanup() {
@@ -54,24 +54,17 @@ mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/pwa"
 cp "$BIN_DIR/tunneld" "$STAGE_DIR/bin/tunneld"
 cp "$BIN_DIR/tunel-cp" "$STAGE_DIR/bin/tunel-cp"
 cp "$BIN_DIR/tunel-resident" "$STAGE_DIR/bin/tunel-resident"
-# `-L`: dereference symlinks rather than copy them as links. `find -type f`
-# below only ever sees regular files, so a symlink inside pwa/dist (common
-# for a hashed-asset build's "latest" alias) would otherwise be silently
-# skipped from the bundle rather than refused or included -- `-L` turns
-# that into "the real bytes it points at are included," matching what a
-# browser fetching that same asset actually reads.
+# Dereference asset symlinks so the bundle includes the bytes a browser would
+# fetch. Otherwise `find -type f` would silently omit links such as a hashed
+# asset's `latest` alias instead of including or refusing them.
 cp -RL "$PWA_DIR/." "$STAGE_DIR/pwa/"
 
-# meta.json: commit and a one-line summary — never a script and never a
-# config file, per bundle.rs's own closed layout. `subject` is deliberately
-# NOT written as its own key: `MetaJson` (crate::bundle) parses only
-# `commit`/`summary` and has no `deny_unknown_fields`, so an extra key is
-# silently dropped rather than refused -- writing one anyway would look like
-# it reached the phone when it never could. The commit subject is already
-# folded into SUMMARY by the caller when it supplies the default.
-# Built with python3's json module rather than hand-quoted printf, so a
-# summary containing a quote or backslash cannot break the JSON or, worse,
-# escape into a shell-interpreted context.
+# The bundle layout permits metadata, binaries and assets, never scripts or
+# config files. The `MetaJson` parser reads only `commit` and `summary` and
+# silently ignores unknown keys, so a separate `subject` would never reach the
+# phone. The caller includes the commit subject in its default `SUMMARY`.
+# Use Python's JSON encoder and argv to prevent quotes or backslashes in the
+# summary from breaking the JSON or being interpreted by the shell.
 python3 -c '
 import json, sys
 commit, summary, out_path = sys.argv[1:4]
@@ -79,11 +72,9 @@ with open(out_path, "w") as f:
     json.dump({"commit": commit, "summary": summary}, f)
 ' "$COMMIT" "$SUMMARY" "$STAGE_DIR/meta.json"
 
-# The explicit file list this archive is built from — every entry a plain
-# regular file, none of them a directory, and none prefixed with "./"
-# (find, rooted at "bin"/"pwa"/"meta.json" rather than at ".", never
-# produces that prefix). Sorted so the archive's entry order is
-# deterministic across runs.
+# The bundle reader requires regular-file entries without directory entries or
+# a `./` prefix. Search from the allowed names rather than `.` and sort the
+# list to make archive entry ordering deterministic.
 ( cd "$STAGE_DIR" && find bin pwa meta.json -type f | LC_ALL=C sort ) > "$FILELIST"
 
 tar -cf "$OUT_TAR" --no-recursion -C "$STAGE_DIR" -T "$FILELIST"

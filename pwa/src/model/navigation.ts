@@ -1,41 +1,45 @@
 import type { ConnEvent } from '../conn.js';
 import type { BrowseView } from '../views/types.js';
-// The span's rules, shared with the reader that draws it rather than
-// reimplemented here. The module is pure arithmetic over the run of windows —
-// it touches no DOM — and it sits beside the view because that is what applies
-// it on every scroll; one implementation is what keeps the state the model
-// holds and the shape the reader draws from drifting apart.
+// Share the reader's pure window arithmetic so model state and rendered
+// spans follow identical rules. The module has no DOM dependency despite
+// residing beside the view, which uses it on every scroll.
 import {
   admit, emptySpan, evict, markRefill, markRefused, spanHi, type Span, type WindowHeight,
 } from '../views/reader-span.js';
-// The server's own preview ceiling, mirrored. This module is where it is
-// applied, because the size is known here — off the row that was tapped —
-// before anything goes on the wire.
+// Check the server's mirrored preview limit before sending: the tapped row
+// already supplies the file size.
 import { PREVIEW_MAX_BYTES } from '../views/reader-limits.js';
 import type {
-  AppScreenState, FileSpanState, FilesState, NavigationState, PreviewState, Transition,
+  AppScreenState, Draft, EditorDoc, Effect, FileSpanState, FilesState, LeaveTarget, NavigationState, OpenedFrom,
+  PdfAsk, PreviewState, Transition,
 } from './types.js';
+import type { PreparedSave } from './editor-save.js';
+import { EDIT_MAX_BYTES } from './editor-limits.js';
+import {
+  TOO_LARGE_TO_EDIT_SHA256, draftFitsWhole, draftKey, emptyDoc, hasRenderedView, partialFit, pdfSiblingOf,
+  texPdfSibling, utf8Bytes,
+} from './editor-doc.js';
 import type { ActivityRow } from './types.js';
 import { conversationChannel, directChildren, unidentifiedOwnerOf } from './workspaces.js';
 import { readRefusalSentence } from './refusals.js';
 
-/** The `listing` arm of `ConnEvent`, reused rather than redeclared so this
- *  module cannot drift from what the connection actually emits. */
+/** The model reuses connection event types to prevent model and transport shape drift. */
 export type ListingEvent = Extract<ConnEvent, { kind: 'listing' }>;
-/** The explorer's three arms, reused for the same reason. */
 export type FileListingEvent = Extract<ConnEvent, { kind: 'file-listing' }>;
 export type FileWindowEvent = Extract<ConnEvent, { kind: 'file-window' }>;
+
+/** The path a window's read asked for. Through a symbolic link the server
+ * names the window by the file the link resolves to, while the editor and a
+ * typed path know it by the name the operator opened. */
+export function askedPath(e: FileWindowEvent): string {
+  return e.requestedPath ?? e.path;
+}
 export type ReadUnansweredEvent = Extract<ConnEvent, { kind: 'read-unanswered' }>;
 export type ReadReleasedEvent = Extract<ConnEvent, { kind: 'read-queue-released' }>;
 
-/** What the reader asks for on its own behalf: a window of the file it is
- *  already showing, at a byte offset. Raised by the view, not by the wire,
- *  which is why it is declared here rather than extracted from `ConnEvent`.
- *
- *  Carries no `kind`: the two events that arrive as one of these — `read-window`
- *  and `read-jump` — differ in which function below they reach, and a function
- *  that re-read the kind out of its own argument could disagree with the arm
- *  that called it. */
+/** The view requests windows by byte offset. These are local events, not
+ * `ConnEvent` payloads. Omit `kind`: dispatch selects `readWindow` or
+ * `readJump`, and a second discriminator could contradict that selection. */
 export interface ReadWindowAsk {
   readonly modelId: string;
   readonly path: string;
@@ -48,21 +52,43 @@ export const initialNavigation: NavigationState =
     conversationPane: 'conversation', spawnedStack: [],
     browsing: null, files: null, found: null, preview: null,
     compactFor: null, modelPickerFor: null, settings: false,
+    rendered: false, fileStack: [], lastFile: {}, drafts: {},
   };
 
-/** Opening a session leaves the picker, which is what makes this reachable
- *  from the folder browser: `browsing` clears here so `app.ts`'s render
- *  order — which draws the browser first while it is set — does not hide a
- *  session opened from there.
- *
- *  The subscribe is `from-zero`: the resident can emit trace frames before
- *  this subscription lands, and a live-only subscription would show only
- *  later frames — a session opened from a stopped state would never show
- *  its own history at all. */
+/** Drop the open file and its stack. Screens that replace everything use
+ * this. Drafts and the last file stay: they outlive the screen. */
+function withoutEditor(s: NavigationState): NavigationState {
+  if (s.editor === undefined && !s.rendered && s.fileStack.length === 0) return s;
+  const { editor: ed, ...rest } = s;
+  // A save in flight or a conflict holds text the operator typed. Its
+  // answer will find no open file, so keep the text as a failed save's.
+  const held = ed?.saving ? { save: ed.saving.save, base: ed.saving.base }
+    : ed?.conflict ? { save: ed.conflict.save, base: ed.conflict.base } : null;
+  const drafts = held && ed
+    ? {
+      ...s.drafts,
+      [draftKey(ed.modelId, ed.path)]: {
+        kind: 'whole' as const, text: held.save.text, baseSha256: held.base, textSha256: held.save.textSha256,
+      },
+    }
+    : s.drafts;
+  // A window still on its way would otherwise land in the explorer's
+  // reader. Drop it, as a closed Source's read is dropped.
+  const reading = ed !== undefined
+    && ((!ed.complete && ed.stuck === undefined) || ed.conflict?.comparing !== undefined);
+  return {
+    ...rest, rendered: false, fileStack: [], drafts,
+    ...(reading ? { orphanRead: { modelId: ed.modelId, path: ed.path } } : {}),
+  };
+}
+
+/** The transition clears `browsing` because `app.ts` renders the browser ahead of sessions.
+ * Subscribe `from-zero` to include frames emitted before subscription and
+ * the history of stopped sessions, which a live-only subscription would omit. */
 export function openSession(s: NavigationState, id: string): Transition<NavigationState> {
   return {
     state: {
-      ...s, openModel: id,
+      ...withoutEditor(s), openModel: id,
       conversationPane: 'conversation', spawnedStack: [],
       browsing: null, files: null, found: null, preview: null,
       compactFor: null, modelPickerFor: null, settings: false,
@@ -71,9 +97,12 @@ export function openSession(s: NavigationState, id: string): Transition<Navigati
   };
 }
 
-export function back(s: NavigationState): Transition<NavigationState> {
-  // The found conversation sits over its owner's Spawned pane, like the
-  // explorer over a conversation: closing it is a return.
+/** With a file open in the editor, Back is a leave and needs the editor's
+ * report (see `leaveEditor`). Without one, Back from a shown editor does
+ * nothing rather than leave unsaved edits behind. */
+export function back(s: NavigationState, edited?: EditedReport): Transition<NavigationState> {
+  if (s.editor !== undefined) return leaveEditor(s, { kind: 'back' }, edited);
+  // Closing a found conversation restores its owner's Spawned pane.
   if (s.found !== null) return { state: { ...s, found: null }, effects: [] };
   if (s.openModel !== null && s.conversationPane === 'spawned') {
     return { state: { ...s, conversationPane: 'conversation' }, effects: [] };
@@ -100,9 +129,8 @@ export function back(s: NavigationState): Transition<NavigationState> {
   };
 }
 
-/** Opens the current resident's immediate-child/fallback pane. The durable
- *  native channel is subscribed independently from conversation traces; its
- *  records are never appended to the parent conversation. */
+/** Subscribe to the owner's durable unidentified-native channel separately
+ * from conversation traces. Its records never enter the parent conversation. */
 export function openSpawnedPane(s: NavigationState, ownerId: string): Transition<NavigationState> {
   if (s.openModel !== ownerId) return { state: s, effects: [] };
   return {
@@ -114,16 +142,13 @@ export function openSpawnedPane(s: NavigationState, ownerId: string): Transition
   };
 }
 
-/** Opens exactly one immediate child conversation. Its own trace subscription
- *  is the only trace stream requested; the ancestry stack remembers which
- *  Spawned pane Conversation Back restores. */
+/** Subscribe only to the selected child's channel. Record ancestry so
+ * Conversation Back restores its parent's Spawned pane. */
 export function openSpawnedChild(
   s: NavigationState, parentId: string, childId: string,
 ): Transition<NavigationState> {
-  // The action can originate from the parent pane or from a typed spawn
-  // outcome link in that same parent's conversation. Both return through the
-  // parent's Spawned pane, which is why it always becomes the remembered
-  // parent view on Back.
+  // Both the Spawned pane and spawn-outcome links in the parent's
+  // conversation open children. Back returns to the Spawned pane in either case.
   if (s.openModel !== parentId) return { state: s, effects: [] };
   return {
     state: {
@@ -135,9 +160,8 @@ export function openSpawnedChild(
   };
 }
 
-/** Opens the read-only conversation of a Claude Code process found running
- *  inside the open resident. Subscribes to nothing: the conversation is not a
- *  trace channel, and the screen asks for its own pages. */
+/** Found Claude Code conversations are read-only and use their own paging
+ * requests, not trace-channel subscriptions. */
 export function openFound(
   s: NavigationState, ownerId: string, foundId: string,
 ): Transition<NavigationState> {
@@ -151,17 +175,15 @@ export function openFound(
   };
 }
 
-/** Returns from the fallback/list pane to its resident conversation without
- *  changing the resident ancestry or root workspace breadcrumb. */
+/** The transition preserves ancestry and the root workspace breadcrumb when changing panes. */
 export function showConversationPane(s: NavigationState, ownerId: string): Transition<NavigationState> {
   if (s.openModel !== ownerId || s.conversationPane === 'conversation') return { state: s, effects: [] };
   return { state: { ...s, conversationPane: 'conversation' }, effects: [] };
 }
 
-/** Keeps only real parent links across an authoritative activity refresh.
- *  Unchanged state is returned by identity so the stable session shell does
- *  not rebuild. Fallback-owner ids come from the owner-scoped projection,
- *  never from a display label or a shared global id map. */
+/** The reconciliation retains only parent links supported by the activity map. Return unchanged
+ * state by identity to avoid rebuilding the session shell. Unidentified-owner
+ * ids come from owner-scoped projections, never labels or a global id map. */
 export function reconcileSpawnedNavigation(
   s: NavigationState,
   rows: readonly ActivityRow[],
@@ -169,8 +191,8 @@ export function reconcileSpawnedNavigation(
 ): NavigationState {
   if (s.openModel === null) return s;
   const byId = new Map(rows.map((row) => [row.id, row]));
-  // The unidentified row has no activity row of its own; its ancestry is the
-  // owner it names, still in the projection.
+  // Unidentified conversations have no activity row. Validate their named
+  // owner instead.
   const unidentified = unidentifiedOwnerOf(s.openModel);
   if (unidentified !== undefined) {
     const parent = s.spawnedStack[s.spawnedStack.length - 1];
@@ -178,8 +200,8 @@ export function reconcileSpawnedNavigation(
     return s.spawnedStack.length === 0 ? s : { ...s, spawnedStack: [] };
   }
   if (!byId.has(s.openModel)) {
-    // A conversation already on screen remains readable if its row disappears
-    // during a refresh. Only its impossible ancestry and pane are pruned.
+    // Keep an open conversation readable after its row disappears. Remove
+    // only ancestry and pane state no longer supported by the activity map.
     if (s.spawnedStack.length === 0 && s.conversationPane === 'conversation') return s;
     return { ...s, conversationPane: 'conversation', spawnedStack: [] };
   }
@@ -210,7 +232,7 @@ export function reconcileSpawnedNavigation(
 export function openBrowser(s: NavigationState): Transition<NavigationState> {
   return {
     state: {
-      ...s, openModel: null,
+      ...withoutEditor(s), openModel: null,
       conversationPane: 'conversation', spawnedStack: [],
       browsing: { path: '', parent: null, entries: [] }, files: null, found: null, preview: null, settings: false,
       compactFor: null, modelPickerFor: null,
@@ -223,32 +245,14 @@ export function closeBrowser(s: NavigationState): Transition<NavigationState> {
   return { state: { ...s, browsing: null }, effects: [] };
 }
 
-/**
- * What a `listing` event turns into on the browse screen. Pure: no DOM, no
- * connection — so the shape this hands to the view (a real `sessions` count
- * and `modified` time per entry, the resolved `root`, `here_sessions`) can be
- * pinned down with a plain unit test rather than only discovered by using the
- * app. A shim that turned a real `sessions` count into a synthesized 0-or-1
- * lived at exactly this seam, unnoticed, because nothing exercised it
- * directly — `app.ts`'s own handler only ever passed a `ConnEvent` through to
- * a render call, which stayed green whether or not the numbers inside it were
- * real.
- *
- * A late listing cannot reopen a browser the user has closed: if `browsing`
- * is already null, the event is dropped and the state comes back unchanged.
- *
- * A fresh listing clears `notice` unconditionally: whatever the last launch
- * attempt from this screen said is not about the folder now being shown.
- *
- * A refusal is answered against the path that was *asked for*, not a place
- * the browse ever reached — the server never resolved a directory to
- * describe a `root` from, and `path` here just echoes the request back. So a
- * refusal does not replace the view: it keeps whatever the previous listing
- * established (`path`, `root`, `entries`, and the rest) and only lands the
- * new `error` on top. `browsing` is only ever non-null here because the guard
- * above already returned for the null case, so there is always something
- * established to fall back to by the time a refusal is handled.
- */
+/** The transition copies server `sessions` counts, `modified` times, `root`,
+ * and `here_sessions` unchanged. Independence from DOM and connection access
+ * lets unit tests detect substituted 0-or-1 counts before view-level forwarding.
+ * Late listings cannot reopen a closed browser. Clear launch notices on
+ * every listing because they refer to the previous launch attempt.
+ * On refusal, the echoed request path has no resolved directory or root.
+ * Retain the established listing and annotate its error instead of navigating
+ * to that path. The open-browser guard guarantees a prior view exists. */
 export function listing(s: NavigationState, e: ListingEvent): Transition<NavigationState> {
   if (!s.browsing) return { state: s, effects: [] };
   const prev: BrowseView = s.browsing;
@@ -272,29 +276,22 @@ export function listing(s: NavigationState, e: ListingEvent): Transition<Navigat
   };
 }
 
-/** Lands a launch notice on the browse screen, leaving everything else the
- *  last listing established — the mirror of `clearBrowseError` below, and the
- *  reason the composition point does not need to know what a `BrowseView`
- *  holds in order to say one sentence over it. A no-op when the browser is
- *  closed, for the same reason `listing` is. */
+/** Annotate the open browse view without replacing its established listing.
+ * The shell need not reconstruct `BrowseView` to report a launch outcome. */
 export function browseNotice(s: NavigationState, notice: string): Transition<NavigationState> {
   if (!s.browsing) return { state: s, effects: [] };
   return { state: { ...s, browsing: { ...s.browsing, notice } }, effects: [] };
 }
 
-/** Drops the error the browse screen is showing, leaving everything else the
- *  last listing established. Asking for a launch from that screen is what
- *  calls it: whatever the previous attempt could not do is not what this
- *  attempt is doing, and leaving it up would read as this one's answer. A
- *  no-op when the browser is closed, for the same reason `listing` is. */
+/** The transition clears the previous launch error before another attempt so it cannot
+ * appear to answer the new request. Preserve the established listing. */
 export function clearBrowseError(s: NavigationState): Transition<NavigationState> {
   if (!s.browsing) return { state: s, effects: [] };
   return { state: { ...s, browsing: { ...s.browsing, error: undefined } }, effects: [] };
 }
 
-/** Listing-specific errors annotate the open browser; other transport errors
- *  remain list-level so they are not attributed to a directory. A no-op when
- *  the browser is already closed, for the same reason `listing` is. */
+/** Attribute only listing errors to the open directory. Other transport
+ * errors remain on the list, without an implied directory association. */
 export function browseError(s: NavigationState): Transition<NavigationState> {
   if (!s.browsing) return { state: s, effects: [] };
   return {
@@ -303,36 +300,20 @@ export function browseError(s: NavigationState): Transition<NavigationState> {
   };
 }
 
-/* ---------------------------------------------------------------------------
- * The file explorer, inside one conversation.
- *
- * Three taps and a typed path collapse into one ask — `send-read` — and the
- * control plane decides what the answer is by resolving the path against the
- * filesystem. Nothing here guesses whether a path names a file: a row already
- * knows, and a typed path is nobody's to guess at. That is why `openPath`
- * below sends exactly one frame and leaves `file` alone until the answer says
- * which screen it is.
- *
- * Every ask clears `error` and every answer replaces it, so a refusal on
- * screen is always the answer to the last thing asked.
- * ------------------------------------------------------------------------- */
+/* The explorer sends taps and typed paths through `send-read`. The control
+ * plane resolves the path and returns a directory or file. Keep `file` until
+ * the answer selects a screen rather than guessing a typed path's kind.
+ * Clear errors on new requests and replace them on answers so visible
+ * refusals always refer to the latest request. */
 
-/** What the operator is told when a read produced nothing at all. Not the same
- *  sentence as a refusal: the server did not decline this, it never spoke. */
+/** Distinguish a deadline without a response from an explicit read refusal. */
 const NO_ANSWER = 'Nothing came back from that read. Ask for it again.';
 
-/** What they are told when something came back that this build cannot read. */
 const UNREADABLE_ANSWER = 'That answer could not be read.';
 
-/** Opens the explorer over the conversation, at `path`.
- *
- *  `path` is decided by the caller and not here, because where the operator
- *  was last is in the store and the store is not something the model may
- *  reach. The session root is `''`, which is what a caller that has nothing
- *  remembered passes.
- *
- *  No entries and `loading` set, rather than an empty listing: an empty
- *  directory and a read still in flight are otherwise the same screen. */
+/** The caller supplies the persisted path because the pure model cannot
+ * access storage. Use `''` for the session root when no path was saved.
+ * Set `loading` explicitly to distinguish a pending read from an empty folder. */
 export function openFiles(s: NavigationState, modelId: string, path: string): Transition<NavigationState> {
   return {
     state: { ...withoutOrphan(s), files: { modelId, path, entries: [], loading: true }, preview: null },
@@ -340,8 +321,8 @@ export function openFiles(s: NavigationState, modelId: string, path: string): Tr
   };
 }
 
-/** Recheck a resolved message link through read. On refusal the same read
- *  route walks toward the root until a folder can be shown. */
+/** Recheck resolved links with a read. On refusal, read successive parents
+ * until a folder can be displayed. */
 export function openPathLink(s: NavigationState, modelId: string, path: string): Transition<NavigationState> {
   return {
     state: { ...withoutOrphan(s), files: { modelId, path: '', entries: [], loading: true, pathLink: { path } }, preview: null },
@@ -363,48 +344,40 @@ function pathLinkRefused(s: NavigationState, path: string, error: string): Trans
   };
 }
 
-/** Closes it, back to the conversation underneath. The directory is dropped
- *  for `closeBrowser`'s reason — a filesystem seen a while ago is a picture —
- *  and where it was standing is in the store, so reopening asks again from the
- *  same place rather than drawing a stale one. */
+/** Discard the listing on close. Reopening reads the persisted location
+ * afresh instead of displaying stale filesystem contents. */
 export function closeFiles(s: NavigationState): Transition<NavigationState> {
-  return { state: { ...s, files: null, found: null, preview: null }, effects: [] };
+  return { state: { ...withoutEditor(s), files: null, found: null, preview: null }, effects: [] };
 }
 
-/** Asks for a directory's names.
- *
- *  Leaves the reader immediately — that is what the back control at the top of
- *  an open file does — and keeps the listing already established underneath,
- *  so the folder appears at once and is refreshed when the answer lands. A
- *  cleared listing would blank the screen on every step into a subfolder, and
- *  on a refusal would leave nothing to have been refused *from*. */
+/** The transition leaves the reader immediately while retaining the previous folder until
+ * the new listing arrives. Clearing it would blank navigation and remove
+ * the prior directory needed to display a refusal in context. */
 export function listDir(s: NavigationState, modelId: string, path: string): Transition<NavigationState> {
   if (!s.files) return { state: s, effects: [] };
-  const { file: _leaving, pathLink: _link, ...rest } = s.files;
+  const ret = s.files.readerReturn;
+  const shown = s.files.file;
+  // The reader's Back names the file's folder. For a file the editor would
+  // not take, Back goes where the file was opened from instead.
+  if (ret && shown && s.files.modelId === modelId && path === parentOf(shown.path)) return readerBack(s, ret);
+  const { file: _leaving, pathLink: _link, readerReturn: _r, typed: _t, ...rest } = s.files;
   return {
     state: { ...withoutOrphan(s), files: { ...rest, loading: true, error: undefined } },
     effects: [{ kind: 'send-read', modelId, path }],
   };
 }
 
-/** What a reader is held in: the explorer (`FilesState`), or the app
- *  screen's Source (`AppSourceState`). The same three fields under the same
- *  names in both, so every transition below moves either one, and there is
- *  one set of reader rules rather than two. */
+/** Shared explorer and app Source fields let both readers use the same
+ * transitions and window rules. */
 interface ReaderHost {
   readonly file?: FileSpanState;
   readonly loading?: boolean;
   readonly error?: string;
 }
 
-/** Which reader an event about `(modelId, path)` belongs to.
- *
- *  **The app's Source first, and only while it is open.** An event naming the
- *  file the app screen was opened on is Source's; with Source closed it is an
- *  answer nobody is waiting for any more and lands nowhere — above all not in
- *  the listing under the app, where a window would turn the folder Back
- *  returns to into the reader. Anything else is the explorer's, as it always
- *  was, when the explorer is open on that session. */
+/** Route app-file events to Source only while it is open. After Source
+ * closes, discard its events instead of converting the listing beneath
+ * the app into a file reader. Route other events to their session's explorer. */
 function readerRoute(s: NavigationState, modelId: string, path: string): 'source' | 'files' | null {
   const a = s.app;
   if (a && a.modelId === modelId && a.path === path) return a.source ? 'source' : null;
@@ -412,28 +385,22 @@ function readerRoute(s: NavigationState, modelId: string, path: string): 'source
   return mine(s, modelId) ? 'files' : null;
 }
 
-/** Whether `(modelId, path)` is the read a closed Source left behind. */
 function isOrphan(s: NavigationState, modelId: string, path: string): boolean {
   const o = s.orphanRead;
   return o !== undefined && o.modelId === modelId && o.path === path;
 }
 
-/** `s` without the orphaned Source read, because a newer ask has superseded
- *  it on the wire: `Conn.sendRead` holds one read at a time and drops a
- *  superseded one's answer, deadline and queued follow-up.
- *
- *  **Only a new ask clears it, never the answer it was waiting for.** A
- *  Source opened twice queues a second read one deep behind the first, and the
- *  first answer releases it: clearing on that answer would let the follow-up's
- *  release, window or silence through to the listing. Until the explorer asks
- *  for something, every event naming that pair is the orphan's. */
+/** The function clears orphan tracking only when a new read supersedes it. `Conn.sendRead`
+ * holds one active read and drops superseded answers, deadlines, and queued
+ * follow-ups. Do not clear on an answer: reopening Source can queue another
+ * read for the same file, released by that first answer. Clearing then would
+ * route the follow-up's release, window, or deadline into the listing. */
 function withoutOrphan(s: NavigationState): NavigationState {
   if (s.orphanRead === undefined) return s;
   const { orphanRead: _o, ...rest } = s;
   return rest;
 }
 
-/** `s` with `f` applied to the reader `route` names. */
 function inReader(
   s: NavigationState, route: 'source' | 'files', f: <T extends ReaderHost>(host: T) => T,
 ): NavigationState {
@@ -441,14 +408,9 @@ function inReader(
   return { ...s, files: f(s.files!) };
 }
 
-/** What is waiting, for a read that has gone out for `path`.
- *
- *  A window of the file already open marks the *file* loading: the reader
- *  keeps showing the span it has while the next window arrives, and the rail
- *  must not jump to the top of a file it is halfway down. A read for anything
- *  else marks the *listing* loading, since there is nothing in the reader yet
- *  to keep — the folder stays up until the answer turns the screen into the
- *  reader. */
+/** The function marks the existing file loading without resetting its span or scroll rail.
+ * Reads for another path mark the listing loading and keep it displayed until
+ * the answer identifies a directory or file. */
 function arming<T extends ReaderHost>(host: T, path: string): T {
   const here = host.file;
   return here && here.path === path
@@ -456,26 +418,20 @@ function arming<T extends ReaderHost>(host: T, path: string): T {
     : { ...host, loading: true, error: undefined };
 }
 
-/** Asks for a window of one file, from `offset` — a tap on a file row, or the
- *  top of a file a path named. The span already on screen is left standing;
- *  what becomes of it is decided by the answer, in `fileWindow`. */
+/** The transition preserves the displayed span until `fileWindow` interprets the answer. */
 export function readFile(
   s: NavigationState, modelId: string, path: string, offset: number,
 ): Transition<NavigationState> {
   if (!s.files) return { state: s, effects: [] };
   return {
-    state: { ...withoutOrphan(s), files: arming({ ...s.files, pathLink: undefined }, path) },
+    state: { ...withoutOrphan(s), files: arming({ ...s.files, pathLink: undefined, readerReturn: undefined }, path) },
     effects: [{ kind: 'send-read', modelId, path, offset }],
   };
 }
 
-/** Asks for the window that continues the span, in either direction.
- *
- *  The answer has to abut what is held or `admit` discards it, so this is only
- *  ever raised with an offset the span itself named — `nextRequest` in
- *  `views/reader-span.ts` is what computes one. A jump is the other event,
- *  below, and taking this one for a jump is exactly the mistake that leaves a
- *  reader that will not move. */
+/** Request offsets computed by `nextRequest` in `views/reader-span.ts`.
+ * Continuation windows must abut the span or refill a spacer for `admit` to
+ * accept them. Use `readJump` for arbitrary offsets or the reader will not move. */
 export function readWindow(s: NavigationState, e: ReadWindowAsk): Transition<NavigationState> {
   const route = readerRoute(s, e.modelId, e.path);
   if (!route) return { state: s, effects: [] };
@@ -485,16 +441,9 @@ export function readWindow(s: NavigationState, e: ReadWindowAsk): Transition<Nav
   };
 }
 
-/** Goes somewhere else in the file: the rail, carried and let go.
- *
- *  **The span is emptied here, at request time, and not when the answer
- *  arrives.** A window from the far side of a file does not touch what is
- *  held, so `admit` would discard it as a piece of no span — correctly — and
- *  the reader would sit on the text it already had while the ball pointed
- *  somewhere else. Emptying first gives the answer somewhere to land.
- *
- *  `path` and `total` survive, so the screen stays the reader for this file
- *  rather than blinking back to the folder while the jump is in flight. */
+/** The transition clears the span before sending a scrubber jump. Otherwise `admit` rejects
+ * a distant, noncontiguous window and leaves old text under the new rail
+ * position. Retain `path` and `total` so the reader stays open while loading. */
 export function readJump(s: NavigationState, e: ReadWindowAsk): Transition<NavigationState> {
   const route = readerRoute(s, e.modelId, e.path);
   if (!route) return { state: s, effects: [] };
@@ -516,26 +465,18 @@ export function readJump(s: NavigationState, e: ReadWindowAsk): Transition<Navig
   };
 }
 
-/** A read that had queued behind another for the same file has just gone out.
- *
- *  Nothing is sent from here — the frame is already on the wire — and the
- *  whole of what this does is put the waiting back. The answer that released
- *  the queue has just cleared `loading`, and a queue release is the one
- *  dispatch that does not run through an effect of its own, so without this
- *  the window now outstanding is one nothing on screen says was asked for. */
+/** A queued read has been sent by the connection. Its predecessor's answer
+ * cleared `loading`, so restore loading here without sending another frame.
+ * Queue release has no send effect that would otherwise update that flag. */
 export function readReleased(s: NavigationState, e: ReadReleasedEvent): Transition<NavigationState> {
   const route = readerRoute(s, e.modelId, e.path);
   if (!route) return { state: s, effects: [] };
   return { state: inReader(s, route, (host) => arming(host, e.path)), effects: [] };
 }
 
-/** What the reader reports once it has stopped moving.
- *
- *  `keepNear` is the end of the span the operator is at; `heights` is what each
- *  drawn window measured, which is a fact only a laid-out screen has. Both
- *  travel in the ask rather than being written onto the span by the view: every
- *  field of a window is readonly precisely so that the screen drawing one
- *  cannot edit it. */
+/** After scrolling stops, the view reports its nearest span edge and measured
+ * window heights. Pass measurements through events rather than mutating
+ * readonly windows from the view. Only laid-out DOM can supply these heights. */
 export interface ReaderIdleAsk {
   readonly modelId: string;
   readonly path: string;
@@ -543,19 +484,11 @@ export interface ReaderIdleAsk {
   readonly heights: readonly WindowHeight[];
 }
 
-/** Takes text away from the windows furthest from where the operator is
- *  reading, and records what the rest measured so the gaps hold their room.
- *
- *  **The one caller of `evict`, and it is raised only from stillness.** An
- *  answer landing must never evict: dropping a window moves everything below
- *  it, the correction is a write to `scrollTop`, and a write to `scrollTop`
- *  during an iOS momentum scroll stops the gesture under the finger. It is also
- *  the wrong moment arithmetically — mid-scroll there is no settled layout to
- *  measure, so the spacers left behind would hold guesses.
- *
- *  A report about a file the explorer has moved on from is dropped, for the
- *  reason every answer here is: the timer that raised it was armed on a screen
- *  the operator may already have left. */
+/** Evict distant text only after scrolling stops, retaining measured spacer
+ * heights. Never evict on answer arrival: removing a window requires a
+ * `scrollTop` correction, which interrupts iOS momentum scrolling. Mid-scroll
+ * layout is also unsettled and cannot supply reliable spacer measurements.
+ * Drop delayed idle events after the reader has moved to another file. */
 export function readerIdle(s: NavigationState, e: ReaderIdleAsk): Transition<NavigationState> {
   const route = readerRoute(s, e.modelId, e.path);
   const prev: ReaderHost | null | undefined = route === 'source' ? s.app?.source
@@ -576,56 +509,40 @@ export function readerIdle(s: NavigationState, e: ReaderIdleAsk): Transition<Nav
   return { state: inReader(s, route, (host) => ({ ...host, file: { ...here, ...next } })), effects: [] };
 }
 
-/** Goes to a path the operator typed, whose kind nothing here knows.
- *
- *  **One ask, with no offset.** The control plane resolves the path and answers
- *  with a listing or with the top of a file, and which of the two it was is
- *  read off the answer below. Nothing probes and nothing retries — an earlier
- *  contract asked for a listing and re-asked on the error it came back with,
- *  which cost two round trips and put a refusal on screen for the most ordinary
- *  thing a person does with a path field.
- *
- *  `file` is deliberately left standing. Clearing it would drop out of the
- *  reader and back into it for a path naming a sibling file, which is the
- *  commonest thing this field is used for. */
+/** Send one read without an offset and let the server resolve a typed path
+ * to a directory or file. A browse-then-retry approach costs two round trips
+ * and briefly displays a refusal for valid file paths. Preserve `file` until
+ * the answer to avoid flashing the folder when opening a sibling file. */
 export function openPath(s: NavigationState, modelId: string, path: string): Transition<NavigationState> {
   if (!s.files) return { state: s, effects: [] };
   return {
-    state: { ...withoutOrphan(s), files: { ...s.files, pathLink: undefined, loading: true, error: undefined } },
+    state: {
+      ...withoutOrphan(s),
+      files: { ...s.files, pathLink: undefined, readerReturn: undefined, loading: true, error: undefined, typed: path },
+    },
     effects: [{ kind: 'send-read', modelId, path }],
   };
 }
 
-/** Whether an answer belongs to the explorer that is open.
- *
- *  A late answer cannot reopen an explorer the operator has closed, and one
- *  about a different session cannot land on this one — the control channel is
- *  per device, not per screen, and a read outstanding when they left a session
- *  is answered after they have opened another. */
+/** The control channel is per device, not per screen. Ignore answers after
+ * the explorer closes or switches sessions so late responses cannot reopen
+ * it or replace another session's listing. */
 function mine(s: NavigationState, modelId: string): FilesState | null {
   return s.files && s.files.modelId === modelId ? s.files : null;
 }
 
-/** A directory the server listed, or refused.
- *
- *  A refusal keeps everything the last listing established and lands only the
- *  sentence, exactly as `listing` does on the browse screen: the server never
- *  resolved a directory to describe, so `path` here is the request echoed back
- *  and replacing the view with it would move the operator somewhere that does
- *  not exist.
- *
- *  A listing that *was* served clears `file`, because a listing is the answer
- *  to a question about a directory and the screen for one is not the reader.
- *  It also asks for the location to be written down — on the answer and never
- *  on the tap, so a path that was refused is not somewhere the explorer
- *  reopens onto. */
+/** A refused listing echoes an unresolved path. Preserve the last directory
+ * and annotate its error rather than navigating to a nonexistent location.
+ * Successful listings close the file reader and persist the location only
+ * after the answer, so refused paths are never restored on reopening. */
 export function fileListing(s: NavigationState, e: FileListingEvent): Transition<NavigationState> {
   const prev = mine(s, e.modelId);
   if (!prev) return { state: s, effects: [] };
   if (e.error !== undefined) {
     const fallback = pathLinkRefused(s, e.path, e.error);
     if (fallback) return fallback;
-    return { state: { ...s, files: { ...prev, error: e.error, loading: false } }, effects: [] };
+    const { typed: _t, ...kept } = prev;
+    return { state: { ...s, files: { ...kept, error: e.error, loading: false } }, effects: [] };
   }
   return {
     state: {
@@ -643,33 +560,18 @@ export function fileListing(s: NavigationState, e: FileListingEvent): Transition
   };
 }
 
-/** A window of one file, or a file the server would not read.
- *
- *  A window that continues the span is admitted into it; one that belongs to
- *  another file starts a fresh span. What decides which is the path the answer
- *  names, never the offset it carries — the reader can hold a span from the
- *  middle of a file, and a sequence number is not what says a window is new.
- *
- *  **A refusal means two different things and is recorded in two places.**
- *  With nothing on screen it is about the file itself — `not_text` and
- *  `too_large` are facts about what the operator tapped — and the reader is
- *  the screen that says them, with the file's size, which on a refusal is the
- *  only thing left known about it. With a span already held it is the answer
- *  to a request at one edge of that span, and the text stays: the edge is
- *  marked dead, with the word that killed it, so the reader stops asking a
- *  file that ends where it said it does and the screen has something to tell
- *  the operator about that edge — replacing a readable span with a refusal
- *  sentence would take away what the operator was reading.
- *
- *  A refusal is not written down as a location either way, since reopening
- *  onto a file that cannot be read would greet the operator with the refusal
- *  and nothing else. */
+/** The transition matches spans by path, not offset or sequence: existing text may begin in
+ * the middle of a file. Start a fresh span only when the file changes.
+ * With no text held, a refusal describes the whole file and retains its size
+ * for display. With text held, preserve it and mark the refused edge or
+ * spacer so the reader stops retrying that range and can explain the failure.
+ * Never persist refused locations, which would reopen onto only an error. */
 export function fileWindow(s: NavigationState, e: FileWindowEvent): Transition<NavigationState> {
   const route = readerRoute(s, e.modelId, e.path);
   if (!route) return { state: s, effects: [] };
   if (route === 'files' && s.files?.pathLink?.error !== undefined) {
-    // A parent can itself have been replaced by a regular file. Keep walking:
-    // the fallback promises a folder, not another file's contents.
+    // A parent may have become a regular file. Continue toward a folder
+    // rather than displaying that file as the fallback.
     const fallback = pathLinkRefused(s, e.path, s.files.pathLink.error);
     if (fallback) return fallback;
   }
@@ -677,29 +579,48 @@ export function fileWindow(s: NavigationState, e: FileWindowEvent): Transition<N
     const fallback = pathLinkRefused(s, e.path, readRefusalSentence(e.refused));
     if (fallback) return fallback;
   }
+  if (route === 'files' && s.files?.typed === askedPath(e) && e.offset === 0) return typedFileLanded(s, e);
   return {
     state: inReader(s, route, (host) => ({ ...landed(host, e), ...(route === 'files' ? { pathLink: undefined } : {}) })),
-    // Only the explorer remembers where it was: Source is a view of the app's
-    // own file, and reopening the explorer onto it would open the reader on a
-    // page the operator tapped to run.
+    // Persist explorer locations only. Source displays the app's own file,
+    // which must not become the explorer's next restored location.
     effects: e.refused === undefined && route === 'files'
       ? [{ kind: 'save-explorer-location', modelId: e.modelId, path: e.path }]
       : [],
   };
 }
 
-/** `host` with the window `e` landed in its span — `fileWindow`'s rules. */
+/** The first answer to a typed path that names a file. Every text file
+ * opens in the editor, from its own folder. One the editor would not take
+ * (too large, or refused) stays in today's reader. */
+function typedFileLanded(s: NavigationState, e: FileWindowEvent): Transition<NavigationState> {
+  const { typed: _t, file: _f, pathLink: _p, readerReturn: _r, ...listingOnly } = s.files!;
+  if (e.refused !== undefined || e.total > EDIT_MAX_BYTES) {
+    const files: FilesState = landed<FilesState>({ ...listingOnly }, e);
+    const marked = e.refused === undefined && files.file ? { ...files, file: { ...files.file, tooLargeToEdit: true as const } } : files;
+    return {
+      state: { ...s, files: marked },
+      effects: e.refused === undefined ? [{ kind: 'save-explorer-location', modelId: e.modelId, path: e.path }] : [],
+    };
+  }
+  const base: NavigationState = { ...s, files: { ...listingOnly, loading: false } };
+  // The editor keeps the typed name, a link's included, and Back returns to
+  // that name's folder.
+  const path = askedPath(e);
+  const opened = openFileInEditor(base, e.modelId, path, { kind: 'listing', folder: parentOf(path) },
+    { rendered: hasRenderedView(path) });
+  // This window is the editor's first, so the read the open asks for is not sent.
+  return editorWindow(opened.state, e);
+}
+
 function landed<T extends ReaderHost>(host: T, e: FileWindowEvent): T {
   const here = host.file;
-  // `total` comes off every answer, including a refusal's: it is the file's
-  // size as of this read, and a file being appended to is the ordinary case.
+  // Refresh size even on refusal: files may grow between reads.
   const held: Span = here && here.path === e.path
     ? { ...here, total: e.total }
     : emptySpan(e.modelId, e.path, e.total);
-  // Which of the three things a refusal is about is decided by what the
-  // offset names, not by where it sits relative to the span: a refill asks for
-  // a spacer *inside* the span, so comparing against `spanHi` alone files it
-  // against the top edge wherever the hole really is.
+  // Refills name spacers inside the span. Classifying every offset below
+  // `spanHi` as a top-edge refusal would mark the wrong range.
   const spacer = held.windows.some((w) => w.offset === e.offset && w.text === undefined);
   const span = e.refused !== undefined
     ? (held.windows.length === 0
@@ -715,8 +636,8 @@ function landed<T extends ReaderHost>(host: T, e: FileWindowEvent): T {
     ...host,
     file: {
       ...span,
-      // Only a refusal with nothing to show is the screen; an edge that
-      // has run out is inside the span above.
+      // Whole-file refusals replace only empty readers. Edge and refill
+      // refusals remain in the span so existing text stays readable.
       refused: span.windows.length === 0 ? e.refused : undefined,
       loading: false,
     },
@@ -725,34 +646,30 @@ function landed<T extends ReaderHost>(host: T, e: FileWindowEvent): T {
   };
 }
 
-/** A read that was never answered.
- *
- *  Said out loud rather than left as a spinner. Both `loading` flags are
- *  cleared, not one: a scrub that goes unanswered leaves the *file* waiting,
- *  and a tap on a row leaves the listing waiting, and the deadline does not
- *  know which of the two it is answering for. */
+/** Replace the spinner with deadline feedback. Clear both loading flags:
+ * scrubbing loads the file, while a row tap loads the listing, and this
+ * event does not identify which operation timed out. */
 export function readUnanswered(s: NavigationState, e: ReadUnansweredEvent): Transition<NavigationState> {
   const route = readerRoute(s, e.modelId, e.path);
   if (!route) return { state: s, effects: [] };
-  return { state: inReader(s, route, (host) => settled(host, NO_ANSWER)), effects: [] };
+  // A typed path that got no answer is no longer waiting for one.
+  const base = route === 'files' && s.files?.typed !== undefined
+    ? { ...s, files: (({ typed: _t, ...f }) => f)(s.files) } : s;
+  return { state: inReader(base, route, (host) => settled(host, NO_ANSWER)), effects: [] };
 }
 
-/** An answer that arrived in a shape this build cannot read. A different
- *  outcome from silence and given a different sentence, because "nothing came
- *  back" invites asking again and this does not. */
+/** Distinguish unreadable responses from no response: only the latter
+ * message advises another attempt. */
 export function filesError(s: NavigationState): Transition<NavigationState> {
-  // The event names no file. With Source open the read in flight is Source's:
-  // the connection holds one read at a time, and Source's superseded any
-  // other.
-  // With a closed Source's read still out, the answer that would not parse is
-  // that read's — no explorer ask has superseded it — and nobody's to show.
+  // This event names no file. Open Source owns the connection's one read
+  // and supersedes explorer reads. A read from closed Source remains orphaned
+  // until another request supersedes it, so its parse error has no screen target.
   if (!s.app?.source && s.orphanRead !== undefined) return { state: s, effects: [] };
   const route = s.app?.source ? 'source' : s.files ? 'files' : null;
   if (!route) return { state: s, effects: [] };
   return { state: inReader(s, route, (host) => settled(host, UNREADABLE_ANSWER)), effects: [] };
 }
 
-/** Nothing is in flight any more, and this is why. */
 function settled<T extends ReaderHost>(host: T, error: string): T {
   return {
     ...host,
@@ -762,30 +679,15 @@ function settled<T extends ReaderHost>(host: T, error: string): T {
   };
 }
 
-/* ---------------------------------------------------------------------------
- * The preview: one file shown as the document it is.
- *
- * Opened from a row that already knows what it is — the explorer routes a
- * PDF here instead of into the reader — and closed back onto the
- * listing it was opened from, which is still loaded underneath.
- *
- * Two outcomes and no third. The answer says where the document can be
- * fetched; the silence says nothing at all, because there is no refusal shape
- * for a preview on the wire. The one refusal that does exist is taken here,
- * before anything is sent, and only because the size is already known.
- * ------------------------------------------------------------------------- */
+/* The explorer routes PDF rows to a preview and retains the listing for
+ * Back. Preview-specific replies contain a fetch capability, with no refusal
+ * detail. Failures therefore produce deadline feedback. Known oversized files
+ * can instead be refused locally before sending. */
 
-/** Asks for a preview of one file, or refuses it on the size the row carried.
- *
- *  **The ceiling is checked here rather than at the server's leisure.** A file
- *  over `PREVIEW_MAX_BYTES` is refused by the opener, and that refusal reaches
- *  the phone as nothing whatever — the wire cannot say it — so asking would
- *  spend a round trip to arrive at a ten-second deadline whose sentence could
- *  not name the size. Refused here, the operator is told how big the file is
- *  and what to do instead, immediately.
- *
- *  `total` is the size the listing gave, carried into the state so the screen
- *  can say it before any answer arrives and so a refusal has a number. */
+/** The transition rejects files exceeding the mirrored `PREVIEW_MAX_BYTES` locally. The
+ * server cannot return preview-specific size feedback, so sending would
+ * consume a round trip and end in a deadline message without the size.
+ * Retain the listing's `total` for immediate size and refusal display. */
 export function openPreview(
   s: NavigationState, modelId: string, path: string, total: number,
 ): Transition<NavigationState> {
@@ -801,34 +703,26 @@ export function openPreview(
   };
 }
 
-/** Back to the listing underneath. The explorer is left exactly as it was:
- *  the folder is still loaded, so returning to it costs nothing. */
+/** Return to the retained listing without fetching it again. */
 export function closePreview(s: NavigationState): Transition<NavigationState> {
   return { state: { ...s, preview: null }, effects: [] };
 }
 
-/** Whether an answer belongs to the preview that is open — `mine`'s reasoning
- *  one screen up. The control channel is per device, not per screen, and an
- *  answer outstanding when the operator closed the screen must not reopen it.
- *
- *  Matched on the session and not on the path: `Conn` holds one outstanding
- *  preview and supersedes it, and the answer it emits carries the model id it
- *  asked under rather than the one the frame named. */
+/** The function ignores late replies after closing or replacing a preview. Match the
+ * session only: `Conn` supersedes its single outstanding preview and emits
+ * the request's model id rather than trusting the response's model id. */
 function minePreview(s: NavigationState, modelId: string): PreviewState | null {
   return s.preview && s.preview.modelId === modelId ? s.preview : null;
 }
 
-/** Where the document can be fetched, and what it turned out to be.
- *
- *  `kind` is the server's word and replaces nothing this end guessed: the
- *  explorer routed the tap by the name's extension, which decides which screen
- *  opens, and the server decided from the file's first bytes that it is a PDF.
- *  A file that is not one gets no answer at all, and the deadline speaks. */
+/** The extension selects the preview screen, but the server identifies PDF
+ * content from its first bytes. Store that server-supplied kind and token.
+ * Non-PDF content yields no ready answer and ends in deadline feedback. */
 export function previewReady(
   s: NavigationState, e: Extract<ConnEvent, { kind: 'preview-ready' }>,
 ): Transition<NavigationState> {
   const prev = minePreview(s, e.modelId);
-  if (!prev) return { state: s, effects: [] };
+  if (!prev) return withPdfAsk(s, e.modelId, { token: e.token });
   return {
     state: {
       ...s,
@@ -840,46 +734,69 @@ export function previewReady(
   };
 }
 
-/** Nothing came back.
- *
- *  The whole of what four distinct server-side failures produce — no preview
- *  socket configured, no free worker on the control plane, a path the opener
- *  will not serve, a descriptor handoff that failed — because none of them has
- *  a frame to arrive in. It is recorded as an outcome rather than left as a
- *  screen still saying it is opening: the deadline firing is the only thing
- *  that separates any of those from waiting forever. */
+/** An unavailable preview socket, busy control-plane worker, rejected path,
+ * or failed descriptor handoff supplies no preview-specific failure detail.
+ * Record deadline feedback so the screen does not remain opening forever. */
 export function previewUnanswered(
   s: NavigationState, e: Extract<ConnEvent, { kind: 'preview-unanswered' }>,
 ): Transition<NavigationState> {
   const prev = minePreview(s, e.modelId);
-  if (!prev) return { state: s, effects: [] };
+  if (!prev) return withPdfAsk(s, e.modelId, { unanswered: true });
   return { state: { ...s, preview: { ...prev, unanswered: true } }, effects: [] };
 }
 
+/** The answer to the PDF a `.tex` file's App view asked for. `Conn` keeps
+ * one preview outstanding, and the preview screen and the file screen are
+ * never open together, so the resident identifies the ask. Only an ask
+ * still waiting takes it. */
+function withPdfAsk(s: NavigationState, modelId: string, answer: PdfAsk): Transition<NavigationState> {
+  const ed = s.editor;
+  if (!ed || ed.modelId !== modelId || !s.rendered || !ed.pdf
+    || ed.pdf.token !== undefined || ed.pdf.unanswered) return { state: s, effects: [] };
+  return { state: { ...s, editor: { ...ed, pdf: answer } }, effects: [] };
+}
 
-/* ---------------------------------------------------------------------------
- * The app screen: one folder of a resident's, opened as an app and framed on
- * its own origin.
- *
- * Opened from the explorer (a folder holding `tunel-app.toml`, or a page row)
- * and closed back onto the screen it was opened from, which stays loaded
- * underneath. Every send — the tap, and the automatic reopens on a return to
- * the page or a reconnect — records its nonce, and an answer is matched
- * against that nonce alone.
- * ------------------------------------------------------------------------- */
+/** The in-app viewer could not fetch or draw the document behind `token`.
+ * It says so the way an ask that got no answer does. A failure from a frame
+ * that has since been replaced changes nothing. */
+export function pdfFailed(s: NavigationState, token: string): Transition<NavigationState> {
+  const p = s.preview;
+  if (p && p.token === token) {
+    const { token: _t, ...rest } = p;
+    return { state: { ...s, preview: { ...rest, unanswered: true } }, effects: [] };
+  }
+  const ed = s.editor;
+  if (ed?.pdf?.token === token) return { state: { ...s, editor: { ...ed, pdf: { unanswered: true } } }, effects: [] };
+  return { state: s, effects: [] };
+}
+
+/** A `.tex` file's App view is shown: ask for its PDF afresh, since every
+ * view mounts a new frame. Without a confirmed PDF it waits for the answer
+ * to the sibling's resolve. */
+function askPdf(s: NavigationState): Transition<NavigationState> {
+  const ed = s.editor;
+  const pdf = ed ? pdfSiblingOf(ed) : null;
+  if (!ed || pdf === null || !s.rendered) return { state: s, effects: [] };
+  return {
+    state: { ...s, editor: { ...ed, pdf: {} } },
+    effects: [{ kind: 'send-preview', modelId: ed.modelId, path: pdf }],
+  };
+}
+
+
+/* Frame an explorer folder containing `tunel-app.toml`, or a page, on its
+ * own origin. Keep the originating screen loaded for Back. Every send,
+ * including automatic reopens on page return or reconnect, records a nonce.
+ * Match answers only against the newest nonce. */
 
 export type AppReadyEvent = Extract<ConnEvent, { kind: 'app-ready' }>;
 export type AppRefusedEvent = Extract<ConnEvent, { kind: 'app-refused' }>;
 export type AppBoundaryEvent = Extract<ConnEvent, { kind: 'app-refused-boundary' }>;
 export type AppUnansweredEvent = Extract<ConnEvent, { kind: 'app-unanswered' }>;
 
-/** Opens a folder as an app on a fresh screen.
- *
- *  `screen` is the new screen's id, 128 random bits in hex, minted by the
- *  caller because this tree may not touch `crypto`. A new open from the
- *  explorer is always a new screen, so a late `close_app` for an earlier one
- *  cannot stop this app. `openNonce` is empty until the shell records the
- *  send's nonce (`appOpenSent`). */
+/** The caller generates a fresh 128-bit hex `screen` id because the pure
+ * model cannot use `crypto`. A late `close_app` from an older screen must not
+ * stop this app. Keep `openNonce` empty until `appOpenSent` records the send. */
 export function openApp(
   s: NavigationState, modelId: string, path: string, screen: string,
 ): Transition<NavigationState> {
@@ -890,10 +807,9 @@ export function openApp(
   return { state: { ...s, app }, effects: [{ kind: 'send-open-app', modelId, path, screen }] };
 }
 
-/** Asks again for the app on screen, keeping its screen id: a return to the
- *  page, or the link coming back. What was showing stays until the answer
- *  says otherwise — `started` decides whether the frame reloads — but an
- *  earlier refusal or silence is cleared, since this ask may well succeed. */
+/** The transition reuses the screen id on page return or reconnect. Preserve the displayed
+ * app until the answer, whose `started` flag determines frame reload. Clear
+ * prior refusals and deadlines because the new request may succeed. */
 export function reopenApp(s: NavigationState): Transition<NavigationState> {
   const a = s.app;
   if (!a) return { state: s, effects: [] };
@@ -904,21 +820,18 @@ export function reopenApp(s: NavigationState): Transition<NavigationState> {
   };
 }
 
-/** Records the nonce a send went out under, for the screen it was sent for.
- *  A screen closed or replaced in the meantime is left alone. */
+/** The transition does not attach a sent nonce to a screen closed or replaced during sending. */
 export function appOpenSent(s: NavigationState, screen: string, nonce: string): NavigationState {
   if (!s.app || s.app.screen !== screen) return s;
   return { ...s, app: { ...s.app, openNonce: nonce } };
 }
 
-/** The app screen whose newest open an answer names, or null. */
 function mineApp(s: NavigationState, nonce: string): AppScreenState | null {
   return s.app && s.app.openNonce !== '' && s.app.openNonce === nonce ? s.app : null;
 }
 
-/** The app is ready at `origin`. `started: true` moves `generation`, which
- *  is what reloads the frame; `false` means the process was already running
- *  and whatever the frame holds is still good. */
+/** Increment `generation` only for `started: true`, triggering frame reload
+ * after a new process starts. Reuse the frame for an already running process. */
 export function appReady(s: NavigationState, e: AppReadyEvent): Transition<NavigationState> {
   const a = mineApp(s, e.nonce);
   if (!a) return { state: s, effects: [] };
@@ -935,8 +848,7 @@ export function appReady(s: NavigationState, e: AppReadyEvent): Transition<Navig
   };
 }
 
-/** The app did not open. `superseded` changes nothing: it says a newer open
- *  replaced this one, and the screen is already waiting on that. */
+/** The transition ignores `superseded`: a newer open request already replaced this one. */
 export function appRefused(s: NavigationState, e: AppRefusedEvent): Transition<NavigationState> {
   const a = mineApp(s, e.nonce);
   if (!a || e.reason === 'superseded') return { state: s, effects: [] };
@@ -950,7 +862,7 @@ export function appRefused(s: NavigationState, e: AppRefusedEvent): Transition<N
   };
 }
 
-/** The boundary turned the open away; nothing else is coming for it. */
+/** A boundary refusal terminates the open without an app-ready answer. */
 export function appBoundaryRefused(s: NavigationState, e: AppBoundaryEvent): Transition<NavigationState> {
   const a = mineApp(s, e.nonce);
   if (!a) return { state: s, effects: [] };
@@ -958,7 +870,6 @@ export function appBoundaryRefused(s: NavigationState, e: AppBoundaryEvent): Tra
   return { state: { ...s, app: { ...rest, boundary: e.reason } }, effects: [] };
 }
 
-/** Nothing came back inside the connection's deadline. */
 export function appUnanswered(s: NavigationState, e: AppUnansweredEvent): Transition<NavigationState> {
   const a = mineApp(s, e.nonce);
   if (!a) return { state: s, effects: [] };
@@ -966,57 +877,28 @@ export function appUnanswered(s: NavigationState, e: AppUnansweredEvent): Transi
   return { state: { ...s, app: { ...rest, unanswered: true } }, effects: [] };
 }
 
-/** Source: the tapped file's text, in the reader, over the app — which stays
- *  where it is, framed and running, so Back from Source finds whatever the
- *  operator was doing in it. One ordinary read of the top of the file; every
- *  answer, refill and silence after it lands in `app.source` (`readerRoute`),
- *  never in the listing underneath. Asked afresh each time it opens. */
-export function openAppSource(s: NavigationState): Transition<NavigationState> {
-  const a = s.app;
-  if (!a || a.source) return { state: s, effects: [] };
-  return {
-    // Its own read takes over from any read a previous Source left behind:
-    // the same file, so whatever answers lands here.
-    state: { ...withoutOrphan(s), app: { ...a, source: { loading: true } } },
-    effects: [{ kind: 'send-read', modelId: a.modelId, path: a.path, offset: 0 }],
-  };
-}
-
-/** Back from Source, to the app. Nothing is sent: the app was never left. A
- *  window still on its way is dropped when it lands (`readerRoute`). */
-export function closeAppSource(s: NavigationState): Transition<NavigationState> {
-  const a = s.app;
-  if (!a || !a.source) return { state: s, effects: [] };
-  const { source: _source, ...rest } = a;
-  return { state: { ...orphaning(s, a), app: rest }, effects: [] };
-}
-
-/** `s` marking `a`'s Source read as orphaned, if it may still be out — Source
- *  was waiting on the first window or on another one. */
+/** The function tracks a pending initial or continuation Source read after its screen closes. */
 function orphaning(s: NavigationState, a: AppScreenState): NavigationState {
   const src = a.source;
   const out = src !== undefined && (src.loading === true || src.file?.loading === true);
   return out ? { ...s, orphanRead: { modelId: a.modelId, path: a.path } } : s;
 }
 
-/** Back: leaves the app screen for the one it was opened from, and tells
- *  `tunel-cp` this screen is gone, which cancels an open still in flight and
- *  stops the app. */
+/** Notify `tunel-cp` on leaving the app screen so it cancels a pending open
+ * and stops the app. Restore the retained originating screen. */
 export function closeApp(s: NavigationState): Transition<NavigationState> {
   const a = s.app;
   if (!a) return { state: s, effects: [] };
-  const { app: _app, ...rest } = orphaning(s, a);
+  const under = s.editor?.from.kind === 'app' ? fromAppSource(s) : { state: s, effects: [] };
+  const { app: _app, ...rest } = orphaning(under.state, a);
   return {
     state: rest,
-    effects: [{ kind: 'send-close-app', modelId: a.modelId, path: a.path, screen: a.screen }],
+    effects: [...under.effects, { kind: 'send-close-app', modelId: a.modelId, path: a.path, screen: a.screen }],
   };
 }
 
-/** Opens the context sheet over a conversation, and closes it.
- *
- *  Leaving the session closes it too (see `back` and `openSession`): a sheet
- *  restored over a different conversation would be asking about a session the
- *  operator is no longer looking at. */
+/** The `back` and `openSession` transitions clear `compactFor` when leaving
+ * a conversation so its context sheet cannot reappear over another conversation. */
 export function openCompact(s: NavigationState, id: string): Transition<NavigationState> {
   return { state: { ...s, compactFor: id }, effects: [] };
 }
@@ -1026,14 +908,9 @@ export function closeCompact(s: NavigationState): Transition<NavigationState> {
 }
 
 
-/** Opens the model sheet over a conversation, and closes it.
- *
- *  `openCompact`'s shape and its reasons, including that leaving the session
- *  closes it (see `back` and `openSession`). The two sheets are not made
- *  mutually exclusive here: each is opened by its own control in the same bar,
- *  and a rule that closed one when the other opened would be state this file
- *  invents rather than state the operator asked for. The session view draws
- *  whichever is set, and nothing can set both without two taps. */
+/** Session navigation clears the model sheet, as for the context sheet.
+ * The sheets have independent controls and state. Do not add mutual exclusion
+ * without a product decision. Opening both requires two separate taps. */
 export function openModelPicker(s: NavigationState, id: string): Transition<NavigationState> {
   return { state: { ...s, modelPickerFor: id }, effects: [] };
 }
@@ -1043,16 +920,12 @@ export function closeModelPicker(s: NavigationState): Transition<NavigationState
 }
 
 
-/** Opens the settings screen over the list, and closes it.
- *
- *  Every other opener clears it (see `openSession`, `openBrowser` and `back`),
- *  so two screens can never both believe they own the root — the render order
- *  in `app.ts` would silently pick one and the other's state would sit there
- *  invisible. */
+/** Session, browser, and Back navigation clear Settings. Otherwise `app.ts`
+ * render precedence could hide one open screen while retaining its state. */
 export function openSettings(s: NavigationState): Transition<NavigationState> {
   return {
     state: {
-      ...s, openModel: null,
+      ...withoutEditor(s), openModel: null,
       conversationPane: 'conversation', spawnedStack: [],
       browsing: null, files: null, found: null, preview: null, settings: true,
       compactFor: null, modelPickerFor: null,
@@ -1063,4 +936,631 @@ export function openSettings(s: NavigationState): Transition<NavigationState> {
 
 export function closeSettings(s: NavigationState): Transition<NavigationState> {
   return { state: { ...s, settings: false }, effects: [] };
+}
+
+
+/* The editor. One file is open at a time, wherever it is shown, and it
+ * loads whole through windowed reads from offset 0. Leaving the file is
+ * the only save: every way out goes through `leaveEditor`, which writes the
+ * edits first and holds the leave until the save's answer. */
+
+/** What the app layer reads from the editor, once and synchronously, at the
+ * moment of a leave. `save` is prepared only when the edit is saveable:
+ * dirty, the file complete and not stuck. */
+export interface EditedReport {
+  readonly dirty: boolean;
+  readonly text: string;
+  readonly save: PreparedSave | null;
+}
+
+/** The report for an editor that is not on screen, such as under a
+ * rendered view: nothing can have been typed since it was last left. */
+export const NOT_EDITED: EditedReport = { dirty: false, text: '', save: null };
+
+export type FileWriteEvent = Extract<ConnEvent, { kind: 'file-write' }>;
+export type WriteUnansweredEvent = Extract<ConnEvent, { kind: 'write-unanswered' }>;
+
+const unchanged = (s: NavigationState): Transition<NavigationState> => ({ state: s, effects: [] });
+
+function isOpen(s: NavigationState, modelId: string, path: string): EditorDoc | null {
+  const ed = s.editor;
+  return ed && ed.modelId === modelId && ed.path === path ? ed : null;
+}
+
+/** Whether a read answer for this file belongs to the editor rather than
+ * the explorer's reader. The editor's file wins: its reads are the newest. */
+export function editorOwnsRead(s: NavigationState, modelId: string, path: string): boolean {
+  return isOpen(s, modelId, path) !== null;
+}
+
+/** A fresh document for a file read from the start, numbered so the screen
+ * replaces an editor holding earlier text for the same file. Comparing
+ * lengths cannot tell: a file that was empty when opened starts at zero. */
+function freshDoc(
+  s: NavigationState, modelId: string, path: string, from: OpenedFrom,
+): { editor: EditorDoc; editorLoads: number } {
+  const load = (s.editorLoads ?? 0) + 1;
+  return { editor: { ...emptyDoc(modelId, path, from), load }, editorLoads: load };
+}
+
+function readAt(modelId: string, path: string, offset: number): Effect {
+  return { kind: 'send-read', modelId, path, offset };
+}
+
+function withDrafts(s: NavigationState, key: string, draft: Draft | undefined): NavigationState {
+  const drafts = { ...s.drafts };
+  if (draft === undefined) delete drafts[key];
+  else drafts[key] = draft;
+  return { ...s, drafts };
+}
+
+function parentOf(path: string): string {
+  return path.slice(0, Math.max(0, path.lastIndexOf('/')));
+}
+
+/** Open a file in the editor. The file already open, if any, goes on the
+ * stack so Back can return to it. `rendered` is the App switch's starting
+ * side, which the caller knows from the file's type. A file opened from an
+ * app's view always starts in the editor. */
+export function openFileInEditor(
+  s: NavigationState, modelId: string, path: string, from: OpenedFrom, opts: { rendered?: boolean } = {},
+): Transition<NavigationState> {
+  const ed = s.editor;
+  const fileStack = ed ? [...s.fileStack, { modelId: ed.modelId, path: ed.path, from: ed.from }] : s.fileStack;
+  return {
+    state: {
+      ...withoutOrphan(s), ...freshDoc(s, modelId, path, from), preview: null,
+      rendered: from.kind === 'app' ? false : (opts.rendered ?? false),
+      fileStack, lastFile: { ...s.lastFile, [modelId]: path },
+    },
+    effects: [readAt(modelId, path, 0)],
+  };
+}
+
+/** A file the editor will not take is shown by today's reader instead,
+ * over the explorer's listing for that resident. */
+function toReader(s: NavigationState, ed: EditorDoc, e: FileWindowEvent, tooLarge: boolean): Transition<NavigationState> {
+  // The reader takes this file's windows from here on.
+  const closed = withoutOrphan(withoutEditor(s));
+  const mark = <T extends { readonly file?: FileSpanState }>(host: T): T =>
+    tooLarge && host.file ? { ...host, file: { ...host.file, tooLargeToEdit: true } } : host;
+  // An app's own file is read over the app, where Back already returns.
+  if (ed.from.kind === 'app' && s.app && s.app.modelId === ed.modelId && s.app.path === ed.path) {
+    return { state: { ...closed, app: { ...s.app, source: mark(landed({}, e)) } }, effects: [] };
+  }
+  const created = !(s.files && s.files.modelId === ed.modelId);
+  const base: FilesState = created ? { modelId: ed.modelId, path: parentOf(ed.path), entries: [] } : s.files!;
+  const files: FilesState = {
+    ...mark(landed({ ...base, pathLink: undefined }, e)),
+    readerReturn: { from: ed.from, stack: s.fileStack, createdListing: created },
+  };
+  return { state: { ...closed, files }, effects: [] };
+}
+
+/** A file opened from a reply whose first window was refused. */
+function linkRefused(s: NavigationState, ed: EditorDoc, e: FileWindowEvent): Transition<NavigationState> {
+  const closed = withoutOrphan(withoutEditor(s));
+  const files: FilesState = { modelId: ed.modelId, path: '', entries: [], loading: true, pathLink: { path: ed.path } };
+  return fileWindow({ ...closed, files }, e);
+}
+
+/** The editor's path answered with a listing: it is a folder, or it is
+ * gone. Show it in the explorer as a path link would: a folder is listed,
+ * and a refusal walks up to the nearest folder that can be, with the error
+ * above it. */
+export function editorListing(s: NavigationState, e: FileListingEvent): Transition<NavigationState> {
+  const ed = isOpen(s, e.modelId, e.path);
+  if (!ed || ed.bytes !== 0 || ed.complete) return unchanged(s);
+  const closed = withoutOrphan(withoutEditor(s));
+  const kept = closed.files && closed.files.modelId === ed.modelId ? closed.files : null;
+  const base: FilesState = kept ?? { modelId: ed.modelId, path: '', entries: [] };
+  return fileListing({ ...closed, files: { ...base, loading: true, pathLink: { path: ed.path } } }, e);
+}
+
+/** Back from the reader showing a file the editor would not take. */
+function readerBack(s: NavigationState, ret: NonNullable<FilesState['readerReturn']>): Transition<NavigationState> {
+  const files = s.files!;
+  const { file: _f, readerReturn: _r, ...listing } = files;
+  const kept: FilesState | null = ret.createdListing ? null : { ...listing, loading: false };
+  switch (ret.from.kind) {
+    case 'listing':
+      if (kept) {
+        return kept.path === ret.from.folder ? { state: { ...s, files: kept }, effects: [] }
+          : listDir({ ...s, files: kept }, files.modelId, ret.from.folder);
+      }
+      return openFiles({ ...s, files: null }, files.modelId, ret.from.folder);
+    case 'file': {
+      const top = ret.stack[ret.stack.length - 1];
+      if (!top) return toChat({ ...s, files: kept }, files.modelId);
+      return {
+        state: {
+          ...withoutOrphan(s), files: kept, ...freshDoc(s, top.modelId, top.path, top.from), rendered: true,
+          fileStack: ret.stack.slice(0, -1), lastFile: { ...s.lastFile, [top.modelId]: top.path },
+        },
+        effects: [readAt(top.modelId, top.path, 0)],
+      };
+    }
+    case 'app':
+      return { state: { ...s, files: kept, rendered: true }, effects: [] };
+    case 'chat':
+      return toChat({ ...s, files: null }, files.modelId);
+  }
+}
+
+/** The reader's Back. For a file the editor would not take, it returns
+ * where that file was opened from. Otherwise it lists the file's folder. */
+export function closeReader(s: NavigationState): Transition<NavigationState> {
+  const files = s.files;
+  if (!files?.file) return unchanged(s);
+  if (files.readerReturn) return readerBack(s, files.readerReturn);
+  return listDir(s, files.modelId, parentOf(files.file.path));
+}
+
+/** Append a window and ask for the next until the file is complete. The
+ * first window decides whether the editor takes the file at all: one over
+ * `EDIT_MAX_BYTES`, or one refused outright, opens in the reader. A later
+ * refusal leaves what was loaded on screen, read-only. */
+export function editorWindow(s: NavigationState, e: FileWindowEvent): Transition<NavigationState> {
+  // Matched by the path the read asked for: the document keeps the name it
+  // was opened under, and saves to it, when that name is a link.
+  const ed = isOpen(s, e.modelId, askedPath(e));
+  if (!ed) return unchanged(s);
+  if (ed.conflict?.comparing) return compareWindow(s, ed, e);
+  if (ed.complete || ed.stuck !== undefined || e.offset !== ed.bytes) return unchanged(s);
+  if (e.refused !== undefined) {
+    // A link from a reply is re-read when tapped. If the file has gone, the
+    // explorer shows the read's error over the nearest folder, as it did
+    // before the editor.
+    if (ed.bytes === 0 && ed.from.kind === 'chat') return linkRefused(s, ed, e);
+    if (ed.bytes === 0) return toReader(s, ed, e, false);
+    return stuckAt(s, ed, e.refused === 'not_text' ? 'not_text' : 'unreadable');
+  }
+  if (e.total > EDIT_MAX_BYTES) {
+    // The file grew past the ceiling while loading. Keep what is held, and
+    // never save it.
+    if (ed.bytes === 0) return toReader(s, ed, e, true);
+    return stuckAt(s, ed, 'unreadable');
+  }
+  const bytes = ed.bytes + e.length;
+  // An empty window short of the size means the file shrank. Stop there:
+  // the save's hash check refuses a file that changed under the read.
+  const complete = bytes >= e.total || e.length === 0;
+  const { unanswered: _u, ...rest } = ed;
+  const editor: EditorDoc = {
+    ...rest, loaded: ed.loaded + e.text, bytes, complete, total: complete ? bytes : e.total,
+  };
+  return {
+    state: { ...s, editor },
+    effects: complete ? [] : [readAt(ed.modelId, ed.path, bytes)],
+  };
+}
+
+/** Loading stopped at a refused window. A partial draft made on the text
+ * held is restored read-only. Any other draft is kept and not applied. */
+function stuckAt(s: NavigationState, ed: EditorDoc, stuck: 'not_text' | 'unreadable'): Transition<NavigationState> {
+  const { unanswered: _u, ...rest } = ed;
+  const doc: EditorDoc = { ...rest, stuck };
+  const draft = s.drafts[draftKey(ed.modelId, ed.path)];
+  if (draft === undefined) return { state: { ...s, editor: doc }, effects: [] };
+  const fit = draft.kind === 'partial' ? partialFit(draft, ed.loaded) : { kind: 'keep' as const };
+  if (fit.kind === 'restore') {
+    return {
+      state: { ...s, editor: shownIf(s, doc) },
+      effects: [{ kind: 'restore-editor-text', modelId: ed.modelId, path: ed.path, text: fit.text }],
+    };
+  }
+  return { state: { ...s, editor: { ...doc, draftUnmatched: true } }, effects: [] };
+}
+
+function compareWindow(s: NavigationState, ed: EditorDoc, e: FileWindowEvent): Transition<NavigationState> {
+  const c = ed.conflict!;
+  const cmp = c.comparing!;
+  if (e.offset !== cmp.bytes) return unchanged(s);
+  const { comparing: _c, ...settledConflict } = c;
+  const { unanswered: _u, ...doc } = ed;
+  if (e.refused !== undefined) {
+    return { state: { ...s, editor: { ...doc, conflict: { ...settledConflict, compareRefused: e.refused } } }, effects: [] };
+  }
+  if (e.total > EDIT_MAX_BYTES) {
+    return { state: { ...s, editor: { ...doc, conflict: { ...settledConflict, diskTooLarge: true } } }, effects: [] };
+  }
+  const text = cmp.text + e.text;
+  const bytes = cmp.bytes + e.length;
+  if (bytes >= e.total || e.length === 0) {
+    return { state: { ...s, editor: { ...doc, conflict: { ...settledConflict, diskText: text } } }, effects: [] };
+  }
+  return {
+    state: { ...s, editor: { ...doc, conflict: { ...c, comparing: { text, bytes } } } },
+    effects: [readAt(ed.modelId, ed.path, bytes)],
+  };
+}
+
+/** A window of the editor's file got no answer, or an answer that could
+ * not be read. Loading pauses until `editorRetry`. */
+export function editorReadUnanswered(s: NavigationState, modelId: string, path: string): Transition<NavigationState> {
+  const ed = isOpen(s, modelId, path);
+  if (!ed || ed.unanswered) return unchanged(s);
+  return { state: { ...s, editor: { ...ed, unanswered: true } }, effects: [] };
+}
+
+/** Whether the editor is waiting on a read, so a read error that names no
+ * file is its own. */
+export function editorLoading(s: NavigationState): boolean {
+  const ed = s.editor;
+  if (!ed) return false;
+  return ed.conflict?.comparing !== undefined || (!ed.complete && ed.stuck === undefined);
+}
+
+/** Ask again for the window that got no answer. */
+export function editorRetry(s: NavigationState): Transition<NavigationState> {
+  const ed = s.editor;
+  if (!ed || !ed.unanswered) return unchanged(s);
+  const { unanswered: _u, ...doc } = ed;
+  const cmp = ed.conflict?.comparing;
+  if (cmp) return { state: { ...s, editor: doc }, effects: [readAt(ed.modelId, ed.path, cmp.bytes)] };
+  if (ed.complete || ed.stuck !== undefined) return { state: { ...s, editor: doc }, effects: [] };
+  return { state: { ...s, editor: doc }, effects: [readAt(ed.modelId, ed.path, ed.bytes)] };
+}
+
+/** The app layer hashed `loaded` once the file was complete. Record the
+ * hash, then meet any kept draft with the loaded file. */
+export function editorHashed(s: NavigationState, modelId: string, path: string, sha256: string): Transition<NavigationState> {
+  const ed = isOpen(s, modelId, path);
+  if (!ed || !ed.complete || ed.stuck !== undefined || ed.baseSha256 !== undefined) return unchanged(s);
+  return applyDraft({ ...s, editor: { ...ed, baseSha256: sha256 } });
+}
+
+/** Mark a restored draft as shown when the editor is on screen to take it. */
+function shownIf(s: NavigationState, doc: EditorDoc): EditorDoc {
+  return s.rendered ? doc : { ...doc, draftShown: true };
+}
+
+/** Meet the open, hashed file with its kept draft, if any. */
+function applyDraft(s: NavigationState): Transition<NavigationState> {
+  const ed = s.editor!;
+  const key = draftKey(ed.modelId, ed.path);
+  const draft = s.drafts[key];
+  if (draft === undefined || ed.baseSha256 === undefined) return { state: s, effects: [] };
+  const fit = draftFitsWhole(draft, ed.loaded, ed.baseSha256);
+  const restore = (text: string): Effect => ({ kind: 'restore-editor-text', modelId: ed.modelId, path: ed.path, text });
+  switch (fit.kind) {
+    case 'drop': {
+      const { failed: _f, ...doc } = ed;
+      return { state: { ...withDrafts(s, key, undefined), editor: doc }, effects: [] };
+    }
+    case 'restore': {
+      const doc: EditorDoc = draft.kind === 'whole' ? { ...ed, failed: true } : ed;
+      return { state: { ...s, editor: shownIf(s, doc) }, effects: [restore(fit.text)] };
+    }
+    case 'restoreAgainst':
+      return {
+        state: { ...s, editor: shownIf(s, { ...ed, failed: true, writeBase: fit.base }) },
+        effects: [restore(fit.text)],
+      };
+    case 'keep':
+      return { state: { ...s, editor: { ...ed, draftUnmatched: true } }, effects: [] };
+  }
+}
+
+export function editorDirty(s: NavigationState, dirty: boolean): Transition<NavigationState> {
+  const ed = s.editor;
+  if (!ed || (ed.dirty === true) === dirty) return unchanged(s);
+  const { dirty: _d, ...rest } = ed;
+  return { state: { ...s, editor: dirty ? { ...rest, dirty: true } : rest }, effects: [] };
+}
+
+function partEffect(ed: EditorDoc, save: PreparedSave, part: number, base: string): Effect {
+  return {
+    kind: 'send-write-part', modelId: ed.modelId, path: ed.path, uploadId: save.uploadId,
+    part, parts: save.parts.length, baseSha256: base, text: save.parts[part]!,
+  };
+}
+
+/** Every way out of the editor. The decision comes from `edited.dirty`,
+ * read from the editor at this moment, never from the throttled `dirty`
+ * field. A clean leave goes at once. Edits to a file not yet whole, or
+ * stuck, are kept as a partial draft and nothing is written. Otherwise the
+ * save starts and the leave waits for its answer. While a save or a
+ * conflict is open, a leave does nothing. A leave that stays on the file
+ * (the app hidden, or about to reload) only starts a save that can start:
+ * the editor keeps everything else, and the next real leave decides it. */
+export function leaveEditor(s: NavigationState, to: LeaveTarget, edited?: EditedReport): Transition<NavigationState> {
+  const ed = s.editor;
+  if (!ed || ed.saving || ed.conflict) return unchanged(s);
+  if (to.kind === 'stay' && (s.rendered || edited?.dirty !== true || edited.save === null
+    || !ed.complete || ed.stuck !== undefined || ed.baseSha256 === undefined)) return unchanged(s);
+  const reported = edited !== undefined;
+  if (edited === undefined) {
+    if (!s.rendered) return unchanged(s);
+    edited = NOT_EDITED;
+  }
+  const key = draftKey(ed.modelId, ed.path);
+  if (!edited.dirty) {
+    // A clean report from an editor that was given the kept draft means the
+    // operator undid it. A draft never shown in an editor stays.
+    const undone = reported && ed.draftShown === true;
+    return performLeave(undone ? withDrafts(s, key, undefined) : s, to);
+  }
+  if (!ed.complete || ed.stuck !== undefined || ed.baseSha256 === undefined) {
+    return performLeave(withDrafts(s, key, { kind: 'partial', text: edited.text, loadedText: ed.loaded }), to);
+  }
+  const base = ed.writeBase ?? ed.baseSha256;
+  if (edited.save === null) {
+    // The app could not prepare a save, as for a text grown past the
+    // ceiling. Keep the edit against this file. No text hashes to the
+    // empty string, so the draft is never mistaken for a landed save.
+    const draft: Draft = { kind: 'whole', text: edited.text, baseSha256: base, textSha256: '' };
+    return performLeave({ ...withDrafts(s, key, draft), editor: { ...ed, failed: true } }, to);
+  }
+  return {
+    state: { ...s, editor: { ...ed, saving: { save: edited.save, next: 0, leaveTo: to, base } } },
+    effects: [partEffect(ed, edited.save, 0, base)],
+  };
+}
+
+/** Carry out a leave whose save, if any, has ended. */
+function performLeave(s: NavigationState, to: LeaveTarget): Transition<NavigationState> {
+  const ed = s.editor;
+  if (!ed) return unchanged(s);
+  const closed = withoutEditor(s);
+  switch (to.kind) {
+    case 'rendered':
+      // An app's rendered view is the app itself, so the source closes. A
+      // file's own rendered view draws the loaded text, so it stays.
+      if (ed.from.kind === 'app') return fromAppSource(s);
+      return askPdf({ ...s, rendered: true });
+    case 'file':
+      return openFileInEditor({ ...s, rendered: false }, ed.modelId, to.path, { kind: 'file', path: ed.path },
+        to.rendered !== undefined ? { rendered: to.rendered } : {});
+    case 'back':
+      return backFromFile(s, ed);
+    case 'chat':
+      return toChat(closed, ed.modelId);
+    case 'resident':
+      return openSession(closed, to.modelId);
+    case 'forward':
+      return forward(closed, ed.modelId);
+    case 'close-app':
+      return closeApp(s);
+    case 'stay':
+      return { state: s, effects: [] };
+    case 'path': {
+      const files = closed.files;
+      if (files && files.modelId === ed.modelId) return openPath(closed, ed.modelId, to.path);
+      const t = openFiles(closed, ed.modelId, to.path);
+      return { state: { ...t.state, files: { ...t.state.files!, typed: to.path } }, effects: t.effects };
+    }
+  }
+}
+
+function toChat(s: NavigationState, modelId: string): Transition<NavigationState> {
+  if (s.openModel !== modelId) return openSession(s, modelId);
+  return { state: { ...s, files: null, preview: null }, effects: [] };
+}
+
+/** Back returns to where the file was opened from: the file that held the
+ * link, on its rendered view, since links are tapped there; the app's
+ * view; the folder listing; or the chat. */
+function backFromFile(s: NavigationState, ed: EditorDoc): Transition<NavigationState> {
+  const closed = withoutEditor(s);
+  switch (ed.from.kind) {
+    case 'file': {
+      const top = s.fileStack[s.fileStack.length - 1];
+      if (!top) return toChat(closed, ed.modelId);
+      return {
+        state: {
+          ...withoutOrphan(s), ...freshDoc(s, top.modelId, top.path, top.from), rendered: true,
+          fileStack: s.fileStack.slice(0, -1), lastFile: { ...s.lastFile, [top.modelId]: top.path },
+        },
+        effects: [readAt(top.modelId, top.path, 0)],
+      };
+    }
+    case 'app':
+      return fromAppSource(s);
+    case 'listing': {
+      const folder = ed.from.folder;
+      const files = closed.files;
+      if (files && files.modelId === ed.modelId) {
+        if (files.path === folder && !files.file) return { state: closed, effects: [] };
+        return listDir(closed, ed.modelId, folder);
+      }
+      return openFiles(closed, ed.modelId, folder);
+    }
+    case 'chat':
+      return toChat(closed, ed.modelId);
+  }
+}
+
+/** Close the app's source and show the app. A file the app was opened
+ * over (a page linked from rendered Markdown) is under it again, on its
+ * rendered view, read afresh. */
+function fromAppSource(s: NavigationState): Transition<NavigationState> {
+  const closed = withoutEditor(s);
+  const top = s.fileStack[s.fileStack.length - 1];
+  // Nothing under the app: no file, so no rendered view either.
+  if (!top) return { state: closed, effects: [] };
+  return {
+    state: {
+      ...withoutOrphan(closed), ...freshDoc(s, top.modelId, top.path, top.from), rendered: true,
+      fileStack: s.fileStack.slice(0, -1),
+    },
+    effects: [readAt(top.modelId, top.path, 0)],
+  };
+}
+
+/** The forward bracket reopens the resident's last file, as from its chat. */
+export function forward(
+  s: NavigationState, modelId: string, opts: { rendered?: boolean } = {},
+): Transition<NavigationState> {
+  const path = s.lastFile[modelId];
+  if (s.editor !== undefined || path === undefined) return unchanged(s);
+  return openFileInEditor(s, modelId, path, { kind: 'chat' }, opts);
+}
+
+/** The App switch. On is a leave to the rendered view, saving first like
+ * any leave. Off shows the editor for the same file: the open one, or the
+ * app's own file. */
+export function showRendered(s: NavigationState, on: boolean, edited?: EditedReport): Transition<NavigationState> {
+  if (on) {
+    // An app's file the editor would not take is in the reader over the
+    // app. Turning App on closes that reader and shows the app.
+    if (!s.editor && s.app?.source) {
+      const a = s.app;
+      const { source: _source, ...rest } = a;
+      return { state: { ...orphaning(s, a), app: rest }, effects: [] };
+    }
+    if (!s.editor || s.rendered) return unchanged(s);
+    return leaveEditor(s, { kind: 'rendered' }, edited);
+  }
+  // The app's own file, even when the app was opened over another file in
+  // the editor (a page linked from rendered Markdown). That file goes on
+  // the stack, and the app's Back returns to it.
+  const ed = s.editor;
+  if (s.app && !(ed && ed.from.kind === 'app')) {
+    return openFileInEditor(s, s.app.modelId, s.app.path, { kind: 'app' });
+  }
+  if (ed) {
+    if (!s.rendered) return unchanged(s);
+    // The PDF's frame goes with the rendered view, and so does its token.
+    const { pdf: _pdf, ...doc } = ed;
+    // The editor is drawn again, so a kept draft is offered again.
+    return applyDraft({ ...s, rendered: false, editor: doc });
+  }
+  return unchanged(s);
+}
+
+/** The answer to one part of the save in flight. */
+export function fileWrite(s: NavigationState, e: FileWriteEvent | WriteUnansweredEvent): Transition<NavigationState> {
+  const ed = isOpen(s, e.modelId, e.path);
+  const sv = ed?.saving;
+  if (!ed || !sv || sv.save.uploadId !== e.uploadId || e.part !== sv.next) return unchanged(s);
+  const key = draftKey(ed.modelId, ed.path);
+  const { saving: _s, ...idle } = ed;
+  if (e.kind === 'write-unanswered' || e.outcome === 'refused') {
+    const draft: Draft = { kind: 'whole', text: sv.save.text, baseSha256: sv.base, textSha256: sv.save.textSha256 };
+    return performLeave({ ...withDrafts(s, key, draft), editor: { ...idle, failed: true } }, sv.leaveTo);
+  }
+  switch (e.outcome) {
+    case 'received': {
+      const next = sv.next + 1;
+      // The last part is answered `saved` or `changed`, never `received`.
+      if (next >= sv.save.parts.length) return unchanged(s);
+      return {
+        state: { ...s, editor: { ...ed, saving: { ...sv, next } } },
+        effects: [partEffect(ed, sv.save, next, sv.base)],
+      };
+    }
+    case 'saved': {
+      const {
+        dirty: _d, failed: _f, writeBase: _w, draftUnmatched: _m, ...rest
+      } = idle;
+      const bytes = utf8Bytes(sv.save.text);
+      const editor: EditorDoc = {
+        ...rest, loaded: sv.save.text, bytes, total: bytes, complete: true, baseSha256: sv.save.textSha256,
+      };
+      const t = performLeave({ ...withDrafts(s, key, undefined), editor }, sv.leaveTo);
+      if (sv.leaveTo.kind !== 'stay') return t;
+      return { state: t.state, effects: [...t.effects, { kind: 'mark-editor-saved', modelId: ed.modelId, path: ed.path }] };
+    }
+    case 'changed': {
+      const diskSha256 = e.sha256 ?? '';
+      return {
+        state: {
+          ...s,
+          editor: {
+            ...idle,
+            conflict: {
+              diskSha256, save: sv.save, leaveTo: sv.leaveTo, base: sv.base,
+              ...(diskSha256 === TOO_LARGE_TO_EDIT_SHA256 ? { diskTooLarge: true as const } : {}),
+              ...(e.sha256 === undefined ? { diskUnknown: true as const } : {}),
+            },
+          },
+        },
+        effects: [],
+      };
+    }
+  }
+}
+
+/** The conflict sheet's three answers. `mine` sends `resend`, which the app
+ * prepared from the same text against the version on disk. It is not
+ * offered for a file grown past the ceiling, whose marker is no hash, nor
+ * when the answer named no hash at all.
+ * `disk` drops the edit and its draft and carries out the leave, reading
+ * the file afresh when the leave keeps it open. `compare` reads the version
+ * on disk into `conflict.diskText`. */
+export function resolveConflict(
+  s: NavigationState, choice: 'mine' | 'disk' | 'compare', resend?: PreparedSave,
+): Transition<NavigationState> {
+  const ed = s.editor;
+  const c = ed?.conflict;
+  if (!ed || !c) return unchanged(s);
+  const { conflict: _c, ...idle } = ed;
+  switch (choice) {
+    case 'mine': {
+      if (!resend || c.diskTooLarge || c.diskUnknown) return unchanged(s);
+      return {
+        state: { ...s, editor: { ...idle, saving: { save: resend, next: 0, leaveTo: c.leaveTo, base: c.diskSha256 } } },
+        effects: [partEffect(ed, resend, 0, c.diskSha256)],
+      };
+    }
+    case 'disk': {
+      const made = freshDoc(s, ed.modelId, ed.path, ed.from);
+      const fresh: EditorDoc = { ...made.editor, ...(ed.resolved ? { resolved: ed.resolved } : {}) };
+      const t = performLeave({
+        ...withDrafts(s, draftKey(ed.modelId, ed.path), undefined), editor: fresh, editorLoads: made.editorLoads,
+      }, c.leaveTo);
+      // Read only for a file that stays open. A read for a closed file
+      // would answer into the explorer's reader.
+      return t.state.editor === fresh ? { state: t.state, effects: [...t.effects, readAt(ed.modelId, ed.path, 0)] } : t;
+    }
+    case 'compare': {
+      if (c.comparing || c.diskText !== undefined) return unchanged(s);
+      const { compareRefused: _r, ...rest } = c;
+      return {
+        state: { ...s, editor: { ...ed, conflict: { ...rest, comparing: { text: '', bytes: 0 } } } },
+        effects: [readAt(ed.modelId, ed.path, 0)],
+      };
+    }
+  }
+}
+
+/** Resolved link candidates for the open file. For a `.tex` file this is
+ * also where its PDF is learned: found at exactly its sibling path, the App
+ * view asks for it; answered missing, or found anywhere else, the file has
+ * no rendered view, and one it opened on gives way to the editor. Nothing
+ * can have been typed there, so nothing is saved. */
+export function editorResolved(
+  s: NavigationState, modelId: string, path: string, results: ReadonlyMap<string, string | null>,
+): Transition<NavigationState> {
+  const ed = isOpen(s, modelId, path);
+  if (!ed) return unchanged(s);
+  const resolved: Record<string, string> = { ...ed.resolved };
+  let changed = false;
+  for (const [candidate, found] of results) {
+    if (found !== null && resolved[candidate] !== found) { resolved[candidate] = found; changed = true; }
+  }
+  const next: NavigationState = changed ? { ...s, editor: { ...ed, resolved } } : s;
+  const sibling = texPdfSibling(path);
+  if (sibling === null || !results.has(sibling) || ed.pdfMissing) return { state: next, effects: [] };
+  const doc = next.editor!;
+  if (pdfSiblingOf(doc) === null) {
+    const missing: NavigationState = { ...next, editor: { ...doc, pdfMissing: true } };
+    return s.rendered ? applyDraft({ ...missing, rendered: false }) : { state: missing, effects: [] };
+  }
+  return doc.pdf ? { state: next, effects: [] } : askPdf(next);
+}
+
+/** The open file's resolve batch got no usable answer: busy, unanswered,
+ * malformed or never sent. A `.tex` file still waiting on its App view for
+ * the answer that would confirm its PDF is shown in the editor at once,
+ * with no switch, rather than left loading. Its PDF is not known missing:
+ * the batch is asked again, and a later answer naming the sibling offers
+ * the switch, off, without changing the view. */
+export function editorResolveFailed(s: NavigationState, modelId: string, path: string): Transition<NavigationState> {
+  const ed = isOpen(s, modelId, path);
+  if (!ed || !s.rendered || texPdfSibling(path) === null || pdfSiblingOf(ed) !== null || ed.pdfMissing) {
+    return unchanged(s);
+  }
+  return applyDraft({ ...s, rendered: false });
 }

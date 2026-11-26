@@ -1,6 +1,6 @@
-//! The one reader of Ollama's HTTP API on this computer.
+//! The only client of Ollama's HTTP API in this crate.
 //!
-//! Hand-rolled over `std::net::TcpStream` and bounded three ways: a deadline
+//! Written directly over `std::net::TcpStream` and bounded three ways: a deadline
 //! on each request, a ceiling on the response, and `Connection: close` so the
 //! end of a body is the end of the stream. The same client reads Ollama's
 //! cloud catalogue on ollama.com, over TLS.
@@ -30,32 +30,33 @@ pub const OLLAMA_CATALOG_URL: &str = "https://ollama.com/api/tags";
 /// never reads it.
 pub const TEST_ONLY_OLLAMA_CATALOG_URL_ENV: &str = "TUNEL_TEST_OLLAMA_CATALOG_URL";
 
-/// The whole catalogue read: the name lookup, the connect, the TLS handshake
-/// and the body. Past it the catalogue counts as unread and the local list is
-/// offered alone.
+/// The limit for the whole catalogue read: the name lookup, the connect, the
+/// TLS handshake and the body. Past it the catalogue counts as unread and only
+/// the local list is offered.
 pub const OLLAMA_CATALOG_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Where a vendored OpenSSL finds no certificate authorities by itself, these
-/// are looked for in order, after `SSL_CERT_FILE`.
+/// A vendored OpenSSL finds no certificate authorities by itself, so these
+/// files are tried in order, after `SSL_CERT_FILE`.
 const CA_BUNDLES: [&str; 2] = [
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
 ];
 
-/// Connect and read deadline for a list, a show and a process listing.
+/// Connect and read deadline for `/api/tags`, `/api/show` and `/api/ps`.
 pub const OLLAMA_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Deadline for loading a local model into memory. It stays well under the
-/// control plane's startup deadline, which runs while the shim waits here.
+/// control plane's startup deadline, which keeps running while the shim waits
+/// for the load.
 pub const OLLAMA_LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The most of an answer that is read. Anything longer is not an Ollama list.
+/// The largest body read. A longer answer is not an Ollama listing.
 pub const OLLAMA_MAX_BODY: usize = 1024 * 1024;
 
 /// Room for a response head beyond the body ceiling.
 const HEAD_SLACK: usize = 16 * 1024;
 
-/// The address in force: [`OLLAMA_URL`], or under `debug_assertions` the one
+/// The address used: [`OLLAMA_URL`], or under `debug_assertions` the one
 /// [`TEST_ONLY_OLLAMA_URL_ENV`] names.
 pub fn base_url() -> String {
     if cfg!(debug_assertions) {
@@ -68,9 +69,9 @@ pub fn base_url() -> String {
     OLLAMA_URL.to_string()
 }
 
-/// The catalogue in force: [`OLLAMA_CATALOG_URL`] in a release build. A debug
+/// The catalogue used: [`OLLAMA_CATALOG_URL`] in a release build. A debug
 /// build reads only the one [`TEST_ONLY_OLLAMA_CATALOG_URL_ENV`] names, and
-/// none when it names none.
+/// none when the variable is unset.
 pub fn catalog_url() -> Option<String> {
     if cfg!(debug_assertions) {
         return std::env::var(TEST_ONLY_OLLAMA_CATALOG_URL_ENV)
@@ -123,8 +124,9 @@ pub struct Discovered {
 /// catalogue's label. The two are asked at once. A local Ollama that does not
 /// answer is an `Err` whatever the catalogue said.
 ///
-/// The catalogue read runs on a thread of its own and is waited for at most
-/// `catalog_timeout`, then abandoned: nothing else bounds a name lookup.
+/// The catalogue read runs on its own thread and is waited for at most
+/// `catalog_timeout`, then abandoned, because nothing else bounds a name
+/// lookup.
 pub fn discover_within(
     base: &str,
     catalog: Option<&str>,
@@ -227,9 +229,9 @@ pub enum OllamaError {
     BadAnswer(String),
 }
 
-/// The deadlines one reading runs under. [`LIMITS`] is production's; a test
-/// passes small ones, so a silent Ollama costs it milliseconds, not
-/// [`OLLAMA_LOAD_TIMEOUT`].
+/// The deadlines one reading runs under. [`LIMITS`] holds production's. A
+/// test passes small ones, so an Ollama that never answers costs it
+/// milliseconds, not [`OLLAMA_LOAD_TIMEOUT`].
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub timeout: Duration,
@@ -320,7 +322,7 @@ fn parse(body: &[u8]) -> Result<serde_json::Value, OllamaError> {
 }
 
 /// How a request reaches its server: the name lookup, and the authorities a
-/// TLS certificate must chain to. Production's is [`Net::system`]; a test
+/// TLS certificate must chain to. Production uses [`Net::system`]. A test
 /// injects a lookup that never returns, or its own authority.
 #[derive(Clone)]
 struct Net {
@@ -558,8 +560,8 @@ fn decode_response(raw: &[u8]) -> Result<Vec<u8>, OllamaError> {
 
 /// [`request`] through `net`, to an `http://` or `https://` base. The socket's
 /// timeouts are set to what is left of `deadline` before the TLS handshake and
-/// before each read. The name lookup has no deadline of its own; a caller that
-/// needs one runs this on a thread it can abandon.
+/// before each read. The name lookup has no deadline of its own, so a caller
+/// that needs one runs this on a thread it can abandon.
 fn request_with(
     net: &Net,
     base: &str,
@@ -601,7 +603,8 @@ mod tests {
 
     type Handler = dyn Fn(&str, &str, &str) -> (u16, String) + Send + Sync;
 
-    /// A fake Ollama: answers by the handler and records "METHOD path".
+    /// A fake Ollama that answers through the handler and records each
+    /// request as "METHOD path".
     struct Fake {
         base: String,
         seen: Arc<Mutex<Vec<String>>>,
@@ -788,8 +791,8 @@ mod tests {
         let held = Mutex::new(held);
         let started = Arc::new(Mutex::new(false));
         let flag = started.clone();
-        // Once the load has begun, a process listing would name the model, so
-        // a reader that went on after the timeout would find a window.
+        // Once the load has begun, a process listing names the model, so a
+        // reader that continued after the timeout would find a window.
         let fake = Fake::start(move |_, path, _| {
             if path == "/api/generate" {
                 *flag.lock().unwrap() = true;
@@ -1146,7 +1149,8 @@ mod tests {
 
     /// A loopback address whose accept queue is full, so a connect to it
     /// is never answered: the listener's backlog is one, one connection fills
-    /// it, and the kernel drops every later SYN. Held open by what it returns beside the address.
+    /// it, and the kernel drops every later SYN. The returned listener and
+    /// stream keep it that way while they are held.
     fn blackhole() -> (SocketAddr, (TcpListener, TcpStream)) {
         use std::os::fd::FromRawFd;
         // SAFETY: a fresh socket, bound and put to listen; its descriptor is

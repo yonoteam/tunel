@@ -1,13 +1,13 @@
-//! The approval vocabulary: what the harness asks a human, and what a human
-//! answers.
+//! The approval vocabulary: the requests a harness sends for a person to
+//! approve, and the decisions sent back.
 //!
-//! Everything here is a pure function over JSON. The harness's control request
-//! is *projected* into a typed shape rather than passed through, because the
-//! approval card is the one screen whose text talks a person into granting
-//! authority — it must not be able to render a field nobody validated.
+//! Every function here is a pure function over JSON. The harness's control
+//! request is *projected* into a typed shape rather than passed through,
+//! because the approval card is the screen on which a person grants authority,
+//! and it must render only validated fields.
 //!
-//! The tunnel decides no policy. `suggestions` are the harness's own offers,
-//! carried out and back untouched.
+//! The tunnel applies no policy. `suggestions` are the harness's own offers,
+//! sent to the phone and returned unchanged.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,42 +15,45 @@ use serde::{Deserialize, Serialize};
 ///
 /// The permission channel has two response shapes, allow and deny, and neither
 /// carries an answer. Deny's `message` is the only free text that reaches the
-/// model, so an answer arrives flagged as an error. Rather than leave the model
-/// to misread that, the message says what happened.
+/// model, so an answer arrives flagged as an error. The prefix states that the
+/// message is the operator's answer, so the model does not read it as a
+/// refusal.
 pub const ANSWER_PREFIX: &str =
     "[tunel] The operator answered from the remote app approval channel: ";
 
-/// Marks the operator's card-level note where the answer to a question ends.
+/// Marks where the answer ends and the operator's note about the whole card
+/// begins.
 ///
-/// A separate sentence rather than more of the answer: the note was written
-/// about the card, not about any one question, and a model that reads it as an
-/// answer to the first question is the misfiling the separate field exists to
-/// prevent. The leading newline is what keeps it a sentence of its own in the
-/// one string a deny message is.
+/// The note is a separate sentence because it is about the card, not about
+/// any one question. A model that read it as the answer to the first question
+/// would file it wrongly, which the separate `note` field exists to prevent.
+/// The leading newline puts it on its own line in the single deny-message
+/// string.
 pub const NOTE_PREFIX: &str =
     "\n[tunel] The operator also left a note about the whole request, which is not an answer to \
      any single question: ";
 
-/// The whole message where the operator wrote a note and answered nothing.
+/// The whole message when the operator wrote a note and answered no question.
 ///
-/// A card whose every question offers options used to leave no way to say
-/// "none of these" without tapping something the operator did not mean, so a
-/// note may now travel with no answer beside it. `ANSWER_PREFIX` cannot carry
-/// that: it announces an answer and would then stop, and a model reading a
-/// sentence that introduces nothing takes the silence after it for the answer.
-/// So the introduction says what actually happened instead.
+/// A card whose every question offers options has no choice meaning "none of
+/// these", so the operator may send a note with no answer instead of tapping
+/// an option they do not mean. `ANSWER_PREFIX` cannot introduce that case: it
+/// announces an answer, and a model that reads an announcement followed by
+/// nothing takes the empty text as the answer. This prefix states what
+/// happened instead.
 ///
-/// It says the questions went unanswered, and deliberately does not say they
-/// were refused — the operator wrote about the request rather than declining
-/// it, and a model that reads one for the other stops doing what nothing told
-/// it not to do. That is the same distinction `EXPIRED_MESSAGE` draws.
+/// It says the questions went unanswered and does not say they were refused.
+/// The operator commented on the request rather than declining it, and a model
+/// that reads a comment as a refusal stops work it was not told to stop.
+/// `EXPIRED_MESSAGE` draws the same distinction.
 pub const NOTE_ONLY_PREFIX: &str =
     "[tunel] The operator did not answer the questions from the remote app approval channel, and      they have not declined. They left this note about the request instead: ";
 
 pub const DECLINED_MESSAGE: &str = "[tunel] The operator declined this from the phone.";
 
-/// Silence is not refusal. A model told only "denied" would reasonably try
-/// something else; this tells it to stop and wait for the person who is away.
+/// An expiry is not a refusal. A model told only "denied" would try another
+/// approach, so this message tells it to stop and wait for the operator, who
+/// is away.
 pub const EXPIRED_MESSAGE: &str = "[tunel] No answer arrived from the phone within 15 minutes, so this request expired and the tool did not run. The operator has not declined — they are away. Do not retry; end your turn here and wait for their next message.";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,48 +73,46 @@ pub struct ApprovalQuestion {
     /// Whether the operator may answer in their own words instead of, or
     /// beside, the options.
     ///
-    /// Both harnesses expect the *client* to provide that — it is not an option
-    /// the model sends. Codex says so per question (`isOther`, and its tool
-    /// refuses a question with no options at all), and Claude's own
-    /// `AskUserQuestion` documents that no "Other" option should be written
-    /// because one is provided automatically. So this is the flag that decides
-    /// whether the card draws a text field, and it is not cosmetic: without it
-    /// a model that asked for a typed answer gets a tapped label instead.
+    /// Both harnesses expect the *client* to provide a free-text answer. The
+    /// model does not send it as an option. Codex marks it per question
+    /// (`isOther`, and its tool refuses a question with no options at all),
+    /// and Claude's `AskUserQuestion` documents that no "Other" option should
+    /// be written because one is provided automatically. This flag decides
+    /// whether the card draws a text field. Without it, a model that asked for
+    /// a typed answer receives a tapped label instead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_other: bool,
     #[serde(default)]
     pub options: Vec<ApprovalOption>,
-    /// The harness said this question wants an answer that is not echoed and
-    /// is not written into the trace. The app renders the card from this type
-    /// and cannot see the tool input, so without this field it has no way to
-    /// draw a non-echoing field for a question that asked for a credential.
+    /// The harness marked this question as wanting an answer that is not
+    /// echoed and not written into the trace. The app renders the card from
+    /// this type and cannot read the tool input, so this field is the only way
+    /// it can draw a non-echoing field for a credential question.
     ///
-    /// Skipped when false, and not merely defaulted: the card's bytes are
-    /// pinned below, and a field that always serialized would add
-    /// `"is_secret": false` to every question card every harness has ever
-    /// sent. `default` is what lets a card stored before this field existed
-    /// still be read back.
+    /// Skipped when false, not only defaulted: a test in this file pins the
+    /// card's bytes, and a field that always serialized would add
+    /// `"is_secret": false` to every question card. `default` lets a card
+    /// stored before this field existed be read back.
     ///
-    /// It says what was *asked*, and decides nothing about what is kept: the
-    /// withholding reads the harness's own request input, not this card.
+    /// The flag records what was *asked* and does not decide what is
+    /// withheld. Withholding reads the harness's own request input, not this
+    /// card.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_secret: bool,
 }
 
-/// What kind of card the phone draws. Decided here, once, so the view stays a
-/// pure function of a typed value and no renderer sniffs tool names.
+/// The kind of card the phone draws. It is decided here once, so the view is a
+/// pure function of a typed value and no renderer inspects tool names.
 ///
-/// The tag and the three words under it are the wire the app renders from, and
-/// this type is their authority: the app carries a view type written against
-/// them, and it has a branch per word and nothing for a fourth. Renaming one
-/// here is not a refactor of this file — it is a card that arrives on a phone
-/// as nothing on the one screen whose text talks a person into granting
-/// authority. The words, and the field names under each of them, are pinned to
-/// their bytes by a test in this file rather than described in prose beside
-/// them, so a rename fails here rather than on the phone.
+/// The tag and the variant words under it are the wire format the app renders
+/// from, and this type defines them. The app's view type has a branch per word
+/// and none for an unknown word, so renaming a variant here makes the card
+/// render as nothing on the screen where a person grants authority. A test in
+/// this file pins each word and the field names under it to their bytes, so a
+/// rename fails here rather than on the phone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "card", rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)] // Closed wire DTO: the complete write-grant card is one signed/persisted unit.
+#[allow(clippy::large_enum_variant)] // Wire type: the write-grant card is signed and persisted as one value.
 pub enum ApprovalCard {
     Permission {
         input: serde_json::Value,
@@ -142,7 +143,8 @@ pub enum ApprovalCard {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
-    /// The harness's own id. A decision that does not carry it back is dropped.
+    /// The harness's own id. The harness ignores a decision that does not carry
+    /// it back.
     pub request_id: String,
     pub tool_use_id: Option<String>,
     pub tool_name: String,
@@ -152,7 +154,7 @@ pub struct ApprovalRequest {
     /// Why the harness is asking, in its own words: `rule`, `subcommandResults`.
     pub reason: Option<String>,
     pub card: ApprovalCard,
-    /// The harness's own "don't ask again" offers, untouched.
+    /// The harness's own "don't ask again" offers, unchanged.
     #[serde(default)]
     pub suggestions: Vec<serde_json::Value>,
     /// The tool input as it arrived, kept whole so an allow can hand it back
@@ -168,25 +170,23 @@ pub enum Decision {
     },
     Declined,
     Answer {
-        /// The tapped labels and typed words, joined. **May be empty**: a card
-        /// whose every question offers options can be sent back with nothing
-        /// but a note, which is how the operator says "none of these" without
-        /// tapping something they do not mean. Each side reads that for
-        /// itself — the deny message says the questions went unanswered rather
-        /// than announcing an answer and stopping, the Codex response files no
-        /// entry for a question nobody chose from, and the resolution record
-        /// writes no reply. What cannot arrive is an answer that is empty *and*
-        /// carries no note: the control plane refuses that as a malfunction.
+        /// The tapped labels and typed words, joined. **May be empty**: a card whose
+        /// every question offers options can be returned with only a note rejecting all
+        /// options, without selecting an unintended option. Each consumer preserves the
+        /// absence of an answer: the deny message says the questions went unanswered, the
+        /// Codex response omits entries for questions with no choice, and the resolution
+        /// record writes no reply. The control plane refuses an empty answer with no note
+        /// as a malfunction.
         reply: String,
-        /// A note about the whole card, kept apart from `reply` all the way to
-        /// the harness. `reply` is one joined string that every adapter takes
-        /// apart at `", "` to work out which tapped label answered which
-        /// question, so a note carried inside it is cut at its commas and any
-        /// fragment equal to an option's label is filed as a choice.
+        /// A note about the whole card, kept separate from `reply` up to the
+        /// harness. Every adapter splits `reply` at `", "` to match tapped
+        /// labels to questions, so a note inside it would be split at its
+        /// commas and any fragment equal to an option's label filed as a
+        /// choice.
         ///
-        /// Skipped when absent, so a shim that predates this field is handed
-        /// byte-identical bytes. Such a shim drops the note — a deploy does not
-        /// change a resident that is already running.
+        /// Skipped when absent, so a shim built before this field receives
+        /// identical bytes. Such a shim drops the note, and a deploy does not
+        /// replace the shim of a resident that is already running.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
@@ -195,9 +195,9 @@ pub enum Decision {
 
 /// Projects a harness control request, or `None` if this is not one.
 ///
-/// The control channel carries other subtypes; anything that is not a tool
-/// permission must fall through to the trace rather than become a card nobody
-/// can answer.
+/// The control channel carries other subtypes. Anything that is not a tool
+/// permission is passed to the trace rather than turned into a card nobody can
+/// answer.
 pub fn parse_control_request(v: &serde_json::Value) -> Option<ApprovalRequest> {
     if v.get("type")?.as_str()? != "control_request" {
         return None;
@@ -239,10 +239,10 @@ pub fn parse_control_request(v: &serde_json::Value) -> Option<ApprovalRequest> {
     })
 }
 
-/// A card whose payload is not the shape its tool name promises falls back to
-/// a permission card. The operator still sees the raw input and can still
-/// answer; the alternative is a request that renders as nothing and blocks the
-/// resident for fifteen minutes.
+/// A card whose payload does not match the shape its tool name implies falls
+/// back to a permission card. The operator still sees the raw input and can
+/// answer. Otherwise the request would render as nothing and block the
+/// resident until it expires after `APPROVAL_EXPIRY`.
 fn classify(tool_name: &str, input: &serde_json::Value) -> ApprovalCard {
     match tool_name {
         "ExitPlanMode" => match input.get("plan").and_then(|p| p.as_str()) {
@@ -269,10 +269,10 @@ fn classify(tool_name: &str, input: &serde_json::Value) -> ApprovalCard {
                                 .get("multiSelect")
                                 .and_then(|m| m.as_bool())
                                 .unwrap_or(false),
-                            // Always, for this tool. Its own description tells
+                            // Always true for this tool. Its description tells
                             // the model not to write an "Other" option because
-                            // one is provided automatically — and this is the
-                            // client that has to provide it.
+                            // one is provided automatically, and this client
+                            // provides it.
                             is_other: true,
                             options: q
                                 .get("options")
@@ -292,10 +292,8 @@ fn classify(tool_name: &str, input: &serde_json::Value) -> ApprovalCard {
                                         .collect()
                                 })
                                 .unwrap_or_default(),
-                            // Nothing in this tool's input marks a question
-                            // secret, so there is nothing here to read it
-                            // from. The compiler asks for a value; false is
-                            // what the absence means.
+                            // This tool's input has no field that marks a
+                            // question secret.
                             is_secret: false,
                         })
                     })
@@ -318,40 +316,38 @@ fn classify(tool_name: &str, input: &serde_json::Value) -> ApprovalCard {
     }
 }
 
-/// The permission channel's two answers, as a closed set.
+/// The permission channel's two responses, as a closed set.
 ///
-/// The channel has exactly these behaviours and no field for an answer, which
-/// is the whole reason three of the four decisions below arrive as a deny that
-/// differs only in its words. Written as one enum rather than assembled per
-/// decision so that the two shapes cannot drift into each other: a deny cannot
-/// grow an `updated_input` — which would tell the harness a tool may run on
-/// what the operator typed back — without saying so here, where it is one line
-/// from the comment explaining why it must not.
+/// The channel has exactly these two behaviours and no answer field, so three
+/// of the four [`Decision`] variants are sent as a deny that differs only in
+/// its message. One enum, rather than a shape built per decision, keeps the two
+/// apart: a deny cannot gain an `updated_input`, which would let the harness
+/// run a tool on what the operator typed, without a change to this type.
 #[derive(Serialize)]
 #[serde(tag = "behavior", rename_all = "snake_case")]
 enum PermissionResponse<'a> {
     Allow {
-        /// The request's own input, handed back unchanged: this tunnel decides
-        /// no policy and rewrites no tool call.
+        /// The request's own input, returned unchanged. The tunnel applies no
+        /// policy and rewrites no tool call.
         #[serde(rename = "updatedInput")]
         updated_input: &'a serde_json::Value,
-        /// The harness's own "don't ask again" offer, if the operator took one,
-        /// as the single-element list the channel expects. Borrowed rather than
-        /// rebuilt: the harness honours an offer only when it matches what it
-        /// itself proposed, so anything that reshaped it here would be a rule
-        /// the operator was told was written and was not.
+        /// The harness's own "don't ask again" offer, if the operator chose one,
+        /// as the single-element list the channel expects. It is borrowed
+        /// rather than rebuilt because the harness applies an offer only when
+        /// it matches what the harness proposed. A reshaped offer would be a
+        /// rule the operator was told was saved and was not.
         #[serde(rename = "updatedPermissions", skip_serializing_if = "Option::is_none")]
         updated_permissions: Option<&'a [serde_json::Value; 1]>,
     },
     /// The tool does not run. `message` is the only text that reaches the
-    /// model, so it is also the only thing telling a decline, an answer and an
-    /// expiry apart — see the three constants above.
+    /// model, so it alone distinguishes a decline, an answer and an expiry
+    /// (`DECLINED_MESSAGE`, `ANSWER_PREFIX`, `EXPIRED_MESSAGE`).
     Deny { message: String },
 }
 
-/// The envelope the harness reads a decision in. `success` is the transport
-/// saying the request was handled, not the operator saying yes: the answer
-/// itself is entirely in `response`.
+/// The envelope the harness reads a decision from. `success` means the
+/// transport handled the request, not that the operator approved. The
+/// decision is entirely in `response`.
 #[derive(Serialize)]
 struct ControlResponse<'a> {
     #[serde(rename = "type")]
@@ -362,8 +358,8 @@ struct ControlResponse<'a> {
 #[derive(Serialize)]
 struct ResponseEnvelope<'a> {
     subtype: &'static str,
-    /// The harness's own id. A decision that does not carry it back releases
-    /// nothing.
+    /// The harness's own id. A decision that does not carry it back does not
+    /// release the pending request.
     request_id: &'a str,
     response: PermissionResponse<'a>,
 }
@@ -375,8 +371,8 @@ pub fn control_response(
     decision: &Decision,
     input: &serde_json::Value,
 ) -> serde_json::Value {
-    // One match from the four decisions to the two behaviours, so which of them
-    // lets a tool run is decided in one place a reader can hold at once.
+    // One match maps the four decisions to the two behaviours, so the decisions
+    // that let a tool run are all in one place.
     let response = match decision {
         Decision::Allow { suggestion } => PermissionResponse::Allow {
             updated_input: input,
@@ -385,19 +381,17 @@ pub fn control_response(
         Decision::Declined => PermissionResponse::Deny {
             message: DECLINED_MESSAGE.to_string(),
         },
-        // The answer, and after it — labelled, on its own line — whatever the
-        // operator wrote about the card as a whole. Appending it unlabelled
-        // would make it read as more of the answer to the questions above,
-        // which is exactly what a field of its own is for.
+        // The answer, then the operator's note about the whole card, labelled
+        // and on its own line. Appended without a label, the note would read
+        // as more of the answer to the questions.
         //
-        // A note may arrive with no answer beside it, so blankness is measured
-        // here rather than assumed away: `ANSWER_PREFIX` announces an answer,
-        // and following it with nothing tells the model the operator answered
-        // and then said nothing, which is not what happened. The last arm's
-        // empty reply is refused by the control plane before it can be sent —
-        // an answer with neither words nor a note is a malfunction, not a
-        // decision — so it is the shape this side cannot be handed rather than
-        // one it draws words for.
+        // A note may arrive with no answer, so the reply is tested for
+        // blankness here. `ANSWER_PREFIX` followed by nothing would tell the
+        // model the operator answered with nothing, which did not happen. The
+        // control plane refuses an empty reply with no note before it reaches
+        // this function, because an answer with neither words nor a note is a
+        // malfunction, not a decision. The last arm therefore never receives
+        // an empty reply.
         Decision::Answer { reply, note } => PermissionResponse::Deny {
             message: match (reply.trim().is_empty(), note) {
                 (true, Some(note)) => format!("{NOTE_ONLY_PREFIX}{note}"),
@@ -409,9 +403,8 @@ pub fn control_response(
             message: EXPIRED_MESSAGE.to_string(),
         },
     };
-    // Infallible and stated as such rather than handled: every field is a
-    // string, a borrowed `serde_json::Value` that was itself parsed from JSON,
-    // or a list of one, and none of those has a shape `to_value` can refuse.
+    // `to_value` cannot fail here: every field is a string, a borrowed
+    // `serde_json::Value` parsed from JSON, or a one-element list of one.
     serde_json::to_value(ControlResponse {
         kind: "control_response",
         response: ResponseEnvelope {
@@ -460,8 +453,9 @@ mod tests {
 
     #[test]
     fn a_frame_that_is_not_a_tool_request_is_not_one() {
-        // The control channel carries more than permissions; anything else must
-        // pass through to the trace untouched rather than becoming a dead card.
+        // The control channel carries more than permissions. Anything else must
+        // pass to the trace unchanged rather than become a card nobody can
+        // answer.
         let v = serde_json::json!({
             "type": "control_request",
             "request_id": "req-2",
@@ -514,8 +508,9 @@ mod tests {
 
     #[test]
     fn a_malformed_plan_falls_back_to_a_permission_card() {
-        // A card whose payload is not the shape its tool name promises must
-        // still be answerable, showing the raw input, rather than vanishing.
+        // A card whose payload does not match the shape its tool name implies
+        // must still be answerable, showing the raw input, rather than render
+        // as nothing.
         let mut v = permission_request();
         v["request"]["tool_name"] = "ExitPlanMode".into();
         v["request"]["input"] = serde_json::json!({ "plan": 7 });
@@ -534,11 +529,12 @@ mod tests {
         assert_eq!(serde_json::Value::from(req.suggestions.clone()), sugg);
     }
 
-    /// The word a card arrives under, as a match with no catch-all: a fourth
-    /// card cannot be added without a line here, and the test below spends
-    /// that line on the bytes the phone reads. The phone draws the card from
-    /// this word alone, and a word it has no branch for renders as nothing on
-    /// the one screen whose text talks a person into granting authority.
+    /// The word a card is serialized under, as a match with no catch-all. A
+    /// new variant does not compile without a line here, and
+    /// `every_card_arrives_under_its_own_word_with_the_fields_it_is_drawn_from`
+    /// checks the bytes the phone reads for each word. The phone draws the
+    /// card from this word alone, and a word it has no branch for renders as
+    /// nothing on the screen where a person grants authority.
     fn card_word(card: &ApprovalCard) -> &'static str {
         match card {
             ApprovalCard::Permission { .. } => "permission",
@@ -551,9 +547,9 @@ mod tests {
     #[test]
     fn a_claude_question_lets_the_operator_answer_in_their_own_words() {
         // `AskUserQuestion` tells the model not to write an "Other" option
-        // because one is provided automatically. This client is what has to
-        // provide it, so every question from that tool invites typed words —
-        // without this the operator can only tap a label the model wrote.
+        // because one is provided automatically. This client provides it, so
+        // every question from that tool accepts typed words. Without the flag
+        // the operator can only tap a label the model wrote.
         let mut v = permission_request();
         v["request"]["tool_name"] = "AskUserQuestion".into();
         v["request"]["input"] = serde_json::json!({
@@ -576,12 +572,11 @@ mod tests {
     #[test]
     fn every_card_arrives_under_its_own_word_with_the_fields_it_is_drawn_from() {
         // The card is the trace body the phone renders the approval screen
-        // from, so these names are the wire and not an implementation detail:
-        // the app's own view type is written against them. The round trip is
-        // the second half of the same claim — a held request is written to the
-        // pending store as this JSON and read back by the process that
-        // answers it, so a name that only serializes is a request that comes
-        // back from a restart as an unanswerable one.
+        // from, so these names are wire format: the app's view type is written
+        // against them. The round trip is checked too, because a held request
+        // is written to the pending store as this JSON and read back by the
+        // process that answers it. A name that only serializes comes back
+        // after a restart as a request nobody can answer.
         let cards = [
             (
                 ApprovalCard::Permission {
@@ -620,11 +615,10 @@ mod tests {
                 }),
             ),
             (
-                // A question that wants a credential, and the only exemplar
-                // here whose bytes carry the flag: it serializes where it is
-                // true and nowhere else, so every other question card — which
-                // is every card sent before this field existed — is the bytes
-                // an already-enrolled device has always read.
+                // A credential question, the only exemplar whose bytes carry
+                // `is_secret`. The flag serializes only when true, so every
+                // other question card keeps the bytes enrolled devices already
+                // read.
                 ApprovalCard::Question {
                     questions: vec![ApprovalQuestion {
                         header: "Credential".into(),
@@ -707,8 +701,9 @@ mod tests {
 
     #[test]
     fn an_answer_rides_the_deny_message_and_says_why() {
-        // The permission channel has no field for an answer; the deny message
-        // is the only text that reaches the model, so it has to explain itself.
+        // The permission channel has no answer field. The deny message is the
+        // only text that reaches the model, so it states that it carries an
+        // answer.
         let out = control_response(
             "r",
             &Decision::Answer {
@@ -736,10 +731,10 @@ mod tests {
 
     #[test]
     fn an_allow_hands_the_offer_back_as_one_element_beside_the_input() {
-        // Whole-envelope rather than the one field, because an allow is the
-        // only response that carries anything but words: the harness honours
-        // an offer only when it equals what it itself proposed, so this asserts
-        // the nesting the offer arrives in as well as its contents.
+        // Compares the whole envelope rather than one field, because an allow
+        // is the only response that carries more than words. The harness
+        // applies an offer only when it equals what the harness proposed, so
+        // the offer's nesting is checked as well as its contents.
         let input = serde_json::json!({ "command": "echo hi", "timeout": 5 });
         let sugg = serde_json::json!({
             "type": "addRules",
@@ -774,10 +769,10 @@ mod tests {
 
     #[test]
     fn a_card_level_note_arrives_as_its_own_sentence_after_the_answer() {
-        // This channel has one string to carry everything, so the note cannot
-        // be structurally apart from the answer. What it can be is separately
-        // labelled — and it has to be, or a note about the whole card reads as
-        // more of the answer to the questions on it.
+        // This channel carries everything in one string, so the note cannot be
+        // structurally separate from the answer. It is labelled separately
+        // instead, or a note about the whole card would read as more of the
+        // answer.
         let out = control_response(
             "r",
             &Decision::Answer {
@@ -799,7 +794,7 @@ mod tests {
             message.ends_with("after the freeze, not before"),
             "{message}"
         );
-        // The answer is still whole and still first: the note is added to it,
+        // The answer is still complete and first. The note follows it and is
         // not mixed into it.
         assert!(
             message.starts_with(&format!("{ANSWER_PREFIX}Postgres, Later")),
@@ -809,12 +804,10 @@ mod tests {
 
     #[test]
     fn a_note_with_no_answer_beside_it_does_not_introduce_an_answer_that_is_not_there() {
-        // A card whose every question offers options can now be sent back with
-        // nothing but a note — the operator saying "none of these" without
-        // tapping something they do not mean. On this channel that reaches the
-        // model as one string, and the ordinary prefix announces an answer and
-        // then stops: a sentence introducing nothing is worse than no sentence,
-        // because the model reads the silence after it as the answer.
+        // A card whose every question offers options can be returned with only a note
+        // rejecting all options, without selecting an unintended option. The ordinary
+        // prefix would announce an answer and make the empty text after it read as that
+        // answer, so a note alone must use the note-only prefix.
         let out = control_response(
             "r",
             &Decision::Answer {
@@ -839,10 +832,9 @@ mod tests {
 
     #[test]
     fn a_reply_of_nothing_but_spaces_is_no_answer_either() {
-        // Blank by the same measure the control plane uses, which trims before
-        // it looks: a reply of whitespace beside a note is the note-only case
-        // wearing different bytes, and announcing an answer for it would be the
-        // same empty introduction.
+        // Blankness is measured as the control plane measures it, after
+        // trimming. A whitespace reply beside a note is the note-only case, and
+        // announcing an answer for it would introduce nothing.
         let out = control_response(
             "r",
             &Decision::Answer {
@@ -859,8 +851,8 @@ mod tests {
 
     #[test]
     fn an_answer_with_no_note_is_the_message_it_has_always_been() {
-        // The marking is a sentence the model reads, so it must not appear on
-        // an answer nobody wrote a note on.
+        // The note label is a sentence the model reads, so it must not appear
+        // on an answer with no note.
         let out = control_response(
             "r",
             &Decision::Answer {
@@ -877,10 +869,10 @@ mod tests {
 
     #[test]
     fn a_denial_carries_words_and_nothing_the_tool_could_run_from() {
-        // A deny is the shape all three refusals take, and an answer is one of
-        // them: the channel has no field for an answer at all. Whole-envelope,
-        // so a deny that grew an `updatedInput` — which would say a tool may
-        // run on the reply the operator typed — fails here.
+        // All three refusals are sent as a deny, an answer included, because
+        // the channel has no answer field. Comparing the whole envelope makes a
+        // deny that gained an `updatedInput`, which would let a tool run on the
+        // operator's reply, fail here.
         let out = control_response(
             "req-9",
             &Decision::Answer {
@@ -907,11 +899,10 @@ mod tests {
 
     #[test]
     fn the_three_refusals_are_one_behaviour_and_three_different_messages() {
-        // The model is told apart from the channel: all three are denies, so
-        // the only thing distinguishing "the operator said no", "the operator
-        // answered" and "the operator is away" is the text. A model that reads
-        // an expiry as a decline retries what it was told not to do, and one
-        // that reads an answer as a decline never sees the answer at all.
+        // Declines, answers and expiries all use a deny response, so the message text
+        // must distinguish refusal, a supplied answer and absence. Confusing expiry with
+        // decline causes the model to retry prohibited work, and treating an answer as
+        // decline prevents the model from using that answer.
         let null = serde_json::Value::Null;
         let messages: Vec<String> = [
             Decision::Declined,
@@ -935,8 +926,8 @@ mod tests {
         assert_ne!(declined, expired);
         assert_ne!(declined, answered);
         assert_ne!(answered, expired);
-        // And each says which of the three it is, in words, since the words are
-        // all the model gets.
+        // Each message also names its case in words, since the words are all
+        // the model receives.
         assert!(declined.contains("declined"), "{declined}");
         assert!(answered.starts_with(ANSWER_PREFIX), "{answered}");
         assert!(expired.contains("expired"), "{expired}");

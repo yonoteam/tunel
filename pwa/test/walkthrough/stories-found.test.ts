@@ -1,15 +1,9 @@
 // @vitest-environment jsdom
 //
-// A Claude Code a resident started with a shell command, end to end: a real
-// control plane and tunnel, a real resident shim, and the fake harness
-// starting a process whose argv is Claude Code's shape. Nothing is injected:
-// the stack runs `--no-systemd`, so the rows come from the production scanner
-// and classifier reading real processes through the launcher's
-// `unit_processes`, and the conversation from a transcript file the control
-// plane opens itself.
-//
-// Its own file rather than more of `stories.test.ts`, because vitest runs
-// files in parallel.
+// Run a real resident shim whose fake harness starts a Claude-shaped process.
+// Under `--no-systemd`, production scanning and classification read its real
+// processes through `unit_processes`. The control plane opens the transcript
+// file itself. Keep this file separate for vitest concurrency.
 import { test, expect } from 'vitest';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -27,40 +21,32 @@ const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
 
 const FIXTURE = path.join(__dirname, 'fixtures', 'found-transcript.jsonl');
 const SESSION = '3b9f2c1e-7a4d-4e8b-9c0f-5a6b7c8d9e01';
-// Words only the fixture's transcript carries, so their presence on screen is
-// the conversation drawn and nothing else.
+// Use transcript-only text so a screen match establishes conversation rendering.
 const ASSISTANT_TEXT = 'Listing the tests before timing any of them.';
 const TOOL_COMMAND = 'ls found-fixture-tests';
 const PROMPT_TEXT = 'Find the slow test in this folder.';
 const APPENDED_TEXT = 'Written while the screen was open.';
-// Written while the first open of a reopened screen had its ask out, so only
-// the reopened screen's own first page can carry it.
+// Append while the first open's response is held. Only the reopened
+// screen's first page contains this text.
 const REOPEN_TEXT = 'Written between leaving the screen and opening it again.';
-// A finished background task the harness fed into its own conversation: folded
-// as context, never drawn as a prompt.
+// Render completed background-task notifications as context rather than prompts.
 const NOTIFICATION_TEXT = 'found-fixture background task finished';
 
-/** How long a found row may take to appear or go: a scan runs every
- *  `FOUND_SCAN_MS` on these stacks, and the rest is margin for a machine
- *  running every gate at once. */
+/** The wait bound allows scans at `FOUND_SCAN_MS` plus scheduling delays under full gate load. */
 const FOUND_ROW_WAIT_MS = FOUND_SCAN_MS * 30;
-/** How long an opened found screen may take to draw its first answer: asked
- *  at once, and asked again every `FOUND_REFRESH_MS` while nothing has
- *  landed. */
+/** The wait bound allows the immediate first request and retries every `FOUND_REFRESH_MS`. */
 const FOUND_ANSWER_WAIT_MS = FOUND_REFRESH_MS * 3;
 
-/** Every control a resident's own screen carries and a found one must not:
- *  the composer, the stop slider, the context gauge, the model chevron, an
- *  approval card's answers, a pick-up, and a selection box. */
+/** Found conversations are read-only. Exclude resident input, lifecycle,
+ * model, approval and selection controls. */
 const CONTROLS = [
   '[data-chat]', '.composer', '[data-send]', '[data-stop]', '.stop-slot',
   '[data-context-gauge]', '[data-context-slot]', '[data-title-chevron]', '[data-model-picker]',
   '[data-approve]', '[data-decline]', '[data-pick-up]', '[data-bulk-select]', '[data-edit-residents]',
 ];
 
-/** The process the fake harness started for this story, and its children
- *  (the bounded `sleep`), killed however the story ends. Each kills itself
- *  after `sleep 300` anyway; this is so a story leaves nothing behind. */
+/** Kill the found process and its bounded sleep child on every story exit.
+ * The fixture also limits itself to `sleep 300` if teardown is interrupted. */
 function killFound(pidfile: string): void {
   if (!existsSync(pidfile)) return;
   const pid = Number(readFileSync(pidfile, 'utf8').trim());
@@ -75,9 +61,8 @@ function killFound(pidfile: string): void {
   }
 }
 
-/** Where the harness would have filed this conversation. The directory name
- *  is arbitrary on purpose: the control plane looks a transcript up by its
- *  session id in every project directory and never derives the name. */
+/** Choose an arbitrary project-directory name so lookup must search by
+ * session ID rather than derive a folder name from the resident path. */
 function writeTranscript(stack: Stack, residentDir: string, uuid: string): string {
   const project = path.join(stack.dir, 'projects', '-x-y');
   mkdirSync(project, { recursive: true });
@@ -111,11 +96,10 @@ function appendedLine(
   });
 }
 
-/** Holds back from the app the answers to the next two found-transcript asks
- *  it sends, in the order they arrive, until `release()` hands both over in
- *  that order. Answers to any other ask pass. The answers are really sent and
- *  really arrive; they are only kept from the app for a while, which is what
- *  a slow answer looks like from inside it. */
+/** Withhold the responses to the next two transcript requests from app
+ * dispatch, preserving arrival order for `release()`. Other responses pass
+ * through. The real connection receives both, reproducing delayed answers
+ * without changing the server or request path. */
 function holdNextTwoFoundAnswers(phone: Phone): { held(): number; release(): void } {
   const asked: string[] = [];
   const held: ConnEvent[] = [];
@@ -150,7 +134,6 @@ function occurrences(haystack: string, needle: string): number {
   return haystack.split(needle).length - 1;
 }
 
-/** The found row under `ownerId`, read off the Spawned pane. */
 function foundRowId(phone: Phone, ownerId: string): string | undefined {
   return phone.all('[data-spawned-child]')
     .find((row) => row.getAttribute('data-spawned-child')?.startsWith(`found/${ownerId}/`)
@@ -158,10 +141,11 @@ function foundRowId(phone: Phone, ownerId: string): string | undefined {
     ?.getAttribute('data-spawned-child') ?? undefined;
 }
 
-// Operator, 2026-10-25: "notice how the resident isatools has launched several Claude Code processes
-// as part of the experiments and they are not detected by tunel." 2026-10-27: "(5) let’s try then."
-// Quantities: presence of the row under its resident; controls on the opened screen; the conversation
-// drawn; a line appended while open drawn exactly once; absence after exit.
+// Several Claude Code processes launched inside a resident during experiments were
+// not detected. They must appear under that resident as found sessions.
+// Check detection under the owner, read-only controls, live transcript
+// updates exactly once, and row removal after process exit. Resident-launched
+// Claude processes were missing from the phone during those experiments.
 runIf('a Claude Code started inside a resident shows under it, read-only, follows live, and goes when it exits', async () => {
   let pidfile = '';
   try {
@@ -184,7 +168,7 @@ runIf('a Claude Code started inside a resident shows under it, read-only, follow
       phone.tap('[data-session-pane="spawned"]');
       await phone.until('a found row appears under the resident', () => foundRowId(phone, ownerId), FOUND_ROW_WAIT_MS);
       const foundId = foundRowId(phone, ownerId)!;
-      // The row is named for the folder the process works in.
+      // Use the process working directory for its displayed name.
       const row = phone.all('[data-spawned-child]').find((r) => r.getAttribute('data-spawned-child') === foundId)!;
       expect(row.textContent).toContain('isatools');
 
@@ -192,10 +176,9 @@ runIf('a Claude Code started inside a resident shows under it, read-only, follow
       await phone.until('the found conversation is drawn',
         () => phone.$(`[data-found="${foundId}"]`) && phone.screen().includes(ASSISTANT_TEXT), FOUND_ANSWER_WAIT_MS);
       expect(phone.screen()).toContain(TOOL_COMMAND);
-      // Operator, 2026-10-27: "A conversation, drawn like a session". The typed
-      // prompt draws as a prompt; the task notification folds as context, as
-      // the session view folds it. Quantities: the prompt row and the folded
-      // notification's place.
+      // Found conversations must use the session view's presentation.
+      // Render the typed prompt as a prompt and fold task notifications
+      // as context, matching session conversation presentation.
       const prompts = phone.all('[data-found-tail] .is-found-prompt').map((r) => r.textContent ?? '');
       expect(prompts.some((t) => t.includes(PROMPT_TEXT))).toBe(true);
       expect(prompts.some((t) => t.includes(NOTIFICATION_TEXT))).toBe(false);
@@ -206,7 +189,7 @@ runIf('a Claude Code started inside a resident shows under it, read-only, follow
         expect(phone.$(selector), `the opened found screen carries ${selector}`).toBeNull();
       }
 
-      // Half a line, as the harness is mid-write: nothing of it may draw.
+      // A partial transcript append must not render before its line completes.
       const line = appendedLine(SESSION, residentDir);
       const half = Math.floor(line.length / 2);
       appendFileSync(transcript, line.slice(0, half));
@@ -215,17 +198,14 @@ runIf('a Claude Code started inside a resident shows under it, read-only, follow
       appendFileSync(transcript, `${line.slice(half)}\n`);
       await phone.until('the completed line is drawn',
         () => phone.screen().includes(APPENDED_TEXT), FOUND_REFRESH_MS * 3);
-      // Another refresh goes by before counting, so a line drawn twice has
-      // had its chance to be.
+      // Allow another refresh before counting to detect duplicate rendering.
       await testWindow(FOUND_REFRESH_MS * 2, 'a refresh after the line landed must not draw it again');
       expect(occurrences(phone.screen(), APPENDED_TEXT)).toBe(1);
       expect(occurrences(phone.screen(), ASSISTANT_TEXT)).toBe(1);
 
-      // Left and reopened while the first open's ask is still out: only the
-      // reopened screen's own first page is drawn. The first open's answer
-      // was read before REOPEN_TEXT was written and arrives first; were it
-      // taken for the reopened screen's, the screen would lack REOPEN_TEXT
-      // until a later refresh.
+      // Hold the first open's response before appending `REOPEN_TEXT`, then
+      // reopen and release both answers in order. Accepting the old response
+      // for the new screen would omit the appended text until another refresh.
       phone.tap('[data-back]');
       await phone.until('Back returns to the Spawned pane',
         () => phone.$(`[data-open-found="${foundId}"]`), 10000);
@@ -240,8 +220,7 @@ runIf('a Claude Code started inside a resident shows under it, read-only, follow
       await phone.until('the reopened screen\'s answer has arrived and is held', () => hold.held() === 2, FOUND_ANSWER_WAIT_MS);
       expect(phone.screen()).not.toContain(ASSISTANT_TEXT);
       hold.release();
-      // Read at once: the answers were handed over synchronously, and no
-      // refresh has had a turn to ask again.
+      // Read synchronously after release before a refresh can repair stale data.
       expect(phone.screen()).toContain(REOPEN_TEXT);
       expect(occurrences(phone.screen(), ASSISTANT_TEXT)).toBe(1);
       expect(occurrences(phone.screen(), APPENDED_TEXT)).toBe(1);
@@ -251,7 +230,7 @@ runIf('a Claude Code started inside a resident shows under it, read-only, follow
         () => phone.activityState(foundId) === undefined, FOUND_ROW_WAIT_MS);
       await phone.until('the open screen says the process is no longer running',
         () => phone.$('[data-found-refusal="gone"]')?.textContent?.includes(FOUND_REFUSAL.gone), FOUND_REFRESH_MS * 3);
-      // What was drawn stays.
+      // Retain already rendered conversation after the process exits.
       expect(phone.screen()).toContain(ASSISTANT_TEXT);
       expect(phone.screen()).toContain(APPENDED_TEXT);
 
@@ -265,8 +244,8 @@ runIf('a Claude Code started inside a resident shows under it, read-only, follow
   }
 }, 120000);
 
-// Operator, 2026-10-27: "(5) let’s try then." Quantity: the sentence drawn when a found
-// Claude Code names no session, so its conversation cannot be looked up.
+// Found-session detection must also cover processes without a session ID.
+// Without a session ID, explain why transcript lookup is unavailable.
 runIf('a found Claude Code with no session id opens to a sentence saying so', async () => {
   let pidfile = '';
   try {

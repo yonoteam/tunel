@@ -1,8 +1,9 @@
 //! Pending compact and harness-model outcomes.
 //!
-//! The map owns only correlation state. Every operation drops its lock before
-//! returning, so shim writes, registry calls, publications, and model-history
-//! writes cannot happen while the pending-outcome lock is held.
+//! The map holds only the state that matches an outcome to its request by
+//! nonce. Every operation releases its lock before returning, so shim writes,
+//! registry calls, publications and model-history writes never happen while
+//! the pending-outcome lock is held.
 
 use super::shims::ShimWrite;
 use super::{commands, Cp, COMMAND_NOT_CONNECTED};
@@ -13,8 +14,9 @@ use std::time::Duration;
 
 pub(crate) struct Pending<T> {
     pub(crate) model_id: String,
-    /// Milliseconds since the epoch, aged rather than timed — this daemon has
-    /// no injectable clock and its deadlines are swept, not scheduled.
+    /// Milliseconds since the epoch. A periodic sweep compares it with the
+    /// current time, because this daemon has no injectable clock and its
+    /// deadlines are swept, not scheduled. Tests move it into the past.
     pub(crate) asked_at: u64,
     pub(crate) value: T,
 }
@@ -70,15 +72,14 @@ impl<T> PendingOutcomes<T> {
 }
 
 impl Cp {
-    /// Delivers Noise-authenticated chat over the live shim.
-    /// Tells the operator that nothing answered, for every compact whose
-    /// deadline has passed.
+    /// Publishes an `Unanswered` outcome for every compact whose deadline has
+    /// passed.
     ///
-    /// The word is `Unanswered` and never `Failed`: nothing was attempted. The
-    /// likeliest cause is a resident whose shim predates the instruction and
-    /// drops it silently, which is why the sentence the phone shows for this is
-    /// about stopping and starting the session rather than about a compaction
-    /// that went wrong.
+    /// The result is `Unanswered`, never `Failed`, because no compaction was
+    /// attempted. The likeliest cause is a resident whose shim predates the
+    /// instruction and drops it without a reply, so the sentence the phone
+    /// shows for this result tells the operator to stop and start the session
+    /// rather than reporting a failed compaction.
     pub(crate) fn sweep_expired_compacts(&self) {
         let expired = self.pending_compacts.take_expired(proto::frame::now_ms());
         for (nonce, pending) in expired {
@@ -93,18 +94,18 @@ impl Cp {
         }
     }
 
-    /// Moves every pending compact's stamp into the past, so the deadline can be
-    /// exercised without waiting one out. Mirrors `age_pending_approvals`, which
-    /// exists for the same reason: there is no injectable clock here.
+    /// Moves every pending compact's timestamp into the past, so a test can
+    /// reach the deadline without waiting for it. `age_pending_approvals`
+    /// exists for the same reason: this daemon has no injectable clock.
     #[cfg(feature = "testing")]
     pub(crate) fn age_pending_compacts(&self, by: Duration) {
         self.pending_compacts.age(by);
     }
 
-    /// Notes a compact as awaiting its answer, and hands it to the shim.
+    /// Records a compact as awaiting its outcome, and sends it to the shim.
     ///
-    /// The shim is the only process that can say `busy`: the registry records
-    /// when a turn *ended* and nothing anywhere records that one began.
+    /// Only the shim can answer `busy`, because the registry records when a
+    /// turn *ended* and no state outside the shim records that one began.
     pub(crate) fn send_compact_to_resident(
         &self,
         model_id: &str,
@@ -116,19 +117,20 @@ impl Cp {
         self.send_holding_pending(&self.pending_compacts, model_id, nonce, (), &msg)
     }
 
-    /// Tells the operator that nothing answered, for every model switch whose
+    /// Publishes an `Unanswered` outcome for every model switch whose
     /// deadline has passed.
     ///
-    /// `Unanswered` and never `Failed`, for the reason the compact sweep says
-    /// it: nothing was attempted as far as anything here can tell. The likeliest
-    /// cause is a resident whose shim predates the instruction and dropped it in
-    /// silence, which is why the sentence the phone shows for this is about
-    /// stopping and starting the session.
+    /// The result is `Unanswered`, never `Failed`, for the reason given on
+    /// `sweep_expired_compacts`: as far as this daemon can tell, no switch was
+    /// attempted. The likeliest cause is a resident whose shim predates the
+    /// instruction and dropped it without a reply, so the sentence the phone
+    /// shows tells the operator to stop and start the session.
     ///
-    /// **Nothing is stored on the record here.** The choice is written only
-    /// when a harness says it took the switch, so a switch that expired leaves
-    /// the resident on the model it was already running — and the next relaunch
-    /// carries that one, not a model nothing ever confirmed.
+    /// **Nothing is stored on the record here.** The model choice is written
+    /// only when a harness reports that it accepted the switch. An expired
+    /// switch leaves the record on the model the resident was already
+    /// running, and the next relaunch uses that model, not one no harness
+    /// confirmed.
     pub(crate) fn sweep_expired_harness_models(&self) {
         let expired = self
             .pending_harness_models
@@ -145,24 +147,24 @@ impl Cp {
         }
     }
 
-    /// Moves every pending switch's stamp into the past, so the deadline can be
-    /// exercised without waiting one out. Mirrors `age_pending_compacts`, which
-    /// exists for the same reason: there is no injectable clock here.
+    /// Moves every pending switch's timestamp into the past, so a test can
+    /// reach the deadline without waiting for it. `age_pending_compacts`
+    /// exists for the same reason: this daemon has no injectable clock.
     #[cfg(feature = "testing")]
     pub(crate) fn age_pending_harness_models(&self, by: Duration) {
         self.pending_harness_models.age(by);
     }
 
-    /// Notes a model switch as awaiting its answer, and hands it to the shim.
+    /// Records a model switch as awaiting its outcome, and sends it to the
+    /// shim.
     ///
-    /// The model is remembered with the nonce because the outcome quotes only
-    /// the nonce, and the choice is stored on the record from what is held
-    /// here once a harness says it took it.
+    /// The model is stored with the nonce because the outcome carries only the
+    /// nonce. Once a harness reports that it accepted the switch, the record's
+    /// model is written from the value stored here.
     ///
-    /// Whether a switch can happen at all right now is the shim's answer and
-    /// not this one's: on one harness the instruction is a line on the same
-    /// stdin a turn is using, and whether a turn is running is state that
-    /// exists nowhere but the shim.
+    /// Only the shim can decide whether a switch can happen now. On one
+    /// harness the instruction is a line on the same stdin a turn is using,
+    /// and whether a turn is running is state that exists only in the shim.
     pub(crate) fn send_harness_model_to_resident(
         &self,
         model_id: &str,
@@ -204,11 +206,11 @@ impl Cp {
         }
     }
 
-    // Correlated against the pending compact that quoted this nonce.
-    // An outcome for a nonce nobody is holding acks nothing: it is
-    // either a duplicate of one already answered or an answer to a
-    // compact this daemon never sent, and a second ack would land on
-    // the phone as a fresh outcome for a sheet already closed.
+    // The outcome is matched to the pending compact by its nonce. An outcome
+    // whose nonce is not pending publishes nothing. It is either a duplicate
+    // of an outcome already published or an answer to a compact this daemon
+    // never sent, and a second ack would reach the phone as a new outcome
+    // for a sheet that is already closed.
     pub(super) fn on_compact_outcome(
         &self,
         model_id: String,
@@ -237,17 +239,17 @@ impl Cp {
         }
     }
 
-    // Correlated against the pending switch that quoted this nonce, for
-    // the reason the compact arm above gives: an outcome nobody is
-    // holding is either a duplicate of one already answered or an
-    // answer to a switch this daemon never sent, and a second ack lands
-    // on the phone as a fresh outcome for a sheet already closed.
+    // The outcome is matched to the pending switch by its nonce, for the
+    // reason given on `on_compact_outcome`. An outcome whose nonce is not
+    // pending is either a duplicate of one already published or an answer to
+    // a switch this daemon never sent, and a second ack would reach the phone
+    // as a new outcome for a sheet that is already closed.
     //
-    // **The choice is stored here and nowhere earlier.** A model
-    // written to the record when the switch was sent would be
-    // re-applied on every later relaunch of a session that refused it,
-    // so a tap the harness threw away would quietly become the terms of
-    // every turn after the next stop.
+    // **The model choice is stored here and nowhere earlier.** A model
+    // written to the record when the switch was sent would be applied again
+    // on every later relaunch of a session that refused it, so a switch the
+    // harness rejected would silently set the model of every turn after the
+    // next stop.
     pub(super) fn on_harness_model_outcome(
         &self,
         model_id: String,
@@ -279,11 +281,12 @@ impl Cp {
                 match stored {
                     Ok(found) => row = found,
                     Err(err) => {
-                        // The switch happened; only the record of it did
-                        // not. Said out loud rather than turned into a
-                        // failure the operator would read as the harness
-                        // refusing, because what they asked for was done —
-                        // it is the next relaunch that will not carry it.
+                        // The harness switched models, and only the registry
+                        // write failed. The failure is logged and the ack
+                        // still reports acceptance, because a `Failed` result
+                        // would tell the operator the harness refused. The
+                        // switch took effect, and only the next relaunch
+                        // will not use the new model.
                         tracing::warn!(
                             model_id,
                             harness_model = %pending.value,
@@ -301,11 +304,11 @@ impl Cp {
             )) {
                 tracing::warn!(model_id, error = %err, "a model switch outcome could not be acked");
             }
-            // A model the harness took is one the operator used, so
-            // the launch wheel offers it first next time. After the
-            // ack, so the file write never delays the sheet's answer.
+            // A model the harness accepted is one the operator used, so the
+            // launch wheel lists it first next time. The write happens after
+            // the ack, so the file write never delays the sheet's outcome.
             if let Some(row) = row {
-                self.launch_models().record(row, &pending.value);
+                self.usage.launch_models().record(row, &pending.value);
             }
         }
     }

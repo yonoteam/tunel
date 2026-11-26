@@ -2,12 +2,12 @@ use super::*;
 
 type JsonMutation = (&'static str, fn(&mut Value));
 
-/// A fixed epoch, so an assertion can name the whole id it expects. The
-/// production one is random per process; see [`request_key`].
+/// A fixed epoch lets an assertion name the whole expected id. Production
+/// draws a random epoch per process (see [`request_key`]).
 const EPOCH: &str = "e0";
 
-/// The id a card carries, from the id the server asked with. Tests name
-/// the server's id and let this add the stamp, so the two never drift.
+/// Returns the card id for a server request id. Tests name the server's id
+/// and derive the card id here, so the epoch prefix is written in one place.
 fn keyed(server_id: &str) -> String {
     format!("{EPOCH}.{server_id}")
 }
@@ -16,11 +16,11 @@ fn keyed(server_id: &str) -> String {
 fn a_card_from_a_new_process_never_borrows_an_earlier_process_id() {
     // Codex numbers its server requests from 0 in every process, so a
     // pick-up re-issues 0 while the session's trace still holds the
-    // *resolution* of the previous process's 0. Keyed by the bare number
-    // the phone matches the new card to the old outcome, draws it as
-    // already answered, and offers nothing to answer it with — while the
-    // resident is genuinely still waiting. Two epochs here are two
-    // processes; one wire id is what Codex actually re-issues.
+    // *resolution* of the previous process's 0. With cards keyed by the bare
+    // number, the phone matches the new card to the old resolution, draws it
+    // as already answered and offers no answer button, while the resident
+    // still waits for an answer. The two epochs stand for two processes, and
+    // the single wire id is the id Codex re-issues.
     let first = to_card("aaaa", &json!(0), COMMAND_APPROVAL, &command_params());
     let second = to_card("bbbb", &json!(0), COMMAND_APPROVAL, &command_params());
     assert_ne!(
@@ -32,10 +32,9 @@ fn a_card_from_a_new_process_never_borrows_an_earlier_process_id() {
 
 #[test]
 fn a_card_keeps_one_id_for_as_long_as_the_process_holding_it_does() {
-    // The other half, and it is not implied by the first: the decision
-    // comes back naming this id, so an id that varied per call would make
-    // every answer unmatchable. Stable within a process, distinct across
-    // one.
+    // The previous test does not imply this one. The decision comes back
+    // naming this id, so an id that varied per call would match no answer.
+    // The id is stable within a process and distinct across processes.
     let a = to_card(EPOCH, &json!(7), COMMAND_APPROVAL, &command_params());
     let b = to_card(EPOCH, &json!(7), COMMAND_APPROVAL, &command_params());
     assert_eq!(a.expect("a card").request_id, b.expect("a card").request_id);
@@ -43,12 +42,12 @@ fn a_card_keeps_one_id_for_as_long_as_the_process_holding_it_does() {
 
 #[test]
 fn the_epoch_never_travels_back_to_the_server() {
-    // The id going back has to be the one Codex is waiting on, in the type
-    // it sent: a numeric id answered as a stamped string matches nothing,
-    // and the turn would hang exactly as it does in the defect this
-    // stamping exists to fix.
-    // Posed with a *numeric* id, which is what Codex actually sends and
-    // what the string-id helper cannot exercise.
+    // The reply must carry the id Codex is waiting on, in the type Codex
+    // sent. A numeric id answered as an epoch-prefixed string matches no
+    // request, and the turn blocks with the resident waiting, the same
+    // symptom the epoch prefix exists to prevent.
+    // The request uses a *numeric* id, which is what Codex sends and what
+    // the string-id helper cannot exercise.
     let h = a_codex_session_with_a_running_turn();
     h.session
         .on_server_request(json!(0), COMMAND_APPROVAL, command_params());
@@ -69,9 +68,9 @@ fn the_epoch_never_travels_back_to_the_server() {
     );
 }
 
-/// The reply alone. Most of these tests are about where an answer lands
-/// and not about what had nowhere to land, and the pair is awkward to read
-/// at every call site.
+/// Returns the reply from `to_reply_reporting` without its list of
+/// undeliverable answers. Most tests check where an answer is filed, not
+/// which answers could not be filed.
 fn to_reply(method: &str, decision: &Decision, input: &Value) -> Value {
     to_reply_reporting(method, decision, input).0
 }
@@ -81,8 +80,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tunel_cp::adapter::CpToShim;
 
-/// A writer that keeps what was written, so a test can read the half of
-/// the conversation this side sent.
+/// A writer that stores every byte written, so a test can read the
+/// messages the shim sent to Codex.
 #[derive(Clone, Default)]
 struct Recorder(Arc<Mutex<Vec<u8>>>);
 
@@ -96,22 +95,21 @@ impl Write for Recorder {
     }
 }
 
-/// A session with an approvals handler installed and nothing on the other
-/// end but a notebook.
+/// A session with an approvals handler installed, writing to a `Recorder`
+/// instead of a Codex process.
 ///
-/// Built here rather than borrowed from `session`'s own test module, which
-/// is private to that file. The cost is this much duplication; the
-/// alternative is widening a test seam across a module boundary for the
-/// convenience of one file.
+/// Built here rather than reused from `session`'s own test module, which is
+/// private to that file. Reusing it would widen a test seam across a module
+/// boundary for one file, so this file duplicates the setup instead.
 struct Harnessed {
     session: Arc<Session>,
     written: Recorder,
 }
 
 impl Harnessed {
-    /// Everything this side sent, as `(method, body)`. A request or
-    /// notification is named by its method; an answer to the server is
-    /// named `reply`, since that is what it is.
+    /// Every message the shim sent, as `(method, body)`. A request or
+    /// notification is named by its method, and a reply to a server request
+    /// is named `reply`.
     fn sent(&self) -> Vec<(String, Value)> {
         let bytes = self.written.0.lock().expect("recorder").clone();
         String::from_utf8(bytes)
@@ -131,12 +129,13 @@ impl Harnessed {
             .collect()
     }
 
-    /// Forget the handshake, so a test reads only what it caused.
+    /// Clears the recorded writes, so a test reads only the messages it
+    /// caused.
     fn forget_what_was_sent(&self) {
         self.written.0.lock().expect("recorder").clear();
     }
 
-    /// Everything queued for the control plane, taken out of the queue.
+    /// Removes and returns every message queued for the control plane.
     fn drain(&self) -> Vec<ShimToCp> {
         std::iter::from_fn(|| self.session.take_outbound()).collect()
     }
@@ -151,7 +150,8 @@ impl Harnessed {
             .collect()
     }
 
-    /// The operator's answer, arriving the way the control plane sends it.
+    /// Delivers the operator's answer as the control plane sends it, in a
+    /// `CpToShim::ApprovalDecided` message.
     fn decide(&self, request_id: &str, decision: Decision, input: &Value) -> anyhow::Result<()> {
         self.session.deliver(&CpToShim::ApprovalDecided {
             request_id: request_id.to_string(),
@@ -168,8 +168,8 @@ fn a_codex_session() -> Harnessed {
     Harnessed { session, written }
 }
 
-/// A session with a thread and a turn running, which is the state an
-/// approval request actually arrives in.
+/// A session with a thread and a running turn, the state in which Codex
+/// sends an approval request.
 fn a_codex_session_with_a_running_turn() -> Harnessed {
     let h = a_codex_session();
     let id = h
@@ -196,9 +196,10 @@ fn command_params() -> Value {
     })
 }
 
-/// The app-server 0.163 shape recorded before this adapter learned it.
-/// Tool parameters differ between the two captures; the approval envelope
-/// around them does not.
+/// An MCP tool-call approval request in the shape app-server 0.163 sent,
+/// recorded before this adapter handled it. The tool parameters differ
+/// between the two captures, and the approval envelope around them is the
+/// same.
 fn mcp_call_params(tool: &str, description: &str, tool_params: Value) -> Value {
     json!({
         "threadId": "t-1",
@@ -227,7 +228,7 @@ fn question_params() -> Value {
     })
 }
 
-/// A session holding one request the operator has been asked about.
+/// A session with one command approval request waiting for the operator.
 fn a_codex_session_with_a_pending_approval(request_id: &str) -> Harnessed {
     let h = a_codex_session_with_a_running_turn();
     h.session
@@ -258,8 +259,8 @@ fn a_command_approval_becomes_a_permission_card_carrying_what_it_will_run() {
 
 #[test]
 fn dont_ask_again_is_offered_for_this_session_and_never_beyond_it() {
-    // The operator chose session-scoped only: a tap on a small screen must
-    // not write a durable rule into their execpolicy.
+    // Approvals are limited to the session so a tap on a phone screen cannot write a
+    // persistent rule into the execpolicy.
     let params = json!({
         "threadId":"t","turnId":"u","itemId":"i","startedAtMs":1,
         "command":"ls","cwd":"/srv/p",
@@ -280,9 +281,9 @@ fn dont_ask_again_is_offered_for_this_session_and_never_beyond_it() {
         !offered.contains("example.com"),
         "a network rule was offered: {offered}"
     );
-    // Nor may they reach the card the operator reads: a proposed amendment
-    // drawn on the screen where authority is granted reads as something
-    // that is about to happen.
+    // The amendments must not appear on the card either. A proposed
+    // amendment shown on the approval screen reads as something the
+    // approval will apply.
     let drawn = serde_json::to_string(&req.card).expect("encode");
     assert!(
         !drawn.contains("execpolicy"),
@@ -297,9 +298,9 @@ fn dont_ask_again_is_offered_for_this_session_and_never_beyond_it() {
 #[test]
 fn the_session_offer_is_the_bare_wire_word_so_the_control_plane_can_match_it() {
     // The control plane checks a returned offer by whole-value equality
-    // against the stored request. A shape invented here that does not
-    // round-trip byte for byte is an offer that never matches, and an
-    // allow that silently forgets it was session-scoped.
+    // against the stored request. An offer shape built here that does not
+    // round-trip byte for byte never matches, and the allow then loses its
+    // session scope without any error.
     let req = to_card(EPOCH, &json!(1), COMMAND_APPROVAL, &command_params()).expect("a card");
     assert_eq!(req.suggestions, vec![json!("acceptForSession")]);
 }
@@ -328,9 +329,9 @@ fn an_allow_with_no_offer_taken_is_a_plain_accept() {
 
 #[test]
 fn an_offer_this_side_never_made_is_still_only_an_allow() {
-    // A device returning something else must not widen what the allow
+    // A device returning another offer must not widen what the allow
     // means. The control plane drops an unmatched offer before it reaches
-    // here, so this is the second line of the same rule.
+    // the shim, so this test checks the second layer of the same rule.
     let reply = to_reply(
         COMMAND_APPROVAL,
         &Decision::Allow {
@@ -351,9 +352,9 @@ fn a_decline_is_carried_as_the_only_refusal_this_protocol_has() {
 
 #[test]
 fn a_file_change_approval_names_the_root_it_would_be_allowed_to_write() {
-    // The installed build sends no diff with this request — the change
-    // itself is an item on the trace — so what the card can carry is the
-    // access being asked for.
+    // The installed build sends no diff with this request, because the
+    // change itself is an item on the trace. The card therefore carries the
+    // requested access.
     let params = json!({
         "threadId":"t","turnId":"u","itemId":"item-3","startedAtMs":1,
         "reason":"request for extra write access","grantRoot":"/srv/other"
@@ -398,8 +399,9 @@ fn allowing_extra_permissions_grants_them_for_the_turn_and_not_the_session() {
         &input,
     );
     assert_eq!(reply["permissions"]["fileSystem"]["write"][0], "/srv/p");
-    // Absent rather than null: the granted profile's fields are optional,
-    // and a null one is a different shape from one that was never there.
+    // The field is absent rather than null: the granted profile's fields
+    // are optional, and a null field is a different shape from an absent
+    // one.
     assert!(
         reply["permissions"].get("network").is_none(),
         "a half nobody asked for was granted: {reply}"
@@ -409,9 +411,9 @@ fn allowing_extra_permissions_grants_them_for_the_turn_and_not_the_session() {
 
 #[test]
 fn a_permissions_request_offers_no_dont_ask_again() {
-    // Its own scope field is the only thing that decides how long a grant
-    // lasts, and this adapter always answers for the turn. An offer beside
-    // that would be a button whose label the reply cannot honour.
+    // The response's `scope` field alone sets how long a grant lasts, and
+    // this adapter always answers `turn`. A session offer would be a button
+    // whose label the reply cannot honour.
     let params = json!({
         "threadId":"t","turnId":"u","itemId":"i","startedAtMs":1,"cwd":"/srv/p",
         "permissions":{"fileSystem":{"write":["/srv/p"]}}
@@ -447,8 +449,8 @@ fn a_question_becomes_a_question_card_with_every_option_the_operator_may_tap() {
 #[test]
 fn question_ids_survive_the_round_trip_so_the_answer_reaches_the_right_question() {
     // The response is keyed by question id, and the card has no id field.
-    // The ids ride the request's `input` rather than widening the card,
-    // whose wire bytes every device parses.
+    // The ids travel in the request's `input` rather than in a new card
+    // field, because every device parses the card's wire bytes.
     let req = to_card(EPOCH, &json!(4), USER_INPUT, &question_params()).expect("a card");
     assert_eq!(req.input["questions"][0]["id"], "q7");
     let reply = to_reply(
@@ -464,10 +466,10 @@ fn question_ids_survive_the_round_trip_so_the_answer_reaches_the_right_question(
 
 #[test]
 fn a_secret_question_carries_its_secrecy_where_the_daemon_can_read_it() {
-    // This module cannot withhold the answer: the resolved record is
-    // written by the control plane and this side never sees it. What it
-    // owes is the flag, in the request's own input, where the withholding
-    // reads it.
+    // This module cannot withhold the answer, because the control plane
+    // writes the resolved record and the shim never receives it. The shim
+    // puts the `isSecret` flag in the request's `input`, which the control
+    // plane reads when it withholds the answer.
     let params = json!({
         "threadId":"t","turnId":"u","itemId":"i","isBlocking":true,
         "questions":[{"id":"q1","header":"Token","question":"Paste the token",
@@ -479,9 +481,9 @@ fn a_secret_question_carries_its_secrecy_where_the_daemon_can_read_it() {
 
 #[test]
 fn a_secret_question_carries_its_secrecy_where_the_screen_is_drawn_from_too() {
-    // The app renders from the card and cannot see the tool input, so a
-    // question that wants a credential has to say so on the card or it is
-    // drawn as an ordinary field that echoes what is typed into it.
+    // The app renders from the card and does not receive the tool input. A
+    // question asking for a credential must be marked on the card, or the
+    // app draws an ordinary field that echoes the typed text.
     let params = json!({
         "threadId":"t","turnId":"u","itemId":"i","isBlocking":true,
         "questions":[{"id":"q1","header":"Token","question":"Paste the token",
@@ -494,8 +496,8 @@ fn a_secret_question_carries_its_secrecy_where_the_screen_is_drawn_from_too() {
     assert!(questions[0].is_secret);
     assert!(questions[0].options.is_empty());
 
-    // And a question that did not ask for one is not marked, so the flag
-    // means what it says rather than "this card came from Codex".
+    // A question that asks for no credential is not marked, so the flag
+    // means a secret was requested and not that the card came from Codex.
     let ordinary = to_card(EPOCH, &json!(13), USER_INPUT, &question_params()).expect("a card");
     let ApprovalCard::Question { questions } = &ordinary.card else {
         panic!("expected a question card, got {:?}", ordinary.card);
@@ -503,15 +505,12 @@ fn a_secret_question_carries_its_secrecy_where_the_screen_is_drawn_from_too() {
     assert!(!questions[0].is_secret);
 }
 
-/// A card whose every question offers options can be sent back with a note
-/// and nothing tapped: the operator saying "none of these" without tapping
-/// something they do not mean.
+/// A card whose questions all offer options can be returned with only a note rejecting
+/// all options, without selecting an unintended option.
 ///
-/// The empty reply is not an answer to anything, and this shape has no way
-/// to say "unanswered" other than by carrying no entry. Filing it would
-/// deliver an empty string to a question the operator never chose from —
-/// which the model reads as an answer, because every string in this map is
-/// one.
+/// An empty reply answers no question. The response must omit each unanswered question's
+/// entry because the model reads every string in the answer map, including an empty
+/// string, as an answer.
 #[test]
 fn a_note_with_no_answer_files_the_note_and_answers_nothing() {
     let params = json!({
@@ -536,17 +535,15 @@ fn a_note_with_no_answer_files_the_note_and_answers_nothing() {
         reply["answers"]["q1"]["answers"],
         json!([format!("{CODEX_NOTE_PREFIX}neither — keep what is there")])
     );
-    // Nothing was chosen for the second question, and nothing is said
-    // about it.
+    // The second question gets no entry, because nothing was chosen for it.
     assert_eq!(reply["answers"].get("q2"), None);
-    // And nothing went missing: an answer nobody gave is not an answer
-    // that could not be delivered.
+    // An answer the operator never gave is not reported as undeliverable.
     assert_eq!(undeliverable, vec![]);
 }
 
-/// The same on a card of one question, which takes the reply whole rather
-/// than splitting it — a separate branch, and one that would file the
-/// empty string just as readily.
+/// The same case on a card with one question. That card takes the reply
+/// whole instead of splitting it, a separate branch that could also file the
+/// empty string.
 #[test]
 fn a_note_with_no_answer_answers_nothing_on_a_single_question_card() {
     let req = to_card(EPOCH, &json!(22), USER_INPUT, &question_params()).expect("a card");
@@ -568,8 +565,8 @@ fn a_note_with_no_answer_answers_nothing_on_a_single_question_card() {
 
 #[test]
 fn typed_words_reach_the_question_whole_rather_than_split_at_their_commas() {
-    // A single question takes the answer as it was written: a sentence cut
-    // at its commas arrives as several answers to one question.
+    // A single question takes the answer as written. A sentence split at its
+    // commas would arrive as several answers to one question.
     let req = to_card(EPOCH, &json!(6), USER_INPUT, &question_params()).expect("a card");
     let reply = to_reply(
         USER_INPUT,
@@ -587,10 +584,10 @@ fn typed_words_reach_the_question_whole_rather_than_split_at_their_commas() {
 
 #[test]
 fn an_answer_to_several_questions_reaches_the_question_each_label_came_from() {
-    // The phone joins what was tapped into one string, because the answer
-    // channel carries free text. This protocol wants a map keyed by
+    // The phone joins the tapped labels into one string, because the answer
+    // channel carries free text. This protocol expects a map keyed by
     // question id, so a card with two questions must not deliver both
-    // answers to the first of them.
+    // answers to the first question.
     let params = json!({
         "threadId":"t","turnId":"u","itemId":"i","isBlocking":true,
         "questions":[
@@ -613,10 +610,9 @@ fn an_answer_to_several_questions_reaches_the_question_each_label_came_from() {
     assert_eq!(reply["answers"]["q2"]["answers"], json!(["Double"]));
 }
 
-/// The card this round exists for: one question with options and one with
-/// `options: null`, which is the free-text case. The operator's sentence
-/// was typed for the second question, and it has a comma in it, which is
-/// what an ordinary sentence has.
+/// One question with options and one with `options: null`, the free-text
+/// case. The operator typed the sentence for the second question, and it
+/// contains a comma, as ordinary sentences do.
 #[test]
 fn typed_words_reach_the_question_that_asked_for_text_and_not_the_first_one() {
     let params = json!({
@@ -649,9 +645,9 @@ fn typed_words_reach_the_question_that_asked_for_text_and_not_the_first_one() {
     );
 }
 
-/// The shape the phone actually sends for that card: the tapped label and
-/// the typed sentence joined into one string, in card order. Each half has
-/// to come apart again at the right seam.
+/// The string the phone sends for that card: the tapped label and the typed
+/// sentence joined into one string, in card order. The shim must split it
+/// between the label and the sentence, not at the sentence's own commas.
 #[test]
 fn a_tapped_label_and_a_typed_sentence_come_apart_at_the_right_seam() {
     let params = json!({
@@ -679,11 +675,11 @@ fn a_tapped_label_and_a_typed_sentence_come_apart_at_the_right_seam() {
     );
 }
 
-/// Where no question asked for text there is nowhere better to put words
-/// that match no label, and the first question is where they went before
-/// this protocol could pose one without options. Pinned so the routing
-/// stays put for a card shape that predates the change; the words arrive
-/// rejoined, which is the half of the rule that applies everywhere.
+/// When no question asks for text, words that match no label have no better
+/// destination than the first question, which is where they went before this
+/// protocol could pose a question without options. This test keeps that
+/// routing for cards whose questions all offer options. The words arrive
+/// rejoined at their commas, which holds for every card shape.
 #[test]
 fn words_matching_no_label_on_an_all_options_card_still_reach_the_first_question() {
     let params = json!({
@@ -711,11 +707,11 @@ fn words_matching_no_label_on_an_all_options_card_still_reach_the_first_question
     assert_eq!(reply["answers"].get("q2"), None);
 }
 
-/// A malformed request the operator can still answer: three questions, and
-/// the middle one carrying no `id`. Ids and positions are looked up against
-/// each other, so a question missing from one list shifts every question
-/// after it onto its neighbour's id — the operator taps the right button
-/// and the model is told they chose something else.
+/// A malformed request the operator can still answer: three questions, the
+/// middle one without an `id`. Ids and positions are looked up against each
+/// other, so a question missing from one list shifts every later question
+/// onto its neighbour's id. The operator taps the right button and the model
+/// is told they chose something else.
 #[test]
 fn a_question_with_no_id_does_not_shift_the_answers_after_it() {
     let params = json!({
@@ -748,8 +744,9 @@ fn a_question_with_no_id_does_not_shift_the_answers_after_it() {
         json!(["No"]),
         "the third question was told what was chosen for the second"
     );
-    // The middle question has no slot to be answered in, and inventing one
-    // would be worse than the drop: the schema is keyed by id.
+    // The middle question has no id to file an answer under. Inventing one
+    // would be worse than dropping the answer, because the schema is keyed
+    // by id.
     assert_eq!(
         reply["answers"].as_object().map(serde_json::Map::len),
         Some(2),
@@ -757,9 +754,10 @@ fn a_question_with_no_id_does_not_shift_the_answers_after_it() {
     );
 }
 
-/// The same desync at the other lookup: the position of the question that
-/// asked for words is also a position in the full list, and it was indexed
-/// into the filtered one.
+/// The same misalignment at the other lookup. The position of the question
+/// that asks for text is a position in the full list, and using it as an
+/// index into the list filtered to questions with ids files the words under
+/// the wrong question.
 #[test]
 fn typed_words_reach_the_text_question_even_when_an_earlier_one_has_no_id() {
     let params = json!({
@@ -790,10 +788,10 @@ fn typed_words_reach_the_text_question_even_when_an_earlier_one_has_no_id() {
     );
 }
 
-/// Three questions, and the shape a note box on a multi-question card
-/// produces. The note is the operator's words about the whole card, and it
-/// travels in its own field precisely so it is never one of the pieces
-/// matched against option labels.
+/// Three questions, each with options, a card on which the phone offers a
+/// note box. The note is the operator's text about the whole card, and it
+/// travels in its own field so that it is never one of the pieces matched
+/// against option labels.
 fn three_question_params() -> Value {
     json!({
         "threadId":"t","turnId":"u","itemId":"i","isBlocking":true,
@@ -808,15 +806,14 @@ fn three_question_params() -> Value {
     })
 }
 
-/// The requirement the separate field exists for, at its hardest: a note
-/// whose words are *exactly* an option's label.
+/// The case the separate note field exists for, at its hardest: a note whose
+/// text is *exactly* an option's label.
 ///
-/// Carried inside `reply` this is indistinguishable from a tap — the reply
-/// is split at `", "` and every piece is matched against the labels — so
-/// the operator would be recorded as having chosen `SQLite` when they in
-/// fact chose `Postgres` and wrote the other word as a remark. No other
-/// test in this file reaches that, because every other one sends a note
-/// that could not be mistaken for a choice.
+/// Carried inside `reply`, the note is indistinguishable from a tap, because
+/// the reply is split at `", "` and every piece is matched against the
+/// labels. The operator would be recorded as having chosen `SQLite` when they
+/// chose `Postgres` and wrote the other word as a remark. Every other test in
+/// this file sends a note that cannot be mistaken for a choice.
 #[test]
 fn a_note_reading_exactly_like_an_option_is_not_filed_as_a_choice() {
     let req = to_card(EPOCH, &json!(22), USER_INPUT, &three_question_params()).expect("a card");
@@ -828,12 +825,11 @@ fn a_note_reading_exactly_like_an_option_is_not_filed_as_a_choice() {
         },
         &req.input,
     );
-    // What was tapped, and only what was tapped.
     assert_eq!(reply["answers"]["q2"]["answers"], json!(["Later"]));
     assert_eq!(reply["answers"]["q3"]["answers"], json!(["On"]));
-    // The first question holds its own answer and then the note, marked as
-    // one. `SQLite` is one of *its* options, so a note filed as a choice
-    // would land here and read as the operator having picked both.
+    // The first question holds its answer followed by the marked note.
+    // The option `SQLite` is one of the first question's options, so a note filed as a
+    // choice would land here and read as the operator having picked both.
     let first = reply["answers"]["q1"]["answers"]
         .as_array()
         .expect("an answer list")
@@ -851,13 +847,12 @@ fn a_note_reading_exactly_like_an_option_is_not_filed_as_a_choice() {
     assert_eq!(first[1], json!(format!("{CODEX_NOTE_PREFIX}SQLite")));
 }
 
-/// Where the note goes, and how honestly it is marked.
+/// Checks where the note is filed and how it is marked.
 ///
-/// This response shape is a map from question id to that question's
-/// answers and has no card-level slot, so the note rides inside an answer
-/// list with a sentence saying what it is. That is a marking the model
-/// reads, not a structure the server enforces — the assertion is on the
-/// words for exactly that reason.
+/// This response shape maps each question id to that question's answers and
+/// has no card-level field, so the note goes inside an answer list behind a
+/// prefix sentence saying what it is. The model reads that prefix and the
+/// server does not enforce it, so the assertion checks the words.
 #[test]
 fn a_card_level_note_is_marked_as_one_rather_than_read_as_an_answer() {
     let req = to_card(EPOCH, &json!(23), USER_INPUT, &three_question_params()).expect("a card");
@@ -879,15 +874,15 @@ fn a_card_level_note_is_marked_as_one_rather_than_read_as_an_answer() {
         "the note arrived as though it were an answer: {note}"
     );
     assert!(note.ends_with("after the freeze, not before"), "{note}");
-    // And the note's own commas did not become separate answers: it never
-    // went through the split at all.
+    // The note's commas produced no separate answers, because the note is
+    // never split.
     assert_eq!(first.len(), 2, "{first:?}");
 }
 
 #[test]
 fn a_card_answered_without_a_note_carries_no_note_marking_anywhere() {
-    // The marking is a sentence the model reads, so a card nobody wrote a
-    // note on must not carry one — otherwise every answer arrives with a
+    // The marking is a sentence the model reads, so a card answered without
+    // a note must not carry one. Otherwise every answer arrives with a
     // remark the operator did not make.
     let req = to_card(EPOCH, &json!(24), USER_INPUT, &three_question_params()).expect("a card");
     let reply = to_reply(
@@ -904,10 +899,10 @@ fn a_card_answered_without_a_note_carries_no_note_marking_anywhere() {
 
 #[test]
 fn an_answer_with_no_slot_to_go_in_is_written_into_the_trace() {
-    // The drop is right — the schema is keyed by id and there is no other
-    // address to invent — but a silent one leaves the control plane's own
-    // record saying the request was resolved while part of what the
-    // operator sent went nowhere.
+    // Dropping the answer is correct, because the schema is keyed by id and
+    // there is no other address to use. A silent drop would leave the
+    // control plane's record saying the request was resolved while part of
+    // the operator's answer was discarded.
     let params = json!({
         "threadId":"t","turnId":"u","itemId":"i","isBlocking":true,
         "questions":[
@@ -959,8 +954,8 @@ fn an_answer_with_no_slot_to_go_in_is_written_into_the_trace() {
 
 #[test]
 fn an_answer_that_reached_every_question_writes_no_drop_record() {
-    // Otherwise the record above would appear on every answered card and
-    // mean nothing.
+    // Without this, `approval_answer_not_addressable` would appear on every
+    // answered card and carry no information.
     let h = a_codex_session_with_a_running_turn();
     h.session
         .on_server_request(json!("r-ok"), USER_INPUT, three_question_params());
@@ -991,9 +986,9 @@ fn an_answer_that_reached_every_question_writes_no_drop_record() {
 
 #[test]
 fn a_question_nobody_answered_comes_back_with_no_answers_at_all() {
-    // The response has no field for "nobody was there", so an expiry says
-    // the only thing it can: no question came back with words. The words
-    // themselves go to the model as a correction.
+    // The response has no field for an expiry, so an expiry sends an empty
+    // answer map. The explanation reaches the model separately, as a
+    // correction message.
     let req = to_card(EPOCH, &json!(8), USER_INPUT, &question_params()).expect("a card");
     let reply = to_reply(USER_INPUT, &Decision::Expired, &req.input);
     assert_eq!(reply["answers"], json!({}));
@@ -1014,16 +1009,16 @@ fn a_request_put_to_the_operator_reaches_the_control_plane_as_a_card() {
     };
     assert_eq!(model_id, "tunel-abcd");
     assert_eq!(request.request_id, keyed("r1"));
-    // Nothing was answered on the operator's behalf: the server is still
-    // blocked, which is what a card on a phone means.
+    // No reply was written on the operator's behalf. The server request
+    // stays open while the card is on the phone.
     assert!(h.sent().is_empty(), "{:?}", h.sent());
 }
 
 #[test]
 fn an_answer_goes_back_under_the_id_the_server_asked_with() {
-    // `RequestId` is `string | number` on this protocol. A numeric id
-    // answered as a string is an answer the server cannot match to
-    // anything it is waiting on — and it would go on waiting.
+    // The type `RequestId` is `string | number` on this protocol. A numeric
+    // id answered as a string matches no request the server is waiting on,
+    // and the server keeps waiting.
     let h = a_codex_session_with_a_running_turn();
     h.session
         .on_server_request(json!(9), COMMAND_APPROVAL, command_params());
@@ -1043,9 +1038,9 @@ fn an_answer_goes_back_under_the_id_the_server_asked_with() {
 
 #[test]
 fn an_answer_to_a_request_the_harness_no_longer_holds_is_not_reported_as_delivered() {
-    // The operator's thumb was already moving when the request was
-    // withdrawn. Replying now would answer an id the server has moved on
-    // from, and reporting success would tell the phone their tap landed.
+    // The operator answers after Codex withdrew the request. Replying now
+    // would answer an id the server no longer holds, and reporting success
+    // would tell the phone the answer was applied.
     let h = a_codex_session_with_a_pending_approval("r1");
     h.session
         .on_notification(RESOLVED, json!({"threadId":"t-1","requestId":"r1"}));
@@ -1066,10 +1061,10 @@ fn an_answer_to_a_request_the_harness_no_longer_holds_is_not_reported_as_deliver
 
 #[test]
 fn an_expired_card_declines_and_corrects_it_in_the_same_breath() {
-    // The server hard-codes "rejected by user" on a decline and the turn
-    // continues at once, so the correction goes out before this returns —
-    // the window in which the model may choose a workaround is the whole
-    // of the risk here.
+    // The server reports every decline as "rejected by user" and continues
+    // the turn at once, so the correction is sent before `decide` returns.
+    // The risk is the model choosing a workaround between the decline and
+    // the correction.
     let h = a_codex_session_with_a_pending_approval("r1");
     h.decide(&keyed("r1"), Decision::Expired, &Value::Null)
         .expect("the expiry was carried");
@@ -1097,10 +1092,11 @@ fn an_expired_card_declines_and_corrects_it_in_the_same_breath() {
 
 #[test]
 fn both_the_decline_and_the_correction_reach_the_trace() {
-    // When the model does act inside the window, the operator must be able
-    // to see that it did rather than wonder. The control plane already
-    // writes `approval_resolved` with outcome `expired`; what only this
-    // side knows is that the decline reached the server and what followed.
+    // If the model acts between the decline and the correction, the trace
+    // must show the operator what happened. The control plane already writes
+    // `approval_resolved` with outcome `expired`. Only the shim can record
+    // that the decline was delivered to Codex and that the correction
+    // followed.
     let h = a_codex_session_with_a_pending_approval("r1");
     h.decide(&keyed("r1"), Decision::Expired, &Value::Null)
         .expect("the expiry was carried");
@@ -1137,9 +1133,10 @@ fn a_withdrawal_notification_becomes_the_adapter_verb_for_it() {
 
 #[test]
 fn a_withdrawal_that_names_a_number_names_the_same_request_the_card_did() {
-    // The card's id is the protocol id rendered as a string, and the
-    // withdrawal carries the protocol id. Rendering them differently would
-    // leave the card on the phone with nothing anywhere saying why.
+    // The card's id is the epoch prefix and the protocol id rendered as a
+    // string, and the withdrawal carries the protocol id, here a number.
+    // Rendering the two differently would leave the card on the phone with
+    // no record of why.
     let h = a_codex_session_with_a_running_turn();
     h.session
         .on_server_request(json!(11), COMMAND_APPROVAL, command_params());
@@ -1239,9 +1236,8 @@ fn only_the_measured_private_bridge_wrapper_is_accepted() {
 
 #[test]
 fn a_server_request_this_build_does_not_know_is_refused_with_its_own_id() {
-    // The failure being avoided is a Codex upgrade adding a method: the
-    // turn blocks forever, no pending entry exists, and the expiry has
-    // nothing to expire.
+    // A Codex upgrade that adds a request method would otherwise block the
+    // turn forever: no pending entry exists, so no expiry ever answers it.
     let h = a_codex_session_with_a_running_turn();
     h.session.on_server_request(
         json!(9),
@@ -1323,7 +1319,7 @@ fn an_async_question_becomes_a_question_card_and_is_still_traced() {
 fn an_ordinary_message_raises_no_card() {
     let h = a_codex_session_with_a_running_turn();
     let mut plain = async_question_item("m1");
-    // `questions` left in place: `delivery` alone decides.
+    // The field `questions` stays in place, so only `delivery` differs.
     plain["item"]["delivery"] = Value::Null;
     h.session.on_notification("item/completed", plain);
     let mut no_questions = async_question_item("m2");
@@ -1334,9 +1330,9 @@ fn an_ordinary_message_raises_no_card() {
 
 #[test]
 fn an_answer_to_an_async_question_reaches_the_model_as_words() {
-    // Nothing on the server is waiting on this question, so there is no id
-    // to reply to: the answer is the operator speaking, into the turn that
-    // is running or into a new one.
+    // No server request is open for this question, so there is no id to
+    // reply to. The answer is sent as the operator's message, steered into
+    // the running turn or starting a new one.
     let h = a_codex_session_with_a_running_turn();
     h.session
         .on_notification("item/completed", async_question_item("call_1"));
@@ -1388,8 +1384,8 @@ fn an_answer_after_the_turn_ended_starts_a_turn() {
 
 #[test]
 fn a_dismissed_or_expired_async_question_sends_the_model_nothing() {
-    // The model was told at once that the question was accepted and has
-    // carried on; there is no decline to correct and nothing waiting.
+    // Codex told the model at once that the question was accepted, and the
+    // turn continued. There is no decline to correct and no open request.
     for decision in [Decision::Declined, Decision::Expired] {
         let h = a_codex_session_with_a_running_turn();
         h.session

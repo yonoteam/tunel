@@ -1,11 +1,7 @@
 // @vitest-environment jsdom
-//
-// The shell's half of a root result line: a green or grey line clears itself
-// on the deploy card's installed-line clock, counted from when it is first
-// drawn on the landing; a red line stays until its ×.
-//
-// `Conn` is mocked so frames can be driven directly, and the clock is vitest's
-// fake one. The views are real.
+// Time green and grey root results from their first visible landing render using the
+// installed-line interval. Red results remain until dismissed. Mock connection events
+// and the clock while rendering real views.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
@@ -44,7 +40,6 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-// Every app a test opens is stopped after it (see the helper).
 const opened = stopsAppsAfterEach();
 
 async function openApp(): Promise<HTMLElement> {
@@ -66,10 +61,9 @@ function frame(seq: number, type: string, body: unknown): Frame {
 
 const CARD = { request_id: 'rr-1', argv: ['true'], cwd: '/', requested_at: 1, expires_at: 2 };
 
-// Property: a green line is on screen until the clock reaches
-// `INSTALLED_VISIBLE_MS`, then gone on its own, and carries no ×.
-// Mutation: drop the `rootResultDrawn` call in `app.ts` — the line is still
-// there after the clock has run.
+// Successful results have no dismissal control.
+// Mutation: omit `rootResultDrawn` in `app.ts`. The success line remains after
+// `INSTALLED_VISIBLE_MS`, failing the post-deadline absence check.
 test('a green root result clears itself on the installed-line clock', async () => {
   const root = await openApp();
   mocks.onCb!({ kind: 'frame', frame: frame(1, 'root_card', CARD) });
@@ -82,7 +76,6 @@ test('a green root result clears itself on the installed-line clock', async () =
   expect(root.querySelector('[data-root-result="ran"]')).not.toBeNull();
   vi.advanceTimersByTime(300);
   expect(root.querySelector('[data-root-result]')).toBeNull();
-  // The card it replaced does not come back.
   expect(root.querySelector('[data-root-card]')).toBeNull();
 });
 
@@ -95,8 +88,10 @@ test('a grey root result clears itself too', async () => {
   expect(root.querySelector('[data-root-result]')).toBeNull();
 });
 
-// Property: a red line is not timed. Mutation: time every line — this one
-// goes with the clock.
+// Do not apply the success visibility timer to red results. They require explicit
+// dismissal.
+// Mutation: time every result line. The red line disappears with the clock, failing
+// the presence check before dismissal.
 test('a red root result stays until its ×', async () => {
   const root = await openApp();
   mocks.onCb!({ kind: 'frame', frame: frame(1, 'root_result', {
@@ -109,10 +104,10 @@ test('a red root result stays until its ×', async () => {
   expect(root.querySelector('[data-root-result]')).toBeNull();
 });
 
-// Property: a card whose `expires_at` passes with no answer reads as expired
-// on the phone's own clock, even when the updater's `expired` never arrives.
-// Mutation: drop the `expire-root-card` case in `app.ts` — the card is still
-// answerable after its deadline and the second expectation fails.
+// Expire unanswered cards locally at `expires_at` even if no updater expiry frame
+// arrives.
+// Mutation: omit the `expire-root-card` case in `app.ts`. The card remains answerable
+// past the deadline, failing the card-absence assertion.
 test('a root card past its expires_at reads as expired', async () => {
   const root = await openApp();
   const card = { ...CARD, request_id: 'rr-9', expires_at: Date.now() + 60_000 };
@@ -139,9 +134,9 @@ async function approveWith(root: HTMLElement, answer: unknown): Promise<void> {
   await vi.advanceTimersByTimeAsync(10);
 }
 
-// Property: "Wrong PIN" is drawn for a PIN that did not unwrap the key, and
-// not when the card changed under the unwrap. Mutation: map every unsent
-// answer to `rootPinFailed` — the changed-card case shows the line.
+// Distinguish `wrong-pin` from a card changed during unwrap.
+// Mutation: map every unsent approval to `rootPinFailed`. The changed-card case displays
+// the PIN error, failing its hidden-error check.
 test('only a wrong PIN reads as a wrong PIN', async () => {
   const root = await openApp();
   await approveWith(root, { notSent: 'wrong-pin' });
@@ -156,10 +151,10 @@ test('a card that changed under the unwrap says nothing about the PIN', async ()
   expect(root.querySelector('[data-root-verifying]')?.hasAttribute('hidden')).toBe(true);
 });
 
-// Property: an approval on a device with no deploy key says so in the
-// Settings screen's words, and draws no wrong-PIN line. Mutation: map
-// `no-key` to `rootPinFailed` — the PIN line shows and the no-key line does
-// not.
+// Distinguish `no-key` from `wrong-pin`. A device without a deploy key must display the
+// setup error rather than suggest another PIN attempt.
+// Mutation: map `no-key` to `rootPinFailed`. The PIN error appears and the no-key error
+// stays hidden, failing both visibility checks.
 test('a device with no deploy key is told so, not that the PIN is wrong', async () => {
   const root = await openApp();
   await approveWith(root, { notSent: 'no-key' });
@@ -169,13 +164,12 @@ test('a device with no deploy key is told so, not that the PIN is wrong', async 
   expect((root.querySelector('[data-root-pin-error]') as HTMLElement).hidden).toBe(true);
 });
 
-// Property: once this device has sent an approval, the card waits for the
-// updater's result. Its own `expires_at` passing does not read as expired,
-// and an unanswered-answer report does not unlock Approve or Decline,
-// because the command may be running. The Ran result then replaces it.
-// Mutation: restore the old behaviour (drop the `approvalSent` check in
-// `rootCardExpired`, or in `rootUnanswered`) — the card reads "No answer
-// came. It expired." or its controls unlock while the command runs.
+// After approval is sent, the command may be running. Card expiry and an unanswered
+// approval must not unlock controls or report expiry. Keep waiting for the updater
+// result.
+// Mutations: omit the `approvalSent` guard in `rootCardExpired` and the card reports
+// "No answer came. It expired." during execution. Omit it in `rootUnanswered` and the
+// controls unlock while the command may still be running.
 test('an approved card waits for the result past its expiry and the answer deadline', async () => {
   const root = await openApp();
   mocks.answer = { nonce: 'n-approve' };
@@ -191,13 +185,10 @@ test('an approved card waits for the result past its expiry and the answer deadl
   (root.querySelector('[data-root-submit]') as HTMLButtonElement).click();
   await vi.advanceTimersByTimeAsync(10);
 
-  // The answer deadline passes with nothing back, then the card's own clock.
   mocks.onCb!({ kind: 'root-unanswered', requestId: 'rr-run', nonce: 'n-approve' });
   await vi.advanceTimersByTimeAsync(120_000);
   expect(root.querySelector('[data-root-result="expired"]')).toBeNull();
   expect(root.querySelector('[data-root-card="rr-run"]')).not.toBeNull();
-  // Nothing to answer with: the approval is out, so the card shows that in
-  // place of Decline and the PIN, and keeps showing it.
   expect(root.querySelector('[data-root-decline]')).toBeNull();
   expect(root.querySelector('[data-root-submit]')).toBeNull();
   expect(root.querySelector('[data-root-checking]')?.textContent).toBe('Checking the PIN…');

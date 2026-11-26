@@ -122,7 +122,7 @@ fn daemon(
     (cp, launcher, root)
 }
 
-/// Waits until a shim's `session_started` has registered effective authority.
+/// Wait for effective authority before testing requests that require it.
 #[track_caller]
 fn effective_authority(cp: &Cp, model_id: &str) {
     wait("the shim to register effective authority", || {
@@ -133,13 +133,11 @@ fn effective_authority(cp: &Cp, model_id: &str) {
     })
 }
 
-/// What the daemon says when another holds the singleton lock.
 const ALREADY_OWNS: &str = "another tunel-cp daemon already owns";
 
-/// Builds the control plane that replaces one just dropped on the same state
-/// directory. The old singleton lock can outlive its daemon for an instant —
-/// a process forked while it was held keeps the descriptor until it execs — so
-/// the refusal naming it means "not yet", and any other error is a failure.
+/// A forked process may retain the singleton descriptor until exec. Retry
+/// startup on singleton refusal while replacing the daemon over the same state.
+/// Propagate errors that do not match the singleton refusal prefix.
 #[track_caller]
 fn rebind(builder: CpBuilder) -> Arc<Cp> {
     wait(
@@ -296,7 +294,7 @@ fn cp_config_adapter_path(
     _cp: &Arc<tunel_cp::daemon::Cp>,
     dir: &std::path::Path,
 ) -> std::path::PathBuf {
-    // CpBuilder uses the test temp root for its adapter socket.
+    // The builder places the adapter socket at the fixture's temporary root.
     dir.parent().unwrap().parent().unwrap().join("adapter.sock")
 }
 
@@ -460,8 +458,8 @@ fn mcp_spawn_admission_enforces_exact_global_resident_boundary() {
     let parent_record = cp.record(&parent).unwrap();
     let resident_memory = parent_record.execution.memory_max_bytes.unwrap();
 
-    // One authenticated parent plus these distinct-root records leaves the
-    // real registry immediately below the daemon-global active limit.
+    // Seed distinct roots just below the daemon-global active limit so
+    // the next reservation reaches its exact boundary.
     for index in 0..(tunel_cp::daemon::MAX_GLOBAL_RUNNING_RESIDENTS - 2) {
         seed_active_resident(
             &registry_path,
@@ -1217,8 +1215,8 @@ fn descendant_and_policy_exclusions_are_checked_before_launch() {
         }
     ));
 
-    // A desired launch policy without current shim registration is not
-    // effective authority and cannot enqueue an operation.
+    // A desired policy without current shim registration grants no effective
+    // authority to enqueue a spawn.
     let record = cp.record(&parent).unwrap();
     let generation = record.execution.authority.effective_generation.unwrap();
     policy.revision = "desired-but-unregistered".into();
@@ -1242,8 +1240,8 @@ fn descendant_and_policy_exclusions_are_checked_before_launch() {
         }
     ));
 
-    // Register a wider unrelated root. A same-root child remains valid, but
-    // its compiled launch roots must not inherit that unrelated parent grant.
+    // An unrelated parent grant must not widen the child's compiled roots,
+    // even though its requested directory remains authorized.
     policy = baseline_policy;
     policy.revision = "with-unrelated-root".into();
     let unrelated = root.join("unrelated");
@@ -1564,7 +1562,8 @@ fn launch_without_card(harness: Harness) {
             .codex_bin("/bin/true")
             .launcher(launcher.clone())
             .bind();
-        // This exercises mechanics, not a model-selected compatibility claim.
+        // The test override exercises spawn mechanics without establishing
+        // compatibility with a model-selected harness configuration.
         tunel_cp::testing::set_mcp_launch_resident_enabled_for_test(&cp, true);
         (cp, launcher, root)
     } else {
@@ -2045,8 +2044,8 @@ fn disconnected_terminal_notice_replays_after_control_plane_restart() {
         "offline notice did not remain owed: {state}"
     );
 
-    // Crash boundary: the control plane has persisted the dispatch claim and
-    // written the notice, but the receiver acknowledgement has not arrived.
+    // Crash after durable dispatch and socket write but before acknowledgement
+    // to test replay of an unconfirmed outcome notice.
     let mut interrupted = UnixStream::connect(temp.path().join("adapter.sock")).unwrap();
     serde_json::to_writer(
         &mut interrupted,
@@ -2219,7 +2218,7 @@ fn terminal_trace_receipt_prevents_projection_resurrection_after_eviction_restar
         )
         .unwrap();
     }
-    // Eviction runs on its own thread, a moment after the append that asked.
+    // Append queues eviction on a separate thread.
     wait(
         &format!("the terminal marker to be evicted from {channel}"),
         || Ok((!contains_operation()).then_some(())),
@@ -2344,8 +2343,8 @@ fn bound_refusal_ack_failure_releases_claim_for_in_process_retry() {
     assert_eq!(projected, 1);
 }
 
-/// A native logical row as the owner shim records it: its outer state is
-/// `Running` for its whole life and its real lifecycle is `native_state`.
+/// Native rows retain outer `Running` while `native_state` records their
+/// logical lifecycle, so outer state alone cannot classify active residents.
 fn seed_native_row(
     registry_path: &std::path::Path,
     template: &tunel_cp::registry::ResidentRecord,
@@ -2425,8 +2424,8 @@ fn mcp_spawn_admission_never_counts_native_rows_as_independent_residents() {
     let (parent, shim, adapter) = authenticated_parent(&cp, &launcher, &parent_dir);
     let registry_path = temp.path().join("registry.json");
     let parent_record = cp.record(&parent).unwrap();
-    // Far more native rows than either independent bound, all reading the
-    // outer `Running` a native row keeps for its whole life.
+    // Exceed both independent quotas with native rows whose outer state is
+    // `Running`, ensuring they do not count against independent limits.
     for (index, state) in [
         proto::payload::NativeState::Detached,
         proto::payload::NativeState::Unknown,

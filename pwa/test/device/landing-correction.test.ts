@@ -1,19 +1,13 @@
-// The 12 October correction round's WebKit evidence, one production-shaped
-// phone story: the landing's Edit with real checkboxes and nested removal of
-// a stopped root with its finished sub-agents, the squared `+` and a launch
-// past the autonomous quota, the Spawned list's newest-first order and its
-// three-state status dots, and a child-triggered parent turn drawn in the
-// child's pane and absent from the parent's.
+// This WebKit story checks nested removal of stopped residents, checkbox
+// geometry, the squared launch button, launch beyond the autonomous quota,
+// Spawned ordering and status dots, and placement of a parent reply in the
+// child’s pane.
 //
-// What this proves and what it does not. The removal, the launch and every
-// screen are real: a real `tunneld`, `tunel-cp` and residents, a real signed
-// `forget_many`, the control plane's own per-id answer read back from its
-// trace store. The peer-turn receipt is a *typed fixture* appended to the
-// child's channel while the control plane is stopped — the shape the Rust
-// `claude_peer_turns` test proves the control plane writes from a real
-// 2.1.296 transcript. So routing is proven by that Rust test and rendering by
-// this story; neither alone is the whole claim, and the evidence README says
-// so.
+// Removal and launch use real daemons and residents, signed `forget_many`, and
+// the control plane’s stored per-id answers. The peer-turn receipt is a typed
+// fixture appended to the child channel while the control plane is stopped.
+// The Rust `claude_peer_turns` test checks routing from a real 2.1.296
+// transcript. This story checks only how the receipt is rendered.
 import { test, expect, afterEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -27,10 +21,11 @@ afterEach(async () => { await teardownLiveDeviceStory(); });
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
-/** Size the fixture from the autonomous quota; operator launches must work
- *  beyond it even when the quota is changed in a later build. */
-const quotaSource = readFileSync(new URL('../../../crates/tunel-cp/src/daemon/resident_ops.rs', import.meta.url), 'utf8');
-const AUTONOMOUS_QUOTA = Number(quotaSource.match(/MAX_GLOBAL_RUNNING_RESIDENTS: usize = (\d+);/)?.[1]);
+/** Size the fixture from the autonomous quota so operator launches remain
+ * tested beyond it after quota changes. */
+const AUTONOMOUS_QUOTA = (JSON.parse(readFileSync(
+  new URL('../../../crates/tunel-cp/tests/constants.json', import.meta.url), 'utf8')) as Record<string, unknown>)
+  .max_global_running_residents as number;
 if (!Number.isSafeInteger(AUTONOMOUS_QUOTA)) throw new Error('autonomous quota could not be read');
 const PEER_REPLY = 'Routed peer reply fixture: counted to one.';
 const PEER_MESSAGE = 'counted to 1';
@@ -89,10 +84,9 @@ interface Seeded {
   dirs: Record<string, string>;
 }
 
-/** The landing the operator described, in durable state the real control
- *  plane then serves: stopped roots with finished and held sub-agents, more
- *  detached native rows under the live owner than the autonomous quota, and
- *  one native child carrying a parent's reply to its own message. */
+/** Seed durable state for the real control plane to serve: stopped roots with
+ * finished and `handed-off` descendants, more detached native rows than the
+ * autonomous quota, and a native child containing its parent’s reply. */
 async function seedLandingFixture(stack: Stack, ownerId: string): Promise<Seeded> {
   const suffix = ownerId.slice(-8);
   const id = (name: string) => `corr-${name}-${suffix}`;
@@ -145,8 +139,8 @@ async function seedLandingFixture(stack: Stack, ownerId: string): Promise<Seeded
     independent(seeded.kidOlder, 'Older independent child', path.join(work, 'alpha', 'older'), 'stopped', ownerId, now - 3_600_000);
     writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`);
 
-    // Native rows are materialized from their durable identity store at CP
-    // startup; a registry row alone would be an orphan the daemon refuses.
+    // Startup materializes native rows from the durable identity store. A
+    // registry-only row lacks a binding and is refused by reconciliation.
     const controlDir = path.join(traceDir, 'control');
     mkdirSync(controlDir, { recursive: true });
     const nativeStorePath = path.join(controlDir, 'native.json');
@@ -175,9 +169,8 @@ async function seedLandingFixture(stack: Stack, ownerId: string): Promise<Seeded
     }
     writeFileSync(nativeStorePath, `${JSON.stringify(nativeStore, null, 2)}\n`);
 
-    // The parent's reply to this child's message, as the control plane writes
-    // it on the child's channel — the typed receipt `claude_peer_turns.rs`
-    // proves is produced from a real 2.1.296 transcript.
+    // The Rust `claude_peer_turns.rs` test checks that a real 2.1.296 transcript
+    // produces this typed receipt on the child channel.
     const agentDone = nativeStates[seeded.natDone]!.agent;
     const notice = {
       parentUuid: 'owner-before', isSidechain: false, type: 'user', isMeta: true, uuid: 'meta-1',
@@ -207,9 +200,8 @@ async function seedLandingFixture(stack: Stack, ownerId: string): Promise<Seeded
     ], now);
   });
 
-  // The native rows now exist. Their recency is the registry's `last_trace_ts`,
-  // which the daemon set to nothing on materialization; give each the time its
-  // source would have, so the Spawned order has measured quantities to sort.
+  // Materialization does not supply source activity timestamps. Set each native
+  // row’s `last_trace_ts` after startup so Spawned sorts distinct source times.
   await stack.withControlPlaneStopped(({ registryPath }) => {
     const registry = jsonRecord(registryPath);
     const stamp = (modelId: string, ts: number) => {
@@ -242,8 +234,8 @@ async function launchIntoAlpha(screen: Screen, name: string): Promise<string> {
   return id;
 }
 
-/** WCAG relative luminance from a computed `rgb(…)` string, for the dot
- *  contrast check. */
+/** The function computes WCAG relative luminance to check status-dot contrast
+ * against the card background. */
 function luminance(rgb: string): number {
   const parts = rgb.match(/[\d.]+/g)?.slice(0, 3).map(Number) ?? [0, 0, 0];
   const channel = (value: number) => {
@@ -258,9 +250,9 @@ function contrast(a: string, b: string): number {
   return (hi + 0.05) / (lo + 0.05);
 }
 
-/** Two frames, so a scheme change has started its transitions, then every
- *  finite animation finished, so a screenshot or a colour read shows the
- *  scheme and not a button half-way between two backgrounds. */
+/** Two frames start scheme transitions. Waiting for finite animations to finish
+ * prevents screenshots and color reads from capturing intermediate
+ * backgrounds. */
 async function settle(screen: Screen): Promise<void> {
   await screen.page.evaluate(async () => {
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -278,9 +270,9 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
     const seeded = await seedLandingFixture(stack, ownerId);
     await screen.open();
     const page = screen.page;
-    // Observe the exact bytes passed to signing, without substituting the
-    // signature or transport. The real server must still verify and act on
-    // this command. No key or unrelated payload is retained.
+    // Observe only `forget_many` inputs to signing. Preserve the real signature
+    // and transport so the server must verify and execute the command. Retain no
+    // key or unrelated payload.
     await page.evaluate(() => {
       const encode = TextEncoder.prototype.encode;
       (window as any).__removalPayloads = [];
@@ -294,8 +286,9 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
     });
     await page.locator(`[data-resident-open="${seeded.rootA}"]`).waitFor();
 
-    // (4) "the new resident button (+) should be more squared": 44×44 with a
-    // computed 8px corner, from the stylesheet, in the position it held.
+    // The new-resident plus button must be square with limited corner rounding.
+    // Measure the launch button’s 44×44 size, stylesheet-owned 8px corner and
+    // alignment in both color schemes.
     for (const colorScheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme });
       await settle(screen);
@@ -319,10 +312,11 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
       await screen.shot(`landing-${colorScheme}`, { fullPage: false });
     }
 
-    // (2)+(3) "those boxes that one can tick" and "remove all stopped
-    // residents": one Edit, real checkboxes, one request. A stopped root ticks
-    // with its whole subtree, but the landing does not list that subtree —
-    // operator: "for that we have the spawn tab" — it says how many go.
+    // Use checkboxes to select stopped residents for removal, including all at once.
+    // List descendants in Spawned rather than on the landing.
+    // Selecting a stopped root includes its subtree in one request while the
+    // landing lists only the root and removal count. Descendants remain accessible
+    // through Spawned.
     await page.locator('[data-edit-residents]').tap();
     await page.locator('[data-bulk-done]').waitFor();
     expect(await page.locator('[data-bulk-done]').count(), 'one Done').toBe(1);
@@ -363,8 +357,8 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
     expect(after, 'a ticked box is drawn differently').not.toBe(geometry.before);
     const blocked = page.locator(`[data-bulk-select="${seeded.rootB}"]`);
     expect(await blocked.isDisabled(), 'a root with a held child is disabled').toBe(true);
-    // The reason is visible words under the row, naming the held child —
-    // the child itself is not listed — and is what the box is described by.
+    // The hidden descendant has no landing row, so the visible refusal must name
+    // it and describe the disabled root checkbox.
     const reason = await blocked.evaluate((input) => {
       const line = document.getElementById(input.getAttribute('aria-describedby') ?? '');
       return { text: line?.textContent ?? '', height: line?.getBoundingClientRect().height ?? 0, hidden: line?.classList.contains('vh') };
@@ -373,7 +367,8 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
     expect(reason.height, 'the reason is on screen').toBeGreaterThan(0);
     expect(reason.hidden, 'the reason is not visually hidden').toBe(false);
     await page.locator(`[data-bulk-select="${seeded.rootC}"]`).tap();
-    // Remove counts the residents ticked, not the records that go with them.
+    // The Remove count tracks selected roots, excluding descendants included in
+    // their requests.
     await expect.poll(() => page.locator('[data-forget-many]').innerText()).toBe('Remove (2)');
     for (const colorScheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme });
@@ -381,14 +376,14 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
       await screen.shot(`landing-editing-${colorScheme}`, { fullPage: false });
     }
     await page.emulateMedia({ colorScheme: 'light' });
-    // Unticking the root takes it out of the count; ticking it puts it back.
-    // That its subtree goes with it is read off the signed request below.
+    // Unticking changes the root count. The signed request later checks inclusion
+    // of its subtree.
     await boxA.tap();
     await expect.poll(() => page.locator('[data-forget-many]').innerText()).toBe('Remove (1)');
     await boxA.tap();
     await expect.poll(() => page.locator('[data-forget-many]').innerText()).toBe('Remove (2)');
-    // Native keyboard activation must also survive the keyed rerender and
-    // leave a visible focus indicator on the newly rendered box.
+    // Keyboard activation must survive the keyed rerender and preserve a visible
+    // focus indicator.
     await boxA.focus();
     await page.keyboard.press('Space');
     await expect.poll(() => boxA.isChecked()).toBe(false);
@@ -401,13 +396,13 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
     expect(await page.locator('[data-bulk-confirmation] p').allInnerTexts()).toEqual(['Remove 2 residents?']);
     await screen.shot('landing-confirmation', { fullPage: false });
     await page.locator('[data-bulk-confirm-send]').tap();
-    // Confirming goes straight back to the landing; a removal that worked
-    // says nothing — the rows simply leave.
+    // Confirmation exits Edit immediately. Full success removes the rows without
+    // displaying a status line.
     await page.locator('[data-edit-residents]').waitFor({ timeout: 5_000 });
     expect(await page.locator('[data-bulk-select]').count(), 'edit mode closed on confirm').toBe(0);
     await expect.poll(() => page.locator(`[data-resident="${seeded.rootA}"]`).count(), { timeout: 25_000 }).toBe(0);
-    // The control plane's own per-id answer, read back from its trace store:
-    // exactly the five signed ids, each forgotten, nothing cascaded.
+    // Check stored per-id answers against every signed id: all five must be
+    // forgotten explicitly, without an implicit cascade.
     const expectedIds = [seeded.rootA, seeded.rootAKid, seeded.rootAGrandkid, seeded.rootADetached, seeded.rootC];
     const signed = await page.evaluate(() => (window as any).__removalPayloads as { model_ids: string[] }[]);
     expect(signed).toHaveLength(1);
@@ -431,9 +426,9 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
     expect(await page.locator('[data-bulk-status], [data-bulk-outcome]').count(), 'a full success draws no line').toBe(0);
     await screen.shot('landing-removed', { fullPage: false });
 
-    // (1) "There is no limit to the number of live residents": with more
-    // detached native rows than the autonomous quota under the live owner,
-    // the `+` still launches, and nothing on this side refuses on a count.
+    // Manual launches have no live-resident count limit.
+    // More detached native rows than the autonomous quota must not cause a client
+    // count refusal on operator launch.
     const launched = await launchIntoAlpha(screen, 'Quota probe');
     expect(launched).toBeTruthy();
     expect(await page.locator('[data-launch-notice]').count()).toBe(0);
@@ -441,7 +436,8 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
     await page.locator('[data-workspaces-shell]').waitFor();
     expect(await page.locator('[data-launch-notice]').filter({ hasText: /limit|quota|bound/i }).count(), 'no client-side count refusal').toBe(0);
 
-    // (5)+(new) Spawned: newest measured activity first, and a dot per row.
+    // Read activity order and status dots from the seeded state served by the
+    // control plane.
     await page.locator(`[data-resident-open="${ownerId}"]`).tap();
     await page.locator('[data-tail]').waitFor();
     await expect.poll(() => page.$eval('[data-tail]', (el) => el.scrollHeight - el.clientHeight)).toBeGreaterThan(100);
@@ -527,8 +523,8 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
     }
     await page.emulateMedia({ colorScheme: 'light' });
 
-    // The child's pane carries the parent's reply as a readable row; the
-    // parent's conversation never does, and the tail comes back at its end.
+    // The parent’s peer reply belongs only in the child pane. Returning to the
+    // parent must restore the conversation at its live end.
     const visitChild = async (round: number) => {
       await page.locator(`[data-spawned-pane] [data-open-spawned-child="${seeded.natDone}"]`).tap();
       await page.locator(`[data-session="${seeded.natDone}"]`).waitFor();

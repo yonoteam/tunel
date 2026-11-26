@@ -1,13 +1,9 @@
 // @vitest-environment jsdom
 //
-// A stored record of a sub-agent line that was too large to keep reads as one
-// plain line. The control plane no longer writes such a record, but servers
-// already hold them, so the story puts one in the store the way the control
-// plane wrote it: one line appended to the resident's trace file while the
-// control plane is stopped, framed like the line before it.
-//
-// Its own file rather than more of `stories.test.ts`, because vitest runs
-// files in parallel.
+// Stored `native_adapter_refused` records still need a readable line even though the
+// control plane no longer emits them. Append one to the resident's trace while the
+// control plane is stopped, using the preceding frame's structure. Separate files let
+// vitest run stories in parallel.
 import { appendFileSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test, expect } from 'vitest';
@@ -19,8 +15,8 @@ import { walkthroughCanRun } from './prerequisites.js';
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
 
-/** The store's file for a channel, by the same injective mapping as
- *  `file_for` in `crates/tunel-cp/src/store.rs`. */
+/** The helper matches the injective channel-to-filename mapping of `file_for` in
+ * `crates/tunel-cp/src/store.rs`. */
 function channelFile(traceDir: string, channel: string): string {
   const flat = [...Buffer.from(channel)].map((b) => {
     const c = String.fromCharCode(b);

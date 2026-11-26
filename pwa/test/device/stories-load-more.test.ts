@@ -1,7 +1,6 @@
-// "Load 100 more" measured where the operator reads it: which conversation
-// rows are inside the visible part of the conversation, before and after a
-// tap, in real WebKit at iPhone metrics. A pass is `confirmed in simulator
-// (WebKit, iPhone metrics)`, not `confirmed on device`.
+// Measure which conversation rows are visible before and after loading history
+// in WebKit at iPhone metrics. A pass is `confirmed in simulator (WebKit,
+// iPhone metrics)`, not `confirmed on device`.
 import { test, expect, afterEach } from 'vitest';
 import type { Page } from 'playwright';
 import { deviceStory, deviceReady, teardownLiveDeviceStory } from './screen.js';
@@ -18,9 +17,7 @@ const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 interface View {
   scrollTop: number;
   scrollHeight: number;
-  /** The `data-key` of every row whose box overlaps the visible conversation. */
   visibleKeys: string[];
-  /** The words of every message row inside the visible conversation. */
   visibleMessages: string[];
   markerVisible: boolean;
   missing: number;
@@ -51,15 +48,15 @@ function view(page: Page): Promise<View> {
   });
 }
 
-// "I tap the 'Load 100 more' button, and the number changes in the other
-// 'Load all N' to 'Load all N-100' button I do not see more messages."
+// The operator reported that loading history reduced the missing-record count
+// without showing earlier messages.
 runIf('Load 100 more on a long working session shows the earlier page', async () => {
   await deviceStory('load-more-visible', async (stack, screen) => {
     const modelId = await stack.startResident('worker');
     await stack.waitForResidentSession(modelId);
     await stack.emitRecord(modelId, 'work-a-long-time');
-    // `emitRecord` returns on delivery, not once the harness has answered; the
-    // story is about a conversation already in the store when it is opened.
+    // The `emitRecord` call returns on delivery, before the harness answers.
+    // Open only after the full turn is stored to test existing history.
     const stored = path.join(stack.dir, 'traces', `trace%2F${modelId}.jsonl`);
     await until('the store holds the end of the turn',
       () => existsSync(stored) && readFileSync(stored, 'utf8').includes('"result":"echo: work-a-long-time"'), 60000);
@@ -68,8 +65,8 @@ runIf('Load 100 more on a long working session shows the earlier page', async ()
     await screen.waitForText('turn-40-reply', 30_000);
     await screen.waitForSelector('[data-expand-some]');
 
-    // The operator scrolls up to the marker. This layer cannot drag, so the
-    // tail is put at its top directly, which is where a finger leaves it.
+    // Playwright WebKit cannot drag. Set the tail to the position reached by
+    // scrolling to the history marker.
     await screen.page.$eval('[data-tail]', (el) => { (el as HTMLElement).scrollTop = 0; });
     await screen.nextFrame();
     const before = await view(screen.page);
@@ -84,9 +81,8 @@ runIf('Load 100 more on a long working session shows the earlier page', async ()
     // eslint-disable-next-line no-console
     console.log('load-more device measurement', JSON.stringify({ before, after }, null, 1));
 
-    // The tail stays at its top, so the marker and the oldest rows of the page
-    // that arrived are what the operator sees, and what was on screen moves
-    // down below them.
+    // Loading history must leave the marker and the newly loaded oldest rows
+    // visible, pushing the previously visible rows below them.
     const seq = (key: string): number => Number(key.split(':')[0]);
     const firstBefore = Math.min(...before.visibleKeys.map(seq));
     expect(after.markerVisible, 'the marker is still where the finger is').toBe(true);

@@ -1,10 +1,5 @@
-//! Integration tests for `crates/tunneld/src/cardlink.rs`, driven against a
-//! real `tunneld` (`tunneld::serve`) and a fake `card.sock` peer standing in
-//! for `tunel-updated`'s `card.sock` server (`crates/tunel-updated/src/
-//! card.rs`) — the same "real daemon, fake peer on the socket" pattern
-//! `tests/serve.rs` already uses for the control-plane link. Each test's doc
-//! comment states the property it holds and the mutation that would break
-//! it.
+//! Integration tests run `tunneld::serve` against a fake updater on `card.sock`. They
+//! exercise publication, direct replies and reconnect behavior over the real socket.
 
 use proto::identity::Keys;
 use proto::testing::{wait_async, WAIT};
@@ -20,15 +15,10 @@ use tokio::net::UnixListener;
 use tunneld::config::Config;
 use tunneld::registry::Registry;
 
-// -------------------------------------------------------------- fixtures
-
 #[path = "common/tls.rs"]
 mod tls;
 use tls::provision_tls;
 
-/// A `Config` with everything a test needs bound to ephemeral ports and a
-/// temporary directory, matching `tests/serve.rs`'s own `test_config`.
-/// `card_socket` is the one field callers vary.
 fn test_config(dir: &std::path::Path, card_socket: Option<std::path::PathBuf>) -> Config {
     let (tls_cert_path, tls_key_path) = provision_tls(dir);
     let pwa_dir = dir.join("pwa");
@@ -69,8 +59,6 @@ fn test_config(dir: &std::path::Path, card_socket: Option<std::path::PathBuf>) -
     }
 }
 
-/// Pairs a fresh device against a running `tunneld`, issuing its own
-/// one-time token from the registry file `served` was started with.
 async fn pair_device(cfg: &Config, name: &str, url: &str) -> (Keys, client_core::Client) {
     let token = Registry::load_or_create(&cfg.registry_path)
         .unwrap()
@@ -94,9 +82,8 @@ async fn recv_frame(client: &mut client_core::Client) -> ServerMsg {
         .expect("connection closed")
 }
 
-/// Binds the fake updater's end of `card.sock`, removing a stale file first —
-/// `tunneld::serve` itself never creates this path, only dials it, so the
-/// test owns the bind exactly as `tunel_updated::card`'s real server would.
+/// The test binds `card.sock` because `tunneld::serve` only dials it, matching the
+/// updater’s ownership of the production listener.
 fn bind_card_socket(path: &std::path::Path) -> UnixListener {
     if path.exists() {
         std::fs::remove_file(path).unwrap();
@@ -140,10 +127,8 @@ fn result(request_id: &str, serial: u64) -> DeployResult {
     }
 }
 
-/// The hub's own `update`-channel log once it holds `want` frames. Reading
-/// the hub directly (rather than a device's own subscribe reply) isolates the
-/// property under test — cardlink's publish behaviour — from the unrelated
-/// subscribe/replay path `tests/serve.rs` already covers on its own.
+/// Read the hub directly to isolate publication from the subscription and replay paths
+/// tested in `tests/serve.rs`.
 async fn wait_for_update_frames(app: &tunneld::App, want: usize) -> Vec<proto::frame::Frame> {
     wait_async(
         &format!("{want} frame(s) on the update channel"),
@@ -166,12 +151,8 @@ async fn accept_updater(listener: &UnixListener) -> (OwnedReadHalf, OwnedWriteHa
     stream.into_split()
 }
 
-// ------------------------------------------------------------------ tests
-
-/// Property: a `Card` the updater sends reaches a device subscribed to the
-/// `update` channel as a `Frame` with `channel == "update"` and
-/// `type == "deploy_card"` — the shape the task brief's own "failing state"
-/// pins.
+/// Check both `UPDATE` and `DEPLOY_CARD`, since a frame delivered with the wrong channel or
+/// kind cannot render as a deploy card.
 ///
 /// Mutation: change `cardlink::publishable_frame`'s `channel` for a `Card` to
 /// anything but `UPDATE`, or its `kind` to anything but `DEPLOY_CARD` — this
@@ -216,26 +197,11 @@ async fn a_card_reaches_a_subscribed_device_on_the_update_channel() {
     served.handle.abort();
 }
 
-/// Property: a `Fingerprint` reaches only the device it names — mirrors
-/// `cplink.rs`'s own `a_direct_frame_reaches_the_device_it_names_and_no_other`,
-/// applied to `cardlink`'s use of the same `deliver_direct` path. Both halves
-/// matter for the reason that test's doc comment gives: an arm that sends
-/// nothing satisfies "the other device heard nothing" and an arm that
-/// broadcasts satisfies "the named device heard it" — only the pair proves
-/// the frame went where it was addressed and nowhere else.
-///
-/// Mutation (named in the task brief): publish the fingerprint on `update`
-/// through the hub instead of routing it through `app.direct` — the leak
-/// `Direct` exists to prevent. Run by hand: swapping
-/// `cardlink::handle_updater_msg`'s `Fingerprint` arm to call
-/// `app.hub.lock().await.ingest(frame)` instead of `deliver_direct` makes
-/// this test fail — not by leaking to the other device (neither device here
-/// subscribes to `update`, so a hub broadcast reaches nobody), but by making
-/// the *named* device's own read time out, since nothing stored or
-/// broadcast-delivered ever reaches a session that never subscribed.
-/// Either way the frame did not arrive exactly where it was addressed, which
-/// is the property this test holds; a broadcast that happened to reach a
-/// subscribed "other" device would fail the second assertion instead.
+/// Check delivery to the named device and absence on the other connection. Either assertion
+/// alone would admit dropping or broadcasting the fingerprint. Neither device subscribes to
+/// `update`: replacing `deliver_direct` with hub ingestion was measured to time out on the
+/// named device. A broadcast to a subscribed other device would instead fail the absence
+/// assertion.
 #[tokio::test]
 async fn a_fingerprint_reaches_only_the_named_device() {
     let dir = tempfile::tempdir().unwrap();
@@ -247,8 +213,7 @@ async fn a_fingerprint_reaches_only_the_named_device() {
 
     let (named_keys, mut named_client) = pair_device(&cfg, "named", &url).await;
     let (_other_keys, mut other_client) = pair_device(&cfg, "other", &url).await;
-    // Neither device subscribes to anything: `deliver_direct` does not gate
-    // on subscription state, matching `cplink.rs`'s own read-answer path.
+    // Direct delivery must work without a subscription, as it does for read answers.
 
     let (_read, mut write) = accept_updater(&listener).await;
     write_updater_line(
@@ -274,8 +239,6 @@ async fn a_fingerprint_reaches_only_the_named_device() {
         other => panic!("the named device got {other:?} instead of its fingerprint"),
     }
 
-    // The other device must see nothing at all within a bounded wait — not
-    // even the fingerprint's own frame under a different guise.
     let nothing = tokio::time::timeout(Duration::from_millis(300), other_client.recv()).await;
     assert!(
         nothing.is_err(),
@@ -285,19 +248,11 @@ async fn a_fingerprint_reaches_only_the_named_device() {
     served.handle.abort();
 }
 
-/// Property: `card.sock`'s replay of state this process already published
-/// (see that module's own doc, "on every fresh connection... state is
-/// replayed first") does not mint a second, wasted sequence number on the
-/// `update` channel. A reconnect that replays an identical `Card` must leave
-/// the channel exactly as it was; a genuinely new `Result` published right
-/// after must land at the very next sequence, not two past it.
-///
-/// Mutation: delete the `last_published` equality check in
-/// `cardlink::handle_updater_msg` (always publish). Run by hand: the channel
-/// then holds 3 frames instead of 2 (the duplicate `Card` lands a second
-/// time with `seq == 2`), and the `Result` that should be `seq == 2` becomes
-/// `seq == 3` — this test's `assert_eq!(frames.len(), 2, ...)` and the
-/// `seq == 2` assertion below both fail.
+/// The updater replays state on reconnect. An identical `Card` must not consume another
+/// sequence number, and a new `Result` must use the next sequence. Removing the
+/// `last_published` equality check was measured to produce three frames and advance the
+/// result from sequence 2 to 3. The duplicate `Card` had `seq == 2`, and both
+/// `assert_eq!(frames.len(), 2, ...)` and the result's `seq == 2` assertion failed.
 #[tokio::test]
 async fn a_replayed_card_is_not_republished_as_a_new_record() {
     let dir = tempfile::tempdir().unwrap();
@@ -313,13 +268,11 @@ async fn a_replayed_card_is_not_republished_as_a_new_record() {
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].seq, 1);
 
-    // Force a redial: drop the updater's end of the connection.
     drop(write1);
     drop(_read1);
 
-    // A fresh connection replays the SAME card first (exactly what
-    // `card.sock`'s own module doc says a reconnect gets), then a genuinely
-    // new `Result`.
+    // Replay the identical card before sending a new result, as the updater does on
+    // reconnect.
     let (_read2, mut write2) = accept_updater(&listener).await;
     write_updater_line(&mut write2, &UpdaterToTun::Card(the_card)).await;
     write_updater_line(&mut write2, &UpdaterToTun::Result(result("req-1", 1))).await;
@@ -341,18 +294,10 @@ async fn a_replayed_card_is_not_republished_as_a_new_record() {
     served.handle.abort();
 }
 
-/// Property: with no `card_socket` configured, `App::updater_tx` still
-/// drains every message handed to it rather than filling up and blocking a
-/// device's connection handler — the "logged drop" fallback the task brief
-/// requires so `Effect::ToUpdater`'s arm in `ws.rs` stays total. Sent well
-/// past the channel's own bound (`mpsc::channel(1024)` in `app.rs`) so the
-/// assertion is actually about draining, not merely about fitting in the
-/// buffer once.
-///
-/// Mutation: remove the `None => drain(app, rx).await` arm from
-/// `cardlink::run` (leave `rx` unread). Run by hand: this test then hangs
-/// past its own timeout on send number 1025, because nothing is left to
-/// read `rx` and the bounded channel fills.
+/// Without `card_socket`, drain `App::updater_tx` so a device handler cannot block on a
+/// full channel. Send beyond its capacity to test draining rather than buffering. Removing
+/// the `None => drain(app, rx).await` arm was measured to block past the test's timeout on
+/// send 1025.
 #[tokio::test]
 async fn a_response_with_no_updater_configured_is_drained_not_blocked() {
     let dir = tempfile::tempdir().unwrap();
@@ -381,17 +326,10 @@ async fn a_response_with_no_updater_configured_is_drained_not_blocked() {
     served.handle.abort();
 }
 
-/// Property: with no `card_socket` configured, a device's `deploy_response`
-/// is answered with a real `deploy_result` refusal — not silence — so it can
-/// tell "no updater on this server" from "my approval was lost." This drives
-/// the same `updater_tx` boundary the drain test above does, but for a real
-/// paired device rather than an arbitrary string, and asserts on what that
-/// device actually receives.
-///
-/// Mutation: in `cardlink::drain`, change the `Response` arm to fall through
-/// to the generic `other => { tracing::warn!(...) }` arm instead of building
-/// and delivering a refusal. Run by hand: this test's `recv_frame` then times
-/// out, since the paired device receives nothing at all.
+/// Without `card_socket`, answer a paired device’s `deploy_response` with `deploy_result`
+/// so the app can distinguish a missing updater from a lost approval. Replacing the
+/// `Response` refusal in `cardlink::drain` with a logged drop was measured to time out on
+/// `recv_frame`.
 #[tokio::test]
 async fn a_response_with_no_updater_configured_is_answered_with_a_refusal() {
     let dir = tempfile::tempdir().unwrap();
@@ -430,26 +368,21 @@ async fn a_response_with_no_updater_configured_is_answered_with_a_refusal() {
     served.handle.abort();
 }
 
-/// Property: an updater that accepts the connection and then goes silent —
-/// never sending a line back — is the shape a genuinely hung updater takes in
-/// production, distinct from every other test in this file (all of which
-/// have the updater absent or gone). Ordinary traffic must still work.
+/// A connected updater that sends no replies must not prevent traffic from another device.
+/// This does not test arbitrary load: enough `Response` effects fill both `updater_tx` and
+/// the socket buffer, blocking the sending device’s handler. The test covers a silent
+/// connection, separately from disconnect and parse failures.
 ///
-/// This does not by itself prove `cardlink` never blocks under any load:
-/// pushing enough `Response` effects at this wedged connection does
-/// eventually block that one device's own connection handler, once
-/// `updater_tx`'s buffer and the kernel's own socket buffer are both full —
-/// see the module doc's "one real edge" note. That is a per-connection cost
-/// (one device can wedge only itself, matching `cp_tx`'s own existing
-/// posture) and is not what this test pins; this test pins that a *different*
-/// device, and the daemon as a whole, are unaffected by an updater that is
-/// connected but never answers.
-///
-/// Mutation: none specific to this test beyond the two already covering
-/// `dial_loop`'s inner loop shape (`the_updater_dying_mid_session...` and
-/// `a_malformed_frame_from...`) — this test's own job is pinning the
-/// *silent-but-connected* shape those two do not cover, not a new code path
-/// of its own.
+/// The device pairs while the updater is silent, and that pairing is not bounded here:
+/// it syncs the registry to disk for the token, its redemption and the enrolment. Beside
+/// `scripts/run.sh --load` with six IO writers those writes were measured at up to 1.4s
+/// for the token and 2.5s for the pairing, so a bound of `WAIT` on it failed in the full
+/// gate on a daemon that was not stalled. A pairing that never finishes still fails: the
+/// daemon's handshake timeout cuts it first (about 10s when the registry lock was held
+/// across the updater connection), before the runner's slow-timeout would.
+/// The bounded check is a `list_devices` round trip afterwards: it reads the registry
+/// under the same lock pairing takes and writes nothing to disk, so it answers within
+/// `WAIT` unless something is holding up the device's traffic.
 #[tokio::test]
 async fn an_updater_that_accepts_and_never_replies_does_not_block_other_traffic() {
     let dir = tempfile::tempdir().unwrap();
@@ -459,61 +392,67 @@ async fn an_updater_that_accepts_and_never_replies_does_not_block_other_traffic(
     let served = tunneld::serve(cfg.clone()).await.unwrap();
     let url = format!("ws://{}/ws", served.addr);
 
-    // Accepted, then silent forever: both halves are kept alive (not
-    // dropped) so this is the "hung," not the "gone," shape.
+    // Keep both socket halves open to simulate an updater that is connected but
+    // unresponsive.
     let (_read, _write) = accept_updater(&listener).await;
 
-    let paired = tokio::time::timeout(WAIT, pair_device(&cfg, "phone", &url)).await;
-    assert!(
-        paired.is_ok(),
-        "ordinary traffic stalled behind an updater that accepted the connection and went silent"
-    );
+    let (_keys, mut client) = pair_device(&cfg, "phone", &url).await;
+    let answered = tokio::time::timeout(WAIT, async {
+        client
+            .send(&ClientMsg::SendFrame {
+                frame: proto::frame::Frame {
+                    v: proto::frame::PROTO_V,
+                    channel: "control".into(),
+                    model_id: None,
+                    seq: 0,
+                    ts: proto::frame::now_ms(),
+                    kind: "list_devices".into(),
+                    content_type: "application/json".into(),
+                    body: Some(serde_json::json!({})),
+                    blob_ref: None,
+                    part: None,
+                    parts: None,
+                },
+            })
+            .await
+            .unwrap();
+        client.recv().await
+    })
+    .await;
+    match answered {
+        Ok(Ok(Some(ServerMsg::Frame { frame }))) if frame.kind == proto::payload::DEVICE_LIST => {}
+        Ok(other) => panic!("expected the device list, got {other:?}"),
+        Err(_) => panic!(
+            "ordinary traffic stalled behind an updater that accepted the connection and went silent"
+        ),
+    }
 
     served.handle.abort();
 }
 
-/// Property: a `card_socket` that names no listener at all does not stall
-/// ordinary WebSocket traffic — pairing completes even while `cardlink`'s
-/// dial loop is failing to connect and backing off in the same
-/// `tokio::select!` as the WS/HTTPS listeners (`app.rs`).
-///
-/// This pins a specific mechanism, not just an outcome: on a single-threaded
-/// runtime, a *blocking* sleep in the connect-failure backoff would hold the
-/// one executor thread. Connecting to a path with no listener fails on the
-/// first poll, so the dial loop would go straight from one blocking sleep to
-/// the next and never yield: the daemon would not be slow, it would never
-/// answer. The bound is therefore the ordinary `WAIT`, not a latency figure.
-///
-/// The daemon gets a single-threaded runtime on a thread of its own, and the
-/// phone connects from another. Were both on one runtime, a starved executor
-/// would starve the test's own timeout with it, and the mutation below would
-/// be caught only by the runner's hang backstop minutes later, which is how
-/// it was caught before this test was restructured.
-///
-/// What the bound is put on is a bare WebSocket upgrade, not the pairing.
-/// Pairing is not a pure network exchange: issuing the token and the
-/// server's redeem and enrol each replace `registry.json` with a file fsync
-/// and a directory fsync, and it generates keys and runs a Noise handshake
-/// in an unoptimised build. Beside the full suite under load, issuing a token
-/// alone was measured at up to 444ms and a whole pairing past 2s, while the
-/// bare upgrade stayed under 6ms. A bound on pairing measured the disk and
-/// the CPU, not the dial loop. The pairing still runs afterwards, unbounded.
-///
-/// Mutation: replace `tokio::time::sleep(backoff).await` with
-/// `std::thread::sleep(backoff)` in `cardlink::dial_loop`'s connect-failure
-/// arm. Run by hand: this test then fails at `WAIT` with its own message,
-/// because the daemon's one executor thread is held inside that sleep instead
-/// of answering the WebSocket upgrade.
+/// A missing `card_socket` listener must not block the executor during reconnect backoff.
+/// On a single-threaded runtime, a blocking sleep after each immediately failed dial would
+/// prevent all other tasks from running. Run the daemon on a separate thread so the
+/// client’s `WAIT` timeout still runs under that mutation. When both ran on one runtime,
+/// the blocking-backoff mutation also blocked the test's timeout and was caught only by
+/// the runner's hang backstop minutes later. Bound a bare WebSocket upgrade
+/// rather than pairing: under suite load, token issuance was measured up to 444ms, pairing
+/// beyond 2s, and the upgrade below 6ms. Pairing performs registry file and directory
+/// fsyncs plus key generation and a Noise handshake. It still runs afterward without this
+/// bound. Replacing `tokio::time::sleep(backoff).await` with
+/// `std::thread::sleep(backoff)` in `cardlink::dial_loop`'s connect-failure arm was measured
+/// to fail at `WAIT` with this test's own message because the daemon's executor thread was
+/// blocked instead of answering the WebSocket upgrade.
 #[test]
 fn card_sock_missing_at_startup_does_not_block_ordinary_traffic() {
     let dir = tempfile::tempdir().unwrap();
-    let card_socket = dir.path().join("no-such-card.sock"); // never bound
+    let card_socket = dir.path().join("no-such-card.sock");
     let cfg = test_config(dir.path(), Some(card_socket));
 
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let daemon_cfg = cfg.clone();
-    // Detached on purpose: under the mutation below this thread never comes
-    // back, and the test process ending is what ends it.
+    // Detach the daemon thread because the blocking-backoff mutation prevents it from
+    // returning. The test process exit terminates it.
     std::thread::spawn(move || {
         let daemon_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -525,9 +464,8 @@ fn card_sock_missing_at_startup_does_not_block_ordinary_traffic() {
             let _ = served.handle.await;
         });
     });
-    // `serve` returns once its listeners are bound and before its spawned
-    // tasks first run, so the address arrives even when the dial loop then
-    // takes the thread.
+    // The call to `serve` returns bound listener addresses before spawned tasks run,
+    // including a dial loop that could block the executor.
     let addr = addr_rx
         .recv()
         .expect("the daemon thread ended before serving");
@@ -537,8 +475,8 @@ fn card_sock_missing_at_startup_does_not_block_ordinary_traffic() {
         .enable_all()
         .build()
         .unwrap();
-    // The daemon answering a WebSocket upgrade is the executor running: the
-    // accept and the `101` are both its work, and neither touches the disk.
+    // A WebSocket upgrade requires executor progress for accept and HTTP 101, without disk
+    // I/O.
     let upgraded = phone_rt.block_on(async {
         tokio::time::timeout(WAIT, tokio_tungstenite::connect_async(url.clone())).await
     });
@@ -552,27 +490,15 @@ fn card_sock_missing_at_startup_does_not_block_ordinary_traffic() {
         ),
     }
 
-    // And a whole pairing completes. Unbounded here on purpose: the upgrade
-    // above has already shown the executor is free, and what pairing adds is
-    // disk and crypto time, which is not what this test is about.
+    // The upgrade already established executor progress. Pairing adds disk and crypto work,
+    // so leave it outside the upgrade bound.
     phone_rt.block_on(pair_device(&cfg, "phone", &url));
 }
 
-/// Property: an updater that connects and then disappears mid-session (its
-/// end of the socket closed) does not disrupt ordinary traffic afterward, and
-/// `cardlink` redials rather than giving up.
-///
-/// Mutation: have `cardlink::dial_loop`'s inner loop `return` instead of
-/// `break` on `Ok(None)`/read-error (ending the whole task rather than
-/// falling through to the outer reconnect loop). Run by hand: this fails
-/// even earlier and more severely than "cardlink stops redialling" — `run`
-/// returning resolves `app.rs`'s `tokio::select!`, which ends the *entire*
-/// daemon (WS, HTTPS and the control-plane link included), since `cardlink`
-/// is bundled into that same select so aborting `Served::handle` stops it
-/// too. This test's own `pair_device` call then fails outright with a
-/// connection reset rather than timing out on the second `accept`, which is
-/// arguably a sharper demonstration of why `cardlink::run` must never
-/// propagate an ordinary connection failure upward.
+/// The dial loop must reconnect on EOF or read error without returning from
+/// `cardlink::run`. Returning was measured to resolve the enclosing `tokio::select!`,
+/// ending WebSocket, HTTPS and control-plane serving. Pairing then failed with a reset
+/// before the second accept could be tested.
 #[tokio::test]
 async fn the_updater_dying_mid_session_does_not_disrupt_ordinary_traffic() {
     let dir = tempfile::tempdir().unwrap();
@@ -583,11 +509,9 @@ async fn the_updater_dying_mid_session_does_not_disrupt_ordinary_traffic() {
     let url = format!("ws://{}/ws", served.addr);
 
     let (read, write) = accept_updater(&listener).await;
-    // The updater vanishes: both halves of its end of the connection close.
     drop(read);
     drop(write);
 
-    // Ordinary traffic is unaffected.
     let (_keys, mut client) = pair_device(&cfg, "phone", &url).await;
     client
         .send(&ClientMsg::SetPushSubscription {
@@ -596,22 +520,14 @@ async fn the_updater_dying_mid_session_does_not_disrupt_ordinary_traffic() {
         .await
         .unwrap();
 
-    // And cardlink redials rather than giving up.
     let _second = accept_updater(&listener).await;
 
     served.handle.abort();
 }
 
-/// Property: a line from the updater that does not parse as `UpdaterToTun`
-/// ends that connection outright (matching `card.sock`'s own server-side
-/// posture toward a malformed line from `tunneld` — see that module's "the
-/// cheapest possible cost" doc section) rather than desynchronizing and
-/// misreading the next line as something it is not. `cardlink` then redials.
-///
-/// Mutation: have the parse-error arm `continue` the inner `tokio::select!`
-/// loop instead of `break`ing it (tolerate and skip the bad line). Run by
-/// hand: the second `listener.accept()` in this test then times out, because
-/// the first connection is never closed and nothing redials.
+/// Malformed updater JSON must end the connection and trigger redial, matching the
+/// updater’s handling of malformed client lines. Continuing after a parse error was
+/// measured to time out on the second accept because the first connection remained open.
 #[tokio::test]
 async fn a_malformed_frame_from_the_updater_ends_the_connection_and_redials() {
     let dir = tempfile::tempdir().unwrap();
@@ -624,22 +540,14 @@ async fn a_malformed_frame_from_the_updater_ends_the_connection_and_redials() {
     write.write_all(b"this is not json\n").await.unwrap();
     write.flush().await.unwrap();
 
-    // tunneld closes the connection and redials rather than tolerating the
-    // bad line.
     let _second = accept_updater(&listener).await;
 
     served.handle.abort();
 }
 
-/// Property: a line naming an updater message type this `tunneld` does not
-/// know is logged and skipped, and the connection stays up: the next known
-/// line on the same connection is still handled. A newer updater can then
-/// add a message without taking every older tunnel's deploy channel down.
-///
-/// Mutation: treat an unknown type as a parse failure (`break` the read
-/// loop, as before). Run by hand: the card written after the unknown line is
-/// lost with the closed connection, nothing is ever published, and
-/// `wait_for_update_frames` fails.
+/// The tunnel skips and logs unknown updater message types so a newer updater can
+/// communicate with an older tunnel. Treating an unknown type as a parse error was
+/// measured to discard the following card, causing `wait_for_update_frames` to fail.
 #[tokio::test]
 async fn an_unknown_updater_message_is_skipped_and_the_next_is_still_handled() {
     let dir = tempfile::tempdir().unwrap();
@@ -666,14 +574,9 @@ async fn an_unknown_updater_message_is_skipped_and_the_next_is_still_handled() {
     served.handle.abort();
 }
 
-/// Property: a line of a type this `tunneld` *does* know, whose fields do not
-/// parse, still ends the connection and redials, exactly as a line that is
-/// not JSON at all does. Tolerance is for a type this build has never heard
-/// of, never for a known message it cannot read.
-///
-/// Mutation: skip every line that fails to parse as `UpdaterToTun` instead
-/// of only those naming an unknown type. Run by hand: the second accept
-/// times out, because the first connection is never closed.
+/// Only unknown message types are skipped. Malformed fields in a known type must end the
+/// connection and trigger redial. Skipping all parse errors was measured to time out on the
+/// second accept because the first connection remained open.
 #[tokio::test]
 async fn a_malformed_line_of_a_known_type_still_ends_the_connection() {
     let dir = tempfile::tempdir().unwrap();

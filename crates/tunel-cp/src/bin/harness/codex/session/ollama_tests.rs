@@ -13,9 +13,9 @@ const FIXTURE: &str = concat!(
 
 type Answer = dyn Fn(&str, &str) -> Option<(u16, String)> + Send + Sync;
 
-/// A fake Ollama. Each request is answered by `answer` with `(status,
-/// body)`; `None` holds the connection open, unanswered, until the fake is
-/// dropped. Every request is recorded as "METHOD path".
+/// A fake Ollama. The closure `answer` returns `(status, body)` for each
+/// request, or `None` to hold the connection open without a response until
+/// the fake is dropped. Every request is recorded as "METHOD path".
 struct FakeOllama {
     base: String,
     seen: Arc<Mutex<Vec<String>>>,
@@ -92,7 +92,8 @@ fn serve(
                 text.len()
             );
         }
-        // Held until the test ends: the sender is dropped with the fake.
+        // The connection stays open until the fake is dropped, which drops
+        // the sender and ends `recv`.
         None => {
             let _ = held.lock().unwrap().recv();
         }
@@ -116,8 +117,9 @@ fn ollama_args(dir: &std::path::Path, harness_model: &str) -> StartArgs {
     }
 }
 
-/// What one start produced: the app-server's argv, the methods the shim
-/// sent it, and every `available` list the control plane was handed.
+/// The result of one start: the app-server's argv, the methods the shim
+/// sent it, the `thread/start` params, and every `available` list sent to
+/// the control plane.
 struct Run {
     argv: Vec<String>,
     methods: Vec<String>,
@@ -126,8 +128,8 @@ struct Run {
 }
 
 impl Run {
-    /// The value the argv gave `model_catalog_json`, parsed as the TOML
-    /// Codex reads it as; `None` when the flag is absent.
+    /// Returns the argv's `model_catalog_json` value parsed as TOML, as
+    /// Codex parses it, or `None` when the flag is absent.
     fn catalog_flag(&self) -> Option<String> {
         let raw = self
             .argv
@@ -143,8 +145,8 @@ impl Run {
         )
     }
 
-    /// The argv with the catalog flag taken out, for the assertions that
-    /// are about the provider and the window.
+    /// Returns the argv without the catalog flag, for assertions about the
+    /// provider and the window.
     fn argv_without_catalog(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut i = 0;
@@ -165,7 +167,7 @@ impl Run {
     }
 }
 
-/// Where a test's fake Ollama answers as the cloud catalogue.
+/// The path at which a fake Ollama serves the cloud catalogue.
 const CATALOGUE_PATH: &str = "/cloud/api/tags";
 
 /// A cloud catalogue: one model already pulled here (`gemma4:31b`, run as
@@ -245,8 +247,9 @@ fn run_with(
     }
 }
 
-/// The last `n` arguments before the lean-start overrides an Ollama session
-/// ends with, whatever MCP servers the machine's config adds after them.
+/// Returns the last `n` arguments before the lean-start overrides at the end
+/// of an Ollama session's argv, ignoring any MCP server overrides the
+/// machine's config adds after them.
 fn tail(argv: &[String], n: usize) -> Vec<&str> {
     let end = argv
         .iter()
@@ -354,7 +357,8 @@ fn ollama_args_with_config(text: Option<&str>) -> Vec<String> {
     )
 }
 
-/// Past the provider overrides, everything an Ollama session adds.
+/// Returns every argument an Ollama session adds after the provider
+/// overrides.
 fn lean_part(args: &[String]) -> Vec<String> {
     let at = args
         .iter()
@@ -398,8 +402,8 @@ fn an_ollama_session_with_an_unparsable_config_still_starts_lean() {
     assert_eq!(lean_part(&args), lean_base());
 }
 
-/// The catalog flag sits right after the provider, as a quoted TOML
-/// string: a path with a space or a quote in it is still one value.
+/// The catalog flag follows the provider override as a quoted TOML string,
+/// so a path containing a space or a quote stays one value.
 #[test]
 fn the_catalog_flag_is_a_quoted_toml_string_after_the_provider() {
     let bin = std::path::Path::new("/usr/local/bin/tunel-resident");
@@ -420,17 +424,17 @@ fn the_catalog_flag_is_a_quoted_toml_string_after_the_provider() {
     let raw = tail[3]
         .strip_prefix("model_catalog_json=")
         .unwrap_or_else(|| panic!("no catalog flag after the provider: {tail:?}"));
-    // Codex parses what follows `=` as TOML, so the path must come back
-    // whole as a TOML string; a bare path does not parse at all.
+    // Codex parses the text after `=` as TOML, so the path must parse back
+    // whole as a TOML string. A bare path does not parse.
     let table: toml::Table = toml::from_str(&format!("v = {raw}"))
         .unwrap_or_else(|e| panic!("not a TOML value: {raw}: {e}"));
     assert_eq!(table["v"].as_str(), Some(r#"/run/a b/c"d.json"#));
 }
 
-/// The fake Ollama every offer test below talks to: the three local
-/// models of `api-tags.json`, the catalogue at [`CATALOGUE_PATH`]
-/// answered by `catalogue`, a cloud `/api/show`, and a local load that
-/// serves `qwen3:0.6b` at 4096.
+/// The fake Ollama for the offer tests: the three local models of
+/// `api-tags.json`, the catalogue at [`CATALOGUE_PATH`] answered by
+/// `catalogue`, a cloud `/api/show`, and a local load that serves
+/// `qwen3:0.6b` with a context length of 4096.
 fn fake_with_catalogue(catalogue: Option<(u16, String)>) -> FakeOllama {
     let loaded = Arc::new(Mutex::new(false));
     FakeOllama::start(move |_, path| match path {
@@ -454,14 +458,15 @@ fn fake_with_catalogue(catalogue: Option<(u16, String)>) -> FakeOllama {
     })
 }
 
-/// A local model: listed, loaded, and its served window read back. The
-/// offer is this computer's models, then the cloud catalogue's under the
-/// names they run by, a pulled cloud model once. `model/list` is never
-/// asked, because under the Ollama provider it answers OpenAI's models.
+/// A local model is listed, loaded, and its served window read back. The
+/// offer lists this computer's models, then the cloud catalogue's models
+/// under the names they run by, with a pulled cloud model listed once. The
+/// shim never sends `model/list`, because under the Ollama provider it
+/// returns OpenAI's models.
 ///
-/// The operator: "Ollama: every model that runs without a download: the
-/// models on this computer, labelled local, plus Ollama's cloud
-/// catalogue, labelled cloud. A cloud model already pulled appears once."
+/// Every model runnable without a download must be offered: models on this computer
+/// labelled local and Ollama's cloud catalogue labelled cloud. A cloud model already
+/// pulled must appear once.
 #[test]
 fn an_ollama_session_offers_local_and_cloud_models_by_run_name() {
     let dir = tempfile::tempdir().unwrap();
@@ -502,9 +507,9 @@ fn an_ollama_session_offers_local_and_cloud_models_by_run_name() {
     assert!(fake.seen().contains(&"POST /api/generate".to_string()));
 }
 
-/// A cloud model only the catalogue lists is a cloud model: its window
-/// comes from `/api/show`, and it is never loaded or looked for among the
-/// loaded models.
+/// A model listed only by the cloud catalogue is treated as a cloud model.
+/// Its window comes from `/api/show`, and the shim neither loads it nor
+/// looks for it among the loaded models.
 #[test]
 fn an_unpulled_cloud_choice_skips_the_local_load_and_reads_its_window_from_show() {
     let dir = tempfile::tempdir().unwrap();
@@ -529,8 +534,8 @@ fn an_unpulled_cloud_choice_skips_the_local_load_and_reads_its_window_from_show(
     );
 }
 
-/// The catalogue failing leaves the local list, and the launched model on
-/// top of it, classified by its cloud tag.
+/// When the catalogue request fails, the offer is the local list plus the
+/// launched model, classified as a cloud model by its `:cloud` tag.
 #[test]
 fn the_launched_model_is_offered_even_when_the_catalogue_did_not_answer() {
     let dir = tempfile::tempdir().unwrap();
@@ -555,12 +560,10 @@ fn the_launched_model_is_offered_even_when_the_catalogue_did_not_answer() {
     assert_eq!(run.thread_params["model"], "glm-5.3:cloud");
 }
 
-/// The fix for the warning: Codex is pointed at a catalog naming exactly
-/// what the session offers.
-///
-/// The operator: "why does Gemma show this in every message I send?:
-/// “Model metadata for `gemma4:e4b` not found. Defaulting to fallback
-/// metadata; this can degrade performance and cause issues”"
+/// Each message sent to `gemma4:e4b` produced a warning that model metadata was missing
+/// and Codex was using fallback metadata, which could degrade performance and cause
+/// issues. The session must give Codex a catalog naming exactly the offered models to
+/// prevent that repeated warning.
 #[test]
 fn an_ollama_session_names_a_catalog_listing_every_offered_model() {
     let dir = tempfile::tempdir().unwrap();
@@ -577,7 +580,8 @@ fn an_ollama_session_names_a_catalog_listing_every_offered_model() {
         .iter()
         .position(|a| a == "model_provider=ollama")
         .unwrap();
-    // `catalog_flag` above already read it back as a TOML string.
+    // The call to `catalog_flag` above already parsed the value as a TOML
+    // string.
     assert!(
         run.argv[at + 2].starts_with("model_catalog_json="),
         "the catalog flag is not right after the provider: {:?}",
@@ -596,8 +600,9 @@ fn an_ollama_session_names_a_catalog_listing_every_offered_model() {
     assert_eq!(slugs.len(), 4);
 }
 
-/// A catalog that cannot be written costs only the warning it was for:
-/// no flag naming a file that is not there, and the thread starts.
+/// When the catalog cannot be written, the only loss is the metadata
+/// warning it would have prevented. The argv names no missing file, and the
+/// thread starts.
 #[test]
 fn a_catalog_that_cannot_be_written_leaves_the_flag_off_and_the_session_starts() {
     let dir = tempfile::tempdir().unwrap();
@@ -616,8 +621,9 @@ fn a_catalog_that_cannot_be_written_leaves_the_flag_off_and_the_session_starts()
     assert_eq!(run.offers.last().map(Vec::len), Some(4), "{:?}", run.offers);
 }
 
-/// A cloud model reports its own window and is never loaded locally: the
-/// `cloud` flag comes from Ollama's own listing of the chosen name.
+/// A cloud model's window is read from `/api/show`, and the model is never
+/// loaded locally. The cloud classification comes from Ollama's `/api/tags`
+/// listing of the chosen name.
 #[test]
 fn a_resident_on_a_cloud_model_reads_its_window_without_loading_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -645,9 +651,9 @@ fn a_resident_on_a_cloud_model_reads_its_window_without_loading_it() {
     assert_eq!(fake.seen(), ["GET /api/tags", "POST /api/show"]);
 }
 
-/// Nothing answering at Ollama's address: the thread still starts, with
-/// the provider override and no window, and the offer is empty, which the
-/// phone already reads as "no list".
+/// With nothing listening at Ollama's address, the thread still starts with
+/// the provider override and no window. The offer is empty, which the phone
+/// reads as "no list".
 #[test]
 fn a_resident_whose_ollama_is_down_still_starts_with_an_empty_offer() {
     let dir = tempfile::tempdir().unwrap();
@@ -666,9 +672,10 @@ fn a_resident_whose_ollama_is_down_still_starts_with_an_empty_offer() {
     );
 }
 
-/// A load that never finishes costs at most its own deadline: the thread
-/// starts anyway, without a window. The deadline is a small one passed in,
-/// so the test spends milliseconds rather than `OLLAMA_LOAD_TIMEOUT`.
+/// A load that never finishes delays the start by at most the load
+/// deadline, and the thread starts without a window. The test passes a
+/// small deadline, so it takes milliseconds rather than
+/// `OLLAMA_LOAD_TIMEOUT`.
 ///
 /// Mutation: in `ask_ollama`, read the window with
 /// `served_window(base, ..)` (production's limits). Run: the start takes
@@ -693,16 +700,17 @@ fn a_load_ollama_never_answers_does_not_hold_the_thread_back() {
         argv: run.argv_without_catalog(),
         ..run
     };
-    // Well under production's load deadline: the injected one is what
-    // bounded the wait.
+    // The elapsed time is well under production's load deadline, so the
+    // injected deadline bounded the wait.
     assert!(took < OLLAMA_LOAD_TIMEOUT / 2, "the start took {took:?}");
     assert!(!run.argv.iter().any(|a| a.contains("model_context_window")));
     assert!(run.methods.iter().any(|m| m == "thread/start"));
     assert_eq!(tail(&run.argv, 2), ["-c", "model_provider=ollama"]);
 }
 
-/// The control: the same fixture, a resident not on Ollama. `model/list`
-/// is asked and its answer is the offer, and Ollama is never consulted.
+/// The control case: the same fixture with a resident not on Ollama. The
+/// shim sends `model/list`, its answer is the offer, and no request reaches
+/// Ollama.
 #[test]
 fn a_resident_not_on_ollama_still_asks_codex_for_its_list() {
     let dir = tempfile::tempdir().unwrap();

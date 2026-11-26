@@ -35,8 +35,8 @@ interface Options {
 const CHUNK_BYTES = 16_000;
 interface Page { bytes: Uint8Array; used: number; read: number }
 
-/** Owns one capability upload. PCM enters fixed-size owned pages, while a
- * single promise chain ensures numbered bodies can never overtake each other. */
+/** PCM is copied into fixed-size pages. A single promise chain preserves
+ * sequence order across upload requests. */
 export class DictationTransport {
   private readonly fetcher: (url: string, init: RequestInit) => Promise<Response>;
   private token: string | null = null;
@@ -124,8 +124,7 @@ export class DictationTransport {
     } else if (this.state !== 'recording') {
       this.finishPromise = Promise.reject(new DictationTransportError('state'));
     } else {
-      // Freeze accepted PCM before the first await. Every later append sees
-      // `finalizing` and is refused.
+      // Enter `finalizing` before awaiting so appends cannot race with finish.
       this.state = 'finalizing';
       this.finishPromise = this.runFinish();
     }
@@ -133,8 +132,8 @@ export class DictationTransport {
     return this.finishPromise;
   }
 
-  /** Correlated ASR final/failure arrived. The server has already made the
-   * capability terminal, so clearing it must not send DELETE. */
+  /** The server has already terminated the capability when a correlated
+   * ASR final or failure arrives. Clear local state without sending DELETE. */
   settle(): void {
     this.state = 'finished';
     this.readyResolve(false);
@@ -170,8 +169,8 @@ export class DictationTransport {
         `/dictation/${encodeURIComponent(this.token)}/finish/${this.seq}`,
         { method: 'POST', body: new ArrayBuffer(0), cache: 'no-store', signal: this.aborter.signal },
       );
-      // An injected fetch, and some browser races, may resolve despite abort.
-      // A terminal controller decision made while it was pending must win.
+      // Injected fetches and browser races may resolve after abort.
+      // Preserve a controller transition made while the request was pending.
       if (this.state !== 'finalizing') throw new DictationTransportError('cancelled');
       if (response.status !== 204) throw new DictationTransportError('http');
       this.state = 'finished';
@@ -191,8 +190,8 @@ export class DictationTransport {
   private take(length: number): Uint8Array {
     const first = this.pages[this.pageAt];
     if (!first || length !== first.used - first.read) throw new DictationTransportError('state');
-    // Transfer the page's backing store to the request. A short final body is
-    // an exact view, so it neither allocates a second tail nor exposes padding.
+    // The request reuses the page buffer. A short final body uses an exact
+    // view to avoid a second tail allocation or transmitting padding.
     const body = first.bytes.subarray(first.read, first.used);
     this.pages[this.pageAt++] = { bytes: new Uint8Array(0), used: 0, read: 0 };
     this.pendingBytes -= length;

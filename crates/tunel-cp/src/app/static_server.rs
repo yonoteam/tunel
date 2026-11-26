@@ -1,11 +1,12 @@
 //! `tunel-cp serve-static`: the server a static app runs as, inside its unit.
 //!
-//! Deliberately small. It listens on loopback only, answers GET and HEAD with
-//! one request per connection, and serves a file only after asking the *open
-//! descriptor* whether it is a regular file inside the folder
+//! It listens on loopback only and answers GET and HEAD, one request per
+//! connection. It serves a file only after checking on the *open descriptor*
+//! that it is a regular file inside the folder
 //! ([`crate::preview::verify_contained_file`]), so a symlink swapped in after
-//! the path was resolved is refused. Every refusal is a 404, saying nothing
-//! about what was there. It sends no framing header: the phone frames the app.
+//! the path was resolved is refused. Every refusal is a 404 with no detail
+//! about the path. It sends no framing header, because the phone frames the
+//! app.
 //!
 //! # Clearing a reclaimed origin
 //!
@@ -22,12 +23,13 @@
 //! path or a 404 never does. It happens once per server process. Cookies are
 //! left alone: they are shared across ports, and tunel sets none.
 //!
-//! Accepted residuals, by ruling: a reclaim happens before the open is known to
-//! succeed, and tunel-cp clears the `reassigned` mark when the open succeeds,
-//! before the phone's first load. So a failed or superseded open can take a
-//! page's port, and an open the phone never loads leaves that origin's old
-//! storage uncleared. Likewise the one-shot is spent before the clearing page is
-//! written, so a first load the phone drops clears nothing.
+//! Accepted limitations: a port is reclaimed before the open is known to succeed, and
+//! tunel-cp clears the `reassigned` mark when the open succeeds, before the phone's first
+//! load. A failed or superseded open can therefore take a page's port, and an open the
+//! phone never loads leaves that origin's old storage uncleared. The server also consumes
+//! `clear_once` before writing the clearing page, so a first load the phone drops clears
+//! nothing. These cases are rare and mild and stay within the dedicated-host trust
+//! boundary. Closing them would require the phone to confirm every open.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -38,15 +40,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long one connection may take to send its request or read the answer.
+/// The read and write timeout of each connection.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
-/// The most a request's head may be.
+/// The largest request head read, in bytes.
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 
 type Hook = dyn Fn(&Path) + Send + Sync;
 
-/// What a reclaimed origin's first page load gets in place of the entry. It
-/// needs nothing outside itself; without script it only says "Opening…".
+/// The response to a reclaimed origin's first page load, in place of the
+/// entry. It loads no other resource. Without script it shows only
+/// "Opening…".
 const CLEARING_PAGE: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
@@ -244,8 +247,8 @@ fn read_head(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
     Ok(String::from_utf8(buf).ok())
 }
 
-/// The verified file a request path names, its length and its type. `None`
-/// for anything that may not be served.
+/// The verified file a request path names, with its length and content type.
+/// `None` for anything that may not be served.
 fn locate(root: &Path, entry: &str, path: &str, hook: &Hook) -> Option<(File, u64, &'static str)> {
     let relative = if path == "/" {
         entry.to_string()
@@ -258,8 +261,8 @@ fn locate(root: &Path, entry: &str, path: &str, hook: &Hook) -> Option<(File, u6
     };
     let resolved: PathBuf = crate::read::resolve(root, &relative).ok()?;
     hook(&resolved);
-    // Non-blocking, so a FIFO with no writer cannot wedge the thread; the
-    // descriptor check refuses it a moment later.
+    // Opened non-blocking, so a FIFO with no writer cannot block the thread.
+    // The descriptor check then refuses it as not a regular file.
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -269,8 +272,8 @@ fn locate(root: &Path, entry: &str, path: &str, hook: &Hook) -> Option<(File, u6
     Some((file, md.len(), content_type(&resolved)))
 }
 
-/// `%XX` decoded. `None` for a malformed escape, a result that is not UTF-8,
-/// or a NUL.
+/// Decodes `%XX` escapes. `None` for a malformed escape, a result that is not
+/// UTF-8, or a NUL.
 fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

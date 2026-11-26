@@ -1,20 +1,14 @@
 #!/usr/bin/env bash
-# smoke-resident.sh — prove the stop guarantee against real residents.
+# Test the stop guarantee against real residents.
 #
-# Residents are user units in the *operator's own* systemd instance (see
-# `crates/tunel-cp/src/launcher.rs`): launching and stopping one needs no root
-# and no polkit rule, because a caller's own manager already owns the units it
-# creates. Everything below therefore runs as whichever unprivileged user
-# invokes this script, against that user's own `--user` manager — the same
-# account, and the same privilege level, a phone's stop request ultimately
-# exercises through the control plane. `smoke-root.sh` covers the two things
-# that need root and a live network interface (WireGuard enrollment, the
-# nftables ruleset); nothing here needs either, so it stays out of that
-# script and out from behind its password prompt. That is the whole point:
-# the evidence for the stop guarantee — that a wedged or forking resident is
-# actually killed, and that a resident too weakly confined refuses to run at
-# all — should be reproducible by anyone, at any time, without asking anyone
-# for a password.
+# Residents run in the operator's systemd user manager (see
+# `crates/tunel-cp/src/launcher.rs`). Launch and stop need neither root nor a
+# polkit rule because the caller's manager owns the units it creates. This
+# script uses the invoking user's account and privilege level, as the control
+# plane does for a phone's stop request. Keep it separate from `smoke-root.sh`,
+# which tests WireGuard enrollment, firewall loading and helper capabilities
+# as root. The checks that stop kills wedged and forking residents, and that
+# an unusable sandbox refuses launch, must run without a password.
 #
 # Usage (from the repo root, after `cargo build`):
 #
@@ -38,21 +32,21 @@ CHECKS=0
 pass() { CHECKS=$((CHECKS + 1)); echo "  ok   $1"; }
 fail() { CHECKS=$((CHECKS + 1)); FAILURES=$((FAILURES + 1)); echo "  FAIL $1"; }
 skip() { echo "  skip $1"; }
-check() { # check <description> <haystack> <needle>
+check() { # Arguments: description, text, literal to find.
     if printf '%s' "$2" | grep -qF -- "$3"; then pass "$1"; else
         fail "$1"
         echo "       expected to find: $3"
         echo "       in: $2" | head -20
     fi
 }
-refute() { # refute <description> <haystack> <needle>
+refute() { # Arguments: description, text, literal to exclude.
     if printf '%s' "$2" | grep -qF -- "$3"; then
         fail "$1"
         echo "       did not expect: $3"
     else pass "$1"; fi
 }
 
-check_exact() { # check_exact <description> <actual> <expected>
+check_exact() { # Arguments: description, actual value, expected value.
     if [ "$2" = "$3" ]; then pass "$1"; else
         fail "$1"
         echo "       expected: $3"
@@ -76,7 +70,7 @@ resource_slice_smoke() (
     mkdir -p "$SCRIPT_DIR/tmp"
     scratch="$(mktemp -d "$SCRIPT_DIR/tmp/resource-slice.XXXXXX")"
     # Stop only these unique test units. Retain scratch and runtime properties
-    # for inspection; systemd removes runtime properties on the next reboot.
+    # for inspection. Systemd removes runtime properties on the next reboot.
     trap 'systemctl --user stop "$one" "$two" "$test_slice" >/dev/null 2>&1 || true; echo "resource smoke scratch retained: $scratch"' EXIT
     systemctl --user set-property --runtime "$test_slice" MemoryMax=64M MemorySwapMax=0 CPUQuota=50%
     local fixture='import os,resource,sys,time
@@ -143,12 +137,10 @@ if [ "$PRESERVE_SCRATCH" = "1" ] && [ -z "${SCRATCH:-}" ]; then
     exit 1
 fi
 if [ -z "${SCRATCH:-}" ]; then
-    # Deliberately not system /tmp: a resident gets a private, empty /tmp
-    # from the sandbox before its writable paths are bound. A project
-    # directory that itself lived under /tmp would then bind onto a path that
-    # private /tmp never had, and the launch would fail for a reason that has
-    # nothing to do with confinement. Kept under the repo instead, which no
-    # resident's private /tmp ever touches.
+    # Keep scratch under the repository. The sandbox installs a private, empty
+    # `/tmp` before binding writable paths. A project under the host's `/tmp`
+    # would have no destination in that private directory and fail to launch
+    # before the confinement check.
     mkdir -p "$SCRIPT_DIR/tmp"
     SCRATCH="$(mktemp -d "$SCRIPT_DIR/tmp/smoke-resident.XXXXXX")"
 fi
@@ -157,8 +149,7 @@ LINK_PID=""
 STARTED_UNITS=()
 
 cleanup() {
-    # Best-effort: every case is expected to leave its own resident stopped,
-    # this is only a backstop against a failure partway through a case.
+    # Each case stops its residents. Retry cleanup if a case failed partway.
     for u in "${STARTED_UNITS[@]:-}"; do
         [ -n "$u" ] || continue
         systemctl --user kill --signal=SIGKILL --kill-whom=all "$u" >/dev/null 2>&1 || true
@@ -196,12 +187,11 @@ EOF
 set_claude_bin() { sed -i "s#^claude_bin = .*#claude_bin = \"$1\"#" "$CFG"; }
 
 LINK_LOG="$SCRATCH/link.jsonl"
-# Stands in for `tunneld`, which is what binds the control plane's end of the
-# link and what a push notification is handed to. Without something on that
-# socket a notification is only ever queued, so the one case below that is
-# about a notification could not tell "sent" from "never produced". Optional
-# on purpose: everything else here works whether or not it is running, and
-# nothing in the product needs python.
+# Substitute for `tunneld` by binding the control-plane link socket and
+# recording notifications. Without a listener, notifications remain queued,
+# so the notification checks cannot distinguish unsent from absent messages.
+# Python is needed only for this stand-in, so skip notification checks if it
+# is absent.
 if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import socket, sys
@@ -226,15 +216,11 @@ with open(out, "wb", buffering=0) as f:
     done
 fi
 
-# A one-shot `start`/`stop` never binds the adapter socket (see `Cp::open`'s
-# doc comment) — that is deliberate, so it cannot collide with a running
-# daemon's singleton guard. It also means one has to actually be running for
-# a resident's shim to have anything to connect to: `tunel-resident` dials
-# the adapter socket before it execs `claude_bin` at all, and exits
-# immediately if nothing answers. Every case below needs that connection —
-# it is what lets the registry learn a session id, which the interrupt case
-# depends on entirely — so `tunel-cp serve` runs in the background for the
-# whole script, the same way it would in production.
+# One-shot `start` and `stop` commands do not bind the adapter socket, avoiding
+# a collision with the daemon's singleton guard (see `Cp::open`). Run a daemon
+# for the smoke cases: `tunel-resident` connects before starting `claude_bin`
+# and exits if the connection fails. The connection also supplies the registry's
+# session id, which the interrupt check requires.
 "$CP" --config "$CFG" serve >"$SCRATCH/serve.log" 2>&1 &
 SERVE_PID=$!
 for _ in $(seq 1 50); do
@@ -247,7 +233,7 @@ done
     exit 1
 }
 
-run_cp() { # run_cp <args...> — sets LAST_OUT, LAST_ERR, LAST_RC
+run_cp() {
     local rc
     set +e
     LAST_OUT="$("$CP" --config "$CFG" "$@" 2>"$SCRATCH/err.tmp")"
@@ -257,11 +243,9 @@ run_cp() { # run_cp <args...> — sets LAST_OUT, LAST_ERR, LAST_RC
     LAST_RC=$rc
 }
 
-# Waits for the registry to show a session id for a model — the daemon sets
-# this the moment the resident's shim reports the harness's init record, so
-# this is what confirms the shim actually connected and the harness actually
-# ran, not just that `start` returned.
-wait_for_session() { # wait_for_session <model_id>
+# The daemon records the session id after the shim reports the harness's init
+# record. Require it to verify that the shim connected and the harness ran.
+wait_for_session() {
     for _ in $(seq 1 50); do
         local sid
         sid="$(jq -r --arg id "$1" '.[$id].session_id // empty' "$SCRATCH/registry.json" 2>/dev/null)"
@@ -273,17 +257,14 @@ wait_for_session() { # wait_for_session <model_id>
 
 registry_state() { jq -r --arg id "$1" '.[$id].state // "missing"' "$SCRATCH/registry.json" 2>/dev/null; }
 
-# Whether a push notification about a model has reached the link. The daemon
-# queues these the instant it decides a session has ended, so a spurious one is
-# just as observable as a missing one — which is the point: `handoff` and
-# `stop --interrupt` run in a *different process* from the daemon watching the
-# resident die, and neither may be announced to the phone as the session
-# ending.
-notified() { # notified <model_id>
+# A notification reports a session ending. Neither `handoff` nor
+# `stop --interrupt` may produce one, even though each kills the resident in a
+# different process from the daemon that processes its disconnection.
+notified() {
     [ -n "$LINK_PID" ] || return 1
     grep -F '"op":"notify"' "$LINK_LOG" 2>/dev/null | grep -qF "$1"
 }
-wait_for_notify() { # wait_for_notify <model_id>
+wait_for_notify() {
     for _ in $(seq 1 50); do
         notified "$1" && return 0
         sleep 0.1
@@ -292,13 +273,9 @@ wait_for_notify() { # wait_for_notify <model_id>
 }
 
 echo "== 1. confinement: a resident whose sandbox cannot be used refuses to start"
-# This also decides how much of the rest of this script can run for real: a
-# resident that is refused here never becomes a process, so nothing below —
-# the cooperative, wedged and forking stop cases, and the interrupt case —
-# has anything to launch against. What each of those needs is a host with a
-# working tunel-sandbox and its AppArmor profile; whether that is true is
-# exactly what this case determines, empirically, rather than by reading the
-# host's config out of band.
+# The stop and interrupt cases need a launchable resident. Attempt a launch
+# to check the host's sandbox and AppArmor setup rather than infer readiness
+# from its configuration. Skip those cases if launch is refused.
 set_claude_bin "$FIXTURES/fake-claude.sh"
 run_cp start --dir "$PROJ" --mandate "$PROJ/mandate.md"
 NS_OK=0
@@ -421,9 +398,8 @@ if [ "$NS_OK" -eq 1 ]; then
         wid="$LAST_OUT"
         STARTED_UNITS+=("resident-$wid.service")
         wait_for_session "$wid" >/dev/null || fail "the wedged resident never reported a session id"
-        # Give the fixture a moment to actually reach `kill -STOP $$` before
-        # the stop is timed, so the measurement is against a genuinely
-        # suspended process, not a race with its own startup.
+        # Allow the fixture to reach `kill -STOP $$` before timing stop, so
+        # the measurement targets a suspended process rather than its startup.
         sleep 0.3
         began=$(date +%s%N)
         run_cp stop "$wid"
@@ -457,8 +433,7 @@ if [ "$NS_OK" -eq 1 ]; then
         funit="resident-$fid.service"
         STARTED_UNITS+=("$funit")
         wait_for_session "$fid" >/dev/null || fail "the forking resident never reported a session id"
-        # Let it fork a handful of children before the stop, so the kill has
-        # more than the top process to reach.
+        # Allow children to start so stop must kill descendants too.
         sleep 1
         cg="$(systemctl --user show "$funit" --property=ControlGroup --value 2>/dev/null)"
         before_pids=""
@@ -487,12 +462,10 @@ if [ "$NS_OK" -eq 1 ]; then
             fail "forking resident took ${elapsed}ms, at or over the 1s bar"
         fi
 
-        # The strong assertion: every specific pid that was in the cgroup
-        # before the stop is gone afterward — not just the top-level script,
-        # which is all a plain `pgrep -f forkbomb-resident.sh` would catch,
-        # but the `sleep 300` descendants it spawned, which do not carry the
-        # fixture's path in their own argv at all. Only the cgroup-wide
-        # freeze-kill-thaw reaches those.
+        # Check every PID recorded in the cgroup before stop. A match on the
+        # fixture's path would miss its `sleep 300` descendants, whose argv
+        # contains no such path. The cgroup-wide freeze-kill-thaw sequence must
+        # kill those descendants as well as the top-level script.
         alive=0
         for pid in $before_pids; do
             kill -0 "$pid" 2>/dev/null && alive=$((alive + 1))
@@ -521,17 +494,14 @@ if [ "$NS_OK" -eq 1 ]; then
         eid="$LAST_OUT"
         STARTED_UNITS+=("resident-$eid.service")
         wait_for_session "$eid" >/dev/null || fail "the confinement-canary resident never reported a session id"
-        # It writes its marker and exits on its own; give it a moment, then
-        # stop it either way (a no-op "not-found" if it already has).
+        # Allow the fixture to attempt its marker write and exit. Stopping a
+        # unit that has already exited is harmless.
         sleep 1
         run_cp stop "$eid" || true
 
-        # Asserted positively, from what the resident said about its own
-        # attempt. Testing only for the marker's absence passes identically
-        # when the resident never ran at all -- which it did, once, right
-        # beside a failure reporting that this very resident never produced a
-        # session id. An absent file is not evidence of confinement; a
-        # resident reporting that its write was refused is.
+        # Require the resident's report of a denied write. Checking only that
+        # the marker is absent once passed when the resident never ran and
+        # produced no session id. File absence alone cannot prove confinement.
         trace="$SCRATCH/traces/trace%2F$eid.jsonl"
         if [ ! -s "$trace" ]; then
             fail "the confinement-canary resident produced no trace, so nothing about its confinement was measured"
@@ -543,9 +513,8 @@ if [ "$NS_OK" -eq 1 ]; then
             fail "the confinement-canary resident never reported whether its write was refused"
         fi
 
-        # Belt and braces: the resident's own account agreeing with what is on
-        # the filesystem. A marker here means the write landed on the real
-        # $HOME whatever the trace claims.
+        # A marker in the host's `$HOME` proves the write succeeded even if
+        # the trace reports a refusal.
         if compgen -G "$HOME/.tunel-smoke-escape-canary-*" >/dev/null; then
             fail "a marker was written outside the resident's boundary"
             echo "       escaped marker retained for after-work review"
@@ -580,11 +549,10 @@ if [ "$NS_OK" -eq 1 ]; then
         else
             fail "the resident is stopped after an interrupt, which should have brought it back"
         fi
-        # The session is coming back, so nothing about it ended. The daemon
-        # saw the killed process's connection close a few milliseconds after
-        # the CLI's kill and had to decide, in another process, what that death
-        # meant; the only thing it can read is the record, which is why the
-        # interrupt writes what it intends before it kills.
+        # Interrupt resumes the same session and must not notify its end.
+        # The daemon processes disconnection in a different process from the
+        # CLI's kill. It can read only the shared registry record, so interrupt
+        # must record its intent before killing the resident.
         if [ -n "$LINK_PID" ]; then
             sleep 0.5
             if notified "$iid"; then
@@ -601,11 +569,10 @@ if [ "$NS_OK" -eq 1 ]; then
 
     echo
     echo "== 5b. a handoff is not announced as the session ending"
-    # The one case that cannot be tested inside a single process at all:
-    # `handoff` is a one-shot `tunel-cp` invocation, and the daemon whose shim
-    # thread sees the resident die is a different process with a different
-    # copy of every lock. What keeps them in step is the record, which the
-    # handoff writes before the kill rather than after it.
+    # Handoff requires a cross-process check: the one-shot CLI and the daemon
+    # processing disconnection share no locks. Handoff must write its intent
+    # to the registry before killing the resident so the daemon suppresses
+    # the session-end notification.
     set_claude_bin "$FIXTURES/idle-claude.sh"
     run_cp start --dir "$PROJ" --mandate "$PROJ/mandate.md"
     if [ "$LAST_RC" -ne 0 ]; then
@@ -640,15 +607,12 @@ if [ "$NS_OK" -eq 1 ]; then
 
     echo
     echo "== 6. a resident that dies without being asked is recorded stopped, and the phone is told"
-    # `tunel-cp stop` cannot show this: that command writes the record itself,
-    # so the registry reads `stopped` afterwards whether or not the daemon
-    # noticed anything. What the daemon has to survive is the resident going
-    # away without it — which is also exactly what its own stop looks like
-    # from the connection's side, since the kill is a SIGKILL to everything in
-    # the cgroup and the resident never gets to report an exit. Recorded and
-    # announced from the connection closing, or a stopped session is silent
-    # and a crashed one sits on the map as `running` forever: a row the phone
-    # offers to chat with, which `forget` then refuses to remove.
+    # Kill outside `tunel-cp stop`, which writes `stopped` itself and could
+    # hide a daemon that fails to process disconnection. Both kills send
+    # SIGKILL to the cgroup, so the resident cannot report its exit. The daemon
+    # must record and announce the exit after disconnection. Otherwise a stop
+    # produces no notification and a crash leaves a `running` row that offers
+    # chat and refuses `forget` even though the process is gone.
     set_claude_bin "$FIXTURES/idle-claude.sh"
     run_cp start --dir "$PROJ" --mandate "$PROJ/mandate.md"
     if [ "$LAST_RC" -ne 0 ]; then
@@ -657,14 +621,11 @@ if [ "$NS_OK" -eq 1 ]; then
         kid="$LAST_OUT"
         STARTED_UNITS+=("resident-$kid.service")
         wait_for_session "$kid" >/dev/null || fail "the out-of-band-kill resident never reported a session id"
-        # The kill the control plane is not the author of, and the same
-        # sequence its own stop delivers: freeze, kill, thaw (see `stop_plan`).
-        # The freeze is not decoration here either — signalling a live cgroup
-        # races its processes' own teardown, and `systemctl kill` reports
-        # `Invalid argument` for an auxiliary process that exits between being
-        # listed and being signalled. None of the three exit codes is the claim
-        # this case makes, so none of them ends the run; what is asserted is
-        # what the control plane did about it.
+        # Use the control plane's freeze-kill-thaw sequence (see `stop_plan`).
+        # Without freezing, a process may exit between enumeration and signal
+        # delivery, making `systemctl kill` report `Invalid argument`. Ignore
+        # these commands' exit codes because this case checks the control
+        # plane's response to disconnection, not the kill commands themselves.
         systemctl --user freeze "resident-$kid.service" >/dev/null 2>&1 || true
         kill_msg="$(systemctl --user kill --signal=SIGKILL --kill-whom=all "resident-$kid.service" 2>&1)" || true
         systemctl --user thaw "resident-$kid.service" >/dev/null 2>&1 || true
@@ -698,14 +659,12 @@ if [ "$NS_OK" -eq 1 ]; then
 
     echo
     echo "== 7. the operator's opening words never reach another resident's view"
-    # `/proc/<pid>/cmdline` is readable by everything running as this user, and
-    # on this machine that is every other resident. So the first message a
-    # session is given travels as a systemd credential: a tmpfs the manager
-    # builds for this unit alone, mode 0400, populated before execve.
+    # Other residents run as this user and can read `/proc/<pid>/cmdline`.
+    # Pass the opening message as a systemd credential instead: the manager
+    # populates a per-unit tmpfs credential at mode 0400 before execve.
     #
-    # This is the only place that can check it. `make check` boots a fake
-    # harness under a plain-child launcher with no manager at all, so nothing
-    # in it can see a credential either arrive or fail to.
+    # The walkthrough uses a plain-child launcher without a systemd manager.
+    # This case checks credential delivery through the real manager.
     secret="opening-words-$RANDOM$RANDOM"
     printf '%s\n' "$secret" > "$PROJ/mandate.md"
     set_claude_bin "$FIXTURES/idle-claude.sh"
@@ -723,10 +682,8 @@ if [ "$NS_OK" -eq 1 ]; then
         elif ! [ -r "/proc/$mainpid/cmdline" ]; then
             fail "/proc/$mainpid/cmdline is unreadable, so nothing about its command line was measured"
         else
-            # NUL-delimited; `tr` makes it greppable without changing what is
-            # there. Asserted positively as well: the model id *is* on the
-            # command line, so a pass here cannot come from reading an empty
-            # file or the wrong process.
+            # Replace NUL separators for grep. Require the model id so an
+            # empty file or the wrong process cannot pass the secret check.
             cmdline="$(tr '\0' ' ' < "/proc/$mainpid/cmdline")"
             if printf '%s' "$cmdline" | grep -qF "$pid_case"; then
                 if printf '%s' "$cmdline" | grep -qF "$secret"; then
@@ -739,8 +696,7 @@ if [ "$NS_OK" -eq 1 ]; then
             fi
         fi
 
-        # The credential itself: systemd reports the property but never its
-        # contents, which is the point.
+        # The property must name the credential without exposing its contents.
         loadcred="$(systemctl --user show -p LoadCredential --value "resident-$pid_case.service" 2>/dev/null || true)"
         if [ -z "$loadcred" ]; then
             fail "the unit loaded no credential, so the resident was given its prompt some other way"
@@ -750,8 +706,8 @@ if [ "$NS_OK" -eq 1 ]; then
             pass "the unit loads a prompt credential and does not expose its contents ($loadcred)"
         fi
 
-        # And the staging file the launcher wrote is gone once the launch
-        # returned -- it exists only for the instant systemd needs to read it.
+        # The launcher stages the prompt for systemd to read during launch.
+        # The staging file must be absent once `start` returns.
         if compgen -G "$SCRATCH/traces/.prompt-resident-$pid_case.service" >/dev/null; then
             fail "the staged prompt file outlived the launch"
         else
@@ -764,23 +720,19 @@ if [ "$NS_OK" -eq 1 ]; then
 
     echo
     echo "== 8. a resident is held to the machine's ceilings, and says so when one of them stops it"
-    # The only place this can be checked. `make check` boots the walkthrough
-    # with `--no-systemd`, which launches a resident as a plain child with no
-    # unit and therefore no cgroup properties at all — so nothing in it can see
-    # a ceiling either applied or hit.
+    # The walkthrough's `--no-systemd` launcher creates no unit or cgroup
+    # properties. Use the real manager to check enforcement of resource limits.
     #
-    # Two halves. The first is that the ceilings really are on the unit, read
-    # back from the manager rather than from the argv the launcher built. The
-    # second is the sentence the operator gets when one of them is what stopped
-    # the resident, which is written by the control plane because the shim is
-    # inside the cgroup that was emptied and cannot report its own death.
+    # Read limits from the manager rather than the launch argv. Then check the
+    # reason recorded for a memory-limit kill. The control plane must write it
+    # because the shim is killed with its cgroup and cannot report its exit.
     #
-    # Only a wall, deliberately. An earlier version of this case also wrote a
-    # `memory_high` below it, and that is what took the session running the
-    # test down — twice, on 6 September: the throttle stalled the fixture in
-    # reclaim at 58 MiB without ever killing it, the stall read as pressure on
-    # the whole login slice, and `systemd-oomd` killed the largest sibling.
-    # `ResidentLimits` in the launcher carries the measurement.
+    # Set only `memory_max`. An earlier version also set `memory_high` below
+    # that limit. On 6 September 2026, the throttle stalled the fixture in
+    # reclaim at 58 MiB without killing it. The stall registered as pressure
+    # on the whole login slice, and `systemd-oomd` killed the largest sibling,
+    # the coding session running the test. This happened twice. See
+    # `ResidentLimits` in the launcher for the measurements.
     printf 'memory_max = "64M"\n' >> "$CFG"
     set_claude_bin "$FIXTURES/greedy-resident.sh"
     run_cp start --dir "$PROJ" --mandate "$PROJ/mandate.md"
@@ -793,29 +745,25 @@ if [ "$NS_OK" -eq 1 ]; then
         props="$(systemctl --user show "$gunit" \
             -p MemoryMax -p MemorySwapMax -p TasksMax -p CPUWeight -p OOMScoreAdjust -p OOMPolicy 2>&1)"
         check "the unit is walled at the configured MemoryMax" "$props" "MemoryMax=67108864"
-        # Shipped by the launcher, not set here: `MemoryMax` is not a wall on
-        # a host with swap. The kernel answers the ceiling by paging the cgroup
-        # out, and the kill happens only when swap is exhausted too — which on
-        # this machine would mean filling the swapfile on the fixture's behalf.
+        # The launcher must deny swap. With swap available, the kernel can
+        # page out the cgroup at `MemoryMax` instead of killing it, letting
+        # this fixture consume the host's swapfile before a kill.
         check "the unit is denied swap, so the wall is a wall" "$props" "MemorySwapMax=0"
         check "the unit carries the default task ceiling" "$props" "TasksMax=4096"
         check "the unit runs at the resident processor share" "$props" "CPUWeight=50"
-        # The inversion that protects the kill switch: the resident is the
-        # kernel's preferred victim, and `tunel-cp` is not.
+        # The resident's `OOMScoreAdjust=1000` makes it the kernel OOM killer's
+        # preferred victim over `tunel-cp`, preserving stop controls.
         check "the resident is the preferred OOM victim" "$props" "OOMScoreAdjust=1000"
-        # Untouched on purpose. Under `stop` a greedy *child* — which is what a
-        # harness is — takes the whole unit down and systemd reports `oom-kill`
-        # for it; under `continue` the unit lives on and the kill is invisible.
+        # Keep the default `stop` policy: a harness child's OOM kill stops the
+        # unit with result `oom-kill`. With `continue`, the unit can remain
+        # active and the control plane cannot classify it as a ceiling stop.
         check "the unit keeps the OOM policy that makes a child's kill legible" "$props" "OOMPolicy=stop"
 
         wait_for_session "$gid" >/dev/null || fail "the ceiling-case resident never reported a session id"
-        # The control plane is taken away before the resident dies, and that is
-        # the case being reproduced rather than a convenience: a resident is a
-        # unit in the operator's own manager and outlives a `tunel-cp` restart,
-        # so a deploy — or a crash — leaves exactly this, a record saying
-        # `running` and a unit that died while nothing was watching. It is the
-        # sweep, on the next control plane's first pass, that has to say what
-        # happened to it.
+        # Reproduce a resident dying during control-plane downtime. User units
+        # outlive `tunel-cp`, so a deploy or crash can leave a `running` record
+        # for a unit that died while the daemon was down. The restarted
+        # daemon's first sweep must record the exit and its cause.
         kill -9 "$SERVE_PID" >/dev/null 2>&1 || true
         wait "$SERVE_PID" 2>/dev/null || true
         SERVE_PID=""
@@ -827,26 +775,21 @@ if [ "$NS_OK" -eq 1 ]; then
             sleep 0.5
         done
         if [ "$gone" -eq 1 ]; then
-            # Only that the unit ended — not yet why. The fixture bounds its
-            # own address space, so it dies on its own if the ceiling was never
-            # applied, and that ending looks identical here. The two checks
-            # below are the ones that tell a cgroup kill from a fixture giving
-            # up: systemd's own verdict in the journal, and the sentence the
-            # control plane writes on the row.
+            # Unit removal alone cannot prove a memory-limit kill: the
+            # fixture's own address-space bound also makes it exit if the
+            # cgroup limit is missing. Require systemd's journal verdict and
+            # the control plane's recorded reason as well.
             pass "the ceiling-case resident's unit ended"
         else
             fail "the resident outlived its memory ceiling (LoadState=$state); nothing below is about a ceiling kill"
         fi
-        # The journal line the control plane reads, asserted for itself: it is
-        # systemd's verdict on the *unit*, and it is a different claim from the
-        # `killed by the OOM killer` line beside it, which is written even when
-        # the unit went on running.
+        # Require systemd's result for the unit. The broader `killed by the
+        # OOM killer` message can also appear when the unit remains active.
         jrnl="$(journalctl --user -u "$gunit" --no-pager -o cat -n 50 2>/dev/null || true)"
         check "systemd recorded the unit's own oom-kill verdict" "$jrnl" "Failed with result 'oom-kill'."
 
-        # Past the settle deadline, so the record is one a sweep examines
-        # rather than one it steps over for being too freshly written to have
-        # concluded anything about.
+        # Exceed `SETTLE_DEADLINE_MS` so the first sweep examines the record
+        # rather than skipping it as a recent transition.
         sleep 11
         "$CP" --config "$CFG" serve >"$SCRATCH/serve2.log" 2>&1 &
         SERVE_PID=$!

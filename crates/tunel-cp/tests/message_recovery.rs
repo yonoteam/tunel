@@ -103,9 +103,9 @@ fn startup_repairs_both_missing_message_projections_without_resending_text() {
         .unwrap();
     drop(journal);
 
-    // Crash barrier after the correlated harness outcome but before either participant
-    // projection landed. Startup must repair every durable stage without replaying the
-    // text; recovery data contains no dispatch token or send operation.
+    // Simulate a crash after the correlated harness outcome but before either trace
+    // projection. Recovery must append every durable stage without dispatching text. Its data
+    // carries no dispatch token or send operation.
     let cp = CpBuilder::new(dir.path())
         .launcher(Arc::new(TestLauncher))
         .bind();
@@ -253,9 +253,9 @@ fn recovery_does_not_trust_a_structural_trace_marker_without_its_receipt_id() {
         .unwrap();
     drop(journal);
 
-    // Crash barrier: the first trace append landed, but its journal receipt
-    // did not. Startup must find it by message/stage, receipt it, and append
-    // the missing recipient side without ever dispatching the text.
+    // This structural marker lacks the secret-derived projection id, so it cannot satisfy a
+    // journal receipt. Recovery must append both authoritative projections without dispatching
+    // text.
     let trace = TraceStore::open(&cfg.store_dir, tunel_cp::store::DEFAULT_TRACE_CAP_BYTES).unwrap();
     trace
         .append(proto::frame::Frame {
@@ -350,9 +350,9 @@ fn recovery_deduplicates_an_authoritative_append_that_lost_its_receipt() {
         .unwrap();
     drop(journal);
 
-    // Crash barrier: the authoritative marker reached the trace, but the
-    // per-participant receipt did not. The exact secret-derived identity is
-    // enough to deduplicate it without trusting structural resident content.
+    // Simulate a crash after the authoritative trace append but before its participant
+    // receipt. The secret-derived projection id permits deduplication without trusting
+    // structural resident content.
     let trace = TraceStore::open(&cfg.store_dir, tunel_cp::store::DEFAULT_TRACE_CAP_BYTES).unwrap();
     trace
         .append(proto::frame::Frame {

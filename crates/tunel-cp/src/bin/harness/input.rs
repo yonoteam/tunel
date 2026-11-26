@@ -1,5 +1,6 @@
-//! Complete input records are queued without holding a session mutex across
-//! pipe I/O. A harness that stops reading stdin must not stop stdout safety.
+//! Queues complete input records for a writer thread, so no session mutex is
+//! held across pipe I/O. A harness that stops reading its stdin must not stall
+//! the thread that reads its stdout.
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::process::ChildStdin;
@@ -210,7 +211,8 @@ impl Input {
                 mpsc::TrySendError::Full(record) => (io::ErrorKind::WouldBlock, record),
                 mpsc::TrySendError::Disconnected(record) => (io::ErrorKind::BrokenPipe, record),
             };
-            // Enqueue refusals are reported synchronously by the caller.
+            // The caller reports a refused enqueue synchronously, so dropping the
+            // record must not also run its completion callback.
             record.completed = None;
             return Err(io::Error::new(kind, "harness input queue unavailable"));
         }
@@ -220,8 +222,10 @@ impl Input {
 
 impl Drop for Input {
     fn drop(&mut self) {
-        // Ordinary close drains accepted records; Source explicitly cancels
-        // on terminal group shutdown. The worker has its own write deadline.
+        // An ordinary close lets the worker write every accepted record. On
+        // process-group shutdown the harness source cancels through
+        // `Lines::join`, which calls `Status::stop`. Each write is bounded by
+        // `WRITE_DEADLINE`.
         self.sender.take();
         self.status.join();
     }

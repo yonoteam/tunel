@@ -4,28 +4,28 @@ import { isLive, offersStop, offersPickUp } from '../src/state.js';
 const ALL = ['starting', 'running', 'handing-off', 'reconfiguring', 'handed-off', 'stopped', 'unreachable'];
 
 describe('what a state offers', () => {
-  /** A session with no control is a dead end, and a session with both is a
-   *  screen that contradicts itself. */
+  /** Offer one recovery action: neither control would leave no way forward,
+   *  while both would imply contradictory lifecycle states. */
   it('offers exactly one of Stop and Pick up in every state', () => {
     for (const s of ALL) {
       expect(offersStop(s) !== offersPickUp(s), `${s} offers ${offersStop(s)}/${offersPickUp(s)}`).toBe(true);
     }
   });
 
-  /** The state that had no exit at all: Pick up refused it, Remove called it
-   *  running, and Stop was never drawn. */
+  /** A handed-off row must remain usable even when removal calls it running
+   *  and Stop is absent. Pick up provides the recovery action. */
   it('offers a handed-off session somewhere to go', () => {
     expect(offersPickUp('handed-off')).toBe(true);
   });
 
-  /** Death is unproven, so a relaunch could be the second writer — but a kill
-   *  can still be attempted, and a confirmed one opens both. */
+  /** An unreachable resident may still run, so relaunch risks a second writer.
+   *  Offer Stop until termination is confirmed, then allow pick-up and removal. */
   it('offers an unreachable session a stop and not a pick up', () => {
     expect(offersStop('unreachable')).toBe(true);
     expect(offersPickUp('unreachable')).toBe(false);
   });
 
-  /** A kill in flight is not down yet. */
+  /** A pending kill does not establish process termination. */
   it('groups a handoff in flight with the live sessions', () => {
     expect(isLive('handing-off')).toBe(true);
     expect(isLive('handed-off')).toBe(false);
@@ -37,8 +37,8 @@ describe('what a state offers', () => {
     expect(offersPickUp('reconfiguring')).toBe(false);
   });
 
-  /** A word this app does not know must not silently become a live session
-   *  with a Stop the server will refuse. */
+  /** Unknown states must not become live by default and offer a Stop the
+   *  server would refuse. */
   it('treats an unknown state as not live', () => {
     expect(isLive('something-new')).toBe(false);
   });

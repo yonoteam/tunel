@@ -1,10 +1,11 @@
-//! The root-owned updater, deliberately outside the deploy set it installs.
+//! The root-owned updater. It is outside the deploy set it installs, so a
+//! phone bundle cannot replace it.
 //!
 //! A build is staged into quarantine, hashed, and offered to the phone as a
-//! card; a tap's signature over that hash is verified before anything is
-//! installed. Nothing this daemon installs runs as root — see
-//! `crates/tunel-updated/src/bundle.rs` for the closed layout a staged
-//! bundle is required to hold.
+//! card. The updater verifies the phone's signature over that hash before it
+//! installs anything. None of the binaries it installs runs as root, and
+//! `crates/tunel-updated/src/bundle.rs` defines the closed layout a staged
+//! bundle must have.
 
 pub mod admin;
 pub mod bundle;

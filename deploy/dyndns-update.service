@@ -1,7 +1,6 @@
-# systemd unit for the dyndns updater (deploy/dyndns-update.sh), triggered by
-# deploy/dyndns-update.timer. Installed by `install.sh` (skipped under
-# DRY_RUN). Reads DYNDNS_HOST / DYNDNS_TOKEN from
-# /etc/tunel/dyndns-update.env — create that file (mode 600) with:
+# The installer enables this unit through `dyndns-update.timer`, except in
+# DRY_RUN mode. Create `dyndns-update.env` under the install prefix (default
+# `/etc/tunel`), mode 0600, containing:
 #
 #   DYNDNS_HOST=myhouse.duckdns.org
 #   DYNDNS_TOKEN=xxxxxxxx
@@ -11,11 +10,9 @@ Description=tunel dyndns updater
 
 [Service]
 Type=oneshot
-# The updater is a single unauthenticated curl to a DNS provider — it needs no
-# privilege, so run it as a transient unprivileged user with no capabilities.
-# systemd (PID 1, root) reads EnvironmentFile before dropping privileges, so the
-# root-owned 0600 dyndns-update.env is still injected without the service
-# process needing read access to it.
+# The DNS update needs no privilege. PID 1 reads the root-owned 0600
+# EnvironmentFile before dropping privileges, so the service receives the
+# host and token without needing permission to read that file.
 DynamicUser=yes
 CapabilityBoundingSet=
 NoNewPrivileges=true

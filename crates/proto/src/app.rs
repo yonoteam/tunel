@@ -1,28 +1,25 @@
-//! The vocabulary of apps: a resident's web app opened from the phone in a
-//! cross-origin frame.
-//!
-//! Only words live here. What starts, probes and relays an app is the two
-//! daemons' business; this module is what they and the phone agree on.
+//! Shared wire vocabulary for resident web apps framed on their own origins.
+//! The daemons launch, probe, and relay apps. This module defines their contract
+//! with the phone.
 
 use serde::{Deserialize, Serialize};
 use std::ops::RangeInclusive;
 
-/// The public ports an app may be given, on the tunnel address. A compiled
-/// constant and never a config key: it is a security boundary the frame
-/// sandbox and `tunneld`'s listeners both check against.
+/// Public app ports on the tunnel address. Keep this range compiled rather
+/// than configurable: the frame sandbox and `tunneld` listeners both use it as
+/// a security boundary.
 pub const APP_PORTS: RangeInclusive<u16> = 8600..=8799;
 
-/// What is added to a public port to get the loopback port the app itself
-/// listens on. Both ranges sit below the kernel's ephemeral range.
+/// Offset from the public port to the app's loopback listener. Both compiled
+/// ranges are below the kernel's ephemeral range.
 pub const APP_LOOPBACK_OFFSET: u16 = 10000;
 
-/// A debug-build override of [`APP_PORTS`], `"<lo>-<hi>"`, so tests never touch
-/// the compiled range. A release build never reads it.
+/// Debug builds accept `"<lo>-<hi>"` to let tests isolate their port range.
+/// Release builds never read this override.
 pub const TEST_ONLY_APP_PORTS_ENV: &str = "TUNEL_TEST_APP_PORTS";
 
-/// The range in force: [`APP_PORTS`], or under `debug_assertions` the range
-/// [`TEST_ONLY_APP_PORTS_ENV`] names. An override that does not parse is
-/// ignored rather than widening anything.
+/// Debug builds may override [`APP_PORTS`] through [`TEST_ONLY_APP_PORTS_ENV`].
+/// Ignore invalid overrides so they cannot widen the range.
 pub fn app_ports() -> RangeInclusive<u16> {
     if cfg!(debug_assertions) {
         if let Some(range) = std::env::var(TEST_ONLY_APP_PORTS_ENV)
@@ -44,13 +41,12 @@ fn parse_range(text: &str) -> Option<RangeInclusive<u16>> {
     (lo <= hi).then_some(lo..=hi)
 }
 
-/// The loopback port of an app whose public port is `public`.
 pub fn loopback_port(public: u16) -> u16 {
     public + APP_LOOPBACK_OFFSET
 }
 
-/// An app's origin: the scheme and host of `tunel_origin` with the app's
-/// public port. `None` when `tunel_origin` names no host.
+/// The app origin uses the tunnel's HTTPS host with the app's public port.
+/// The result is `None` for a non-HTTPS origin or a missing host.
 pub fn app_origin(tunel_origin: &str, public: u16) -> Option<String> {
     let rest = tunel_origin.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
@@ -67,9 +63,9 @@ pub fn app_origin(tunel_origin: &str, public: u16) -> Option<String> {
     Some(format!("https://{host}:{public}"))
 }
 
-/// Why an app did not open. Closed, like
-/// [`RefusalReason`](crate::link::RefusalReason): the phone holds a sentence
-/// for every word but `superseded`.
+/// The phone maps each refusal to a sentence, except `superseded`, which is
+/// not displayed. Keep the vocabulary closed, as for
+/// [`RefusalReason`](crate::link::RefusalReason).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AppRefusal {
@@ -86,14 +82,14 @@ pub enum AppRefusal {
     RefusesFraming,
     PortUnavailable,
     NoFreePort,
-    /// A newer open from the same screen replaced this one, so the phone has
-    /// already moved on. Never drawn.
+    /// A newer open from the same screen replaced this request. Do not display
+    /// this refusal because that screen no longer awaits the earlier result.
     Superseded,
 }
 
 impl AppRefusal {
-    /// Every word, pinned by `the_refusal_vocabularies_are_closed_lists`
-    /// (`proto/tests/vectors.rs`), whose match has no catch-all arm.
+    /// An exhaustive match in `the_refusal_vocabularies_are_closed_lists`
+    /// (`proto/tests/vectors.rs`) checks this list.
     pub const ALL: [AppRefusal; 14] = [
         AppRefusal::NotAnApp,
         AppRefusal::BadManifest,
@@ -111,8 +107,7 @@ impl AppRefusal {
         AppRefusal::Superseded,
     ];
 
-    /// The word on the wire, written out so a rename of a variant cannot move
-    /// it.
+    /// Explicit wire words keep variant renames from changing the protocol.
     pub fn as_wire(&self) -> &'static str {
         match self {
             AppRefusal::NotAnApp => "not-an-app",

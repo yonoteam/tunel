@@ -3,18 +3,13 @@ import { WINDOW_TARGET_BYTES, MAX_LOADED_WINDOWS } from './reader-limits.js';
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-/** One piece of a file the reader has asked for. `text` absent means an
- *  **evicted** window, kept as a spacer so the document's height does not
- *  change under the reader's thumb when its text is dropped to stay under
- *  `MAX_LOADED_WINDOWS`. `height` is the measured height it had while it
- *  still carried text, so the spacer can hold that much room; `first_line`
- *  is carried through from the server for windows that have one.
+/** Absent `text` marks an evicted window. Preserve its measured `height` as a
+ *  spacer to avoid changing document height while enforcing the DOM cap.
+ *  The optional `first_line` comes from the server.
  *
- *  `refused` is the server's machine word for a refill of this window that was
- *  turned down — the mid-span counterpart of `deadTop`/`deadBottom`. It belongs
- *  on the window because that is what was refused: a hole in the middle of the
- *  span is not either edge, and marking an edge for it neither stops the
- *  reader asking for the hole nor says anything true about the edge. */
+ *  Store a refill refusal on its window, separately from edge refusals.
+ *  Marking an edge instead would neither stop repeated refill requests nor
+ *  describe the actual failure. */
 export interface LoadedWindow {
   readonly offset: number;
   readonly length: number;
@@ -24,28 +19,15 @@ export interface LoadedWindow {
   readonly refused?: string;
 }
 
-/** The contiguous run of a file the reader currently holds, plus the state
- *  needed to grow it in either direction.
+/** Windows remain ordered and contiguous. The `spanLo` and `spanHi` helpers
+ *  rely on this invariant when reading only the first and last entries.
+ *  The `prefix` holds earlier pieces until `admit` can join them to the span.
+ *  Dead edges stop repeated refused requests while preserving loaded text.
+ *  Retain each edge's refusal reason so the view can explain it.
  *
- *  `windows` is the span itself, in order and touching end to end —
- *  `spanLo`/`spanHi` read its first and last entries rather than scanning,
- *  which is only sound because nothing here ever leaves a gap inside it.
- *  `prefix` is scratch: pieces asked for above the span that have not yet
- *  reached it (see `admit`). `deadTop`/`deadBottom` record that the server
- *  has already refused a request at that edge, so the reader does not keep
- *  asking a file that ends exactly where it said it does. `refusedTop`/
- *  `refusedBottom` carry the machine word the server gave for that refusal —
- *  the text already held is still worth reading, so the edge is marked dead
- *  rather than the span being thrown away, but the reason must travel with
- *  it or the screen that draws the dead edge has nothing to say about it.
- *
- *  **Every field is readonly, and so is every field of `LoadedWindow`.** This
- *  is the shape the app's state holds for the file it is reading, and that
- *  tree's one structural guarantee is that a transition mutating its argument
- *  fails to compile. A mutable field here reopens it everywhere the span is
- *  reached — `state.navigation.files.file.windows[0].text = '…'` compiles the
- *  moment `text` is writable. Every function below already produces a fresh
- *  object rather than editing one, so this costs them nothing. */
+ *  Keep all fields, including window fields, readonly. Mutable nested fields
+ *  would let transitions mutate their input through the navigation state.
+ *  Updates must return fresh objects so TypeScript enforces this boundary. */
 export interface Span {
   readonly modelId: string;
   readonly path: string;
@@ -58,13 +40,8 @@ export interface Span {
   readonly refusedBottom?: string;
 }
 
-/** One drawn window's measured height, on its way from the screen that
- *  measured it to the span that holds it.
- *
- *  Carried rather than written back onto the window: every field above is
- *  readonly, and a screen editing the state it was handed is exactly what that
- *  rule exists to stop. The measurement belongs to whatever laid the text out,
- *  and only the state tree may act on it. */
+/** The height record supplies layout measurements to the state transition to avoid mutating
+ *  the readonly window supplied to the view. */
 export interface WindowHeight {
   readonly offset: number;
   readonly height: number;
@@ -74,23 +51,16 @@ export function emptySpan(modelId: string, path: string, total: number): Span {
   return { modelId, path, total, windows: [], prefix: [], deadTop: false, deadBottom: false };
 }
 
-/** Trims a window's text to `bytes` bytes.
- *
- *  In bytes deliberately: an offset on this wire counts bytes and
- *  `String.prototype.slice` counts UTF-16 code units. They agree only for
- *  ASCII, which is exactly what a fixture is. */
+/** Wire offsets count UTF-8 bytes. String slicing counts UTF-16 code units,
+ *  which would produce different boundaries for non-ASCII text. ASCII-only
+ *  fixtures cannot detect that slicing error because both counts agree. */
 function headBytes(text: string, bytes: number): string {
   return dec.decode(enc.encode(text).slice(0, bytes));
 }
 
-/** Both count spacers. A spacer holds a position in the file even though it
- *  holds no text, so a span whose head has been evicted still starts where it
- *  started — and has nothing above it to ask for.
- *
- *  Asked of the windows alone rather than of a whole `Span`, because the
- *  reader asks them too and what it draws carries no `modelId`: the session is
- *  the explorer's, and a second copy of that id on the span would be a second
- *  thing that can be wrong. */
+/** The span bounds include spacers so eviction does not change the span's byte bounds.
+ *  Accept windows alone for reuse by the reader's view, which derives session
+ *  identity from the explorer rather than duplicating `modelId`. */
 export const spanLo = (s: Pick<Span, 'windows'>): number => (s.windows.length ? s.windows[0]!.offset : 0);
 export const spanHi = (s: Pick<Span, 'windows'>): number => {
   if (!s.windows.length) return 0;
@@ -98,9 +68,7 @@ export const spanHi = (s: Pick<Span, 'windows'>): number => {
   return last.offset + last.length;
 };
 
-/** Asked of the prefix alone, for the reason `spanLo` gives: the reader calls
- *  the two functions below on what it is drawing, and what it draws carries no
- *  `modelId`. */
+/** The prefix bound accepts the prefix alone so the reader view need not duplicate `modelId`. */
 const prefixHi = (s: Pick<Span, 'prefix'>): number | null => {
   if (!s.prefix.length) return null;
   const last = s.prefix[s.prefix.length - 1]!;
@@ -110,12 +78,11 @@ const prefixHi = (s: Pick<Span, 'prefix'>): number | null => {
 export function admit(s: Span, win: LoadedWindow): Span {
   if (!s.windows.length) return { ...s, windows: [win] };
 
-  // A spacer being refilled: same offset, text restored, nothing moves.
+  // Preserve position and geometry when refilling a spacer.
   const at = s.windows.findIndex((x) => x.offset === win.offset && x.text === undefined);
   if (at >= 0) {
     const windows = [...s.windows];
-    // `refused` goes with the text arriving: a window carrying both would say
-    // the server would not serve what it just served.
+    // A successful refill invalidates the earlier refusal.
     windows[at] = { ...windows[at]!, text: win.text, first_line: win.first_line, refused: undefined };
     return { ...s, windows };
   }
@@ -123,8 +90,7 @@ export function admit(s: Span, win: LoadedWindow): Span {
   const lo = spanLo(s), hi = spanHi(s);
   if (win.offset === hi) return { ...s, windows: [...s.windows, win] };
 
-  // Below the span it is a prefix piece, and it must start exactly where the
-  // prefix left off (or at a fresh prepend when there is no prefix yet).
+  // Earlier pieces must abut the pending prefix before joining the span.
   const wantsFrom = prefixHi(s);
   const startsRight = wantsFrom === null ? win.offset < lo : win.offset === wantsFrom;
   if (win.offset < lo && startsRight) {
@@ -150,20 +116,13 @@ export function nextRequest(s: Omit<Span, 'modelId'>, near: 'top' | 'bottom' | n
   const from = prefixHi(s);
   if (from !== null) return from;
   const lo = spanLo(s);
-  // The wire's `offset` is a u64, so this clamps rather than going negative.
+  // Clamp to zero because the wire offset is a u64.
   return lo > 0 ? Math.max(0, lo - WINDOW_TARGET_BYTES) : null;
 }
 
-/** The first window on screen that has been evicted, or `null`.
- *
- *  Separate from `nextRequest` because it answers a different question: not
- *  "what is beyond the span" but "what inside the span is no longer drawn".
- *  `visibleOffsets` comes from the view, which is the only thing that knows
- *  what the reader can see.
- *
- *  A spacer the server has already refused is skipped, for the reason the edges
- *  are: this is asked on every gesture, and a hole that cannot be filled would
- *  otherwise be asked for on every one of them, forever. */
+/** Refill evicted windows inside the span, separately from `nextRequest`'s
+ *  edge extension. The view supplies visible offsets from layout. Skip refused
+ *  spacers to avoid retrying the same failed refill on every gesture. */
 export function nextRefill(s: Omit<Span, 'modelId'>, visibleOffsets: readonly number[]): number | null {
   for (const off of visibleOffsets) {
     const w = s.windows.find((x) => x.offset === off);
@@ -172,36 +131,22 @@ export function nextRefill(s: Omit<Span, 'modelId'>, visibleOffsets: readonly nu
   return null;
 }
 
-/** Records that the server has already turned down a request at this edge —
- *  a file's exact length is not known ahead of a read, and without this the
- *  reader would ask for the same doomed offset on every scroll event past the
- *  end. `word` is the server's machine word for the refusal; carried here so
- *  the screen drawing this edge has something to say about it, and optional
- *  only so a caller that has no word of its own (there is none in this tree)
- *  still marks the edge dead rather than being forced to invent one. */
+/** Stop repeated requests at a refused edge: exact file length is not known
+ *  before reading. Preserve the refusal reason for display. Allow callers
+ *  without a reason to mark the edge dead without inventing one. */
 export function markRefused(s: Span, edge: 'top' | 'bottom', word?: string): Span {
   return edge === 'top'
     ? { ...s, deadTop: true, refusedTop: word }
     : { ...s, deadBottom: true, refusedBottom: word };
 }
 
-/** The same record for a refusal that answered a **refill** — a request naming
- *  a spacer inside the span rather than an offset beyond an edge.
+/** The refill marker records refill failures on spacers for `nextRefill`, not on edges consulted
+ *  by `nextRequest`. Marking an edge would leave the refill retrying and could
+ *  prevent further upward loading at an edge the server never refused.
  *
- *  Separate from `markRefused` because the two answer different questions and
- *  are read by different callers: `nextRequest` consults the edges, and
- *  `nextRefill` consults the windows. A mid-span refusal filed against an edge
- *  leaves `nextRefill` handing the same doomed offset back on every gesture
- *  that passes it, and kills an edge the server never turned down — which for
- *  the top edge means a span that can never load upward again.
- *
- *  `word` is required here, unlike on an edge: the only caller is an answer
- *  that carried one, and a spacer marked with nothing is indistinguishable
- *  from one still waiting.
- *
- *  A refusal naming an offset that is not a spacer in this span is nothing to
- *  record — the span moved under the request, and inventing a mark for it
- *  would blank a window the reader can still read. */
+ *  Require the answer's reason: without one the spacer still appears pending.
+ *  Ignore offsets that no longer identify a spacer after the span changes,
+ *  rather than marking a readable window as refused. */
 export function markRefill(s: Span, offset: number, word: string): Span {
   const at = s.windows.findIndex((x) => x.offset === offset && x.text === undefined);
   if (at < 0) return s;
@@ -210,20 +155,14 @@ export function markRefill(s: Span, offset: number, word: string): Span {
   return { ...s, windows };
 }
 
-/** Blanks the text of the windows furthest from `keepNear`, down to at most
- *  `MAX_LOADED_WINDOWS` still carrying it. Every entry stays in place with
- *  its `offset`, `length` and measured `height` — eviction removes text, not
- *  position, which is the whole reason a reader scrolling away and back does
- *  not see the document's height change under their thumb. */
+/** Evict text while retaining byte positions and measured heights as spacers.
+ *  This bounds DOM size without changing document height during scrolling. */
 export function evict(s: Span, keepNear: 'top' | 'bottom'): Span {
   const withText = s.windows.reduce((n, x) => n + (x.text !== undefined ? 1 : 0), 0);
   const over = withText - MAX_LOADED_WINDOWS;
   if (over <= 0) return s;
 
-  // Indices in the order eviction should consume them: furthest from
-  // `keepNear` first. The span is ordered top to bottom, so keeping the
-  // bottom means starting eviction at index 0, and keeping the top means
-  // starting at the last index.
+  // Evict from the edge opposite `keepNear` first to retain nearby text.
   const order = s.windows.map((_, i) => i);
   if (keepNear === 'top') order.reverse();
 

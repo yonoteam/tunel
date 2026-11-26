@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# preflight.sh — what the selected gates need, checked in seconds.
+# Check prerequisites before selected gates run.
 #
 # Usage:
 #   scripts/preflight.sh <gate>...      the prerequisites of these gates
 #   scripts/preflight.sh --leftovers    test stacks an interrupted run left
 #
-# A gate's prerequisites are checked before the gate run starts, so a missing
-# tool fails in seconds instead of after the gates before it. Each failed check
-# prints one line,
+# Check before waiting for the test lock so missing tools fail before any
+# gates run.
+# Each failed prerequisite prints one line:
 #   preflight: <gates>: <what is missing> — <the command that fixes it>
-# naming the selected gates that need it, and the exit status is 3. A gate
-# with no prerequisites, or a name this script does not know, checks nothing.
-# It reads the environment scripts/run.sh set (CARGO_HOME, npm_config_cache)
-# and changes none of it.
+# The diagnostic names the gates that need it. Failures exit 3.
+# Unknown gates and gates without prerequisites require no checks.
+# The script reads CARGO_HOME and npm_config_cache as set by scripts/run.sh
+# without modifying them.
 #
-# --leftovers runs while the test lock is held, when no stack of this
+# The --leftovers check runs while the test lock is held, when no stack of this
 # repository can legitimately be running. The walkthrough and device stacks
 # live under the common repository's tmp/ (walkthrough-<hash>, device-<hash>)
 # whichever worktree started them, so a process whose command line names
-# either is a stack an interrupted run left behind. Each is named, with the
-# command that stops it, and the exit status is 3. Nothing is killed.
+# either is treated as a stack left by an interrupted run. Report its PID and
+# stop command, then exit 3 without killing it.
 set -uo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -31,8 +31,8 @@ if [[ ${1:-} == --leftovers ]]; then
     for proc in /proc/[0-9]*; do
         pid=${proc#/proc/}
         [[ $pid != "$$" && $pid != "$BASHPID" ]] || continue
-        # 2>/dev/null first: a process that exits mid-scan fails the input
-        # redirection, which is reported before a later 2>/dev/null applies.
+        # Redirect stderr first: a process exiting mid-scan can make the
+        # input redirection fail before a later stderr redirection applies.
         cmdline=$(tr '\0' ' ' 2>/dev/null <"$proc/cmdline") || continue
         cmdline=${cmdline% }
         case $cmdline in
@@ -51,7 +51,6 @@ fi
 declare -A want=()
 for gate in "$@"; do want[$gate]=1; done
 
-# The selected gates among $@, joined with commas; empty when none is.
 needing() {
     local gate out=()
     for gate in "$@"; do
@@ -67,7 +66,7 @@ report() {
     failed=1
 }
 
-# Missing counts as writable when the directory it would be made in is.
+# Tools can create a missing path when its parent directory is writable.
 writable() {
     if [[ -e $1 ]]; then
         [[ -w $1 ]]
@@ -76,8 +75,7 @@ writable() {
     fi
 }
 
-# cargo and npm fall back to the account's home directory when HOME is
-# unset, and so does this.
+# Match cargo and npm's account-home fallback when HOME is unset.
 home=${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}
 
 gates=$(needing cargo-test)
@@ -101,8 +99,7 @@ fi
 
 gates=$(needing cargo-audit)
 if [[ -n $gates ]] && ! cargo audit --version >/dev/null 2>&1; then
-    # The pinned install CI runs, read from its workflow so the two cannot
-    # drift.
+    # Read CI's pinned install command to keep the repair advice consistent.
     install=$(sed -n 's/^ *- run: \(cargo install cargo-audit .*\)$/\1/p' \
         "$root/.github/workflows/quality.yml" 2>/dev/null | head -n 1)
     report "$gates" 'cargo audit does not run' "${install:-cargo install cargo-audit --locked}"
@@ -147,8 +144,8 @@ fi
 
 gates=$(needing asr-unit)
 if [[ -n $gates ]] && ! XDG_CACHE_HOME="$root/tmp/mamba-cache" micromamba run -n tunel python -c '' >/dev/null 2>&1; then
-    # The pinned versions scripts/install-asr.sh creates the environment with,
-    # read from it so the two cannot drift; it refuses any other Python.
+    # Read the installer's pins to keep repair advice consistent. The installer
+    # rejects other Python versions.
     create=$(sed -n 's/^ *"\$micromamba_bin" \(create -y -n tunel .*\)$/micromamba \1/p' \
         "$root/scripts/install-asr.sh" 2>/dev/null | head -n 1)
     report "$gates" "the micromamba environment tunel does not run python" \

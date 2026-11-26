@@ -1,19 +1,11 @@
-//! Integration tests for `scripts/tunel-stage.sh` — the shell script
-//! that builds the fixed bundle layout `crate::bundle` expects and streams
-//! it to `stage.sock`, matching the wire shape `crate::stage`'s own module
-//! doc states plainly: a single newline-terminated JSON header, then raw
-//! tar bytes to EOF, then a single JSON response line. This file drives
-//! that script against the real, compiled daemon — the closest thing to a
-//! reproducible proof that it actually speaks that shape correctly, short
-//! of a phone-approved deploy.
+//! Drive `scripts/tunel-stage.sh` against the compiled daemon. The protocol
+//! is one newline-terminated JSON header, raw tar bytes to EOF, and one JSON
+//! response line.
 //!
-//! Transport tests require `socat` and `python3` and fail explicitly when
-//! either is missing. The full gate checks these prerequisites before builds;
-//! child-scoped PATH fixtures separately exercise local diagnostics without them.
-//!
-//! `Daemon`/`wait_for_sockets`/`run_with_timeout`/`spawn_daemon` come from
-//! per-helper modules in `tests/common`, declared explicitly by each compiled
-//! test target that uses them.
+//! Transport tests require `socat` and `python3` and fail if either is
+//! missing. The full gate checks these prerequisites before building.
+//! Child-scoped PATH fixtures separately test local diagnostics when a
+//! transport tool is absent.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -27,8 +19,6 @@ use daemon::{spawn_daemon, wait_for_sockets};
 mod run;
 use run::run_with_timeout;
 
-/// `CARGO_MANIFEST_DIR` is `crates/tunel-updated`; the repo root (and hence
-/// `scripts/tunel-stage.sh`) is two levels up.
 fn repo_root() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
 }
@@ -53,19 +43,17 @@ fn assert_transport_tools() {
     }
 }
 
-/// Builds a scratch tree `tunel-stage.sh`'s `REPO_ROOT` can point at: three
-/// placeholder executables at `target/release/{tunneld,tunel-cp,
-/// tunel-resident}` and a couple of files under `pwa/dist` — not real
-/// binaries, since neither the script nor `crate::bundle`'s parser inspects
-/// their content, only their presence, path and byte count. A real (throwaway)
-/// git repo underneath so the script's `git rev-parse`/`git log` calls have
-/// something to answer rather than falling back to "unknown".
+/// Placeholder executables suffice because the stage script and bundle parser
+/// check paths, presence, and byte counts rather than executable contents. A
+/// temporary git repository lets the script obtain commit metadata instead of
+/// falling back to `unknown`.
 fn build_fake_repo(dir: &Path) {
     let bin_dir = dir.join("target/release");
     std::fs::create_dir_all(&bin_dir).unwrap();
     for name in ["tunneld", "tunel-cp", "tunel-resident"] {
         let p = bin_dir.join(name);
-        // tunel-cp answers the interface question the script asks it.
+        // The `tunel-cp` placeholder must answer the script's
+        // sandbox-interface and private-tmp checks.
         std::fs::write(
             &p,
             b"#!/bin/sh\ncase \"$1\" in sandbox-interface) echo 1;; check-private-tmp) exit 0;; *) exit 1;; esac\n",
@@ -95,7 +83,6 @@ fn build_fake_repo(dir: &Path) {
     git(&["commit", "-q", "-m", "fake commit for stage_script.rs"]);
 }
 
-/// The "installed" sandbox the script is pointed at, printing `version`.
 fn fake_sandbox_path(repo: &Path) -> PathBuf {
     repo.join("installed-tunel-sandbox")
 }
@@ -117,11 +104,9 @@ fn run_stage_script(repo: &Path, stage_socket: &Path, summary: &str) -> std::pro
     run_with_timeout(cmd, "tunel-stage.sh", "killed")
 }
 
-/// Like [`run_stage_script`], but also asks the script to leave a copy of
-/// the exact tar bytes it built at `keep_bundle_at` — the script's own
-/// scratch copy is deleted by its `trap cleanup EXIT` before this function
-/// could otherwise ever see it. `TUNEL_STAGE_KEEP_BUNDLE` is test-only
-/// instrumentation the script itself documents at the point it reads it.
+/// The helper preserves the generated tar for inspection before the script's
+/// EXIT trap deletes its scratch copy. The `TUNEL_STAGE_KEEP_BUNDLE` input is test-only
+/// instrumentation.
 fn run_stage_script_keeping_bundle(
     repo: &Path,
     stage_socket: &Path,
@@ -139,7 +124,6 @@ fn run_stage_script_keeping_bundle(
     run_with_timeout(cmd, "tunel-stage.sh", "killed")
 }
 
-/// Runs `tar tf` on `bundle_path` and returns each entry name, one per line.
 fn list_tar_entries(bundle_path: &Path) -> Vec<String> {
     let output = Command::new("tar")
         .arg("tf")
@@ -157,21 +141,11 @@ fn list_tar_entries(bundle_path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Property: a well-formed repo tree stages cleanly, and the tar the script
-/// actually built -- not merely the daemon's `ok:true`, which the daemon
-/// could in principle report for reasons unrelated to the archive's own
-/// shape -- has no `./`-prefixed names, no directory entries, and no
-/// compression (all three refused outright by `crate::bundle`'s own
-/// parser), with exactly the six entries a full build carries. The daemon's
-/// ack is also checked, so this test still catches a regression that
-/// produces a well-formed tar the daemon nonetheless refuses for some other
-/// reason.
-///
-/// Mutation that breaks it: change the script's `find` invocation back to
-/// `find . -type f` (rooted at `.` rather than at `bin`/`pwa`/`meta.json`).
-/// Two independent things then fail: the `tar tf` assertion sees `./`-
-/// prefixed names directly, and `validate_bundle` refuses the whole bundle
-/// with `PathEscape`, which the `ok:true` assertion also then fails to see.
+/// Inspect the generated archive as well as the daemon's acknowledgement. The
+/// bundle parser refuses directory entries, compression, and `./` prefixes.
+/// Predicted mutation, not recorded as run: changing the script's `find` to
+/// `find . -type f` would introduce `./` prefixes, failing the entry-list
+/// assertion and staging with `PathEscape`.
 #[test]
 fn tunel_stage_sh_stages_a_full_bundle_and_reports_all_four_targets() {
     assert_transport_tools();
@@ -219,7 +193,6 @@ fn tunel_stage_sh_stages_a_full_bundle_and_reports_all_four_targets() {
         );
     }
 
-    // The archive itself, not merely the daemon's opinion of it.
     let mut entries = list_tar_entries(kept_bundle.path());
     entries.sort();
     assert_eq!(
@@ -240,11 +213,9 @@ fn tunel_stage_sh_stages_a_full_bundle_and_reports_all_four_targets() {
             "no entry may carry a './' prefix: {entry}"
         );
     }
-    // gzip/bzip2/xz all produce a magic-byte header `tar tf` cannot read as
-    // a plain tar at all -- `list_tar_entries` already having succeeded
-    // above is itself part of the proof this is uncompressed, but the
-    // file's own extension-free byte inspection makes it explicit rather
-    // than implicit in a passing helper call.
+    // Check the gzip magic bytes directly. A successful `tar tf` does not
+    // establish that the archive is uncompressed because tar can detect
+    // compression.
     let bytes = std::fs::read(kept_bundle.path()).unwrap();
     assert_ne!(
         &bytes[0..2],
@@ -253,18 +224,11 @@ fn tunel_stage_sh_stages_a_full_bundle_and_reports_all_four_targets() {
     );
 }
 
-/// Property: **the stage script against a slot it must refuse.** The
-/// second bundle here is perfectly valid on its own -- what gets refused is
-/// the one-pending-stage slot, already occupied by the first, per
-/// `crate::store::Store::record_stage`'s own on-disk check. The script must
-/// surface that refusal as its own non-zero exit and print the daemon's
-/// explanation, never report success for a stage the daemon actually threw
-/// away.
-///
-/// Mutation that breaks it: delete the script's own `sys.exit(0 if
-/// doc.get("ok") else 1)` check at the end and merely echo the response —
-/// the first assertion below (`!status.success()`) would then fail, because
-/// the script would exit 0 regardless of what the daemon actually decided.
+/// A valid bundle can still be refused when the pending slot is occupied. The
+/// script must propagate the daemon's reason and fail its own exit status.
+/// Predicted mutation, not recorded as run: removing the script's
+/// `sys.exit(0 if doc.get("ok") else 1)` would fail the nonzero-status
+/// assertion even though the refusal response is printed.
 #[test]
 fn tunel_stage_sh_reports_the_daemons_refusal_of_a_second_pending_stage() {
     assert_transport_tools();
@@ -315,29 +279,20 @@ fn tunel_stage_sh_reports_the_daemons_refusal_of_a_second_pending_stage() {
     );
 }
 
-/// Property: a missing target binary is refused by the script itself,
-/// before it ever opens a connection — a truncated/incomplete build must
-/// never be streamed to the daemon just to be refused there instead, which
-/// would burn one of `stage.sock`'s four concurrent-connection slots on a
-/// request that was never going to succeed.
-///
-/// Mutation that breaks it: delete the script's own `for b in tunneld
-/// tunel-cp tunel-resident; do ... done` existence check — the script would
-/// then hand `tar` a nonexistent source path, `cp` would fail with its own
-/// unrelated message, and this test's assertion on "run: cargo build" (the
-/// specific remediation text the script prints) would no longer appear.
+/// Refuse an incomplete build locally to avoid occupying a stage connection
+/// slot. Predicted mutation, not recorded as run: removing the
+/// `for b in tunneld tunel-cp tunel-resident` check would still fail at the
+/// subsequent `tunel-cp sandbox-interface` call. That diagnostic also names
+/// `tunel-cp` and `cargo build`, so this fixture does not isolate the loop's
+/// refusal.
 #[test]
 fn tunel_stage_sh_refuses_locally_when_a_target_binary_is_missing() {
     let repo_dir = tempfile::tempdir().unwrap();
     build_fake_repo(repo_dir.path());
-    // Remove one of the three required binaries after an otherwise complete
-    // build.
     std::fs::remove_file(repo_dir.path().join("target/release/tunel-cp")).unwrap();
 
-    // No daemon is spawned at all: a correct script must never try to reach
-    // one when a local precondition already failed. Pointed at a socket path
-    // that cannot possibly exist, so any connection attempt fails loudly
-    // rather than by coincidence succeeding against something else.
+    // No daemon runs: a failed local precondition must prevent connection.
+    // A nonexistent socket makes any unintended connection attempt fail.
     let nonexistent_socket = repo_dir.path().join("no-such-stage.sock");
 
     let output = run_stage_script(
@@ -356,7 +311,6 @@ fn tunel_stage_sh_refuses_locally_when_a_target_binary_is_missing() {
     );
 }
 
-/// Runs `tunel-stage.sh --cancel <request_id>` against `stage_socket`.
 fn run_cancel_script(stage_socket: &Path, request_id: &str) -> std::process::Output {
     let script = repo_root().join("scripts/tunel-stage.sh");
     let mut cmd = Command::new("bash");
@@ -367,22 +321,14 @@ fn run_cancel_script(stage_socket: &Path, request_id: &str) -> std::process::Out
     run_with_timeout(cmd, "tunel-stage.sh --cancel", "killed")
 }
 
-/// Property: **`--cancel` is the escape hatch for a stage whose ack this
-/// script itself never saw** -- without it, the one-pending-stage slot has
-/// no supported way to be freed short of restarting the daemon or waiting
-/// out its 15-minute expiry, exactly the situation an `-t` timeout too short
-/// to see a real (if slow) ack produces. Proven end to end: stage once
-/// (occupying the slot), confirm a second stage is refused, cancel with the
-/// `request_id` the first ack printed, then confirm a third stage succeeds
-/// -- the slot is actually free again, not merely reported as such.
-///
-/// Mutation that breaks it: delete the `--cancel` branch from
-/// `tunel-stage.sh` entirely (falling through to the ordinary `stage` path
-/// with `"--cancel"` as its literal `SUMMARY` argument). Run: this test's
-/// `cancel_output` no longer contains `"cleared"` at all -- instead it is a
-/// second, redundant `stage` attempt, which the daemon refuses exactly as
-/// the pending-slot test above already does, and the final "stage again"
-/// assertion then fails because the slot was never actually freed.
+/// Cancellation releases a stage when a socat `-t` timeout is too short to
+/// receive a slow acknowledgement, without waiting for `STAGE_EXPIRY_MS`
+/// (15 minutes by default). The test establishes occupancy and requires a
+/// third stage to succeed after cancellation: `cleared:true` alone does not
+/// establish that the slot is free.
+/// Observed mutation: routing `--cancel` through the ordinary stage path
+/// by deleting the script's cancel branch attempted another stage and left
+/// the slot occupied.
 #[test]
 fn tunel_stage_sh_cancel_frees_the_pending_slot() {
     assert_transport_tools();
@@ -415,8 +361,8 @@ fn tunel_stage_sh_cancel_frees_the_pending_slot() {
         "first stage, to be cancelled",
     );
     assert!(first.status.success(), "first stage should succeed");
-    // stdout is the "-- staging N bytes..." progress line, then the ack --
-    // the ack is the only line that is itself valid JSON.
+    // Progress output precedes the acknowledgement. Only the acknowledgement
+    // line parses as JSON.
     let first_stdout = String::from_utf8_lossy(&first.stdout);
     let first_ack: serde_json::Value = first_stdout
         .lines()
@@ -462,12 +408,10 @@ fn tunel_stage_sh_cancel_frees_the_pending_slot() {
     );
 }
 
-/// Property: an empty `pwa/dist` is refused locally, before ever opening a
-/// connection -- a directory that exists but holds nothing would otherwise
-/// stage "successfully," with an ack naming only the three binaries and no
-/// `pwa/` target at all, which looks like a clean deploy rather than the
-/// partial one it actually is.
-///
+/// An empty asset directory would otherwise produce a deploy containing only
+/// binaries, with no `pwa/` target. Require the local emptiness diagnostic
+/// before any connection attempt.
+/// The directory exists, so `[ -d "$PWA_DIR" ]` cannot detect this case.
 /// Mutation that breaks it: delete the script's `find "$PWA_DIR" -type f
 /// -print -quit` emptiness check, leaving only the `[ -d "$PWA_DIR" ]`
 /// existence check above it. Run: this test's `!output.status.success()`
@@ -478,7 +422,6 @@ fn tunel_stage_sh_cancel_frees_the_pending_slot() {
 fn tunel_stage_sh_refuses_an_empty_pwa_dist_locally() {
     let repo_dir = tempfile::tempdir().unwrap();
     build_fake_repo(repo_dir.path());
-    // Empty the pwa/dist tree entirely, but leave the directory itself.
     std::fs::remove_dir_all(repo_dir.path().join("pwa/dist")).unwrap();
     std::fs::create_dir_all(repo_dir.path().join("pwa/dist")).unwrap();
 
@@ -499,8 +442,7 @@ fn tunel_stage_sh_refuses_an_empty_pwa_dist_locally() {
     );
 }
 
-/// Runs `tunel-stage.sh` with `arg` as its only argument against a listening
-/// socket, and reports whether anything connected to it.
+/// The test binds a listener and checks whether the script connected to it.
 fn run_stage_script_with_option(arg: &str) -> (std::process::Output, bool) {
     let repo_dir = tempfile::tempdir().unwrap();
     build_fake_repo(repo_dir.path());
@@ -516,9 +458,8 @@ fn run_stage_script_with_option(arg: &str) -> (std::process::Output, bool) {
     (output, connected)
 }
 
-/// `--help` was once staged as a real deploy card titled "--help": the first
-/// argument is the card's summary, so an option the script does not know fell
-/// through to it. Help prints the usage and stages nothing.
+/// The first positional argument becomes the card summary. Recognize `--help`
+/// before that path to avoid staging a deploy titled `--help`.
 #[test]
 fn tunel_stage_sh_help_prints_usage_and_stages_nothing() {
     let (output, connected) = run_stage_script_with_option("--help");
@@ -530,8 +471,8 @@ fn tunel_stage_sh_help_prints_usage_and_stages_nothing() {
     assert!(!connected, "--help must never reach stage.sock");
 }
 
-/// An unknown option is refused before anything is staged, rather than being
-/// taken as the card's summary.
+/// The script rejects unknown options before interpreting an argument as the
+/// card summary.
 #[test]
 fn tunel_stage_sh_refuses_an_unknown_option_and_stages_nothing() {
     let (output, connected) = run_stage_script_with_option("--hepl");
@@ -546,13 +487,11 @@ fn tunel_stage_sh_refuses_an_unknown_option_and_stages_nothing() {
     assert!(!connected, "an unknown option must never reach stage.sock");
 }
 
-/// Property: an installed sandbox whose interface differs from the one the
-/// staged `tunel-cp` reports is refused before anything is sent, naming the
-/// desk command; the same tree with a matching sandbox stages. No daemon is
-/// involved, so the refusal cannot be the daemon's.
-///
-/// Mutation: make the script's comparison always equal (or delete the check).
-/// Run: the mismatch case no longer exits with the sandbox sentence.
+/// A sandbox mismatch must report the desk update command before connecting.
+/// With a matching sandbox, the script must reach the socket attempt instead.
+/// No daemon runs, so these diagnostics are the script's.
+/// Observed mutation: bypassing the script's sandbox-interface comparison
+/// removed the expected mismatch diagnostic.
 #[test]
 fn tunel_stage_sh_refuses_when_the_installed_sandbox_differs() {
     let repo_dir = tempfile::tempdir().unwrap();
@@ -591,8 +530,9 @@ fn tunel_stage_sh_refuses_when_the_installed_sandbox_differs() {
     );
 }
 
-// A host that preinstalls socat can hide this dependency. Keep these PATHs
-// child-scoped so local diagnostics cannot depend on the host.
+// A preinstalled transport tool can hide a missing dependency. Restrict PATH
+// in the child process so local diagnostics are tested without that tool and
+// other tests retain their environment.
 fn assert_local_contracts_without(missing: &str) {
     let repo = tempfile::tempdir().unwrap();
     build_fake_repo(repo.path());

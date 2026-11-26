@@ -46,10 +46,9 @@ type DurableSaveControl = {
   setTransactionError(error: DOMException): void;
 };
 
-/** A small controllable IndexedDB boundary: opening succeeds immediately,
- * while request success and transaction completion remain independent. Real
- * IndexedDB fires them in that order, but only the latter makes a write safe
- * to follow with reload/close. */
+/** Request success precedes transaction completion in IndexedDB. Only
+ *  transaction completion makes a write safe to follow with reload or close.
+ *  Control them independently to expose premature save resolution. */
 function controlDurableSave(): DurableSaveControl {
   let opened!: () => void;
   const openedPromise = new Promise<void>((resolve) => { opened = resolve; });
@@ -90,9 +89,8 @@ function fire(target: IDBRequest | IDBTransaction, event: 'success' | 'complete'
   if (typeof handler === 'function') handler.call(target, new Event(event));
 }
 
-/** Yields one event-loop task, after promise continuations already queued by
- * an IndexedDB event have drained. The message is the signal; no clock or
- * duration decides when the assertion runs. */
+/** Wait for a message task after queued IndexedDB promise reactions. The
+ *  message signal, rather than a duration, orders the negative assertion. */
 function afterMicrotasks(): Promise<void> {
   return new Promise((resolve) => {
     const channel = new MessageChannel();
@@ -165,14 +163,9 @@ test.each(durableSaves)('%s save rejects with a meaningful error when an explici
   await rejected;
 });
 
-/** Reopens the store the way a force-close does: the module instance and
- *  anything it held in memory are gone, the browser's IndexedDB is not.
- *
- *  Every read below goes through the *reopened* module. Asserting through the
- *  module that performed the write would pass against an implementation with
- *  no persistence whatsoever, which is the whole failure this covers — the
- *  operator force-closes the app during a deploy, and the location is wanted
- *  precisely on the reopen. */
+/** Reset module memory while retaining IndexedDB, as on force-close. Read
+ *  through the reopened module: using the writer module could pass with
+ *  values held only in memory and miss lost explorer locations after deploy. */
 async function reopenStore() {
   vi.resetModules();
   return import('../src/store.js');
@@ -207,17 +200,10 @@ test('a forgotten session leaves no location behind to resurrect it', async () =
   expect(await reopened.loadExplorerLocation('m-kept')).toBe('/srv/work/kept');
 });
 
-// -------------------------------------------------------------- deploy key
 
-/** Deletes the `'deploy'` entry directly against the shared fake-IndexedDB
- *  `tunel` database, bypassing store.ts entirely (there is no exported
- *  `forgetDeployKey`). Exists so `no deploy key saved reads back as null`
- *  below is correct regardless of what any other test in this file has
- *  already written under that key — this file's `tunel` database is shared
- *  across every test, the same way it is for `explorer`/`pairing` above, so
- *  a test asserting "nothing saved" cannot rely on running before whichever
- *  test happens to save one first without becoming a silent no-op the
- *  moment someone reorders these. */
+/** The helper clears the shared fake database directly, independently of store logic.
+ *  Tests share the deploy entry, so an empty-store test must not depend on
+ *  running before a test that saves a key. */
 async function deleteDeployKeyForTest(): Promise<void> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open('tunel', 1);
@@ -241,28 +227,13 @@ test('no deploy key saved reads back as null, not as some other stored value', a
   expect(await loadDeployKey()).toBeNull();
 });
 
-/** Property: a wrapped deploy key put into IndexedDB by `saveDeployKey`
- *  survives the app being force-closed and reopened — the same property
- *  `saveExplorerLocation` is measured against above, and for the same
- *  reason: a deploy is exactly when the app gets force-closed.
- *
- *  Reads back through a *reopened* module (`reopenStore`), never through
- *  the object this test itself wrote — asserting `wrapped === (await
- *  loadDeployKey())` would pass even if `saveDeployKey` held its argument in
- *  a module-level variable and never touched IndexedDB at all, since the
- *  reference would still be `wrapped` either way. Reopening severs that: a
- *  fresh module instance holds nothing in memory, so a value it can still
- *  produce came from IndexedDB.
- *
- *  Mutation: change `saveDeployKey`/`loadDeployKey` to hold the wrapped key
- *  in a module-level variable instead of writing/reading the `keys` object
- *  store. Run: `reopened.loadDeployKey()` returns `null` (a fresh module
- *  instance's variable starts empty), and the `toEqual(wrapped)` assertion
- *  below fails. Reverted after confirming the failure. */
-// Two real Argon2id derivations (wrap, then unwrap) in one test — the
-// vitest default 5s timeout is tight for that under a full parallel run
-// alongside every other test file's own CPU, `deploy-identity.test.ts`'s
-// own `SLOW` constant exists for the identical reason.
+/** Read through a reopened module to prove IndexedDB persistence, not just
+ *  retention of the wrapped object in module memory. Replacing deploy-key
+ *  storage with a module variable was tested: the reopened read returned
+ *  null and failed `toEqual(wrapped)`. */
+// Wrap and unwrap each run real Argon2id. Under a full parallel test run,
+// the default 5s timeout is tight for both derivations, as for `SLOW` in
+// `deploy-identity.test.ts`.
 test('a wrapped deploy key survives the app being force-closed, and still unwraps', async () => {
   const { signPriv } = generateDeployKey();
   const wrapped = await wrapDeployKey(signPriv, '3141');
@@ -273,26 +244,16 @@ test('a wrapped deploy key survives the app being force-closed, and still unwrap
   expect(await unwrapDeployKey(reloaded!, '3141')).toEqual(signPriv);
 }, 20_000);
 
-/** Property: a value under the `deploy` key that is not a well-formed
- *  `WrappedKey` is read back as `null` rather than handed to a caller as if
- *  it were real ciphertext — the same validate-on-read posture
- *  `readLocations` takes for the explorer record, applied here because a
- *  malformed blob handed straight to `unwrapDeployKey` should fail there
- *  too, but failing earlier, at the store boundary, is the cheaper and
- *  clearer place to catch a build that wrote some other shape under this
- *  key by mistake.
- *
+/** Validate stored key shape before unwrap to catch corrupt or mistakenly
+ *  written values at the storage boundary. Returning `raw as WrappedKey`
+ *  without validation returns the object missing nonce/profile.
  *  Mutation: remove the shape validation in `readWrappedKey` and return
  *  `raw as WrappedKey` unconditionally. Run: this test's `toBeNull()` fails,
  *  since the malformed object below (missing `nonce` and `argon2`) would be
  *  returned as-is. */
-/** Plants an arbitrary value under the `'deploy'` key directly against the
- *  shared fake-IndexedDB `tunel` database, bypassing `saveDeployKey`'s
- *  `WrappedKey` type entirely. This is the only way to get a value onto
- *  that key that `readWrappedKey` was never guaranteed to have produced
- *  itself — a build error, a corrupted database, or (the case the bounds
- *  test below cares about) a planted Argon2 profile nothing legitimate
- *  would ever write. */
+/** Bypass `saveDeployKey`'s type to simulate corruption, an incorrect build,
+ *  or a maliciously inserted Argon2 profile. Normal typed writes cannot
+ *  produce those test inputs. */
 async function plantRawDeployValue(raw: unknown): Promise<void> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open('tunel', 1);
@@ -312,21 +273,14 @@ test('a malformed value under the deploy key reads back as null', async () => {
   expect(await reopened.loadDeployKey()).toBeNull();
 });
 
-/** Property: an out-of-bounds or wrongly-typed Argon2 profile on a stored
- *  blob is refused at the read boundary, before it ever reaches
- *  `argon2idAsync` — see `boundedArgon2`'s own doc comment in store.ts for
- *  what an unbounded value there actually costs, measured directly: a
- *  planted `m` of 1 GiB ran 28.8 seconds and 1.18 GB of resident memory
- *  before returning; a several-GiB `m` and a maxed-out `dkLen` did not
- *  finish in 90 seconds; a maxed-out `t` never returned at all and starved
- *  this app's own event loop for the ten minutes it was left running. A
- *  wrong PIN, or no PIN at all, must never even reach a derivation that
- *  expensive — every profile below has to read back as `null`.
+/** Storage validation rejects malformed or unbounded profiles before calling `argon2idAsync`.
+ *  A measured 1 GiB `m` took 28.8 seconds and 1.18 GB resident memory.
+ *  A several-GiB `m` and, separately, a maximal `dkLen` each ran past 90
+ *  seconds without finishing. A maximal `t` blocked the app event loop for
+ *  the ten minutes the probe ran. A wrong PIN or no PIN must not trigger
+ *  work at that cost.
  *
- *  This test does not itself run `argon2idAsync` against these values — it
- *  only has to prove `readWrappedKey` refuses them before that would
- *  happen, which is a cheap, synchronous check.
- *
+ *  These tests run only the cheap storage validation, not those derivations.
  *  Mutation: delete the `t > 10` upper bound in `boundedArgon2` (or any one
  *  of the other range checks). Run: the corresponding row below stops
  *  returning `null` — accepted as in-bounds when it should not be. */
@@ -363,10 +317,9 @@ test('Argon2 profiles at the exact edges of the bounds are accepted, not rejecte
 });
 
 describe('a pairing bundle without a CA fingerprint', () => {
-  // The server stopped emitting `ca_fingerprint` because nothing ever checked
-  // it: what authenticates a pairing is the pinned server Noise static key,
-  // compared against `server_pub_hex` before msg3. Both shapes have to work —
-  // a new QR does not carry it, and a QR already printed on paper does.
+  // Pairing authenticates the pinned Noise static key against `server_pub_hex`
+  // before msg3. The unused CA fingerprint is absent from new bundles, but
+  // printed older QR codes still include it. Accept both shapes.
   const base = {
     token: 'tok',
     server_pub_hex: 'ab'.repeat(32),
@@ -389,15 +342,14 @@ describe('a pairing bundle without a CA fingerprint', () => {
   });
 
   it('still refuses a bundle missing something that is actually checked', () => {
-    // Without this the two above would pass against a `parseBundle` that
-    // validated nothing at all.
+    // Without rejection cases, a parser that validates nothing could pass.
     expect(() => parseBundle(JSON.stringify({ ...base, server_pub_hex: 'nope' }))).toThrow();
     expect(() => parseBundle(JSON.stringify({ ...base, token: '' }))).toThrow();
   });
 });
 
-// Operator: "a toggle ... to see the messages nicely formatted (as intended) or
-// plainly". Kept on this phone, so it must outlive a force-close.
+// A display toggle selects rendered Markdown or plain message text.
+// Display preferences are local to the phone and must persist across close.
 test('display preferences default on, and survive the app being force-closed', async () => {
   expect(await loadDisplayPrefs()).toEqual({ formatMessages: true, thinkingAnimation: true });
   expect(DEFAULT_DISPLAY_PREFS).toEqual({ formatMessages: true, thinkingAnimation: true });
@@ -422,7 +374,6 @@ test('a stored record missing a field, or malformed, loads per field as the defa
   expect(await loadDisplayPrefs()).toEqual({ formatMessages: true, thinkingAnimation: true });
 });
 
-// ---------------------------------------- the deploy key's public half and marks
 
 const LEGACY = {
   salt: '00'.repeat(16), nonce: '11'.repeat(12), ciphertext: 'AAAA',
@@ -430,8 +381,7 @@ const LEGACY = {
 };
 const PUB = 'ab'.repeat(32);
 
-/** An older build stored the wrapped secret alone. It loads exactly as it was
- *  stored, with no field added, and reading it writes nothing back.
+/** Legacy keys contain only the wrapped secret. Do not migrate on read.
  *  Mutation: default `public_hex`/`sent`/`done` onto every key in
  *  `readWrappedKey`. Run: `toEqual(LEGACY)` fails on the added fields. */
 test('a key stored by an older build loads unchanged and is not migrated', async () => {
@@ -463,13 +413,13 @@ test('a mark is written only onto the key it names', async () => {
   expect((await loadDeployKey())?.sent).toBe(true);
   expect(await markDeployKey('cd'.repeat(32), { done: true })).toBe(false);
   expect((await loadDeployKey())?.done).toBe(false);
-  // A legacy key carries no public half, so nothing can name it.
+  // A legacy key lacks the public metadata required to identify it for marking.
   await plantRawDeployValue(LEGACY);
   expect(await markDeployKey(PUB, { sent: true })).toBe(false);
   expect(await readRawDeployValue()).toEqual(LEGACY);
 });
 
-/** K6 clears the stored key, and only the key it names. Mutation: drop the
+/** The store clears only the matching key after fingerprint mismatch. Mutation: drop the
  *  `public_hex !== publicHex` guard in `forgetDeployKey`; a forget naming
  *  another key removes this one and the first load reads nothing. */
 test('a key is forgotten only when it is the key named', async () => {

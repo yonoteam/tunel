@@ -1,23 +1,23 @@
 //! Durable storage for the questions residents are blocked on.
 //!
-//! A resident is a transient unit in the operator's own manager, independent of
-//! the control plane's own service: restarting the control plane — which the
-//! documented code-update path does — does not stop a single resident, and the
-//! shim is written so that a closed adapter socket is never fatal. So a harness
-//! blocked on `can_use_tool` when the control plane goes down is still blocked
-//! when it comes back, and the only thing that can release it is a control
-//! response written to its stdin. Held only in memory, the pending set is empty
-//! after that restart: the phone would replay the card from the trace, its tap
-//! would be answered "there is nothing to answer here", and the resident would
-//! wait forever with nothing left to expire it.
+//! A resident is a transient unit in the operator's own systemd manager,
+//! separate from the control plane's service. Restarting the control plane,
+//! which the documented code-update path does, stops no resident, and the shim
+//! treats a closed adapter socket as non-fatal. A harness blocked on
+//! `can_use_tool` when the control plane goes down is therefore still blocked
+//! when it returns, and only a control response written to its stdin releases
+//! it. If the pending set were held only in memory it would be empty after
+//! that restart: the phone would replay the card from the trace, its answer
+//! would be refused because no request matches, and the resident would wait
+//! indefinitely with no expiry left to release it.
 //!
-//! Written beside the registry, under the same discipline: an exclusive lock on
-//! a sibling lockfile held for the whole read-modify-write, and a replacement
-//! that is atomic and owner-only.
+//! The file is written beside the registry under the same rules: an exclusive
+//! lock on a sibling lockfile held for the whole read-modify-write, and an
+//! atomic, owner-only replacement.
 //!
-//! `asked_at` is wall-clock milliseconds, which is what makes reloading safe:
-//! the fifteen-minute window is measured from when the resident asked, so it
-//! survives a restart — and a reboot — without being restarted or lost.
+//! `asked_at` is wall-clock milliseconds, which makes reloading safe: the
+//! `APPROVAL_EXPIRY` window is measured from when the resident asked, so a
+//! restart or a reboot neither resets nor loses it.
 
 use crate::approval::ApprovalRequest;
 use crate::lockfile::{self, FileLock};
@@ -25,34 +25,37 @@ use proto::action::ApprovalTargetKind;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// One held question, as it survives the process that took it.
+/// One pending question as stored on disk.
 ///
-/// A list rather than a map keyed by `(model_id, request_id)`, because JSON has
-/// no key but a string and a joined one would have to be split back apart by
-/// every reader — on a separator that either of the two halves might contain.
+/// The file is a list rather than a map keyed by `(model_id, request_id)`,
+/// because a JSON key must be a string. A joined key would have to be split by
+/// every reader, on a separator that either half might contain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingRecord {
     pub model_id: String,
     pub request_id: String,
-    /// When the resident asked, in ms since the epoch.
+    /// When the resident asked, in milliseconds since the epoch.
     pub asked_at: u64,
     pub request: ApprovalRequest,
-    /// The signed response subtype that may answer this durable record.
-    /// Missing on older mirrors, which were harness permission requests.
+    /// The signed response subtype that may answer this record. Files
+    /// written before the field existed lack it, and all their records were
+    /// harness permission requests, which is the default.
     #[serde(default)]
     pub target_kind: ApprovalTargetKind,
-    /// Write-grant requests bind their stable operation id independently of
-    /// presentation fields. Harness permission records leave this absent.
+    /// A write-grant request's stable operation id, stored apart from the
+    /// presentation fields. Harness permission records leave it absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
-    /// Authority facts are stored separately from the card projection. A
-    /// rendered card is explanatory UI, never the source of grant authority.
+    /// The facts a write grant is decided from, stored apart from the card.
+    /// The rendered card is explanatory text and is never what a grant is
+    /// decided from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_grant: Option<PendingWriteGrant>,
 }
 
-/// Closed authority binding for a pre-approval write grant. Presentation-only
-/// reason/scope/consequence text is intentionally absent.
+/// The fields that bind a pending write grant to what is approved. It refuses
+/// unknown fields. The reason, scope and consequence text shown on the card
+/// is deliberately not stored here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingWriteGrant {
@@ -69,15 +72,15 @@ pub struct PendingWriteGrant {
     pub resumable_session: String,
 }
 
-/// The file that holds them: a sibling of the registry, in the same directory
-/// the daemon already creates for it.
+/// A sibling of the registry, in the directory the daemon already creates for
+/// it.
 pub fn path_beside(registry_path: &Path) -> PathBuf {
     lockfile::sibling(registry_path, ".approvals")
 }
 
 /// The pending set on disk, held under an exclusive lock for as long as this
-/// value lives — exactly as `Registry` is. Load, replace and drop it as one
-/// unit and no longer: another writer may be waiting on it.
+/// value lives, as `Registry` is. Load, replace and drop it in one short scope,
+/// because another writer may be waiting for the lock.
 pub struct PendingStore {
     path: PathBuf,
     records: Vec<PendingRecord>,
@@ -88,11 +91,10 @@ pub struct PendingStore {
 impl PendingStore {
     /// Blocks until no other writer holds the file, then reads it.
     ///
-    /// A file that cannot be parsed is read as empty rather than failing the
-    /// load. The alternative is a control plane that will not start, and the
-    /// state being recovered is a best-effort improvement on the empty set this
-    /// replaced: refusing to run because of it would be a worse outcome than
-    /// the defect it exists to fix. The loss is logged, not silent.
+    /// A file that cannot be parsed is read as empty instead of failing the
+    /// load, and the loss is logged. Failing would stop the control plane from
+    /// starting, which is worse than losing the pending set: the stored set
+    /// only improves on starting empty.
     pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
         let lock = lockfile::exclusive(&lockfile::sibling(path, ".lock"), true)?;
         let records: Vec<PendingRecord> = match std::fs::read_to_string(path) {
@@ -121,12 +123,12 @@ impl PendingStore {
 
     /// Writes `records` in place of whatever was there.
     ///
-    /// A whole-file replacement rather than a merge: the daemon's in-memory map
-    /// is the authority for what a resident is blocked on — it is the only
-    /// thing that can actually answer one — and this file is its projection.
-    /// Merging would let a stale reader resurrect a request that has already
-    /// been answered, which is a second control response written into a harness
-    /// that has moved on.
+    /// It replaces the whole file rather than merging. The daemon's in-memory
+    /// map is authoritative for what a resident is blocked on, since only the
+    /// daemon can answer a request, and this file is a copy of it. A merge from
+    /// a stale reader could restore a request already answered, and answering
+    /// it would write a second control response to a harness that has
+    /// continued.
     pub fn replace(&mut self, records: Vec<PendingRecord>) -> anyhow::Result<()> {
         let text = serde_json::to_string_pretty(&records)?;
         lockfile::write_replacing(&self.path, &text)?;
@@ -174,16 +176,15 @@ mod tests {
             store.replace(vec![record("tunel-abcd", "r1")]).unwrap();
         }
         let store = PendingStore::load_or_create(&path).unwrap();
-        // The whole request, not just its id: the card the phone draws is
-        // rebuilt from this, and the input is what an allow hands back to the
-        // harness.
+        // The whole request round-trips, not just its id: the phone's card is
+        // rebuilt from it, and an allow returns its input to the harness.
         assert_eq!(store.records(), [record("tunel-abcd", "r1")]);
     }
 
-    /// A control plane that will not start is worse than one that starts having
-    /// forgotten what was held: the forgotten requests expire on their own
-    /// fifteen-minute clock, where a daemon that refuses to run answers nothing
-    /// at all and takes the kill switch with it.
+    /// A control plane that starts without the stored requests is better than
+    /// one that does not start: the lost requests expire after
+    /// `APPROVAL_EXPIRY`, while a daemon that does not run answers nothing and
+    /// leaves the kill switch unavailable.
     #[test]
     fn an_unreadable_file_loads_as_empty_rather_than_refusing_to_start() {
         let tmp = tempfile::tempdir().unwrap();
@@ -193,7 +194,7 @@ mod tests {
         assert!(store.records().is_empty());
     }
 
-    /// The file names every tool input a resident is blocked on, which is as
+    /// The file holds every tool input a resident is blocked on, which is as
     /// sensitive as the registry beside it.
     #[test]
     fn the_file_is_owner_only() {

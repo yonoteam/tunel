@@ -8,7 +8,7 @@ import { RAIL_ABOVE_BYTES, WINDOW_TARGET_BYTES } from '../../src/views/reader-li
 import type { FileEntry } from '../../src/frame-body.js';
 
 const h: FilesHandlers & Record<string, ReturnType<typeof vi.fn>> = {
-  onListDir: vi.fn(), onReadFile: vi.fn(), onJumpTo: vi.fn(), onReadWindow: vi.fn(),
+  onListDir: vi.fn(), onOpenFile: vi.fn(), onReaderBack: vi.fn(), onJumpTo: vi.fn(), onReadWindow: vi.fn(),
   onReaderIdle: vi.fn(), onOpenPath: vi.fn(), onCloseFiles: vi.fn(), onPreview: vi.fn(),
   onOpenApp: vi.fn(),
 };
@@ -21,8 +21,7 @@ beforeEach(() => {
 const entry = (over: Partial<FileEntry> & { name: string }): FileEntry =>
   ({ kind: 'file', size: 0, modified: 0, ...over });
 
-/** The listing the frames are drawn from: two folders, then three files, in
- *  the order the server sent them. */
+// The fixture preserves the server's order: two folders, then two files.
 const view = (over: Partial<FilesView> = {}): FilesView => ({
   modelId: 'dotfiles-db55',
   path: 'crates/tunel-cp/src',
@@ -35,9 +34,8 @@ const view = (over: Partial<FilesView> = {}): FilesView => ({
   ...over,
 });
 
-/** Mounts a screen with handlers of the caller's choosing. Spying on one
- *  handler is a fresh object rather than a mutation of `h`, so a story that
- *  watches one ask cannot leave the shared table pointing at its own spy. */
+// Pass a fresh handler table for each spy so one test cannot redirect
+// a shared handler used by another.
 function mountWith(handlers: FilesHandlers, v: FilesView): HTMLElement {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -55,12 +53,11 @@ const pathField = (root: HTMLElement): HTMLInputElement =>
 const rowNames = (root: HTMLElement): string[] =>
   Array.from(root.querySelectorAll('[data-entry]')).map((r) => r.getAttribute('data-entry')!);
 
-// The defect this screen is most likely to ship. `tunel-cp` sends a heartbeat
-// every few seconds and the app re-renders on every frame, so this runs
-// constantly while the operator stands still — and a redraw that replaces a
-// focused input dismisses the iOS keyboard mid-word, taking what was typed
-// with it. Asserting the element *exists* afterwards is exactly the assertion
-// that passes against the bug: a replacement exists too.
+// A redraw that replaces a focused path field loses its value and dismisses
+// the iOS keyboard. Check identity and focus: existence alone also passes
+// for a replacement node.
+// Incoming activity and trace frames cause redraws even while the operator
+// is typing without changing the file data. Heartbeat frames are filtered out.
 test('a re-render leaves the half-typed path, and the keyboard, alone', () => {
   const root = mount(view());
 
@@ -69,12 +66,12 @@ test('a re-render leaves the half-typed path, and the keyboard, alone', () => {
   input.value = 'crates/tunel-cp/src/rea';
   expect(document.activeElement).toBe(input);
 
-  renderFiles(root, view(), h); // same data, another heartbeat
+  renderFiles(root, view(), h); // Simulate an unrelated redraw with unchanged file data.
 
   const after = pathField(root);
   expect(after.value).toBe('crates/tunel-cp/src/rea');
-  expect(document.activeElement).toBe(after);    // on iOS, losing this dismisses the keyboard
-  expect(after).toBe(input);                     // the same node, not a replacement
+  expect(document.activeElement).toBe(after);    // Losing focus dismisses the iOS keyboard.
+  expect(after).toBe(input);
 });
 
 test('Return goes to the typed path', () => {
@@ -85,10 +82,10 @@ test('Return goes to the typed path', () => {
   input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
 
   expect(h.onOpenPath).toHaveBeenCalledWith('dotfiles-db55', 'crates/tunel-cp/src/read.rs');
-  // Nothing is committed as a directory listing or a file window from here:
-  // a typed path names either, and which one it is is not the view's to guess.
+  // A typed path may name either a directory or a file. Let the server
+  // resolve it instead of choosing a read kind in the view.
   expect(h.onListDir).not.toHaveBeenCalled();
-  expect(h.onReadFile).not.toHaveBeenCalled();
+  expect(h.onOpenFile).not.toHaveBeenCalled();
 });
 
 test('Escape puts the path back to the directory on screen', () => {
@@ -113,15 +110,9 @@ test('dismissing the keyboard puts the path back too', () => {
   expect(h.onOpenPath).not.toHaveBeenCalled();
 });
 
-// A row already knows which of the two it is, so a row is where they are told
-// apart — the server resolves a path by what it names, but a folder row asking
-// for names and a file row asking for the top of its text is what the tap
-// means, and each says so.
-//
-// This test did not move when that contract changed under it (`2eb2275`): what
-// it asserts is which handler a row calls and with what, and neither answer
-// depends on how the server reads an absent offset.
-test('a folder row asks for a listing and a file row asks for a window', () => {
+// Listing rows carry their kind, so their handlers can explicitly request
+// a directory listing or open the file in the editor.
+test('a folder row asks for a listing and a file row opens the file', () => {
   const root = mount(view());
   const rows = Array.from(root.querySelectorAll('[data-entry]')) as HTMLElement[];
   const tap = (name: string) =>
@@ -130,18 +121,16 @@ test('a folder row asks for a listing and a file row asks for a window', () => {
 
   tap('bin');
   expect(h.onListDir).toHaveBeenCalledWith('dotfiles-db55', 'crates/tunel-cp/src/bin');
-  expect(h.onReadFile).not.toHaveBeenCalled();
+  expect(h.onOpenFile).not.toHaveBeenCalled();
 
   tap('browse.rs');
-  expect(h.onReadFile).toHaveBeenCalledWith('dotfiles-db55', 'crates/tunel-cp/src/browse.rs', 0);
-  expect(h.onListDir).toHaveBeenCalledTimes(1); // the file row asked for no listing
+  expect(h.onOpenFile).toHaveBeenCalledWith('dotfiles-db55', 'crates/tunel-cp/src/browse.rs');
+  expect(h.onListDir).toHaveBeenCalledTimes(1);
 });
 
-// The operator's decisions, taken from their phone: tapping a page opens it as
-// an app ("simply tapping the file opens the app view"), a PDF is shown as the
-// document it is, and everything else is read as text. The row is where the
-// screens part, and it parts on the name it is already showing.
-test('a page opens as an app, a PDF as a document, and everything else as text', () => {
+// Route HTML pages to apps, PDFs to the document viewer, and other
+// files to the editor based on the displayed name.
+test('a page opens as an app, a PDF as a document, and everything else in the editor', () => {
   const root = mount(view({
     entries: [
       entry({ name: 'state-of-play.html', size: 58_000, modified: 5 }),
@@ -160,20 +149,20 @@ test('a page opens as an app, a PDF as a document, and everything else as text',
     ['dotfiles-db55', 'crates/tunel-cp/src/state-of-play.html'],
     ['dotfiles-db55', 'crates/tunel-cp/src/index.htm'],
   ]);
-  // Upper case is the same extension: nothing about a filesystem says a name
-  // is lower case, and `report.PDF` framed as text is a screen of mojibake.
+  // Extension matching must be case-insensitive or `report.PDF` would
+  // open as unreadable text.
   tap('report.PDF');
   expect(vi.mocked(h.onPreview).mock.calls).toEqual([
     ['dotfiles-db55', 'crates/tunel-cp/src/report.PDF', 1_887_437],
   ]);
-  expect(h.onReadFile).not.toHaveBeenCalled();
+  expect(h.onOpenFile).not.toHaveBeenCalled();
 
-  // A name that merely contains the letters is not an extension.
+  // A substring in the filename is insufficient for extension matching.
   tap('read.rs');
   tap('htmlish');
-  expect(vi.mocked(h.onReadFile).mock.calls).toEqual([
-    ['dotfiles-db55', 'crates/tunel-cp/src/read.rs', 0],
-    ['dotfiles-db55', 'crates/tunel-cp/src/htmlish', 0],
+  expect(vi.mocked(h.onOpenFile).mock.calls).toEqual([
+    ['dotfiles-db55', 'crates/tunel-cp/src/read.rs'],
+    ['dotfiles-db55', 'crates/tunel-cp/src/htmlish'],
   ]);
   expect(h.onPreview).toHaveBeenCalledTimes(1);
   expect(h.onOpenApp).toHaveBeenCalledTimes(2);
@@ -188,10 +177,9 @@ test('a file row carries its size and a folder row does not', () => {
   expect(meta('bin')).not.toMatch(/\d+(\.\d+)? ?[KMG]?B/);
 });
 
-// The app never computes containment: `resolve_within` is the only interpreter
-// of a device-supplied path, so what a refusal says is the server's sentence
-// rendered, and the listing under it stays exactly where it was — nothing is
-// lost by getting a path wrong.
+// The app does not check path containment. Only the server's `resolve_within`
+// interprets device-supplied paths.
+// Display its refusal and retain the listing so a bad path loses no context.
 test('a refusal is the server’s own words, and the listing beneath it does not move', () => {
   const root = mount(view());
   const before = rowNames(root);
@@ -201,7 +189,6 @@ test('a refusal is the server’s own words, and the listing beneath it does not
   const line = root.querySelector('[data-files-error]') as HTMLElement;
   expect(line.textContent).toBe('that path is not inside this session’s directory');
   expect(rowNames(root)).toEqual(before);
-  // Above the listing, not in place of it.
   expect(line.compareDocumentPosition(root.querySelector('[data-entry]')!))
     .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
 });
@@ -215,7 +202,7 @@ test('what a capped listing left out is said, and an uncapped one says nothing',
     .toContain('1240');
 });
 
-// `~` is the resident's own working directory and there is nothing above it.
+// The explorer's `~` means the resident's working directory, its upper boundary.
 test('the way up stops at the resident’s own directory', () => {
   const root = mount(view());
   const up = root.querySelector('[data-files-up]') as HTMLButtonElement;
@@ -226,38 +213,27 @@ test('the way up stops at the resident’s own directory', () => {
   expect(root.querySelector('[data-files-up]')).toBeNull();
 });
 
-// ---------------------------------------------------------------------------
-// The reader, and the rail beside it.
+// jsdom has neither `PointerEvent` nor `setPointerCapture`. These gestures
+// exercise `documentFallback`, using capture-phase document listeners.
+// Only the device tests in WebKit at iPhone metrics exercise real pointer
+// capture and spy on `setPointerCapture` to distinguish that branch.
 //
-// **Which half of the rail is covered here, and which is not.** jsdom
-// implements no `PointerEvent` constructor and no `setPointerCapture`, so
-// `pointerCapture` in `views/pointer.ts` always answers `false` here and the
-// gesture below runs entirely through `documentFallback` — plain capture-phase
-// listeners on the document. That is the half these tests exercise, and it is
-// the half they may claim. **The real capture branch is the device layer's**, in
-// Playwright WebKit at iPhone metrics, where a spy on `setPointerCapture` is
-// the only thing that can tell the two apart; nothing below distinguishes
-// them, and a test here that said it did would be a test that cannot fail.
-//
-// jsdom also reports zero for every geometric measurement, so the rail's real
-// dimensions are equally out of reach. `measurable()` states them instead: the
-// arithmetic from a pointer's travel to a byte offset is what is under test,
-// with the geometry supplied rather than measured. That the rail is really 300
-// device pixels tall with a 44px ball is, again, the device layer's to measure.
+// jsdom geometry is zero. The `measurable` helper supplies a 300px rail
+// and 44px ball to test pointer-to-byte arithmetic, not actual dimensions.
+// The device layer measures those dimensions.
 
 const POINTER_ID = 1;
 
 function pointer(type: string, clientY: number): MouseEvent {
   const e = new MouseEvent(type, { clientY, bubbles: true });
-  // A real pointer stream carries one, and `pointerCapture` returns early
-  // without ever reaching the capture attempt when it is absent — so an event
-  // without it would exercise a different branch than the one a phone runs.
+  // Without a pointer id, `pointerCapture` returns before attempting capture,
+  // so include the id present in a real pointer stream.
   Object.defineProperty(e, 'pointerId', { value: POINTER_ID, configurable: true });
   return e;
 }
 
-/** The height the rail and its ball have in a browser and have not here. The
- *  ball's travel is the difference, so a drag of 128px is half of it. */
+// Supply rail and ball heights absent from jsdom layout. Their difference
+// is the travel range, so 128px is half the range.
 const RAIL_HEIGHT = 300;
 const BALL_HEIGHT = 44;
 const SPAN = RAIL_HEIGHT - BALL_HEIGHT;
@@ -272,10 +248,9 @@ function measurable(root: HTMLElement): HTMLElement {
   return root;
 }
 
-/** Presses the ball, carries it `by` pixels down the document, and — unless
- *  told otherwise — lets go there. Only the press lands on the ball: every
- *  move and the release go to the document, which is the whole point of the
- *  fallback and is what a finger does the moment it leaves a 44px disc. */
+// Send movement and release to the document after pressing the ball.
+// This exercises fallback tracking when the pointer leaves the 44px ball.
+// The distance `by` is pixels, and release can be deferred.
 function drag(root: HTMLElement, by: number, release = true): void {
   ballOf(root).dispatchEvent(pointer('pointerdown', 0));
   document.dispatchEvent(pointer('pointermove', by));
@@ -286,18 +261,12 @@ const READ_PATH_MODEL = 'dotfiles-db55';
 const READ_PATH = 'crates/tunel-cp/src/browse.rs';
 const READ_TEXT = 'let root = root.canonicalize()?;\nif requested.is_empty() {\n';
 
-/** The default size of a reader fixture built by `span`/`reading` below.
- *  Above `RAIL_ABOVE_BYTES` on purpose — these are the fixtures the rail-drag
- *  tests drive, so a file this test suite calls "the reader" must actually
- *  carry a rail, or every test that presses the ball fails on a null query
- *  before it gets to the arithmetic it is written to check. */
+// Keep the rail fixtures above `RAIL_ABOVE_BYTES` so drag tests reach
+// the arithmetic instead of failing to find a ball.
 const READER_TOTAL = 300_000;
 
-/** A reader holding the windows it is given, of a file `total` bytes long.
- *
- *  Everything the rail is placed from is stated here rather than measured, for
- *  the reason `measurable()` gives: jsdom reports zero for every rect, and the
- *  arithmetic from the span to the ball is what these tests are about. */
+// The span supplies file bytes and windows. Rail placement is tested
+// against supplied geometry because jsdom cannot measure layout.
 const span = (
   windows: readonly LoadedWindow[],
   over: Partial<FileSpanView> = {},
@@ -306,10 +275,9 @@ const span = (
   windows, prefix: [], deadTop: false, deadBottom: false, ...over,
 });
 
-/** The reader holding one window — what a tap, or a rail jump, puts on screen
- *  before anything has been scrolled into it. `over` names the window it holds
- *  and `fileOver` the file around it, since a refusal is a fact about the file
- *  and holds no window at all. */
+// Start with the single window shown after opening or jumping.
+// The `over` argument mixes window fields with file-level total, refusal
+// and loading fields. A refused file contains no window.
 const reading = (
   over: Partial<LoadedWindow> & { total?: number; refused?: string; loading?: boolean } = {},
   viewOver: Partial<FilesView> = {},
@@ -325,28 +293,23 @@ const reading = (
   });
 };
 
-// The failing state this is written against: the drag moves nothing, or the
-// ball moves and the read is asked for at offset 0 regardless of where it was
-// carried. The window under the ball is the only part of the file that is
-// fetched, so an offset that does not follow the finger fetches the wrong one.
+// A drag must update both the ball and the requested offset.
+// Moving only the ball, or always requesting zero, fetches the wrong window.
 test('a drag through the document fallback asks for the window under the ball', () => {
   const root = measurable(mount(reading()));
 
   drag(root, SPAN / 2, false);
-  // The ball follows the finger before the release, or there is nothing to aim
-  // with: the tag says where you are landing while you are still holding it.
+  // Update the ball and tag during the drag so the operator can aim
+  // before releasing.
   expect(Number(ballOf(root).getAttribute('data-rail-at'))).toBeCloseTo(0.5, 3);
   expect(tagOf(root).textContent).toContain('50%');
 
   document.dispatchEvent(pointer('pointerup', SPAN / 2));
 
-  // Half of a 300 KB file: the last window a read can start begins one
-  // window's worth short of the end, at 275 424, so half way is 137 712 — not
-  // 150 000, because the ball's travel maps onto the offsets a window can
-  // actually start at, and not 40 000, because how much of the file is
-  // *loaded* is no longer part of that arithmetic. A span grows as the reader
-  // scrolls, and a rail whose bottom moved with it would be a control that
-  // changes meaning while a thumb is on it.
+  // Map travel to readable start offsets, ending at 275424 bytes for
+  // this 300000-byte file. Half travel therefore requests 137712, not 150000.
+  // Do not scale by the loaded span: its growth during scrolling must not
+  // change the meaning of a held rail control.
   expect(h.onJumpTo).toHaveBeenCalledWith(READ_PATH_MODEL, READ_PATH, (READER_TOTAL - WINDOW_TARGET_BYTES) / 2);
 });
 
@@ -356,13 +319,10 @@ test('a drag part way down asks for a proportionally smaller offset', () => {
   expect(h.onJumpTo).toHaveBeenCalledWith(READ_PATH_MODEL, READ_PATH, (READER_TOTAL - WINDOW_TARGET_BYTES) / 4);
 });
 
-// A tap on the ball, not a drag: a finger goes down and comes up without
-// travelling. The whole defence against it is that where the ball reports it
-// is and what a release at that fraction asks for are the *same* number — the
-// early return in `ask` compares them. Let those two expressions disagree and
-// an ordinary tap throws the span away and refetches somewhere else entirely,
-// which walks the reader off what it was reading a tap at a time. Every other
-// test here moves the pointer, so this is the one shape that catches it.
+// The position shown by the ball and the release offset must be inverse
+// calculations. Otherwise a stationary tap passes the early-return guard
+// in `ask`, discards the span and reloads at another position. Drag tests
+// alone cannot detect that regression.
 test('a tap on the ball that goes nowhere asks for nothing and moves nothing', () => {
   const root = measurable(mount(reading({ offset: 60_000 })));
   const wasAt = ballOf(root).getAttribute('data-rail-at');
@@ -372,19 +332,13 @@ test('a tap on the ball that goes nowhere asks for nothing and moves nothing', (
 
   expect(h.onJumpTo).not.toHaveBeenCalled();
   expect(ballOf(root).getAttribute('data-rail-at')).toBe(wasAt);
-  // And the text is still there: `ask` replaces the whole body with a waiting
-  // line, so a span taken away is what this looks like on screen.
+  // An unintended `ask` would replace the text with its waiting line.
   expect((root.querySelector('[data-reader-text]') as HTMLElement)?.textContent)
     .toContain('canonicalize');
 });
 
-/* ---------------------------------------------------------------------------
- * Where the ball points once the reader has scrolled
- * ------------------------------------------------------------------------- */
-
-/** A span of `count` whole windows, each carrying the line it starts on.
- *  `first_line` is a round hundred per window so a tag can be read at a
- *  glance and cannot be confused with an offset. */
+// Use first-line numbers in hundreds to distinguish them readily
+// from the byte offsets in these windows.
 const scrolledSpan = (count: number): FileSpanView => span(
   Array.from({ length: count }, (_, i) => ({
     offset: i * WINDOW_TARGET_BYTES,
@@ -394,20 +348,11 @@ const scrolledSpan = (count: number): FileSpanView => span(
   })),
 );
 
-/** Gives the scroller and its windows the geometry jsdom has none of, and
- *  then scrolls it.
- *
- *  Declared rather than measured, the same trade `measurable()` above makes
- *  for the rail: jsdom reports zero for every rect, and what these tests are
- *  about is the arithmetic from "which window is on screen" to "where the ball
- *  points". Each window is given a thousand pixels, so a `scrollTop` of
- *  `n * 1000` puts window `n` at the top of the viewport — which real WebKit
- *  answers for real in `pwa/test/device/stories-reader.test.ts`, where none of
- *  this is stubbed.
- *
- *  A `scroll` event and not a re-render, because that is the path the product
- *  takes: scrolling schedules no render at all, so the ball would sit still
- *  between two windows arriving if the scroll listener did not move it. */
+// Supply 1000px per window because jsdom has no layout. A scroll position
+// of `n * 1000` places window `n` at the viewport top. The device story
+// in `pwa/test/device/stories-reader.test.ts` uses real WebKit geometry.
+// Dispatch `scroll` without rendering: product scrolling schedules no
+// render, so the listener must move the ball between window arrivals.
 function scrollTo(root: HTMLElement, topWindow: number): HTMLElement {
   const sc = scrollerOf(root);
   Object.defineProperty(sc, 'clientHeight', { value: 500, configurable: true });
@@ -420,12 +365,9 @@ function scrollTo(root: HTMLElement, topWindow: number): HTMLElement {
   return root;
 }
 
-// The defect this is written against, and the reason it could exist at all:
-// while the reader held one window, the top of the span *was* where the reader
-// was, and the ball read `spanLo`. The span now grows downward as the operator
-// scrolls and eviction blanks a window's text without moving the span's start,
-// so `spanLo` stays at zero all the way through a large file — the ball pinned
-// at the top of its track and the tag reading `line 1 · 0%` at the last line.
+// The span start stays at zero as windows append and evicted text
+// becomes spacers. Using `spanLo` for position would keep the ball
+// at the top and report line 1 even at the end of a large file.
 test('the ball reports where the reader has scrolled to, not where the span begins', () => {
   const root = measurable(mount(view({ file: scrolledSpan(12) })));
   expect(Number(ballOf(root).getAttribute('data-rail-at'))).toBeCloseTo(0, 3);
@@ -434,17 +376,13 @@ test('the ball reports where the reader has scrolled to, not where the span begi
 
   const at = 3 * WINDOW_TARGET_BYTES / (READER_TOTAL - WINDOW_TARGET_BYTES);
   expect(Number(ballOf(root).getAttribute('data-rail-at'))).toBeCloseTo(at, 3);
-  // And the tag names the line at the top of the gutter, not the first line of
-  // the file. A ball that moved while the words beside it did not would be the
-  // same lie in the other direction.
+  // Update the tag with the visible line and percentage as well as the ball.
   expect(tagOf(root).textContent).toContain('line 301');
   expect(tagOf(root).textContent).toContain(`${Math.round(at * 100)}%`);
 });
 
-// The inverse `ask` depends on, now around the *visible* offset rather than
-// the top of the span. The tap story above pins it where nothing is
-// measurable; this pins it where the two numbers actually differ, which is
-// every moment after the operator has scrolled.
+// After scrolling, visible offset differs from span start. The stationary
+// tap guard must compare with the visible offset in this case too.
 test('a tap on the ball after scrolling still asks for nothing', () => {
   const root = scrollTo(measurable(mount(view({ file: scrolledSpan(12) }))), 5);
   const wasAt = ballOf(root).getAttribute('data-rail-at');
@@ -456,14 +394,12 @@ test('a tap on the ball after scrolling still asks for nothing', () => {
   expect(ballOf(root).getAttribute('data-rail-at')).toBe(wasAt);
 });
 
-// The end of the file is where the inverse is hardest to keep: the last window
-// begins past the last offset a ball can ask for, so the position is clamped
-// into the travel — and the guard has to compare against the clamped number,
-// or a tap at the foot of the rail asks for an offset the ball is not at and
-// throws the reader back up the file.
+// Clamp the visible position to the last readable start offset before
+// comparing it with a release. Otherwise a stationary tap at the end
+// would discard the span and move the reader backward.
 test('at the end of a file the ball is at the foot of the rail, and a tap there asks for nothing', () => {
-  // Thirteen windows reaches 319 488 bytes, past the 275 424 a ball can point
-  // at, so the last one is beyond the travel by construction.
+  // Thirteen windows cover 319488 bytes. The final window starts
+  // beyond the rail's maximum start offset of 275424.
   const root = scrollTo(measurable(mount(view({ file: scrolledSpan(13) }))), 12);
   expect(Number(ballOf(root).getAttribute('data-rail-at'))).toBeCloseTo(1, 3);
   expect(tagOf(root).textContent).toContain('line 1201');
@@ -474,11 +410,9 @@ test('at the end of a file the ball is at the foot of the rail, and a tap there 
   expect(h.onJumpTo).not.toHaveBeenCalled();
 });
 
-// The other half of the same rule, and the reason the offset is not simply
-// computed from a rect: with no measurable travel the control cannot know
-// where it was carried, so it asks for nothing. Asking for offset 0 — the
-// arithmetic a zero span produces on its own — would silently throw the
-// operator back to the top of the file every time.
+// Without measurable travel, no drag offset can be calculated.
+// Request nothing instead of deriving zero and resetting the reader
+// to the start of the file.
 test('a rail with no measurable travel refuses the gesture rather than asking for offset 0', () => {
   const root = mount(reading({ offset: 60_000 }));
   drag(root, 120);
@@ -488,23 +422,17 @@ test('a rail with no measurable travel refuses the gesture rather than asking fo
 test('a window from the middle of a file is drawn, with the ball where it starts', () => {
   const root = mount(reading({ offset: 60_000, text: 'fn first_line(file: &mut File) {\n' }));
 
-  // The ball reports where the reader is over the offsets a read can start at
-  // — 60 000 of a possible 275 424 — computed from `total` and the span, which
-  // are real numbers here where geometry is not. *Here* that is the top of the
-  // span, because nothing in this fixture is measurable and `railOffset` falls
-  // back to it; the scrolled cases above are where the two differ. Over the
-  // travel and not over `total` because this has to be the exact inverse of
-  // the offset a release asks for.
+  // With no geometry, `railOffset` falls back to span start, 60000.
+  // Normalize by the readable start-offset range of 275424, not total
+  // file size, so a release is the exact inverse of ball placement.
   expect(Number(ballOf(root).getAttribute('data-rail-at')))
     .toBeCloseTo(60_000 / (READER_TOTAL - WINDOW_TARGET_BYTES), 3);
   expect((root.querySelector('[data-reader-text]') as HTMLElement).textContent)
     .toContain('fn first_line');
 });
 
-// The reader holds a run of the file, not the last window that arrived. The
-// failing state this is written against is a body rebuilt from one window: the
-// operator scrolls, the next window lands, and what they were reading is
-// replaced by what comes after it rather than joined to it.
+// Append new windows to the held text. Rebuilding from only the latest
+// window would replace what the operator was reading on every response.
 test('every window the reader holds is drawn, in the order they sit in the file', () => {
   const root = mount(view({
     file: span([
@@ -516,24 +444,21 @@ test('every window the reader holds is drawn, in the order they sit in the file'
   expect(drawn.map((w) => w.getAttribute('data-reader-window'))).toEqual(['0', '9']);
   expect(root.querySelector('[data-reader]')?.textContent).toContain('the top');
   expect(root.querySelector('[data-reader]')?.textContent).toContain('the next');
-  // Each window numbers from its own first line, so the numbers keep counting
-  // across the join rather than starting again at the second window.
+  // Continue line numbers from each window's own `first_line` across the join.
   expect(Array.from(root.querySelectorAll('[data-reader-line]')).map((n) => n.textContent))
     .toEqual(['1', '2']);
 });
 
-// Asking for the next window must not take away the one being read: that is
-// the whole difference between a reader that grows and one that pages.
+// Keep the current text readable while requesting the next window.
 test('a window in flight waits under the text rather than in place of it', () => {
   const root = mount(reading({ loading: true }));
   expect(root.querySelector('[data-reader-text]')?.textContent).toContain('canonicalize');
   expect(root.querySelector('[data-reader-loading]')).not.toBeNull();
 });
 
-// The server counts lines up to a ceiling and stops. Above it `first_line` is
-// absent — absent rather than zero, because a 1-based line number has no value
-// meaning "unknown" — and the reader shows how far through the file it is
-// instead of pretending to a number it was not given.
+// Above the server's line-counting ceiling, `first_line` is absent.
+// Zero cannot mean unknown for one-based line numbers. Show a percentage
+// instead of inventing a line number.
 test('line numbers where the server counted them, a percentage where it did not', () => {
   const root = mount(reading({ offset: 60_000, first_line: 4_190, text: 'a\nb\nc\n' }));
 
@@ -543,23 +468,21 @@ test('line numbers where the server counted them, a percentage where it did not'
 
   renderFiles(root, reading({ offset: 60_000, text: 'a\nb\nc\n' }), h);
   expect(root.querySelector('[data-reader-line]')).toBeNull();
-  // 60 000 of a 275 424 scrub span (READER_TOTAL − WINDOW_TARGET_BYTES) is
-  // ~21.8%, which rounds to 22.
+  // The fraction 60000 / 275424 rounds to 22%.
   expect(tagOf(root).textContent).toBe('22%');
 });
 
-// `refused` is set instead of `text`. Each word gets its own sentence, chosen
-// here rather than sent by the server — and a screen with the sentence missing
-// is the defect: a reader showing nothing at all says the app broke, when what
-// happened is that the file is a PNG.
+// A refusal replaces text and must explain why the reader is empty.
+// The client maps refusal words to sentences, including `not_text`
+// for binary files such as PNGs.
 test('each refusal word has its own sentence, and not_text does not leave an empty reader', () => {
   const root = mount(reading({ refused: 'not_text', total: 24_576 }));
   const banner = root.querySelector('[data-reader-refused]') as HTMLElement;
   expect(banner.getAttribute('data-reader-refused')).toBe('not_text');
   expect(banner.textContent).toBe('Not a text file.');
   expect(root.querySelector('[data-reader-text]')).toBeNull();
-  // Not an empty screen: the sentence, and how big the file is. No paragraph
-  // about extensions: the approved line is the whole answer.
+  // Keep the size beside the approved refusal sentence without extra
+  // explanation about extensions.
   expect(root.querySelector('.reader-note')?.textContent).toBe('24 KB.');
   expect(root.textContent).not.toMatch(/extension/);
 
@@ -571,16 +494,14 @@ test('each refusal word has its own sentence, and not_text does not leave an emp
   const tooLarge = (root.querySelector('[data-reader-refused]') as HTMLElement).textContent!;
   expect(tooLarge).not.toBe(unreadable);
 
-  // A word this build has no sentence for still says something, rather than
-  // rendering the wire word or nothing at all.
+  // Use a readable fallback for unknown refusal words.
   renderFiles(root, reading({ refused: 'a_word_from_a_newer_server' }), h);
   const unknown = (root.querySelector('[data-reader-refused]') as HTMLElement).textContent!;
   expect(unknown.length).toBeGreaterThan(10);
   expect(unknown).not.toContain('a_word_from_a_newer_server');
 });
 
-// The listing screen's rule, on the screen that opens on top of it: opening a
-// file must not replace the input the operator is typing a path into.
+// Opening a file must preserve the focused path input and its partial text.
 test('opening the reader leaves the half-typed path, and the keyboard, alone', () => {
   const root = mount(view());
   const input = pathField(root);
@@ -595,24 +516,35 @@ test('opening the reader leaves the half-typed path, and the keyboard, alone', (
   expect(document.activeElement).toBe(after);
 });
 
-// The way out of the reader is the folder it was opened from, not the chat.
-test('the reader’s way back is the folder the file is in', () => {
+// The reader's Back has its own handler: the model decides where it goes.
+test('the reader’s way back is its own, labelled Files unless told where it goes', () => {
   const root = mount(reading());
-  (root.querySelector('[data-files-back]') as HTMLButtonElement).click();
-  expect(h.onListDir).toHaveBeenCalledWith('dotfiles-db55', 'crates/tunel-cp/src');
+  const back = root.querySelector('[data-files-back]') as HTMLButtonElement;
+  expect(back.textContent).toBe('Files');
+  back.click();
+  expect(h.onReaderBack).toHaveBeenCalledOnce();
+  expect(h.onListDir).not.toHaveBeenCalled();
   expect(h.onCloseFiles).not.toHaveBeenCalled();
+  renderFiles(root, { ...reading(), readerBack: 'Chat' }, h);
+  expect(back.textContent).toBe('Chat');
 });
 
-// A gesture nobody can perform is not an affordance. The rail is a `role`
-// rather than a native control, so the keyboard path is its own code and its
-// own test.
+test('a file too large to edit says so above its text', () => {
+  const root = mount({ ...reading(), file: { ...reading().file!, tooLargeToEdit: true } });
+  expect(root.querySelector('[data-too-large-to-edit]')!.textContent)
+    .toBe('This file is too large to edit on the phone.');
+  renderFiles(root, reading(), h);
+  expect(root.querySelector('[data-too-large-to-edit]')).toBeNull();
+});
+
+// The rail uses an ARIA role rather than a native control, so keyboard
+// movement needs its own implementation and test.
 test('the keyboard moves through the file a window at a time', () => {
   const root = mount(reading({ offset: 20_000 }));
   const ball = ballOf(root);
 
-  // One window per press, sized by what a read comes back with — not by how
-  // much of the file happens to be loaded, or a span grown by scrolling would
-  // make each press jump further than the last.
+  // Step by `WINDOW_TARGET_BYTES`, independent of the growing loaded span,
+  // so successive key presses do not jump farther.
   ball.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
   expect(h.onJumpTo).toHaveBeenCalledWith(READ_PATH_MODEL, READ_PATH, 20_000 + WINDOW_TARGET_BYTES);
 
@@ -620,16 +552,10 @@ test('the keyboard moves through the file a window at a time', () => {
   expect(h.onJumpTo).toHaveBeenCalledWith(READ_PATH_MODEL, READ_PATH, 0);
 });
 
-// ---------------------------------------------------------------------------
-// The reader as a span: what makes an ordinary file readable by scrolling
-// alone, with the rail left for the files that are too big to scroll.
-//
-// jsdom reports zero for every measurement and lays nothing out, so every
-// geometry these stories depend on is stated by `giveGeometry` rather than
-// measured. What that leaves out — momentum scrolling, a real scroll height,
-// the correction a prepend makes to `scrollTop` — is the device layer's.
+// Supply reader geometry through `giveGeometry` because jsdom has no
+// layout. Momentum, real scroll height and prepend corrections to
+// `scrollTop` require the device layer.
 
-/** The reader for one file, holding exactly the windows it is given. */
 const readerView = (
   over: { total: number; windows: readonly LoadedWindow[] } & Partial<FileSpanView>,
 ): FilesView => ({
@@ -639,8 +565,7 @@ const readerView = (
   file: { path: 'f.md', prefix: [], deadTop: false, deadBottom: false, ...over },
 });
 
-/** More windows than the reader may keep text for, so an idle pass has
- *  something to evict. */
+// Exceed the retained-text limit so an idle pass has windows to evict.
 const bigSpan = (): { total: number; windows: readonly LoadedWindow[] } => ({
   total: 400_000,
   windows: Array.from({ length: 40 }, (_, i) => (
@@ -651,15 +576,13 @@ const bigSpan = (): { total: number; windows: readonly LoadedWindow[] } => ({
 const scrollerOf = (root: HTMLElement) =>
   root.querySelector('[data-reader-scroll]') as HTMLElement;
 
-/** One window at the top of the file. The tests below are only about
- *  `total` — whether the rail is drawn at all — so the window itself is
- *  otherwise irrelevant and kept minimal. */
+// Use a minimal first window because these tests vary only total size
+// to decide whether the rail appears.
 const w0 = (): LoadedWindow => ({ offset: 0, length: 100, text: 'x' });
 
 describe('when the rail is drawn', () => {
-  // The complaint this round exists for, as a number: a large Markdown file
-  // of 33,932 bytes and must reach its end with one scrolling
-  // control.
+  // The reported 33932-byte Markdown file must be readable through one
+  // scrolling control without a rail.
   it('draws no rail for a file of 33,932 bytes', () => {
     expect(mount(readerView({ total: 33_932, windows: [w0()] }))
       .querySelector('[data-reader-rail]')).toBe(null);
@@ -686,16 +609,12 @@ describe('the reader as a span', () => {
       .map((b) => b.getAttribute('data-reader-window'))).toEqual(['0', '20']);
   });
 
-  // The app re-renders on every frame it receives, and a resident streaming
-  // output while the operator reads a file is the ordinary case — so this runs
-  // dozens of times a second with nothing about the file having changed. One
-  // window was a handful of nodes; a span is up to `MAX_LOADED_WINDOWS` of
-  // them, one `.rline` per line, and rebuilding that under a finger is the same
-  // jank the idle timer exists to keep away from a moving gesture.
-  //
-  // Node identity is the assertion, because a rebuild leaves a screen that
-  // looks identical: the row is either the one that was there or a replacement
-  // for it.
+  // Incoming trace frames can arrive dozens of times a second while the operator
+  // reads an unchanged file. The app coalesces their redraws into animation frames.
+  // Rebuilding up to `MAX_LOADED_WINDOWS` of line nodes would disrupt
+  // scrolling despite unchanged content, defeating the idle timer's protection
+  // against DOM changes during a gesture. Check node identity because
+  // a replacement would look identical.
   it('leaves the text where it is when a re-render draws the same span', () => {
     const windows: readonly LoadedWindow[] = [
       { offset: 0, length: 20, text: 'first\nsecond\n', first_line: 1 },
@@ -706,8 +625,7 @@ describe('the reader as a span', () => {
     renderFiles(root, readerView({ total: 40, windows }), h);
     expect(root.querySelector('[data-reader-window="0"]')).toBe(row);
 
-    // And a real change still lands in the frame it arrives in, rather than
-    // waiting for the reader to be still.
+    // Apply changed windows immediately, without waiting for scrolling to stop.
     renderFiles(root, readerView({ total: 40, windows: [
       ...windows, { offset: 20, length: 20, text: 'third\n', first_line: 3 },
     ] }), h);
@@ -726,12 +644,9 @@ describe('the reader as a span', () => {
     expect(sp.textContent).toBe('');
   });
 
-  // The size is the only fact left about a file that was refused, and `total`
-  // comes off every answer including a refusal's — a file being appended to is
-  // the ordinary case, and `too_large` is the refusal it earns twice. So the
-  // same word at the same path is not the same screen, and a body drawn against
-  // a signature that leaves `total` out keeps the first byte count beside the
-  // second refusal.
+  // Refusals include file size, which may change as a file grows.
+  // Include `total` in the render signature or a repeated `too_large`
+  // refusal at the same path would retain the old byte count.
   it('redraws a second refusal that names a different size', () => {
     const refused = (total: number) =>
       readerView({ total, windows: [], refused: 'too_large' });
@@ -745,9 +660,8 @@ describe('the reader as a span', () => {
     expect(shown).not.toContain(fileSize(24_576));
   });
 
-  // jsdom fixes every measurement at zero, so without this guard the reader is
-  // "near" the top and the bottom of every file at once — which with eviction
-  // is a prepend/append loop that never terminates.
+  // Zero geometry would make both file edges appear near at once,
+  // causing an endless prepend/append loop with eviction.
   it('asks for nothing while it has no height', () => {
     const spy = vi.fn();
     mountWith({ ...h, onReadWindow: spy },
@@ -779,12 +693,9 @@ describe('the reader as a span', () => {
     expect(spy).toHaveBeenCalledWith('m1', 'f.md', 0);
   });
 
-  // The order above cannot be read off that story alone: a span starting at
-  // offset 0 has nothing above it, so the edge answers `null` there whichever
-  // way round the two are asked. This is the case where both have an answer —
-  // a hole under the reader's eyes and an edge they are approaching — and the
-  // hole is the one that wins, because it is the part of the file they are
-  // looking at right now.
+  // A span at zero cannot test refill priority because no prepend exists.
+  // Use a nonzero span with both a visible spacer and an available edge
+  // request, then prioritize refilling the text currently on screen.
   it('prefers a spacer under the eye to the edge it is approaching', () => {
     const spy = vi.fn();
     const root = mountWith({ ...h, onReadWindow: spy }, readerView({ total: 100000, windows: [
@@ -800,12 +711,9 @@ describe('the reader as a span', () => {
     expect(spy).not.toHaveBeenCalledWith('m1', 'f.md', 0);
   });
 
-  // A rail jump lands a span that starts wherever the ball asked for, and the
-  // reader is at the top of it because that is where every span is drawn from.
-  // Reaching for the window above it on sight walks the jump backwards: the
-  // ball is placed at the top of the span, so a span that grows upwards slides
-  // the ball away from where the finger just let it go. Only a scroll says the
-  // operator wants what is above.
+  // A rail jump starts the viewport at the new span's first line.
+  // Immediately prepending would move the ball backward from its release
+  // position. Require a scroll event before loading above the new span.
   it('does not reach above a span it has only just been given', () => {
     const spy = vi.fn();
     const handlers = { ...h, onReadWindow: spy };
@@ -814,16 +722,15 @@ describe('the reader as a span', () => {
     const sc = scrollerOf(root);
     giveGeometry(sc, { clientHeight: 600, scrollHeight: 2000, scrollTop: 0 });
 
-    renderFiles(root, held, handlers);   // a heartbeat, with the geometry known
+    renderFiles(root, held, handlers);   // Simulate a redraw after layout becomes measurable.
     expect(spy).not.toHaveBeenCalled();
 
     sc.dispatchEvent(new Event('scroll'));
     expect(spy).toHaveBeenCalledWith('m1', 'f.md', 0);
   });
 
-  // Downwards is not the same claim. A file whose text does not fill the screen
-  // it was opened on has reached its own end with nothing left to scroll, so
-  // the gesture that would ask for the rest is never coming.
+  // If loaded text does not fill the viewport, no downward scroll is
+  // possible. Append without a gesture to make the rest of the file reachable.
   it('fills a screen the file did not fill, with no gesture at all', () => {
     const spy = vi.fn();
     const handlers = { ...h, onReadWindow: spy };
@@ -846,9 +753,8 @@ describe('the reader as a span', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  // The defect this closes: a refusal at the edge of a span that already has
-  // text used to leave the reader looking merely stuck, with nothing on
-  // screen saying why or what to do about it.
+  // A refused edge must explain the stopped loading while retaining
+  // the text already available.
   it('says the operator\'s sentence at a dead edge, with the text that is already held still on screen', () => {
     const spy = vi.fn();
     const root = mountWith({ ...h, onReadWindow: spy }, readerView({
@@ -859,10 +765,8 @@ describe('the reader as a span', () => {
     expect(sc.textContent).toContain('still readable up to here');
     expect(sc.textContent).toContain('Either try to reload the file or the file is corrupted.');
 
-    // Four more scrolls past the dead edge draw no further ask, and the
-    // sentence stays exactly what it was — this is the "asked once and not
-    // again" property the story pins, checked here at the view rather than
-    // through the whole stack.
+    // Repeated scrolls at a refused edge must neither request again
+    // nor change the explanation. This checks the view-side guard.
     giveGeometry(sc, { clientHeight: 600, scrollHeight: 2000, scrollTop: 1500 });
     for (let i = 0; i < 4; i += 1) sc.dispatchEvent(new Event('scroll'));
     expect(spy).not.toHaveBeenCalled();
@@ -880,11 +784,8 @@ describe('the reader as a span', () => {
     expect(sc.textContent).toContain('held from the middle');
   });
 
-  // The waiting line goes at the end that was asked for. Below the span it is
-  // an answer to "what comes next"; above it, it is an answer to "what came
-  // before" — and a spinner drawn at the foot of the screen for a window being
-  // fetched off the top says the reader is loading in the direction the
-  // operator is not travelling.
+  // Place loading status at the requested edge so its direction agrees
+  // with the operator's scrolling direction.
   it('waits at the end it asked from', () => {
     const held: LoadedWindow[] = [{ offset: 24576, length: 9000, text: 'held\n' }];
     const waiting = (root: HTMLElement) => {
@@ -895,8 +796,7 @@ describe('the reader as a span', () => {
       };
     };
 
-    // Off the top: a scroller at rest against its first line asks for what
-    // comes before the span.
+    // Scrolling at the top requests the preceding window.
     const up = vi.fn();
     const upHandlers = { ...h, onReadWindow: up };
     const above = mountWith(upHandlers, readerView({ total: 100000, windows: held }));
@@ -906,7 +806,6 @@ describe('the reader as a span', () => {
     renderFiles(above, readerView({ total: 100000, windows: held, loading: true }), upHandlers);
     expect(waiting(above)).toEqual({ first: true, last: false });
 
-    // Off the bottom: the same span, approached from the other end.
     const down = vi.fn();
     const downHandlers = { ...h, onReadWindow: down };
     const below = mountWith(downHandlers, readerView({ total: 100000, windows: held }));
@@ -925,29 +824,27 @@ describe('the reader as a span', () => {
     giveGeometry(sc, { clientHeight: 600, scrollHeight: 90000, scrollTop: 40000 });
     sc.dispatchEvent(new Event('scroll'));
     vi.advanceTimersByTime(100);
-    sc.dispatchEvent(new Event('scroll'));   // still moving: the timer restarts
+    sc.dispatchEvent(new Event('scroll'));   // The next scroll restarts the idle timer.
     vi.advanceTimersByTime(100);
     expect(spy).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(60);              // 150ms of stillness
+    vi.advanceTimersByTime(60);              // The elapsed idle interval is now 160ms, beyond the 150ms threshold.
     expect(spy).toHaveBeenCalled();
     vi.useRealTimers();
   });
 });
 
-// jsdom reports zero for every measurement; these are the four the reader
-// reads, redefined per element. `writable` because one of them is written as
-// well as read — a prepend corrects `scrollTop` in the frame it inserts, and a
-// property redefined as a bare value throws where a real element assigns.
+// Supply the geometry jsdom cannot measure. Keep properties writable
+// because prepending assigns `scrollTop` in its insertion frame.
+// A read-only stub would throw where a real element allows assignment.
 function giveGeometry(el: HTMLElement, m: Record<string, number>) {
   for (const [k, v] of Object.entries(m)) {
     Object.defineProperty(el, k, { configurable: true, writable: true, value: v });
   }
 }
 
-// The operator's (a): the red line under the path carries the 44px ×. No
-// nonce reaches this screen, so a dismissal belongs to one spell of the error
-// being on screen: it stays away through redraws, and the same refusal after a
-// new ask — which clears the error first — shows again.
+// The path error needs the common 44px dismiss control. With no nonce,
+// dismissal lasts for one continuous appearance: redraws stay hidden,
+// but a new request clears the error and permits the same refusal again.
 test('a refusal under the path can be put away, and comes back after asking again', () => {
   const said = 'That folder is outside the allowed area.';
   const root = mount(view({ error: said }));
@@ -955,9 +852,20 @@ test('a refusal under the path can be put away, and comes back after asking agai
   expect(line.textContent).toBe(said);
   (line.querySelector('[data-dismiss]') as HTMLElement).click();
   expect(root.querySelector('[data-files-error]')).toBeNull();
-  renderFiles(root, view({ error: said }), h); // a heartbeat
+  renderFiles(root, view({ error: said }), h); // Simulate an unrelated redraw.
   expect(root.querySelector('[data-files-error]')).toBeNull();
-  renderFiles(root, view({ loading: true }), h); // asked again
-  renderFiles(root, view({ error: said }), h); // and refused again
+  renderFiles(root, view({ loading: true }), h);
+  renderFiles(root, view({ error: said }), h);
   expect(root.querySelector('[data-files-error]')?.textContent).toBe(said);
+});
+
+test('a row that opens in the editor is named Open, a PDF View, a folder Open', () => {
+  const root = mount(view({
+    entries: [entry({ name: 'bin', kind: 'dir' }), entry({ name: 'read.rs' }), entry({ name: 'a.pdf' })],
+  }));
+  const label = (name: string) =>
+    root.querySelector(`[data-entry="${name}"] .rowhit`)!.getAttribute('aria-label');
+  expect(label('read.rs')).toBe('Open read.rs');
+  expect(label('bin')).toBe('Open bin');
+  expect(label('a.pdf')).toBe('View a.pdf');
 });

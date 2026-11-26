@@ -1,11 +1,7 @@
 // @vitest-environment jsdom
-//
-// The shell's half of confirming a deploy: `run()` feeds each connection's
-// frames to the deploy model's watch and does what it asks, and draws a
-// result that arrived with no card as a status line on the landing.
-//
-// `Conn` is mocked so frames and link states can be driven directly. The
-// views are real: the status line is asserted on the DOM.
+// Verify `run()` passes connection frames to the deploy model, executes confirmation
+// effects, and displays a result without a card on the landing. Mock the connection and
+// inspect real view DOM.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
@@ -34,7 +30,7 @@ vi.mock('../src/conn.js', () => ({
   },
 }));
 
-// `vitest.config.ts` defines `__BUILD_ID__` as this.
+// Matches the `__BUILD_ID__` definition in `vitest.config.ts`.
 const OURS = 'tunel-shell-under-test';
 
 beforeEach(() => {
@@ -49,7 +45,6 @@ afterEach(() => {
   Reflect.deleteProperty(navigator, 'serviceWorker');
 });
 
-// Every app a test opens is stopped after it (see the helper).
 const opened = stopsAppsAfterEach();
 
 function deliver(frame: Frame): void {
@@ -57,8 +52,8 @@ function deliver(frame: Frame): void {
   vi.runAllTimers();
 }
 
-// Without running every timer: a card's own expiry timer is one of them, and
-// running it would take away the stale card this story needs on screen.
+// Do not run every timer: expiring the card would remove the stale card required by
+// this scenario.
 async function deliverNow(frame: Frame): Promise<void> {
   mocks.onCb!({ kind: 'frame', frame });
   await vi.advanceTimersByTimeAsync(1000);
@@ -88,12 +83,11 @@ async function openApp(): Promise<HTMLElement> {
   return root;
 }
 
-// Property: on the new build, awaiting plus a models frame sends one commit,
-// and a reconnect with the request still awaiting sends it again. The result,
-// arriving with no card, is drawn as a status line in the exact sentence.
-// Mutation: drop the `commitSaw` call from `conn.on` in `app.ts` — no commit
-// is sent. Mutation: drop the `drawDeployStatus` call — the status query
-// finds nothing.
+// A candidate build confirms after receiving both `awaiting_commit` and a models frame,
+// once per connection. Reconnect must permit another confirmation. Check the status
+// line's wording on the landing when no card is present.
+// Mutations: omit `commitSaw` from the `app.ts` connection dispatcher and no commit is
+// sent. Omit `drawDeployStatus` and the status query finds no line.
 test('the new app confirms once per connection and draws the result with no card', async () => {
   const root = await openApp();
   deliver(result('awaiting_commit', OURS));
@@ -111,14 +105,12 @@ test('the new app confirms once per connection and draws the result with no card
   deliver(result('awaiting_commit', OURS));
   expect(mocks.commits).toEqual(['req-1', 'req-1']);
 
-  // Not through `deliver`: it runs every timer, which would run the one that
-  // puts the installed line away before it could be looked at.
+  // Avoid `deliver`, whose full timer advance would hide the installed line before the
+  // assertion.
   mocks.onCb!({ kind: 'frame', frame: { ...result('installed', OURS), seq: 2 } });
   vi.advanceTimersByTime(100);
   expect(root.querySelector('[data-deploy-status]')?.textContent).toContain('Update installed.');
 
-  // The fake clock reaches the delay: the line is gone on its own, and a
-  // replay of the same result on a later connection does not bring it back.
   vi.advanceTimersByTime(INSTALLED_VISIBLE_MS);
   expect(root.querySelector('[data-deploy-status]')).toBeNull();
   deliver({ ...result('installed', OURS), seq: 3 });
@@ -144,12 +136,10 @@ function visibility(state: 'visible' | 'hidden'): void {
   vi.advanceTimersByTime(100);
 }
 
-// Property: the 5 s clock and the memory start when the line is drawn on a
-// visible landing, not when the result arrives. Arriving inside a
-// conversation or in a hidden page, nothing is remembered and nothing is
-// timed; the line is drawn later and then lasts its full time.
-// Mutation: start the clock in `resultReceived` again — the line is already
-// gone when the operator returns.
+// Start the installed-line visibility interval only when it is drawn on a visible
+// landing.
+// Mutation: start it in `resultReceived`. The line is already gone when the operator
+// returns from a conversation or a hidden page, failing the visible-result check.
 test('an installed result that arrives out of sight is drawn later and expires 5 s after that', async () => {
   const root = await openApp();
   deliver(ONE_RESIDENT);
@@ -183,9 +173,10 @@ test('an installed result that arrives in a hidden page is drawn when the page i
   }
 });
 
-// Property: an app on another build sends nothing, and with a worker in
-// control asks it to update (the existing controllerchange listener reloads).
-// Mutation: send the commit regardless of the build — `commits` is not empty.
+// An app on another build must request a worker update instead of confirming. The
+// `controllerchange` listener reloads the updated app.
+// Mutation: send commit regardless of build. The `commits` array is no longer empty,
+// incorrectly confirming a build this device has not loaded.
 test('an old build never confirms, and updates its worker', async () => {
   let updates = 0;
   Object.defineProperty(navigator, 'serviceWorker', {
@@ -200,7 +191,9 @@ test('an old build never confirms, and updates its worker', async () => {
   await openApp();
   deliver(MODELS);
   deliver(result('awaiting_commit', 'tunel-shell-bbbbbbbbbbbb'));
-  for (let i = 0; i < 20; i++) await Promise.resolve(); // getRegistration().then(update)
+  for (let i = 0; i < 20; i++) await Promise.resolve(); // Allow the
+                                                        // `getRegistration().then(update)`
+                                                        // continuation to run.
   expect(mocks.commits).toEqual([]);
   expect(updates).toBe(1);
 });
@@ -215,12 +208,11 @@ function card(requestId: string, serial: number): Frame {
   };
 }
 
-// Property: a device still holding an older card (expired, cancelled, or
-// never approved here) draws another request's newer result as the status
-// line, failed-rollback warning included, and the stale card goes. An older
-// result leaves the card alone. Mutation: restore the unconditional drop of a
-// result whose request differs from the card's — no status line, no warning,
-// and the card stays.
+// Compare result serials even when request ids differ: a newer result replaces an
+// expired, cancelled or unapproved card and displays any rollback failure warning.
+// Older results must leave the card intact.
+// Mutation: drop every result whose request differs from the card's. No status line or
+// warning is drawn, and the stale card remains.
 test('a newer deploy\'s result supersedes a stale card, and its failure warning draws', async () => {
   const root = await openApp();
   await deliverNow(card('req-a', 3));
@@ -247,11 +239,10 @@ test('a newer deploy\'s result supersedes a stale card, and its failure warning 
     .toBe('Rollback failed. The previous build could not be restored.');
 });
 
-// The card's life is counted from when it arrives, so a phone clock that
-// disagrees with the server's, either way, neither takes a live card away nor
-// keeps a dead one. Mutation: compare `expires_at` with the phone's clock
-// (as the first version did): the card is gone at once with the server 10
-// minutes behind.
+// Measure card lifetime from arrival rather than comparing server expiry with the phone
+// clock.
+// Mutation: compare `expires_at` with the phone clock. The live card expires at once
+// with the server ten minutes behind. The opposite skew retains it too long.
 for (const skewMs of [-600_000, 600_000]) {
   test(`a card lives its own lifetime with the phone clock ${skewMs / 60_000} minutes off the server's`, async () => {
     const root = await openApp();

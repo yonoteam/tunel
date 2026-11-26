@@ -1,16 +1,14 @@
 //! The activity registry: one record per resident, and the `models` frame
 //! the phone renders as its activity map.
 //!
-//! The registry entry is written *before* the resident's process starts, so a
-//! running resident is always registered and the stop path is armed by
-//! construction.
+//! The registry entry is written *before* the resident's process starts, so
+//! every running resident has a record and the stop path can find its unit.
 //!
-//! More than one process writes this file — the daemon and the operator CLI —
-//! so a `Registry` holds an exclusive lock on a sibling lockfile for its whole
-//! lifetime. Loading, mutating and saving therefore happen as one unit against
-//! every other writer: without it a concurrent save overwrites a record it
-//! never read, and the record it drops carries the resident's unit name, which
-//! is what the stop path needs.
+//! The daemon and the operator CLI both write this file, so a `Registry` holds
+//! an exclusive lock on a sibling lockfile for its whole lifetime. Load, mutate
+//! and save are therefore one unit against every other writer. Without the
+//! lock, a concurrent save overwrites a record it never read, and the dropped
+//! record carries the resident's unit name, which the stop path needs.
 
 use crate::lifecycle::Step;
 use crate::lockfile::{self, FileLock};
@@ -61,197 +59,157 @@ pub struct ResidentRecord {
     pub state: ResidentState,
     pub last_trace_ts: u64,
     pub disk_bytes: u64,
-    /// Why the record is in the state it holds, where the state alone does not
-    /// say. It rides the activity map beside the state, so a resident that is
-    /// down for a reason the user did not choose can explain itself instead of
-    /// being one more row that says only "stopped".
+    /// Why the record is in its state, where the state alone does not say. It
+    /// is sent on the activity map beside the state, so a resident stopped for
+    /// a reason the operator did not choose shows that reason instead of only
+    /// "stopped".
     ///
-    /// Defaulted rather than required: this file is durable state, and a
-    /// registry written before this field existed must still load — a registry
-    /// that fails to parse takes every resident's unit name with it, which is
-    /// what the stop path needs.
+    /// Defaulted so that a registry written before this field existed still
+    /// loads. A registry that fails to parse loses every resident's unit name,
+    /// which the stop path needs. Every later field is defaulted for the same
+    /// reason.
     #[serde(default)]
     pub reason: Option<String>,
     /// When the resident was first registered, in ms since the epoch. The
-    /// activity map shows how long a session has been alive, which `state`
-    /// alone cannot say.
-    ///
-    /// Defaulted rather than required, like `reason`: this file is durable
-    /// state, and a registry written before this field existed must still
-    /// load. A registry that fails to parse takes every resident's unit name
-    /// with it, and that is what the stop path needs.
+    /// activity map shows from it how long a session has been alive.
+    /// Defaulted for the reason given on `reason`.
     #[serde(default)]
     pub created_at: u64,
-    /// When this record's *state* was written, in ms since the epoch —
-    /// distinct from `last_trace_ts`, which is when the resident last spoke.
+    /// When this record's *state* was written, in ms since the epoch. It
+    /// differs from `last_trace_ts`, which is when the resident last produced
+    /// a trace record.
     ///
-    /// The reconciliation pass ages records by this. A resident that keeps
-    /// working keeps refreshing `last_trace_ts`, so a state written and then
-    /// abandoned would look freshly written for as long as the resident stayed
-    /// busy, and nothing would ever come back to it.
+    /// The reconciliation pass ages records by this field. A busy resident
+    /// keeps refreshing `last_trace_ts`, so aging by that field would leave a
+    /// stale state looking fresh for as long as the resident stayed busy, and
+    /// the pass would never revisit it.
     ///
-    /// It is also the generation check that pass needs: it probes the launcher
-    /// outside the registry lock, and re-reading the same
-    /// `(state, state_since)` pair afterwards is how it avoids overwriting an
-    /// outcome that landed while it was probing.
+    /// The pass also uses it as a generation check. It probes the launcher
+    /// outside the registry lock and then requires the same
+    /// `(state, state_since)` pair before writing, so it does not overwrite an
+    /// outcome recorded while it was probing.
     ///
-    /// Defaulted rather than required: this file is durable state, and a
-    /// registry written before this field existed must still load. A registry
-    /// that fails to parse takes every resident's unit name with it, and that
-    /// is what the stop path needs.
+    /// Defaulted for the reason given on `reason`.
     #[serde(default)]
     pub state_since: u64,
-    /// Read from registries written before `state_since` existed: a handoff
-    /// that had declared its kill carried a value here and a completed one did
-    /// not, which is the only way to tell the two apart in an old file. That
-    /// distinction is now a state of its own — `HandingOff` against
-    /// `HandedOff` — so nothing writes this and nothing reads it after
-    /// `migrate`.
+    /// Read only from registries written before `state_since` existed. In
+    /// such a file a handoff whose kill was declared but not completed carries
+    /// a value here and a completed handoff does not, and this is the only way
+    /// to tell them apart. The distinction is now the pair of states
+    /// `HandingOff` and `HandedOff`, so nothing writes this field and nothing
+    /// reads it after `migrate`.
     ///
-    /// Never serialized, so a registry drops the field the first time anything
-    /// saves it, and every mutator clears it in memory as well.
+    /// Never serialized, so the first save drops it from the file, and every
+    /// mutator also clears it in memory.
     #[serde(default, rename = "declared_at", skip_serializing)]
     pub legacy_declared_at: Option<u64>,
-    /// The marks this record's transitions owe the trace and nothing has
-    /// written yet.
+    /// Lifecycle marks that this record's transitions require in the trace
+    /// and that no process has appended yet.
     ///
-    /// The transitions are performed by whichever process ran them — the daemon
-    /// for a stop from the phone, a one-shot CLI for `handoff` and
-    /// `stop --interrupt` — and a one-shot process must not write the trace: it
-    /// opens its own per-process sequence cache and holds no dial loop, so a
-    /// marker written from one collides on sequence and is never delivered
-    /// live. Recording what is owed is therefore separated from discharging it.
-    /// This is the record of the debt; the daemon alone pays it.
+    /// A transition runs in whichever process performed it: the daemon for a
+    /// stop from the phone, a one-shot CLI for `handoff` and
+    /// `stop --interrupt`. A one-shot process must not write the trace. It
+    /// opens its own per-process sequence cache and has no dial loop, so a
+    /// marker it wrote would collide on sequence with the daemon's and would
+    /// never be delivered live. The transition therefore records the pending
+    /// mark here, and only the daemon appends it to the trace and removes it.
     ///
-    /// It is written inside [`Registry::apply`], in the same save as the state
-    /// it describes, so the account is on disk before the process that caused
-    /// the transition can die.
+    /// [`Registry::apply`] writes it in the same save as the state it
+    /// describes, so the pending mark is on disk before the process that made
+    /// the transition can exit.
     ///
-    /// Defaulted rather than required, like `reason` and `state_since`: this
-    /// file is durable state, and a registry written before this field existed
-    /// must still load. A registry that fails to parse takes every resident's
-    /// unit name with it, and that is what the stop path needs.
+    /// Defaulted for the reason given on `reason`.
     #[serde(default)]
     pub marks_owed: Vec<Obligation>,
-    /// How far the harness's own transcript has been carried into the trace.
+    /// How far the harness's own transcript has been imported into the trace.
     ///
-    /// A session held at a keyboard is written to the harness's transcript and
-    /// nowhere else; the tunnel imports it when the session is picked back up.
-    /// Without a durable record of where the last import stopped, every
-    /// stop → terminal → pick-up cycle would carry the same words across again,
-    /// and the trace — which this round exists to make an account worth
-    /// trusting — would fill with duplicates of a conversation that happened
-    /// once.
+    /// A session held at a keyboard is written only to the harness's
+    /// transcript, and the tunnel imports it when the session is picked back
+    /// up. Without a durable record of where the last import stopped, every
+    /// stop, terminal and pick-up cycle would import the same text again and
+    /// fill the trace with duplicates.
     ///
-    /// Durable rather than in-memory for the same reason `marks_owed` is: the
-    /// daemon restarts, and a cursor it kept in memory would restart with it.
-    ///
-    /// Defaulted rather than required, like every field added to this record
-    /// since it shipped: a registry written before this existed must still
-    /// load, because a registry that fails to parse takes every resident's unit
-    /// name with it, and that is what the stop path needs.
+    /// Stored on disk because a cursor held in memory would be lost when the
+    /// daemon restarts. Defaulted for the reason given on `reason`.
     #[serde(default)]
     pub imported_through: Option<ImportCursor>,
-    /// A held period this record's pick-up owes the trace and nothing has
-    /// carried across yet.
+    /// A held period that this record's pick-up requires importing into the
+    /// trace and that no process has imported yet.
     ///
-    /// The same separation `marks_owed` carries, for the same reason and with
-    /// one addition. A pick-up is performed by whichever process ran it — the
-    /// daemon for a pick-up from the phone, the operator's own `tunel-cp
-    /// resume` for the command `handoff` prints — and a one-shot process must
-    /// not write the trace: it opens its own per-process sequence cache and
-    /// holds no dial loop, so records written from one collide on sequence with
-    /// the daemon's own and are never delivered live. Two records at one
-    /// sequence in a durable channel file is not a lost footnote — it is the
-    /// account of the session contradicting itself.
+    /// It is separated from the import for the reason given on `marks_owed`. A
+    /// pick-up runs in whichever process performed it: the daemon for a
+    /// pick-up from the phone, the operator's `tunel-cp resume` for the
+    /// command `handoff` prints. A one-shot process must not write the trace,
+    /// because records it wrote would collide on sequence with the daemon's
+    /// and would never be delivered live. Two records at one sequence in a
+    /// durable channel file make the session's trace contradict itself.
     ///
-    /// The addition is why this cannot simply be skipped in a one-shot process:
-    /// the `Launched` that follows it restamps `state_since`, which is the
-    /// lower bound of the very period being imported. A pick-up that declined
-    /// to import would move that bound past the keyboard's conversation and
-    /// make it unimportable forever. So the bound is captured here, under the
-    /// registry lock, in the transaction that moves the state — and the daemon
-    /// imports from it whenever it next looks.
+    /// A one-shot process cannot skip the import either. The `Launched` event
+    /// that follows restamps `state_since`, which is the lower bound of the
+    /// held period. Moving that bound without recording the period would put
+    /// the keyboard conversation out of reach of every later import. The bound
+    /// is therefore captured here, under the registry lock, in the
+    /// transaction that changes the state, and the daemon imports from it on
+    /// its next drain.
     ///
-    /// Defaulted rather than required, like every field added to this record
-    /// since it shipped: a registry written before this existed must still
-    /// load, because a registry that fails to parse takes every resident's unit
-    /// name with it, and that is what the stop path needs.
+    /// Defaulted for the reason given on `reason`.
     #[serde(default)]
     pub import_owed: Option<ImportOwed>,
-    /// Which harness this resident is running, so the launcher, the pick-up
-    /// path and the activity map can each ask the record instead of assuming
-    /// the only harness that existed when they were written.
+    /// The harness this resident runs, read by the launcher, the pick-up path
+    /// and the activity map.
     ///
-    /// Defaulted rather than required, like every field added to this record
-    /// since it shipped: a registry written before this existed must still
-    /// load, because a registry that fails to parse takes every resident's unit
-    /// name with it, and that is what the stop path needs. A record that says
-    /// nothing is a Claude record — when it was written that was the only
-    /// choice there was.
+    /// Defaulted for the reason given on `reason`. A record without the field
+    /// is a Claude record, because Claude was the only harness when such
+    /// records were written.
     #[serde(default)]
     pub harness: proto::harness::Harness,
-    /// The last turn this tunnel watched from beginning to end.
+    /// The last turn the tunnel delivered live from start to completion.
     ///
-    /// A harness whose held period comes back as turns needs a second bound
-    /// besides the cursor, exactly as a transcript import does: without one,
-    /// the first pick-up of a session carries across the whole conversation the
-    /// tunnel already delivered live. The bound is a *turn* and not an item
-    /// because a turn id is the one identity that survives the live/resumed
-    /// boundary — the same message arrives under one id live and another in
-    /// resumed history, so an entry written from a live item id would never
-    /// match anything and the loss would be silent.
+    /// A harness whose held period is read back as turns needs this bound in
+    /// addition to the cursor. Without it, the first pick-up of a session
+    /// imports the whole conversation the tunnel already delivered live. The
+    /// bound is a turn id and not an item id because only the turn id is the
+    /// same live and in resumed history. A message has one item id live and
+    /// another in resumed history, so a bound taken from a live item id would
+    /// match nothing, and the import would lose turns without any error.
     ///
-    /// Absent does not mean "carry everything": a record stopped before this
+    /// Absent does not mean "import everything". A record stopped before this
     /// field existed still has [`ImportOwed::held_since`] to compare turn times
-    /// against, and a turn id that appears in no turn skips nothing, which is a
+    /// against. A turn id that matches no turn skips nothing, which produces a
     /// duplicate rather than a loss.
     ///
-    /// Durable rather than in-memory for the same reason `imported_through`
-    /// is: the daemon that watched the turn restarts, and a bound it kept in
-    /// memory would restart with it.
-    ///
-    /// Defaulted rather than required, like every field added to this record
-    /// since it shipped: a registry written before this existed must still
-    /// load, because a registry that fails to parse takes every resident's unit
-    /// name with it, and that is what the stop path needs.
+    /// Stored on disk for the reason given on `imported_through`. Defaulted
+    /// for the reason given on `reason`.
     #[serde(default)]
     pub last_seen_turn_id: Option<String>,
     /// The model the operator chose for this resident's harness, in the
     /// harness's own vocabulary and never translated.
     ///
-    /// **Not the model the harness reported running.** That is the harness's
-    /// account of itself, it moves without this record moving, and the daemon
-    /// holds it in memory. This is the operator's decision, and it is durable
-    /// because a resident comes back through three doors and two of them run
-    /// with nobody watching: the interrupt's relaunch and the terminal's own
-    /// `tunel-cp resume` both build their launch out of this record in a
-    /// one-shot process no signed payload reaches. A choice carried on the
-    /// `resume` action would cover the third door alone, and a switched session
-    /// would revert in silence on the other two.
+    /// **Not the model the harness reported running.** The harness reports
+    /// that itself, it can change without this field changing, and the daemon
+    /// holds it in memory. This field is the operator's choice, stored on disk
+    /// because a resident is relaunched by three paths and two of them receive
+    /// no signed payload: the interrupt's relaunch and the terminal's
+    /// `tunel-cp resume` both build their launch from this record in a one-shot
+    /// process. A choice carried only on the `resume` action would reach the
+    /// third path alone, and a switched session would silently revert on the
+    /// other two.
     ///
-    /// Absent means nobody has chosen, which is not the same as any name: the
-    /// harness's own configuration decides then, and that is the operator's
-    /// decision too, made somewhere this file cannot see.
+    /// Absent means no model was chosen, which differs from every name: the
+    /// harness's own configuration then selects the model.
     ///
-    /// Defaulted rather than required, like every field added to this record
-    /// since it shipped: a registry written before this existed must still
-    /// load, because a registry that fails to parse takes every resident's unit
-    /// name with it, and that is what the stop path needs.
+    /// Defaulted for the reason given on `reason`.
     #[serde(default)]
     pub harness_model: Option<String>,
-    /// Who serves this resident's model, where it is not the harness's own
-    /// vendor. Written at launch, beside the model the launch named, and read
-    /// by every relaunch so a pick-up stays on it. Absent is the vendor's own
-    /// backend.
-    ///
-    /// Defaulted rather than required, like every field added to this record
-    /// since it shipped: a registry written before this existed must still
-    /// load, because a registry that fails to parse takes every resident's unit
-    /// name with it, and that is what the stop path needs.
+    /// The provider serving this resident's model, when it is not the
+    /// harness's own vendor. Written at launch beside the model the launch
+    /// named, and read by every relaunch so a pick-up keeps the same provider.
+    /// Absent means the vendor's own backend. Defaulted for the reason given
+    /// on `reason`.
     #[serde(default)]
     pub provider: Option<proto::harness::Provider>,
-    /// Stable operator-facing identity; independent of `model_id` and `harness_model`.
+    /// The name the operator sees. It is stable, and independent of
+    /// `model_id` and `harness_model`.
     #[serde(default)]
     pub name: String,
     /// Immediate parent resident, absent for an operator-launched resident.
@@ -263,9 +221,9 @@ pub struct ResidentRecord {
     /// Explicit authority granted when this resident was launched.
     #[serde(default = "empty_capabilities")]
     pub capabilities: ResidentCapabilities,
-    /// Execution identity and measured native metadata. Kept together in the
-    /// registry file so one additive field remains the migration boundary for
-    /// independent and harness-native records.
+    /// Execution identity and measured native metadata. Kept in one field so
+    /// that adding it was the only registry migration for both independent
+    /// and harness-native records.
     #[serde(default)]
     pub execution: ResidentExecution,
 }
@@ -273,9 +231,9 @@ pub struct ResidentRecord {
 /// Shared key type for the registry and the durable native store.
 pub use crate::native::NativeKey;
 
-/// The measured attributes of a native observation or activation. Kept in a
-/// single value so the adoption API cannot silently grow positional booleans
-/// and optional metadata arguments.
+/// The measured attributes of a native observation or activation. One value,
+/// so the adoption API takes no positional booleans or optional metadata
+/// arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeObservation {
     pub scope: NativeExecutionScope,
@@ -286,8 +244,8 @@ pub struct NativeObservation {
     pub new_activation: bool,
 }
 
-/// Trusted answer from the native store/admission boundary. `Unknown` fails
-/// closed just like a tombstone; production wiring is added with the durable native store.
+/// The native store's admission answer for a native key. `Unknown` is
+/// refused, as `Tombstoned` is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeAdmission {
     Allowed,
@@ -302,8 +260,8 @@ pub(crate) struct NativeBinding {
     pub(crate) native_agent_id: String,
 }
 
-/// Additive durable execution metadata. Defaults are deliberately
-/// self-neutral; `migrate_records` fills the owning ids from the row key.
+/// Durable execution metadata. The defaults leave the owner ids empty, and
+/// `migrate_records` fills them from the row key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResidentExecution {
@@ -317,26 +275,28 @@ pub struct ResidentExecution {
     /// Display-only task component from verified native metadata.
     pub native_task_label: Option<String>,
     pub native_capabilities: Option<NativeCapabilities>,
-    /// Exact, generation-bound owner outcome waiting for the daemon's
-    /// exclusive NativeStore projection. One-shot lifecycle commands write
-    /// this in the same Registry replacement as the confirmed owner outcome.
+    /// An owner outcome, bound to a native generation, that the daemon has
+    /// not yet applied to its `NativeStore`. Only the daemon updates that
+    /// store, so one-shot lifecycle commands write this in the same registry
+    /// save as the confirmed owner outcome.
     #[serde(default)]
     pub owner_native_lifecycle_debt: Option<crate::native::NativeOwnerLifecycleDebt>,
-    /// A hard Stop's exact owner generation, persisted before launcher I/O so
-    /// reconciliation can distinguish a confirmed operator stop from an
-    /// otherwise indistinguishable owner death.
+    /// The owner's `(state, state_since)` at a hard stop, saved before the
+    /// launcher call so reconciliation can tell a confirmed operator stop from
+    /// an owner death, which otherwise look the same.
     #[serde(default)]
     pub owner_hard_stop_intent: Option<OwnerHardStopIntent>,
-    /// A native system's reported current directory. It is informational only
-    /// and must never be used as the file-browsing security root.
+    /// The current directory a native child reported. Display only, never the
+    /// file-browsing root.
     pub reported_cwd: Option<PathBuf>,
-    /// Parsed systemd MemoryMax captured for this independent launch. Missing
-    /// legacy evidence fails closed when a delegation tree is budgeted.
+    /// The systemd `MemoryMax` of this independent launch, in bytes. A record
+    /// without it, written before the field existed, is refused when a
+    /// delegation tree's memory is budgeted.
     #[serde(default)]
     pub memory_max_bytes: Option<u64>,
-    /// The systemd authority candidate for the current launch and the
-    /// policy proven by a current, authenticated shim registration. Older
-    /// rows deserialize this as unknown and cannot authorize delegation.
+    /// The authority policy reserved for the current launch, and the policy
+    /// the shim's authenticated registration confirmed. Records written before
+    /// the field existed load with neither and cannot delegate.
     #[serde(default)]
     pub authority: AuthorityEvidence,
 }
@@ -351,8 +311,8 @@ pub struct AuthorityEvidence {
 }
 
 impl AuthorityEvidence {
-    /// Effective authority exists only when registration proved the exact
-    /// policy currently reserved for the launch generation.
+    /// True only when the shim's registration confirmed the policy revision
+    /// reserved for the current launch generation.
     pub fn can_delegate(&self) -> bool {
         self.launch_generation.is_some()
             && self.launch_generation == self.effective_generation
@@ -448,9 +408,9 @@ impl std::error::Error for NameError {}
 
 /// A requested name another resident already holds.
 ///
-/// Its own type rather than a sentence, so a caller that answers a phone can
-/// tell it apart from every other way a reservation fails and say so in the
-/// operator's words, while the log keeps the holder.
+/// A type rather than a message string, so a caller answering a phone can
+/// distinguish it from every other reservation failure and show the operator
+/// a specific message, while the log records the holder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameTaken {
     pub name: String,
@@ -481,81 +441,80 @@ pub fn normalize_resident_name(name: &str) -> Result<NormalizedResidentName, Nam
     Ok(NormalizedResidentName(value.to_string()))
 }
 
-/// Where a transcript import stopped, kept so the next one resumes there.
+/// Where a transcript import stopped, so the next import resumes there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportCursor {
-    /// The transcript's own identities for **every** record carried across at
-    /// `at` — not only the last of them.
+    /// The transcript's own ids for **every** record imported at `at`, not
+    /// only the last one.
     ///
-    /// Transcript times have millisecond resolution and two records can share
-    /// one. A cursor naming a single record forced the comparison beside it to
-    /// exclude the whole millisecond, so an import that stopped between two
-    /// records sharing one — a store failure, or a process that died mid-loop,
-    /// both of which write the cursor per record — excluded the sibling from
-    /// every later import. That is a silent loss, and everywhere else this
-    /// import buys a visible duplicate to avoid one.
+    /// Transcript times have millisecond resolution, and two records can share
+    /// one. A cursor naming a single record would have to exclude the whole
+    /// millisecond. An import that stopped between two records sharing it (a
+    /// store failure, or a process that exited mid-loop, since the cursor is
+    /// written per record) would then exclude the second record from every
+    /// later import without any error. Everywhere else the import accepts a
+    /// visible duplicate to avoid such a loss.
     pub uuids: Vec<String>,
-    /// That millisecond, in ms since the epoch. Everything strictly before it
-    /// has been carried; what sits *at* it is decided by `uuids`.
+    /// That millisecond, in ms since the epoch. Every record strictly before
+    /// it has been imported, and `uuids` lists the imported records *at* it.
     pub at: u64,
 }
 
-/// A held period owed the trace, and the bound to read it from.
+/// A held period not yet imported into the trace, and the bound to import it
+/// from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportOwed {
-    /// Stable identity, so whatever discharges this clears exactly what it
-    /// carried across. The same rule as [`Obligation::id`], and for the same
-    /// reason: another process can record a fresh obligation between the import
-    /// and the clear, and clearing the field blind would drop one nothing had
-    /// written.
+    /// Stable id, so the import clears exactly the entry it imported. The rule
+    /// and reason are those of [`Obligation::id`]: another process can record
+    /// a new entry between the import and the clear, and clearing the field
+    /// without comparing ids would drop an entry that was never imported.
     pub id: String,
-    /// When the session went down — the transition's own `state_since`, read
-    /// *before* the `Launched` that restamps it. The floor of the period the
-    /// keyboard held: everything the tunnel witnessed is below it and is in
-    /// this same transcript, so importing from zero would carry the whole
-    /// conversation across a second time.
+    /// When the session stopped: the transition's `state_since`, read
+    /// *before* the `Launched` event restamps it. It is the lower bound of the
+    /// held period. Everything the tunnel delivered live is before it and is
+    /// also in this transcript, so importing from zero would import the whole
+    /// conversation a second time.
     pub held_since: u64,
 }
 
-/// One mark owed, and enough to write it later exactly as it was true when the
-/// transition happened.
+/// One lifecycle mark not yet appended to the trace, with the values needed
+/// to write it later as it was at the transition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Obligation {
-    /// Stable identity, so whatever discharges this can remove exactly what it
-    /// wrote. Clearing the queue instead would drop an obligation a different
-    /// process appended in between, which is a lost record rather than a
-    /// duplicated one.
+    /// Stable id, so the writer removes exactly the entries it appended.
+    /// Clearing the whole queue would also drop an entry another process added
+    /// in between, which loses a record rather than duplicating one.
     pub id: String,
     pub mark: crate::lifecycle::MarkKind,
-    /// The account riding the mark, where the subtype alone does not say why.
-    /// Absent on almost every obligation, so it is left out of the file
-    /// entirely rather than written as an explicit null.
+    /// The explanation written with the mark, where the subtype does not say
+    /// why. Absent on almost every entry, so it is omitted from the file rather
+    /// than written as null.
     ///
-    /// A refusal never carries one. Its two words say what was refused and why,
-    /// and a sentence beside them would be prose a phone renders as it stands —
-    /// see [`crate::lifecycle::MarkKind::Refused`].
+    /// A refusal never carries one. Its two words state what was refused and
+    /// why, and a phone would render a sentence beside them verbatim. See
+    /// [`crate::lifecycle::MarkKind::Refused`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// When the thing being recorded happened, not when it is written: the
-    /// transition's own `state_since` for a lifecycle mark, and the moment of
-    /// the refusal for a refusal, which moves no state and so has no
-    /// `state_since` of its own to borrow.
+    /// When the recorded event happened, not when the mark is written: the
+    /// transition's `state_since` for a lifecycle mark, and the time of the
+    /// refusal for a refusal, which changes no state and so has no
+    /// `state_since`.
     ///
-    /// `state_since` and not `last_trace_ts`: the first is when the state was
-    /// written, the second is when the resident last spoke, and a resident that
-    /// keeps working refreshes the second forever. A drain stamps its frame at
-    /// drain time, so without this a late one would still say the wrong `when`
-    /// even though the obligation knew the right one.
+    /// It copies `state_since` and not `last_trace_ts`, because a working
+    /// resident keeps refreshing `last_trace_ts`. A drain stamps its frame at
+    /// drain time, so without this field a late drain would write the wrong
+    /// `when`.
     pub state_since: u64,
-    /// Whether writing this mark also pushes `resident_exited` to the phone.
+    /// Whether writing this mark also sends a `resident_exited` push to the
+    /// phone.
     ///
-    /// Set by the transition itself, and only for an operator-visible resident
-    /// whose end it confirms — a live one (`running`, `unreachable` or
+    /// Set by the transition, and only for an operator-visible resident whose
+    /// end it confirms: a live one (`running`, `unreachable` or
     /// `reconfiguring`) reaching `stopped` on the launcher's or the harness's
-    /// word. Riding the obligation is what makes the push exactly once per end
-    /// whichever process or pass confirmed it: the daemon pushes only after it
-    /// has written the mark to the trace and struck it off here. Absent on
-    /// everything else, and left out of the file then.
+    /// report. Storing the flag on the entry makes the push happen exactly once
+    /// per end, whichever process or pass confirmed it: the daemon pushes only
+    /// after it has appended the mark to the trace and removed the entry here.
+    /// Omitted from the file when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub push_exit: bool,
 }
@@ -563,31 +522,30 @@ pub struct Obligation {
 pub struct Registry {
     path: PathBuf,
     records: BTreeMap<String, ResidentRecord>,
-    /// Startup native projection applies a durable store snapshot parent-first
-    /// and publishes the resulting registry in one replacement. Every ordinary
-    /// mutation keeps its existing immediate save; only the scoped batch
-    /// closure below may defer them.
+    /// Set only inside [`Registry::batch_native_startup_projection`], which
+    /// applies the native store's snapshot parent-first and saves the result in
+    /// one replacement. Every other mutation saves immediately.
     defer_saves: bool,
     /// Excludes every other writer, in this process or another, until this
-    /// `Registry` is dropped. Ordered after `records` only for clarity; the
-    /// lock is released by the drop glue either way.
+    /// `Registry` is dropped. Field order does not matter: the drop releases
+    /// the lock wherever the field is declared.
     _lock: FileLock,
 }
 
 impl Registry {
     /// Blocks until no other writer holds the registry, then reads it. Hold
-    /// the returned value for as long as the read-modify-write it belongs to,
-    /// and no longer: every other writer is waiting on it.
+    /// the returned value for the read-modify-write it belongs to and no
+    /// longer, because every other writer waits on it.
     pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
         let lock = lockfile::exclusive(&lockfile::sibling(path, ".lock"), true)?;
         Self::read_under(path, lock)
     }
 
-    /// Like `load_or_create`, but answers `None` instead of waiting when
+    /// Like `load_or_create`, but returns `None` instead of waiting when
     /// another writer holds the registry. The heartbeat uses it: a tick that
-    /// cannot have the file skips the activity map and comes back next tick,
-    /// because a heartbeat that queues behind another writer is how the phone
-    /// comes to believe the stop path is down.
+    /// cannot take the lock skips the activity map until the next tick. A
+    /// heartbeat that waited behind another writer would be late, and a late
+    /// heartbeat makes the phone report the stop path as down.
     pub fn try_load_or_create(path: &Path) -> anyhow::Result<Option<Self>> {
         match lockfile::exclusive(&lockfile::sibling(path, ".lock"), false) {
             Ok(lock) => Self::read_under(path, lock).map(Some),
@@ -603,11 +561,12 @@ impl Registry {
         })
     }
 
-    /// Read one published image for dictation's existence/vocabulary lookup,
-    /// without taking a transaction lock or writing migrations/missing files.
-    /// This depends on every publication atomically replacing the file: the
-    /// open selects one inode, including intermediate publications within a
-    /// multi-save transaction. Unsuitable for transaction-ordered controls.
+    /// Reads one saved version of a record for dictation's existence and
+    /// vocabulary lookup, without taking the lock and without writing a
+    /// migration or creating the file. It relies on every save replacing the
+    /// file atomically, so the open reads one complete inode, possibly an
+    /// intermediate save of a multi-save transaction. Controls that must be
+    /// ordered with transactions must not use it.
     pub(crate) fn read_committed_record(
         path: &Path,
         model_id: &str,
@@ -623,7 +582,8 @@ impl Registry {
         migrate_records(&mut records);
         if serde_json::to_vec(&records)? != before {
             let text = serde_json::to_string_pretty(&records)?;
-            // The committed dictation reader depends on atomic replacement.
+            // `read_committed_record` reads without the lock and relies on
+            // atomic replacement.
             lockfile::write_replacing(path, &text)?;
         }
         Ok(Self {
@@ -634,10 +594,10 @@ impl Registry {
         })
     }
 
-    /// Apply the startup native-store projection in memory, then replace the
-    /// registry once. A failed final replacement restores the transaction's
-    /// in-memory snapshot so the caller can log and keep startup fail-open for
-    /// display bindings exactly as it did for an individual projection error.
+    /// Applies the startup native-store projection in memory, then saves the
+    /// registry once. If that save fails, the in-memory records are restored
+    /// to their state before the batch, so the caller can log the error and
+    /// continue startup, as it does for a single projection error.
     pub(crate) fn batch_native_startup_projection<T>(
         &mut self,
         project: impl FnOnce(&mut Self) -> T,
@@ -659,21 +619,18 @@ impl Registry {
         Ok(output)
     }
 
-    /// Files a record under the id it carries, whatever that id is.
+    /// Inserts a record under the id it carries, without checking whether
+    /// another record holds that id.
     ///
     /// **This is not how a resident is registered.** A new record's id is
-    /// minted by [`reserve`](Self::reserve), which is what makes it unique;
-    /// this takes an id from its caller and files a record under it without
-    /// asking whether anything already holds it. Reaching for it to register a
-    /// resident is the mint-then-insert shape that let two residents share a
-    /// unit name, a trace channel and a `forget`.
+    /// minted by [`reserve`](Self::reserve), which guarantees uniqueness.
+    /// Minting an id and inserting it in a separate step once let two
+    /// residents share a unit name, a trace channel and a `forget`.
     ///
-    /// It has no production caller. Rather than leave a public path back to
-    /// that shape and a comment asking future callers not to take it, it is
-    /// compiled only under the `testing` feature — which the tests turn on for
-    /// the whole crate and no binary ever does. A caller that genuinely has an
-    /// id already reserved has to ungate this deliberately, which is a decision
-    /// someone makes rather than a default someone falls into.
+    /// It has no production caller, so it is compiled only under the
+    /// `testing` feature, which the tests enable for the whole crate and no
+    /// binary enables. A caller with an id already reserved must remove the
+    /// gate deliberately.
     #[cfg(feature = "testing")]
     pub fn insert(&mut self, rec: ResidentRecord) -> anyhow::Result<()> {
         let mut rec = rec;
@@ -691,18 +648,17 @@ impl Registry {
     }
 
     /// Mints an id for a resident in `dir` that no record holds, inserts the
-    /// record `make` builds under it, and answers with the id.
+    /// record `make` builds under it, and returns the id.
     ///
-    /// Minting and claiming are one step on purpose. This `Registry` holds the
-    /// registry's file lock for its whole lifetime, so the generate, the check
-    /// and the insert are all inside it — and that is the whole of the
-    /// guarantee, because the daemon and the one-shot CLI mint in different
-    /// processes and the file lock is the only thing they share. An id
-    /// generated under the lock and inserted after it was released is not
-    /// reserved: it is a guess that was true when it was made.
+    /// Minting and inserting are one step on purpose. This `Registry` holds
+    /// the file lock for its whole lifetime, so generating, checking and
+    /// inserting all happen under it. That is the whole guarantee: the daemon
+    /// and the one-shot CLI mint in different processes, and the file lock is
+    /// the only thing they share. An id generated under the lock and inserted
+    /// after the lock was released can already be taken.
     ///
-    /// The id is returned only once the record is on disk, so a caller can
-    /// never hold an id that nothing has claimed.
+    /// The id is returned only after the record is saved, so a caller never
+    /// holds an id with no record.
     pub fn reserve(
         &mut self,
         dir: &Path,
@@ -711,8 +667,8 @@ impl Registry {
         self.reserve_legacy_named(dir, empty_capabilities(), make)
     }
 
-    /// Same safe directory-derived fallback name as [`reserve`](Self::reserve),
-    /// while retaining an explicitly signed capability such as coordinator.
+    /// Like [`reserve`](Self::reserve), with the same directory-derived name,
+    /// but keeps the given signed capabilities, such as coordinator.
     pub fn reserve_legacy_named(
         &mut self,
         dir: &Path,
@@ -754,7 +710,8 @@ impl Registry {
         ))
     }
 
-    /// Atomically validates ancestry and name, mints the resident id, and persists identity.
+    /// Checks the name and the parent, mints the resident id and saves the
+    /// identity, all under the registry lock.
     pub fn reserve_named(
         &mut self,
         dir: &Path,
@@ -814,22 +771,21 @@ impl Registry {
         })
     }
 
-    /// The name an operator launch that named none is given: the folder's own
+    /// The name given to an operator launch that named none: the folder's own
     /// name when no resident holds it, otherwise `<folder> N` with the lowest
-    /// N from 2 that none holds, so a freed number is handed out again.
+    /// N from 2 that no resident holds, so a freed number is reused.
     ///
-    /// Read from the records this registry holds, so a caller that wants two
-    /// concurrent launches to get different names must ask and reserve inside
-    /// one transaction. `None` when the folder has no usable name of its own
-    /// (the root, or one that is not UTF-8), and the caller falls back to the
-    /// legacy derivation.
+    /// Computed from this registry's records, so two concurrent launches get
+    /// different names only if each asks and reserves inside one transaction.
+    /// `None` when the folder has no usable name (the root, or a name that is
+    /// not UTF-8), and the caller falls back to the legacy derivation.
     pub fn default_resident_name(&self, dir: &Path) -> Option<String> {
         default_resident_name(dir, self.records.values().map(|r| r.name.as_str()))
     }
 
-    /// Reserves a named resident under an id already durably chosen by its
-    /// operation record. Repeating the exact reservation is idempotent; a
-    /// different record at that id or name remains a hard refusal.
+    /// Reserves a named resident under an id already saved in its spawn
+    /// operation's record. Repeating the same reservation succeeds without a
+    /// change. A different record at that id or name is refused.
     pub fn reserve_named_with_id(
         &mut self,
         child: ReservedNamedChild<'_>,
@@ -897,11 +853,12 @@ impl Registry {
         Ok(model_id.to_owned())
     }
 
-    /// Adopts an owner-authenticated native resident. The child id is always
-    /// minted from the complete owner/session/native key; no caller-supplied
-    /// model id is accepted. `admission` must consult the trusted tombstone
-    /// authority for that key and fail closed. The durable native store will connect this seam; until then there is intentionally no
-    /// production caller.
+    /// Adopts a native resident whose owner is authenticated, with the owner's
+    /// session as its immediate parent. The child id is always minted from the
+    /// complete owner, session and native key, and no caller-supplied model id
+    /// is accepted. `admission` must look up the key's tombstone in the native
+    /// store and answer `Unknown` when it cannot. Only tests call this. The
+    /// daemon calls [`adopt_native_below`](Self::adopt_native_below).
     pub fn adopt_native(
         &mut self,
         key: NativeKey,
@@ -912,7 +869,8 @@ impl Registry {
         self.adopt_native_below(key, observation, &parent, admission)
     }
 
-    /// Display metadata only: must not change a native binding or authority.
+    /// Sets a native row's display label. It changes no native binding and no
+    /// authority.
     pub fn set_native_task_label(&mut self, id: &str, label: Option<String>) -> anyhow::Result<()> {
         let rec = self
             .records
@@ -937,7 +895,8 @@ impl Registry {
         Ok(())
     }
 
-    /// Exact immediate parent is independent of the root execution owner.
+    /// Adopts a native resident under the immediate parent named by
+    /// `parent_thread_id`, which may differ from the root execution owner.
     pub fn adopt_native_below(
         &mut self,
         key: NativeKey,
@@ -978,8 +937,8 @@ impl Registry {
             anyhow::bail!("native key session does not match the authenticated owner session");
         }
         let owner_harness = owner.harness;
-        // A native child runs inside its owner's harness process, so it talks
-        // to the same provider; its row says so as the owner's does.
+        // A native child runs inside its owner's harness process and so uses
+        // the owner's provider. Its row records the same provider.
         let owner_provider = owner.provider;
         let owner_dir = owner.dir.clone();
         let owner_mandate_path = owner.mandate_path.clone();
@@ -1100,12 +1059,12 @@ impl Registry {
         let now = proto::frame::now_ms();
         let rec = ResidentRecord {
             model_id: model_id.clone(),
-            // Native records do not own an independent unit. An empty unit
-            // prevents a caller from accidentally treating them as the owner
-            // for a process-level operation.
+            // A native record has no unit of its own. An empty unit keeps a
+            // caller from treating it as the owner in a process-level
+            // operation.
             unit: String::new(),
-            // These paths preserve owner ancestry and grouping only; native
-            // file access still resolves through the execution owner.
+            // These paths only group the row with its owner. Native file
+            // access still resolves through the execution owner.
             dir: owner_dir,
             mandate_path: owner_mandate_path,
             session_id: None,
@@ -1202,9 +1161,9 @@ impl Registry {
     /// [`reserve`](Self::reserve) over a caller-supplied sequence of suffixes,
     /// taking the first that is free.
     ///
-    /// This is where the collision path can be driven deliberately: a test that
-    /// waits for two random ten-hex suffixes to agree is a test that passes
-    /// because they did not, which is not a check on anything.
+    /// Tests use it to force an id collision. With random ten-hex suffixes a
+    /// collision practically never happens, so a test relying on one would
+    /// pass without exercising the collision path.
     pub fn reserve_from(
         &mut self,
         dir: &Path,
@@ -1217,10 +1176,11 @@ impl Registry {
                 continue;
             }
             let mut rec = make(&model_id);
-            // The key and the record's own id are one string everywhere in this
-            // file. Written rather than trusted: a builder that ignored the id
-            // it was handed would file a record naming one resident under
-            // another's reserved key, and every lookup afterwards reads the key.
+            // The map key and the record's `model_id` are the same string
+            // everywhere in this file. The id is overwritten rather than taken
+            // from the builder: a builder that ignored the id it was given
+            // would store a record naming one resident under another's key,
+            // and every later lookup goes by the key.
             rec.model_id.clone_from(&model_id);
             rec.dir = canonical_dir(dir);
             let base = legacy_name(dir, &model_id);
@@ -1242,11 +1202,9 @@ impl Registry {
             );
             self.records.insert(model_id.clone(), rec);
             if let Err(err) = self.save() {
-                // Taken out again, so a failed reservation leaves this registry
-                // holding exactly what the file does. Otherwise an id nothing
-                // recorded would still be excluded from every later attempt in
-                // this process, and the in-memory map would be a claim about a
-                // file that never received it.
+                // Removed again, so after a failed save the in-memory map
+                // matches the file. Otherwise an id the file never recorded
+                // would be excluded from every later attempt in this process.
                 self.records.remove(&model_id);
                 return Err(ReserveError::Failed(err));
             }
@@ -1255,11 +1213,11 @@ impl Registry {
         Err(ReserveError::Taken)
     }
 
-    /// Forgets a resident entirely. Returns whether there was one.
+    /// Removes a resident's record. Returns whether there was one.
     ///
-    /// The record is the only thing that makes a model id mean anything to
-    /// this daemon, so this is the last step of a `forget` and never the
-    /// first: a trace whose record is gone is a file nothing references.
+    /// The record is the only place the daemon maps a model id to its unit
+    /// and trace, so this is the last step of a `forget` and never the first.
+    /// A trace whose record is gone is a file nothing references.
     pub fn remove(&mut self, model_id: &str) -> anyhow::Result<bool> {
         if self.records.remove(model_id).is_none() {
             return Ok(false);
@@ -1288,9 +1246,9 @@ impl Registry {
         self.records.get(model_id)
     }
 
-    /// Whether `generation` is still the activation current for this native
-    /// conversation. Callers use this before accepting delayed native input,
-    /// cancellation outcomes, or other generation-bound effects.
+    /// Whether `generation` is still this native conversation's current
+    /// activation. Callers check it before applying delayed native input, a
+    /// cancellation outcome or another generation-bound effect.
     pub fn is_current_native_generation(&self, model_id: &str, generation: u64) -> bool {
         self.records.get(model_id).is_some_and(|record| {
             record.execution.kind == ExecutionKind::Native
@@ -1306,9 +1264,9 @@ impl Registry {
         self.with(model_id, |r| r.session_id = Some(sid.to_string()))
     }
 
-    /// Reserves the exact systemd policy and launch generation before the
-    /// launcher can start a process. A desired policy is not effective and
-    /// cannot authorize a child.
+    /// Saves the systemd policy and launch generation before the launcher
+    /// starts a process, and clears the effective policy. A reserved policy
+    /// cannot authorize a child until the shim's registration confirms it.
     pub fn set_launch_authority(
         &mut self,
         model_id: &str,
@@ -1348,8 +1306,8 @@ impl Registry {
         self.save()
     }
 
-    /// Removes stale systemd authority when a record is relaunched through a
-    /// launcher that cannot attest the mount policy.
+    /// Clears the authority evidence when a record is relaunched through a
+    /// launcher that cannot confirm the mount policy.
     pub fn clear_launch_authority(&mut self, model_id: &str) -> anyhow::Result<()> {
         let rec = self
             .records
@@ -1359,9 +1317,10 @@ impl Registry {
         self.save()
     }
 
-    /// Promotes a launch candidate only when all evidence matches the current
-    /// generation. An old shim, wrong revision, or unresolved harness sandbox
-    /// leaves the effective policy unknown.
+    /// Records the launch policy as effective only when the registration's
+    /// generation, revision and resolved sandbox all match the current launch.
+    /// An old shim, a different revision or an unresolved harness sandbox
+    /// leaves the effective policy unset.
     pub fn register_authority(
         &mut self,
         model_id: &str,
@@ -1395,15 +1354,15 @@ impl Registry {
         Ok(true)
     }
 
-    /// Records how far the harness's transcript has been carried into the
+    /// Records how far the harness's transcript has been imported into the
     /// trace.
     ///
-    /// Its own mutator rather than something [`apply`](Self::apply) writes: no
-    /// lifecycle event decides this, and it moves when an import completes
-    /// rather than when a record changes state. Written after the records are
-    /// in the store, never before — a cursor that ran ahead of the store would
-    /// silently lose the words it claimed to have carried, where one that lags
-    /// costs a duplicate the next pick-up can be seen and reasoned about.
+    /// A separate mutator and not part of [`apply`](Self::apply), because no
+    /// lifecycle event sets it: it changes when an import completes, not when
+    /// the record changes state. Call it after the records are in the store,
+    /// never before. A cursor ahead of the store loses the records it covers
+    /// without any error, while a cursor behind it produces a visible
+    /// duplicate at the next pick-up.
     pub fn set_import_cursor(
         &mut self,
         model_id: &str,
@@ -1412,17 +1371,17 @@ impl Registry {
         self.with(model_id, move |r| r.imported_through = Some(cursor))
     }
 
-    /// Records the last turn this tunnel watched from beginning to end.
+    /// Records the last turn the tunnel delivered live from start to
+    /// completion.
     ///
-    /// Its own mutator rather than something [`apply`](Self::apply) writes, for
-    /// the reason [`set_import_cursor`](Self::set_import_cursor) has one: no
-    /// lifecycle event decides this, and it moves when a harness finishes a
-    /// turn rather than when a record changes state.
+    /// A separate mutator for the reason given on
+    /// [`set_import_cursor`](Self::set_import_cursor): it changes when a
+    /// harness finishes a turn, not when the record changes state.
     ///
-    /// Written when the turn *ends*, never when it starts: a turn still in
-    /// flight has not been watched to its end, and recording it as the bound
-    /// would exclude it from the import that is the only way its words can be
-    /// recovered.
+    /// Call it when the turn *ends*, never when it starts. A turn still running
+    /// has not been delivered in full, and recording it as the bound would
+    /// exclude it from the import, which is the only way to recover the rest of
+    /// it.
     pub fn set_last_seen_turn_id(&mut self, model_id: &str, turn_id: &str) -> anyhow::Result<()> {
         self.with(model_id, |r| {
             r.last_seen_turn_id = Some(turn_id.to_string())
@@ -1431,37 +1390,36 @@ impl Registry {
 
     /// Records the model the operator chose for this resident's harness.
     ///
-    /// Its own mutator rather than something [`apply`](Self::apply) writes, for
-    /// the reason [`set_import_cursor`](Self::set_import_cursor) has one: no
-    /// lifecycle event decides this, and it moves when a switch is confirmed
-    /// rather than when a record changes state.
+    /// A separate mutator for the reason given on
+    /// [`set_import_cursor`](Self::set_import_cursor): it changes when a switch
+    /// is confirmed, not when the record changes state.
     ///
-    /// Written when the harness has *taken* the switch and never when one is
-    /// asked for. A choice stored on the way out would be re-applied on every
-    /// later relaunch of a session that refused it, so a tap the harness threw
-    /// away would quietly become the terms of every turn after the next stop.
+    /// Call it after the harness has *accepted* the switch, never when the
+    /// switch is requested. A choice stored at request time would be applied
+    /// on every later relaunch even if the harness refused it, so a refused
+    /// switch would silently take effect after the next stop.
     pub fn set_harness_model(&mut self, model_id: &str, harness_model: &str) -> anyhow::Result<()> {
         self.with(model_id, |r| {
             r.harness_model = Some(harness_model.to_string())
         })
     }
 
-    /// Records that this record's pick-up owes the trace the period a keyboard
-    /// held, bounded below by the state this record is about to leave.
+    /// Records that this record's pick-up must import the period a keyboard
+    /// held, with the lower bound taken from the state the record is about to
+    /// leave.
     ///
-    /// **Called immediately before `apply(Launched)`, in the same transaction,
-    /// and never after it.** The bound is the *current* `state_since` — when
-    /// the session went down — and `apply` overwrites it. Reading it here
-    /// rather than taking it from a caller is what makes that impossible to get
-    /// wrong from the outside; and recording the debt before the state moves is
-    /// what makes a process dying in between cost a duplicate rather than the
+    /// **Call it immediately before `apply(Launched)`, in the same
+    /// transaction, and never after it.** The bound is the *current*
+    /// `state_since` (when the session stopped), and `apply` overwrites it.
+    /// Reading the bound here rather than taking it from the caller means no
+    /// caller can pass a wrong one. Recording it before the state changes means
+    /// a process that exits in between causes a duplicate, not the loss of the
     /// whole held period.
     ///
-    /// An obligation already owed is **kept, not replaced**, and its bound only
-    /// ever moves earlier. The id stays with it, so a drain already carrying it
-    /// across still clears the right thing, and the period it covers can only
-    /// widen — a second pick-up cannot narrow a bound past words nothing has
-    /// imported yet.
+    /// An existing `import_owed` is **kept, not replaced**, and its bound only
+    /// moves earlier. The id is kept, so a drain already importing it still
+    /// clears the right entry, and the covered period can only widen: a second
+    /// pick-up cannot move the bound past text not yet imported.
     pub fn owe_import(&mut self, model_id: &str) -> anyhow::Result<()> {
         self.with(model_id, |r| {
             let held_since = r.state_since;
@@ -1477,16 +1435,16 @@ impl Registry {
         })
     }
 
-    /// Clears the owed import named, and reports whether it was there to clear.
+    /// Clears `import_owed` if its id is `id`, and returns whether it did.
     ///
-    /// **By identity, never blind.** The import runs outside the registry
-    /// transaction — it appends to the store and publishes, neither of which
-    /// may happen inside one — so another process can record a fresh obligation
-    /// while it runs, and clearing the field would drop a held period nothing
-    /// had carried across.
+    /// **By id, never unconditionally.** The import runs outside the registry
+    /// transaction, because it appends to the store and publishes, and neither
+    /// may happen inside one. Another process can record a new entry while it
+    /// runs, and clearing the field unconditionally would drop a held period
+    /// that was never imported.
     ///
-    /// A record that has gone missing is not an error: a `forget` in another
-    /// process outranks an import into the trace it removed.
+    /// A missing record is not an error: a `forget` in another process takes
+    /// precedence over an import into the trace it removed.
     pub fn discharge_import(&mut self, model_id: &str, id: &str) -> anyhow::Result<bool> {
         let Some(rec) = self.records.get_mut(model_id) else {
             return Ok(false);
@@ -1503,16 +1461,16 @@ impl Registry {
         self.with(model_id, |r| r.last_trace_ts = ts)
     }
 
-    /// Restarts the window the reconciliation pass measures, without moving the
-    /// record. For a caller whose event the machine had nothing to write: a
-    /// relaunch of a record already `Starting` moves no state, so nothing
-    /// stamps `state_since`, and the record would go into its launch carrying a
-    /// stamp already past the deadline — which the pass then reads as a launch
-    /// that never arrived while it is coming up.
+    /// Restamps `state_since`, which the reconciliation pass ages by, without
+    /// changing the state. It is for a caller whose event the lifecycle
+    /// machine leaves unchanged: a relaunch of a record already `Starting`
+    /// changes no state, so `apply` does not stamp `state_since`, and the launch
+    /// would start with a stamp already past the deadline. The pass would then
+    /// treat a launch still coming up as one that never arrived.
     ///
-    /// It names no state, so it cannot write one the machine forbids, which is
-    /// what `apply` exists to guarantee. A caller that has a state to write has
-    /// an event for it and gets this stamp from `apply` instead.
+    /// It takes no state, so it cannot write a state the machine forbids, which
+    /// is what `apply` guarantees. A caller with a state to write has an event
+    /// for it and gets the stamp from `apply`.
     pub fn touch_state(&mut self, model_id: &str, ts: u64) -> anyhow::Result<()> {
         self.with(model_id, |r| r.state_since = ts)
     }
@@ -1521,19 +1479,18 @@ impl Registry {
         self.with(model_id, |r| r.disk_bytes = bytes)
     }
 
-    /// The `control` channel's `models` frame: the activity map itself.
+    /// The `control` channel's `models` frame, which is the activity map.
     ///
-    /// Returns [`Activity`] rather than loose JSON, so the shape is stated by
-    /// the type both languages are written against instead of by this one
-    /// literal and whatever the phone happened to cast it to. A row that
-    /// dropped `last_activity`, or spelled `state` some other way, used to
-    /// compile here and be caught — if at all — by a test in another crate
-    /// reading the published frame back.
+    /// Returns [`Activity`] rather than untyped JSON, so the row shape is the
+    /// type both the Rust and the TypeScript code are written against. A row
+    /// missing `last_activity`, or spelling `state` differently, fails to
+    /// compile here instead of being caught, if at all, by a test in another
+    /// crate that reads the published frame.
     ///
     /// `pending_approvals` is deliberately not set here. This function reads
-    /// the registry and nothing else; how many requests a resident is blocked
-    /// on belongs to the daemon's pending-approvals map, and
-    /// `Trace::with_pending_approval_counts` folds it in on the same type
+    /// only the registry. The number of requests a resident waits on is in the
+    /// daemon's pending-approvals map, and
+    /// `Trace::with_pending_approval_counts` adds it to the same value
     /// afterwards.
     pub fn models_body(&self) -> Activity {
         let (mut activity, hidden) = self.full_models_projection();
@@ -1546,9 +1503,9 @@ impl Registry {
         activity
     }
 
-    /// The same one-snapshot row projection before the activity-map filter.
-    /// Finished-child list and ids answers need hidden rows themselves, while
-    /// `models_body` deliberately omits them from the broadcast map.
+    /// The rows of one registry snapshot, before the activity map hides any.
+    /// The finished-children list and id answers need the hidden rows, which
+    /// `models_body` omits from the broadcast map.
     pub(crate) fn finished_children_rows(&self) -> Vec<ModelRow> {
         self.full_models_projection().0.models
     }
@@ -1607,9 +1564,10 @@ impl Registry {
                             .to_string(),
                     },
                     last_activity: r.last_trace_ts,
-                    // The owner workspace for a native row, or the resident's
-                    // work directory for an independent one. A native-reported
-                    // cwd is not a security root and is not projected here.
+                    // The owner's workspace for a native row, or the
+                    // resident's working directory for an independent one. A
+                    // cwd a native child reported is not a security root and
+                    // is not sent.
                     dir: r.dir.to_string_lossy().into_owned(),
                     created_at: r.created_at,
                     name: Some(r.name.clone()),
@@ -1632,44 +1590,42 @@ impl Registry {
                     native_generation: (r.execution.kind == ExecutionKind::Native)
                         .then_some(r.execution.native_generation),
                     native_capabilities: r.execution.native_capabilities,
-                    // Only where there is something to explain. A row that
-                    // carried an explicit null would make every reader handle
-                    // a field that is absent from almost every row anyway, and
-                    // the view has nothing to draw for it — which is why the
-                    // field is skipped when serialized rather than nulled.
+                    // Set only when there is a reason. The field is omitted
+                    // when serialized rather than written as null, because it
+                    // is absent from almost every row and the view draws
+                    // nothing for it.
                     reason: r.reason.clone(),
                     pending_approvals: None,
-                    // Absent here always. A context reading is the daemon's,
-                    // not the registry's: it moves every turn, and a registry
-                    // rewritten that often is a file the stop path depends on
-                    // being loadable. It is merged on the way to the wire.
+                    // Always absent here. Context readings are held in the
+                    // daemon's memory, not the registry: they change every
+                    // turn, and rewriting the registry that often would put
+                    // the file the stop path must load at risk. The daemon
+                    // adds them before sending.
                     context_pct: None,
                     context_used: None,
                     context_window: None,
                     context_threshold_pct: None,
-                    // Absent here for the reason the context fields above are:
-                    // which model a harness reported running, and which it
-                    // offers, is the daemon's in-memory news and not the
-                    // registry's. Merged on the way to the wire.
+                    // Absent for the same reason as the context fields: the
+                    // model a harness reported running, and the models it
+                    // offers, are held in the daemon's memory. The daemon
+                    // adds them before sending.
                     harness_model: None,
                     harness_models: None,
-                    // Unlike the reported model, who serves it is the record's:
-                    // it was chosen at launch and does not move.
+                    // Unlike the reported model, the provider is stored in the
+                    // record: it is chosen at launch and does not change.
                     provider: r.provider,
-                    // Absent here for the same reason again, and with one of
-                    // its own: a stop in flight is a fact about the process
-                    // that ordered the kill, and a record claiming a resident
-                    // is on its way down is exactly what nothing could take
-                    // back if that process died mid-kill. Merged on the way to
-                    // the wire.
+                    // Absent for the same reason, and one more: a stop in
+                    // progress belongs to the process that ordered the kill.
+                    // If the registry recorded it and that process exited
+                    // mid-kill, nothing would clear the flag. The daemon adds
+                    // it before sending.
                     stopping: false,
                     stopping_note: None,
                     finished_children: 0,
                     failed_children: 0,
                     finished_generation: None,
-                    // Read from the record rather than assumed: the map is
-                    // where a row says which harness it is without anything
-                    // having to open the session.
+                    // Read from the record, so the map shows each row's
+                    // harness without opening the session.
                     harness: r.harness,
                 })
                 .collect(),
@@ -1702,14 +1658,14 @@ impl Registry {
         self.save()
     }
 
-    /// Folds a batch of activity observations in with a single save. The
-    /// daemon keeps `last_trace_ts` and `disk_bytes` in memory while traces
-    /// are streaming and lands them here once per heartbeat tick: they only
-    /// feed the activity map, and doing the file work per trace record put a
-    /// whole-file rewrite on the path the heartbeat has to share.
+    /// Writes a batch of activity observations with a single save. The daemon
+    /// keeps `last_trace_ts` and `disk_bytes` in memory while traces stream
+    /// and writes them here once per heartbeat tick. They only feed the
+    /// activity map, and saving per trace record would put a whole-file rewrite
+    /// on the path the heartbeat shares.
     ///
-    /// An observation for a model that is no longer in the registry is
-    /// skipped rather than failing the batch — the others in it are unrelated.
+    /// An observation for a model no longer in the registry is skipped rather
+    /// than failing the batch, since the others in it are unrelated.
     pub fn apply_activity(&mut self, seen: &[(String, u64, u64)]) -> anyhow::Result<()> {
         let mut changed = false;
         for (model_id, ts, bytes) in seen {
@@ -1730,11 +1686,11 @@ impl Registry {
             return Ok(());
         }
         let text = serde_json::to_string_pretty(&self.records)?;
-        // Unique temporary, forced to disk, renamed over, owner-only — the
-        // registry holds every project path, mandate path and session id, and
-        // a torn or world-readable one is a defect on its own. See
-        // `lockfile::write_replacing` for why each of those matters.
-        // The committed dictation reader depends on this atomic replacement.
+        // A unique temporary file, synced, renamed over the registry, readable
+        // by the owner only. The registry holds every project path, mandate
+        // path and session id, so a partly written or world-readable copy is a
+        // defect in itself. `lockfile::write_replacing` explains each step.
+        // `read_committed_record` relies on this atomic replacement.
         lockfile::write_replacing(&self.path, &text)?;
         #[cfg(feature = "testing")]
         {
@@ -1747,30 +1703,27 @@ impl Registry {
         Ok(())
     }
 
-    /// The single mutator for an existing record's state. Runs the lifecycle
-    /// machine over the event, writes whatever it decides, and stamps
-    /// `state_since`.
+    /// The only mutator of an existing record's state. Runs the lifecycle
+    /// machine on the event, writes the result, and stamps `state_since`.
     ///
-    /// Nothing else moves a record: the two setters that named a target state
-    /// directly are gone, and with them the guards their callers held over
-    /// which states could receive their write. Those guards were copies of the
-    /// transition table living where nothing checked them against it. Record
-    /// construction and `migrate` still write `state`, on records this has
-    /// never seen and no event describes.
+    /// No other method takes a target state. A setter that did would need its
+    /// callers to guard which states may receive the write, and those guards
+    /// would be copies of the transition table that nothing checks against
+    /// it. Record construction and `migrate` still write `state`, on records
+    /// that no event describes.
     ///
-    /// **Every write of `state` stamps `state_since`.** Reconciliation leaves
-    /// a record alone until that stamp
-    /// is old, so a state written with a stale one is examined the moment it
-    /// lands: an exit recorded against a unit that has not finished stopping
-    /// would be read as a record claiming down over a live unit and lifted
-    /// straight back to `Running`, then settled again on the pass after. A
-    /// mutator that writes `state` and not the stamp puts that flap on the
-    /// activity map.
+    /// **Every write of `state` stamps `state_since`.** Reconciliation skips a
+    /// record until that stamp is old, so a state written with a stale stamp
+    /// is examined at once. An exit recorded for a unit that has not finished
+    /// stopping would then look like a stopped record over a live unit, be
+    /// moved back to `Running`, and be stopped again on the next pass. A
+    /// mutator that wrote `state` without the stamp would show that flapping
+    /// on the activity map.
     ///
-    /// Returns the state written, or `None` when the machine had nothing to say
-    /// about this event in this state. A no-op writes nothing at all — not even
-    /// the stamp, which reconciliation compares to detect an outcome that
-    /// landed while it was probing.
+    /// Returns the state written, or `None` when the machine makes no change
+    /// for this event in this state. A no-op writes nothing, not even the
+    /// stamp, which reconciliation compares to detect an outcome recorded
+    /// while it was probing.
     pub fn apply(
         &mut self,
         model_id: &str,
@@ -1783,11 +1736,12 @@ impl Registry {
         Ok(written)
     }
 
-    /// Applies an owner lifecycle event and records its exact native-child
-    /// effects in the same Registry replacement. This is the one-shot CLI's
-    /// durable bridge to the daemon-exclusive NativeStore: a crash after this
-    /// save leaves both the owner's outcome and every affected child generation
-    /// to be settled, without inferring the cause from `Stopped` later.
+    /// Applies an owner lifecycle event and records its effect on each native
+    /// child in the same registry save. Only the daemon updates the
+    /// `NativeStore`, so this is how a one-shot CLI hands that update over. A
+    /// crash after the save leaves the owner's outcome and every affected
+    /// child generation on disk for the daemon to apply, without inferring the
+    /// cause from `Stopped` later.
     pub fn apply_with_native_owner_outcome(
         &mut self,
         model_id: &str,
@@ -1797,11 +1751,11 @@ impl Registry {
         self.apply_with_native_owner_outcome_for_intent(model_id, ev, outcome, None)
     }
 
-    /// Applies an outcome while optionally requiring the exact hard Stop
-    /// intent observed by the caller. The intent and generation check is
-    /// repeated inside this same Registry transaction as the lifecycle write
-    /// and child-debt creation, so a stale recovery observation cannot settle
-    /// a replacement generation.
+    /// Like [`apply_with_native_owner_outcome`](Self::apply_with_native_owner_outcome),
+    /// optionally requiring the hard-stop intent the caller read earlier. The
+    /// intent and generation are checked again in the same registry
+    /// transaction as the lifecycle write and the child entries, so a recovery
+    /// pass working from a stale read cannot settle a newer generation.
     pub fn apply_with_native_owner_outcome_for_intent(
         &mut self,
         model_id: &str,
@@ -1857,8 +1811,9 @@ impl Registry {
         Ok(written)
     }
 
-    /// Records `outcome` against every active native child of `model_id`'s
-    /// current generation, without saving. Answers whether any debt was added.
+    /// Records `outcome` in `owner_native_lifecycle_debt` of every active
+    /// native child of `model_id`, without saving. Returns whether any entry
+    /// was added.
     fn owe_native_owner_outcome(
         &mut self,
         model_id: &str,
@@ -1894,9 +1849,9 @@ impl Registry {
                 .as_ref()
                 .is_some_and(|debt| debt.native_generation == child.execution.native_generation)
             {
-                // The first confirmed outcome for this child generation wins.
-                // Applying any owner outcome makes an active binding terminal
-                // or detached, so a later outcome cannot supersede it.
+                // The first confirmed outcome for this child generation is
+                // kept. Applying any owner outcome makes an active binding
+                // terminal or detached, so a later outcome cannot replace it.
                 continue;
             }
             child.execution.owner_native_lifecycle_debt =
@@ -1912,22 +1867,22 @@ impl Registry {
         debt_added
     }
 
-    /// Puts back a record whose pick-up was refused with its unit confirmed
-    /// gone: the state, label and `state_since` it had before the pick-up,
-    /// and its launch authority, from `snapshot`. One stopped mark carrying
-    /// `reason` is owed to the trace, after the pick-up's own mark, and the
-    /// owner's `outcome` to its native children — all in one save, so a
-    /// crash cannot leave the session relabelled as never started.
+    /// Restores a record whose pick-up was refused and whose unit is
+    /// confirmed gone: the state, reason, `state_since` and launch authority it
+    /// had before the pick-up, taken from `snapshot`. It queues one stopped
+    /// mark carrying `reason`, after the pick-up's own mark, and records the
+    /// owner's `outcome` for its native children, all in one save, so a crash
+    /// cannot leave the session labelled as never started.
     ///
-    /// The one writer of `state` besides [`Registry::apply`], deliberately:
-    /// no event describes going back to where a record was, and the
-    /// lifecycle machine's answer for a launch that never arrived is
-    /// "Never started", which is wrong for a session with history. It moves
-    /// only a record still `Starting`, which is what the refused pick-up
-    /// left; anything else means another writer has moved it since.
+    /// Deliberately the only writer of `state` besides [`Registry::apply`].
+    /// No event describes returning to an earlier state, and the lifecycle
+    /// machine's result for a launch that never arrived is "Never started",
+    /// which is wrong for a session with history. It changes only a record
+    /// still `Starting`, the state the refused pick-up left. Any other state
+    /// means another writer has changed the record since.
     ///
-    /// The owed import is kept: the held period it names happened whether or
-    /// not the pick-up did.
+    /// `import_owed` is kept: the held period it names happened whether or not
+    /// the pick-up did.
     pub fn restore_refused_pick_up(
         &mut self,
         model_id: &str,
@@ -1966,10 +1921,11 @@ impl Registry {
         self.save()
     }
 
-    /// Persists a hard Stop's owner-generation intent before launcher I/O.
-    /// The caller holds the local resident gate and cross-process lifecycle
-    /// flock; the expected stamp prevents a stale pre-read from poisoning a
-    /// replacement lifecycle.
+    /// Saves a hard stop's intent, naming the owner's `(state, state_since)`,
+    /// before the launcher call. The caller holds the resident's local gate and
+    /// the cross-process lifecycle flock. The expected pair is compared with
+    /// the record, so a caller working from a stale read cannot attach the
+    /// intent to a newer lifecycle.
     pub fn prepare_owner_hard_stop_intent(
         &mut self,
         model_id: &str,
@@ -2011,8 +1967,8 @@ impl Registry {
         Ok(intent)
     }
 
-    /// Removes only the exact unconfirmed hard Stop intent the caller read.
-    /// A newer lifecycle stamp is never cleared by an old failed stop.
+    /// Removes the unconfirmed hard-stop intent only if it equals the one the
+    /// caller read, so an old failed stop never clears a newer intent.
     pub fn clear_owner_hard_stop_intent(
         &mut self,
         model_id: &str,
@@ -2029,9 +1985,10 @@ impl Registry {
         Ok(true)
     }
 
-    /// Finishes exactly the debt the daemon read. NativeStore is changed
-    /// first; this single Registry write then projects its actual state and
-    /// clears the debt, making a replay after either crash boundary safe.
+    /// Clears `owner_native_lifecycle_debt` if it equals the entry the daemon
+    /// read. The daemon updates the `NativeStore` first, and this one registry
+    /// save then copies the resulting native state and clears the entry, so a
+    /// replay after a crash before or after either write is safe.
     pub fn finish_native_owner_lifecycle_debt(
         &mut self,
         model_id: &str,
@@ -2051,8 +2008,9 @@ impl Registry {
                 record.execution.native_state = Some(native_state);
             }
         }
-        // A debt for a generation that has since been replaced is obsolete;
-        // it must neither affect the new generation nor strand its row.
+        // An entry for a generation that has since been replaced is obsolete.
+        // It must not change the new generation's state, and it is still
+        // cleared so the row is not left with it.
         record.execution.owner_native_lifecycle_debt = None;
         self.save()?;
         Ok(true)
@@ -2076,24 +2034,24 @@ impl Registry {
                     rec.state == intent.state && rec.state_since == intent.state_since
                 })
         {
-            // Stop owns this exact lifecycle generation. Shim metadata and
-            // trace may still be recorded by their callers, but this event
-            // cannot invalidate the intent before its claimed fresh probe.
+            // A hard stop's intent names this exact `(state, state_since)`.
+            // Callers may still record shim metadata and trace, but this event
+            // must not change the state, which would invalidate the intent
+            // before the stop's own probe runs.
             return Ok(None);
         }
         let from = rec.state;
         let (state, reason) = match crate::lifecycle::next(from, ev) {
             Step::To(state, reason) => (state, reason),
-            // The record keeps its state, its stamp and its place in the mark
-            // queue, and gains only the sentence it was owed. Returning the
-            // state it already holds is what tells the caller a write landed,
-            // so the row is republished and the operator sees the reason
-            // appear; `state_since` deliberately does not move, so a probe
-            // running concurrently against this record is not invalidated by
-            // an explanation that changed nothing it was reading.
+            // The record keeps its state and its stamp, queues no mark, and
+            // gains only the reason. Returning the unchanged state tells the
+            // caller a write happened, so the row is republished and the
+            // operator sees the reason. `state_since` deliberately does not
+            // change, so a probe running concurrently against this record is
+            // not invalidated by a reason that changed nothing it reads.
             //
-            // Raised only for a record that has no reason yet — the sweep
-            // that raises it says so where it decides to ask.
+            // Raised only for a record that has no reason yet. The sweep
+            // documents this where it decides to read the journal.
             Step::Explain(reason) => {
                 if rec.reason.as_deref() == Some(reason) {
                     return Ok(None);
@@ -2107,22 +2065,21 @@ impl Registry {
         rec.state = state;
         rec.reason = reason.map(str::to_string);
         rec.state_since = proto::frame::now_ms();
-        // A record loaded from an old registry can still carry the field
-        // `state_since` replaced. Clearing it here keeps every mutator on the
-        // same rule, so no reader has to know which one last touched a record.
+        // A record loaded from an old registry can still carry the field that
+        // `state_since` replaced. Every mutator clears it, so no reader needs
+        // to know which mutator last wrote a record.
         rec.legacy_declared_at = None;
-        // The mark is owed by the transition, so it is recorded by whichever
-        // process ran it, in the same read-modify-write and the same save as
-        // the state itself. Nothing else can hold both: `handoff` and
+        // The transition requires the mark, so whichever process ran the
+        // transition queues it, in the same read-modify-write and save as the
+        // state. Only the registry file can hold both: `handoff` and
         // `stop --interrupt` run in a different process from the daemon they
-        // race with, and the registry file is the only state the two share, so
-        // no mutex spans them. That is also why a stop's intent is written
-        // before its kill rather than after, and the mark has to be on the same
-        // side of that line as the intent it describes — written afterwards, a
-        // kill that races the write loses it.
+        // race with, the file is the only state the two share, and no mutex
+        // spans them. For the same reason a stop's intent is written before its
+        // kill, and the mark must be saved with the intent it describes. A mark
+        // written after the kill is lost if the kill races the write.
         //
-        // A `Stay` reaches none of this. The queue therefore grows with
-        // transitions, not with sweeps, which is what keeps it small.
+        // A `Stay` returns before this point, so the queue grows with
+        // transitions and not with sweeps, which keeps it small.
         if let Some(mark) = crate::lifecycle::mark(from, ev, state) {
             let when = rec.state_since;
             let push_exit = confirms_a_live_end(rec, from, state);
@@ -2130,12 +2087,11 @@ impl Registry {
                 model_id,
                 rec,
                 mark.kind,
-                // The mark's own reason where the table gave it one, and
-                // otherwise the reason `next` wrote onto the record. Without
-                // this the trace would say a session stopped while the activity
-                // map beside it said why — and the trace is the account, so an
-                // explanation that exists and is left out of it is exactly the
-                // hole this queue was built to close.
+                // The mark's own reason where the table gives one, otherwise
+                // the reason `next` wrote onto the record. Without the
+                // fallback the trace would record a stop without its reason
+                // while the activity map showed the reason, and the trace is
+                // meant to be the complete record.
                 mark.reason.or(reason).map(str::to_string),
                 when,
                 push_exit,
@@ -2144,30 +2100,27 @@ impl Registry {
         Ok(Some(state))
     }
 
-    /// Records that a command aimed at this record was refused at the wire and
-    /// never acted on, so that the trace says so.
+    /// Queues a refused mark recording that a command aimed at this record was
+    /// refused at the wire and never acted on.
     ///
-    /// **The same obligation the lifecycle marks use, on purpose.** A refusal
-    /// can be performed by a process that must not write the trace — a one-shot
-    /// CLI has its own per-process sequence cache and no dial loop — and, under
-    /// the boundary's own division of labour, by a process that cannot even
-    /// take this lock: `tunneld` is a system unit in another trust domain and
-    /// reports what it refused over the link instead. Recording the debt here
-    /// and paying it from the daemon is what makes both of those the same
-    /// mechanism rather than two.
+    /// **It uses the lifecycle marks' queue on purpose.** A refusal can be
+    /// made by a process that must not write the trace (a one-shot CLI has its
+    /// own per-process sequence cache and no dial loop), or by one that cannot
+    /// take this lock at all: `tunneld` is a system unit in another trust
+    /// domain and reports its refusals over the link. Queuing the mark here and
+    /// writing it from the daemon covers both cases with one mechanism.
     ///
-    /// It writes no state and raises no event, because nothing happened to the
-    /// resident: a command was turned away before anything acted on it. The
-    /// obligation carries the moment of the refusal, since there is no
-    /// transition whose `state_since` it could borrow.
+    /// It writes no state and raises no event, because the resident is
+    /// unchanged: the command was refused before anything acted on it. The
+    /// entry carries the time of the refusal, since there is no transition
+    /// whose `state_since` it could copy.
     ///
-    /// **Answers whether there was a record to owe it against.** A session id
-    /// that reached here came from a device, and a caller that wrote to
-    /// `trace/<whatever arrived>` would let a malformed frame mint a durable
-    /// channel file named by its own sender. `false` is not an error — a
-    /// `forget` in another process outranks a note about the session it
-    /// removed — but it does mean nothing was recorded, and the caller decides
-    /// what that means.
+    /// **Returns whether a record existed to queue it on.** The session id
+    /// came from a device, and writing to `trace/<the id received>` would let a
+    /// malformed frame create a durable channel file named by its sender.
+    /// `false` is not an error (a `forget` in another process takes precedence
+    /// over a note about the session it removed), but nothing was recorded, and
+    /// the caller decides what that means.
     pub fn owe_refusal(
         &mut self,
         model_id: &str,
@@ -2189,17 +2142,17 @@ impl Registry {
         Ok(true)
     }
 
-    /// Strikes off exactly the obligations named, and reports how many went.
+    /// Removes the `marks_owed` entries whose ids are in `ids`, and returns how
+    /// many it removed.
     ///
-    /// **By identity, never by clearing the queue.** Whatever discharges a mark
-    /// writes it outside the registry transaction — a store append and an outbox
-    /// publish must not run inside one — so a different process can append
-    /// between the read and this call, and a clear would drop a mark nothing had
-    /// written. That is a lost record; the failure this trades for is a
-    /// duplicated one.
+    /// **By id, never by clearing the queue.** The writer appends a mark to the
+    /// trace outside the registry transaction, because a store append and an
+    /// outbox publish must not run inside one. Another process can queue a
+    /// mark between the read and this call, and clearing the queue would lose
+    /// that mark. Removing by id risks a duplicate instead of a loss.
     ///
-    /// A record that has gone missing is not an error: a `forget` in another
-    /// process outranks a footnote about the session it removed.
+    /// A missing record is not an error: a `forget` in another process takes
+    /// precedence over a mark about the session it removed.
     pub fn discharge_marks(&mut self, model_id: &str, ids: &[String]) -> anyhow::Result<usize> {
         let Some(rec) = self.records.get_mut(model_id) else {
             return Ok(0);
@@ -2214,17 +2167,17 @@ impl Registry {
     }
 }
 
-/// Appends one note this record owes the trace, dropping the oldest when the
-/// queue is already full.
+/// Appends one entry to `marks_owed`, dropping the oldest when the queue is
+/// full.
 ///
-/// One place, so that everything the queue carries is bounded the same way. A
-/// refusal is raised by whatever received the malformed frame, at whatever rate
-/// that frame arrives, where a lifecycle mark is raised by a transition — so
-/// the cap stopped being a formality the moment refusals joined the queue.
+/// Every entry goes through this function, so every kind is bounded the same
+/// way. A lifecycle mark is queued once per transition, but a refusal is
+/// queued once per malformed frame, at whatever rate such frames arrive, so
+/// the cap is reachable.
 ///
-/// Drop-oldest, and say so. This file is reparsed on every heartbeat tick, so
-/// it must not grow without bound, and when something has to go the oldest note
-/// about a session is the one whose absence costs least.
+/// The oldest entry is dropped, with a warning in the log. The registry is
+/// parsed on every heartbeat tick, so it must not grow without bound, and the
+/// oldest note about a session is the least useful one to keep.
 fn push_owed(
     model_id: &str,
     rec: &mut ResidentRecord,
@@ -2251,13 +2204,12 @@ fn push_owed(
     });
 }
 
-/// Whether a transition confirms that a resident the operator launched has
+/// Whether a transition confirms that an operator-visible resident has
 /// ended: a live state reaching `stopped`. `stopped` is written only on
-/// positive evidence — the launcher's word that the unit is gone, or the
-/// harness's own exit — so reaching it is the confirmation. A launch that
-/// never came up, or a handoff, is not a session ending under the operator,
-/// and a native sub-agent never pushes: the operator is told when the parent
-/// ends, not each of its children.
+/// positive evidence (the launcher reporting the unit gone, or the harness's
+/// own exit), so reaching it is the confirmation. A launch that never came up
+/// and a handoff are not counted as a session ending. A native sub-agent never
+/// pushes: the operator is notified when the parent ends, not for each child.
 fn confirms_a_live_end(
     rec: &ResidentRecord,
     from: crate::lifecycle::ResidentState,
@@ -2271,32 +2223,32 @@ fn confirms_a_live_end(
 
 /// How many unwritten marks one record keeps.
 ///
-/// Sized for the two situations that actually accrue — a store refusing marker
-/// writes, and CLI-only use while the daemon is down — rather than for ordinary
-/// running, where the daemon drains within a reconciliation interval and the
-/// queue is empty almost always. Every entry is small, and a record holding this
-/// many is already a record whose oldest note has stopped being interesting.
+/// Sized for the two situations in which marks accumulate, a store refusing
+/// marker writes and CLI-only use while the daemon is down. In ordinary
+/// running the daemon drains the queue within a reconciliation interval and
+/// it is almost always empty. Every entry is small, and by the time a record
+/// holds this many, its oldest entry is of little use.
 pub const MARKS_OWED_CAP: usize = 64;
 
-/// Brings a record written by an older control plane up to the current shape.
+/// Converts a record written by an older control plane to the current shape.
 ///
-/// A handoff used to record its intent by writing `HandedOff` and a separate
-/// timestamp, so one state stood for both a kill in flight and a completed
-/// handover. The two are now separate states, and the old timestamp is the only
-/// thing in an old file that distinguishes them.
+/// Older control planes recorded a handoff's intent by writing `HandedOff`
+/// and a separate `declared_at` timestamp, so one state meant both a kill in
+/// progress and a completed handoff. They are now separate states, and that
+/// timestamp is the only field in an old file that tells them apart.
 ///
-/// Gated on `state_since` being unset, not merely on the old field being
-/// present. Nothing writes `declared_at` any more, so a record carrying one
-/// can only have come from a file predating `state_since`, which necessarily
-/// has `state_since == 0` — the gate is redundant and free. It is kept because
-/// it states the population this conversion is for: a record stamped by the
-/// current code is already in the current shape, and reinterpreting its state
-/// on the strength of a field it never wrote would be a guess.
+/// The conversion requires `state_since` to be unset, not only `declared_at`
+/// to be present. Nothing writes `declared_at` now, so a record carrying it
+/// comes from a file older than `state_since` and has `state_since == 0`
+/// anyway, and the check costs nothing. It is kept because it names the
+/// records this conversion is for: a record stamped by the current code is
+/// already in the current shape, and changing its state because of a field
+/// the current code never wrote would be a guess.
 ///
-/// `last_trace_ts` stands in for a missing `state_since`. It is wrong in the
-/// direction of older, never newer, for any record whose resident spoke before
-/// it went down — which biases the sweeps towards examining a stale record
-/// rather than towards leaving it stuck.
+/// `last_trace_ts` replaces a missing `state_since`. For a resident that
+/// produced trace before it stopped, it is older than the true value, never
+/// newer, so the sweeps examine such a record early rather than leave it
+/// stuck.
 fn migrate(rec: &mut ResidentRecord) {
     if rec.state_since != 0 {
         return;
@@ -2325,9 +2277,8 @@ fn migrate_records(records: &mut BTreeMap<String, ResidentRecord>) {
             rec.execution.native_capabilities = None;
             rec.execution.reported_cwd = None;
         }
-        // This legacy bit used to be an authorization promise. It is accepted
-        // from stored rows for compatibility, but is neither retained nor
-        // projected as authority.
+        // Older records may carry `can_spawn` set. It is accepted when parsed
+        // but always cleared, and never grants authority.
         rec.capabilities.can_spawn = false;
         if rec
             .execution
@@ -2359,7 +2310,8 @@ fn migrate_records(records: &mut BTreeMap<String, ResidentRecord>) {
         } else {
             rec.name = normalize_resident_name(&rec.name).unwrap().0;
         }
-        // Existing named records are also made unique without refusing to load.
+        // A duplicate name among existing records is made unique rather than
+        // failing the load.
         if used.contains(&rec.name) {
             let base = rec.name.clone();
             rec.name = unique_legacy_name(&base, &rec.model_id, used.iter().map(String::as_str));
@@ -2404,8 +2356,8 @@ fn default_resident_name<'a>(dir: &Path, used: impl Iterator<Item = &'a str>) ->
     }
     let max = proto::action::MAX_RESIDENT_NAME_CHARS;
     let used: std::collections::BTreeSet<&str> = used.collect();
-    // Clipped from the end and re-trimmed, so a cut that lands after a space
-    // does not leave one dangling before the number.
+    // Clipped from the end and trimmed again, so a cut after a space does not
+    // leave a space before the number.
     let clip = |room: usize| -> String {
         base.chars()
             .take(room)
@@ -2417,7 +2369,7 @@ fn default_resident_name<'a>(dir: &Path, used: impl Iterator<Item = &'a str>) ->
     if !used.contains(whole.as_str()) {
         return Some(whole);
     }
-    // The suffix is kept whole and the folder's name gives way to it.
+    // The number is kept whole, and the folder name is shortened to fit it.
     (2u32..)
         .map(|n| {
             let suffix = format!(" {n}");
@@ -2485,11 +2437,12 @@ fn native_model_id(key: &NativeKey) -> String {
     key.stable_id()
 }
 
-/// Resolve each existing path component before interpreting the next one, so
-/// a later `..` is applied to the symlink target rather than its textual
-/// parent. Once a path component is missing, retain an absolute suffix below
-/// the deepest resolved ancestor. Reservations and migrations persist this in
-/// `dir`, so later removal cannot make the key fall back to an alias.
+/// Resolves each existing path component before interpreting the next one,
+/// so a later `..` applies to the symlink target rather than to the textual
+/// parent. Once a component is missing, the rest is kept as an absolute
+/// suffix below the deepest resolved ancestor. Reservations and migrations
+/// save the result in `dir`, so removing the directory later cannot change
+/// the stored path back to an alias.
 fn canonical_dir(dir: &Path) -> PathBuf {
     let absolute = if dir.is_absolute() {
         dir.to_path_buf()
@@ -2530,40 +2483,40 @@ fn path_basename(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-/// How many random bytes tell apart two residents whose directories give the
+/// How many random bytes distinguish two residents whose directories give the
 /// same stem.
 ///
-/// Five, so the suffix is ten hex characters. It was two, and two is not a
-/// margin: a hundred launches under one stem collide about seven times in a
-/// hundred. A collision is not a cosmetic clash of labels, because the id is
-/// also the systemd unit name and the trace channel — the second resident
-/// writes into the first one's transcript, a stop aims at whichever unit the
-/// name now resolves to, and an irreversible `forget` destroys a transcript
-/// nobody asked to lose. Five bytes puts the same hundred launches at roughly
-/// one chance in two hundred million, and keeps the id short enough to read off
-/// a phone.
+/// Five, so the suffix is ten hex characters. With two bytes, a hundred
+/// launches under one stem collide with a probability of about seven in a
+/// hundred. A collision is not only a duplicate label, because the id is also
+/// the systemd unit name and the trace channel: the second resident writes
+/// into the first one's transcript, a stop targets whichever unit the name
+/// resolves to, and an irreversible `forget` deletes the other resident's
+/// transcript. With five bytes the same hundred launches collide with a
+/// probability of roughly one in two hundred million, and the id stays short
+/// enough to read on a phone.
 pub const ID_SUFFIX_BYTES: usize = 5;
 
-/// The longest stem a minted id carries. A directory name has no such bound, so
-/// this is what yields.
+/// The longest stem a minted id carries. A directory name has no bound, so a
+/// longer name is cut to this length.
 ///
-/// The id travels as a systemd unit name, as a trace channel name, and as a key
-/// a phone may name in a frame — and that last one is bounded by the tunnel,
-/// which refuses an id past a ceiling of its own rather than storing one per
-/// enrolled device without limit. A stem cut here is still recognisable beside
-/// the directory the activity map shows in full, and the suffix that
-/// distinguishes two residents is never the part that is cut.
+/// The id is used as a systemd unit name, as a trace channel name, and as a
+/// key a phone may send in a frame. The tunnel bounds that key: it refuses an
+/// id longer than its own ceiling rather than store ids of any length per
+/// enrolled device. A cut stem is still recognisable beside the full
+/// directory the activity map shows, and the suffix that distinguishes two
+/// residents is never cut.
 const MAX_STEM_LEN: usize = 48;
 
 /// The longest id minting can produce: a capped stem, the separator, and the
 /// suffix in hex.
 pub const MAX_MINTED_ID_LEN: usize = MAX_STEM_LEN + 1 + 2 * ID_SUFFIX_BYTES;
 
-/// How many suffixes [`Registry::reserve`] will try before giving up. Reaching
-/// the end means the registry holds every one of that many random ids under a
-/// single stem, which is not a state this can actually be in — the bound is
-/// here so a defect upstream cannot become an unbounded loop under the lock
-/// every other writer is waiting on.
+/// How many suffixes [`Registry::reserve`] tries before giving up. Reaching
+/// the limit requires every one of that many random ids under one stem to be
+/// taken, which does not happen in practice. The bound keeps a defect
+/// elsewhere from becoming an unbounded loop under the lock every other writer
+/// waits on.
 const RESERVE_ATTEMPTS: usize = 8;
 
 /// Why a reservation did not produce an id.
@@ -2587,26 +2540,25 @@ impl std::fmt::Display for ReserveError {
 
 impl std::error::Error for ReserveError {}
 
-/// `<dirname>-<10 hex>` — stable enough to recognise, short enough for a phone.
+/// Builds an id of the form `<dirname>-<hex suffix>`, recognisable and short
+/// enough for a phone.
 ///
-/// The id becomes the resident's unit name, and a unit name is held to a narrow
-/// character set: a directory called `My Project` or `web*` would otherwise
-/// produce a name that is rejected before launch, so an ordinary project
-/// directory would be unusable. The directory name is therefore sanitised here
-/// rather than passed through; the random suffix still keeps two residents in
-/// one directory apart, including after sanitising collapses two different
-/// names to the same stem.
+/// The id becomes the resident's unit name, which is limited to a narrow
+/// character set. A directory called `My Project` or `web*` would otherwise
+/// produce a name refused before launch, making an ordinary project directory
+/// unusable. The directory name is therefore sanitised. The random suffix
+/// still distinguishes two residents in one directory, including when
+/// sanitising maps two different names to the same stem.
 ///
-/// This shapes an id and nothing more, and it holds **neither** of the two
-/// guarantees that make an id safe to launch under. It does not ask whether the
-/// id is free — that is not a question a pure function can answer. And it does
-/// not fix the suffix's width: `suffix` is any slice, so a caller can shape an
-/// id from one byte, which is a collision waiting to happen. Both guarantees
-/// belong to [`Registry::reserve`], which checks the id against the registry
-/// under the lock and takes its suffix from `[u8; ID_SUFFIX_BYTES]`. This
-/// function exists so a test can name an exact id and so the stem's sanitising
-/// can be exercised without a registry; a caller minting an id for a real
-/// resident wants `reserve`.
+/// It only formats an id and provides **neither** guarantee needed to launch
+/// under it. It does not check that the id is free, which a pure function
+/// cannot do. It does not fix the suffix width either: `suffix` is any slice,
+/// so a caller could build an id from one byte, which collides easily.
+/// [`Registry::reserve`] provides both, checking the id against the registry
+/// under the lock and taking its suffix from `[u8; ID_SUFFIX_BYTES]`. This
+/// function is public so a test can build an exact id and test the stem's
+/// sanitising without a registry. A caller minting an id for a real resident
+/// uses `reserve`.
 pub fn model_id_with_suffix(dir: &Path, suffix: &[u8]) -> String {
     let name = dir
         .file_name()
@@ -2619,11 +2571,11 @@ pub fn model_id_with_suffix(dir: &Path, suffix: &[u8]) -> String {
 
 /// A sanitised stem cut to [`MAX_STEM_LEN`].
 ///
-/// The cut is trimmed of a trailing separator afterwards, because a cut landing
-/// on one produces `name--0011223344`, which reads as an empty component rather
-/// than as a shortened name. Every character in a sanitised stem is ASCII, so
-/// the cut is always on a character boundary, and a sanitised stem never begins
-/// with `-`, so trimming cannot empty it.
+/// A trailing separator left by the cut is trimmed, because a cut on one
+/// produces `name--0011223344`, which reads as an empty component rather than
+/// a shortened name. Every character in a sanitised stem is ASCII, so the cut
+/// is always on a character boundary, and a sanitised stem never begins with
+/// `-`, so trimming cannot empty it.
 fn cap_stem(stem: &str) -> &str {
     if stem.len() <= MAX_STEM_LEN {
         return stem;
@@ -2631,19 +2583,18 @@ fn cap_stem(stem: &str) -> &str {
     stem[..MAX_STEM_LEN].trim_end_matches('-')
 }
 
-/// One suffix's worth of randomness.
 fn random_suffix() -> [u8; ID_SUFFIX_BYTES] {
     use rand::Rng as _;
     rand::thread_rng().gen()
 }
 
-/// An identity for one obligation, unique enough that a drain can remove
-/// exactly what it discharged.
+/// An id for one `marks_owed` or `import_owed` entry, so a drain removes
+/// exactly the entries it wrote.
 ///
 /// Random rather than derived from the transition. Two transitions of one
-/// record can land in the same millisecond, and they are appended by different
-/// processes that share nothing but the file — so neither a timestamp nor a
-/// per-process counter can promise to tell two obligations apart.
+/// record can happen in the same millisecond and be appended by different
+/// processes that share only the file, so neither a timestamp nor a
+/// per-process counter can guarantee distinct ids.
 fn obligation_id() -> String {
     use rand::Rng as _;
     let bytes: [u8; 8] = rand::thread_rng().gen();
@@ -2655,10 +2606,10 @@ fn obligation_id() -> String {
 fn sanitise_id_stem(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
-        // The same set `validate_unit_name` accepts, `@` included in what it
-        // maps away: a stem that keeps one produces a unit name systemd reads
-        // as a template instance, which is refused before launch — so a
-        // project directory with an `@` in its name would be unusable.
+        // The set `validate_unit_name` accepts. `@` is mapped to `-` like any
+        // other character outside it: systemd reads a unit name containing
+        // `@` as a template instance, which is refused before launch, so a
+        // project directory with `@` in its name would be unusable.
         let c = if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
             c
         } else {

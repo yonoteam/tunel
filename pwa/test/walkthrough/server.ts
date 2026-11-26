@@ -1,12 +1,6 @@
-// The server half of the walkthrough: a real `tunneld`, a real `tunel-cp`, and
-// real residents running a fake harness, booted into a scratch directory.
-//
-// Nothing here is a stand-in for the control plane. A story that asserts on
-// what the phone shows is only worth having if what it is talking to behaves
-// the way the deployed server does — the two defects this harness was built to
-// reproduce both live in the server, and a fake one would have been written to
-// match the app's expectations rather than the server's actual behaviour, so it
-// would have reproduced neither.
+// Boot real daemons and residents with a fake harness in project scratch.
+// A fake control plane would not reproduce the server defects these
+// walkthroughs test through the phone.
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
@@ -36,68 +30,47 @@ const TUNNELD = crossStackBinaries.tunneld;
 const CP = crossStackBinaries.controlPlane;
 const RESIDENT = crossStackBinaries.resident;
 const FAKE_UPDATER = crossStackBinaries.fakeUpdater;
-/** The stand-in for `claude` every resident in a stack runs, and `claude_bin`
- *  in its config. Exported because the control plane decides whether a
- *  terminal holds a session by matching `argv[0]`'s file name against exactly
- *  this path's, so a story that needs to stand in the process table as that
- *  terminal has to run this same file.
- *
- *  That match is also why the fixture re-execs itself under its own basename.
- *  A `#!/usr/bin/env bash` script carries `bash` in `argv[0]`, so without the
- *  re-exec the scan can never match anything the walkthrough runs, no story
- *  can produce a held session, and the refusal that protects a transcript from
- *  a second writer is untested here. */
-/** How long this stack's control plane answers the usage limits from its
- *  last reading (`TUNEL_TEST_USAGE_CACHE_MS`), in place of the shipped thirty
- *  seconds. Long enough that a "Check again" tapped the moment an answer lands
- *  is still answered from the cache on a machine busy running every gate at
- *  once, short enough that a story can wait it out. */
+/** Override `usage.rs`'s `CACHE_MS` through `TUNEL_TEST_USAGE_CACHE_MS` so an
+ * immediate "Check again" remains cached under gate load, while expiry is
+ * short enough for a story to await. */
 export const USAGE_CACHE_MS = 10_000;
 
 /** Shared with the phone fixture: a wait expiring means the resident never
  * spoke, rather than that a launch acknowledgement arrived too soon. */
 export const RESIDENT_START_WAIT_MS = 30_000;
 
-/** How often a stack started with `foundScan` looks for Claude Code
- *  processes a resident started (`TUNEL_TEST_ONLY_FOUND_SCAN_MS`), on top of
- *  its sweep. Not free: under `--no-systemd` each resident's process list is
- *  found by walking every entry of `/proc` and reading its `stat`, once per
- *  resident per scan. So only the stacks whose stories watch a found Claude
- *  Code appear and go ask for it; every other stack scans once per sweep, as
- *  production does. */
+/** Enable an extra found-process scan only for `foundScan` stories. Under
+ * `--no-systemd`, each scan reads every process stat file under `/proc` once
+ * per resident. Other stacks retain one scan per sweep, as production does. */
 export const FOUND_SCAN_MS = 500;
 
+// Use this executable for `claude_bin` and terminal-holder fixtures. The
+// control plane matches the filename in `argv[0]`, so the fixture re-execs
+// under its basename. Without that re-exec a bash script has `bash` there,
+// the scan misses every fixture holder, and second-writer refusal is untested.
 export const FAKE_HARNESS = path.join(__dirname, 'fixtures', 'fake-harness.sh');
 
-/** The test-only executable configured as `codex_bin`. It presents the fake
- *  app-server's supported no-turn version, derives a stable resident key from
- *  its parent shim's `--model-id`, and passes that key only to the fake server.
- *  The real protocol stand-in is `FAKE_CODEX_APP_SERVER` below.
+/** The fake `codex_bin` reports the supported no-turn version, derives a
+ * stable key from the parent shim's `--model-id`, and passes it only to the
+ * fake app-server. The protocol peer is `fixtures/fake-codex.mjs`.
  *
- *  Unlike `FAKE_HARNESS` it does **not** re-exec itself under its own
- *  basename, so it stands in the process table as `node`. That is deliberate
- *  and costs nothing here: the scan that reads `argv[0]` also requires the
- *  session id as a complete argument, and `codex resume` reaches a thread
- *  through its picker or `--last` without ever putting the thread id there —
- *  a weakening the control plane records at the site rather than claiming as
- *  protection. So no Codex process, real or fake, can satisfy that scan, and a
- *  fixture that looked as though it could would let a story assert something
- *  production cannot do. */
+ * Unlike `FAKE_HARNESS`, this launcher remains `node` in `argv[0]`. The
+ * exact-session scan also requires the full session ID argument. Real
+ * `codex resume` through the picker or `--last` omits that argument and
+ * cannot satisfy that match. The control plane documents this limitation
+ * at `session_in_use` rather than claiming exact-session protection.
+ * Keeping `node` loses no coverage of those launches under the exact-ID
+ * rule. A fixture re-exec must not imply stronger holder detection than
+ * production provides. */
 export const FAKE_CODEX = path.join(__dirname, 'fixtures', 'fake-codex-launcher.mjs');
 
-/** The stand-in for the root-owned `tunel-wg-helper`, spawned only by a stack
- *  that asked for fake tunnel addresses — see `StackOptions.fakeTunnelAddresses`
- *  and the fixture's own header. Run with the Node binary itself, like
- *  `fake-updater.mjs`, so it needs no execute bit and no cargo build. */
+/** Start the fake root WireGuard helper only for `fakeTunnelAddresses`.
+ * Invoke Node directly, as for the updater, without an execute bit or build. */
 const FAKE_WG_HELPER = path.join(__dirname, 'fixtures', 'fake-wg-helper.mjs');
 const FAKE_ASR = path.join(__dirname, 'fixtures', 'fake-asr.mjs');
-/** The stand-in for Ollama, spawned only by a stack that asked for one
- *  (`StackOptions.ollama`). Run with the Node binary itself. */
 const FAKE_OLLAMA = path.join(__dirname, 'fixtures', 'fake-ollama.mjs');
-/** Where every stack's daemons look for Ollama when the story started no fake:
- *  a loopback port nothing listens on, so a connect is refused at once. Never
- *  the shipped address, where a real Ollama on the developer's machine would
- *  answer. */
+/** Refuse connections immediately when no fake Ollama was requested. Using
+ * the shipped address could reach the developer's real Ollama instance. */
 const NO_OLLAMA_URL = 'http://127.0.0.1:1';
 
 export type FakeAsrMode = 'ordinary' | 'no-speech' | 'busy' | 'hung-final' | 'held' | 'ignore-cancel';
@@ -113,8 +86,8 @@ export interface FakeAsrState {
   closed: string[];
 }
 
-/** One newline-delimited exchange with the deterministic ASR peer's control
- * socket. Exported so fixture tests can prove framing and failure behavior. */
+/** Exchange one newline-delimited control message with the fake ASR peer.
+ * Expose this helper for framing and failure tests. */
 export async function fakeAsrControl(
   socketPath: string,
   command: Record<string, unknown>,
@@ -148,30 +121,19 @@ export async function fakeAsrControl(
   });
 }
 
-/** The address prefix a stack invents tunnel addresses from, shared by the
- *  daemon's knob and the fake helper so the two cannot disagree about which
- *  addresses this pretend interface holds peers for.
- *
- *  Deliberately not `10.7.0.`, the subnet the installers use: nothing here is
- *  a WireGuard interface, and an address that looked like a real one would
- *  read, in a log or a journal line, as though a test had touched the
- *  operator's own tunnel. Exported because a story that needs an address the
- *  helper will *not* recognise has to know what it is avoiding. */
+/** The daemon and helper share the fake address prefix. Avoid the
+ * installer's `10.7.0.` subnet so logs cannot suggest a test touched the real
+ * tunnel. Export it so tests can choose addresses outside the fake subnet. */
 export const TEST_TUNNEL_ADDRESS_BASE = '10.99.0.';
 
-/** Whether the stories can run at all. Debug binaries are what `cargo test`
- *  leaves behind; without them the walkthrough skips rather than fails, the
- *  same way the pairing integration test does. */
+/** The walkthrough skips without debug binaries, as the pairing integration
+ * test does, unless the caller requires walkthrough prerequisites. */
 export const binariesBuilt = existsSync(TUNNELD) && existsSync(CP) && existsSync(RESIDENT);
 
-/** Project-owned scratch, never a system temp path. A run may select a fresh
- *  task-specific root so evidence runs do not overwrite older work.
- *
- * Defaults live under the main repository rather than this checkout. That
- * keeps linked-worktree paths below AF_UNIX's short path limit. The worktree
- * hash prevents concurrent checkouts from sharing scratch state. The run id
- * prevents a detached daemon left by an interrupted test process from
- * reconnecting to a later run after its story directory is recreated. */
+/** Scratch stays under the main repository to fit AF_UNIX path limits.
+ * The checkout hash separates worktrees and the invocation ID prevents a
+ * daemon left by an interrupted run reconnecting to a later run's sockets.
+ * An explicit root allows evidence runs to retain earlier artifacts. */
 const configuredScratch = process.env.TUNEL_WALKTHROUGH_SCRATCH_ROOT;
 export function scratchRootForRun(
   repoRoot: string,
@@ -189,13 +151,11 @@ export function scratchRootForRun(
       ).trim();
       commonRepoRoot = path.dirname(commonDir);
     } catch {
-      // A source archive has no Git metadata; keep its scratch local.
+      // A source archive has no Git metadata. Keep its scratch local.
     }
-    // Keep the historical fixed-width root shape. Besides fitting AF_UNIX,
-    // the control plane deliberately recognizes only this narrow project-
-    // owned scratch namespace for its synthetic MCP relay. Fold both checkout
-    // and invocation into that one suffix so interrupted runs cannot be
-    // rejoined without lengthening or broadening the authorized path.
+    // Keep a fixed-width suffix to fit AF_UNIX and the control plane's
+    // restricted synthetic MCP scratch namespace. Hash both checkout and
+    // invocation without broadening the authorized path.
     const invocation = createHash('sha256')
       .update(path.resolve(repoRoot))
       .update('\0')
@@ -207,12 +167,9 @@ export function scratchRootForRun(
   }
 
   const base = path.resolve(repoRoot, configured);
-  // A configured evidence root refuses collisions instead of clearing old
-  // artifacts. Device stories use a compact sibling root rather than a child:
-  // every stack opens AF_UNIX sockets below its story directory, and adding
-  // `/device` here pushed configured evidence runs past this host's SUN_LEN.
-  // Prefixing the configured root's basename keeps the gates separate without
-  // lengthening the socket path by another directory component.
+  // Configured evidence roots refuse collisions. Use a compact sibling for
+  // device tests: adding `/device` exceeded this host's SUN_LEN for sockets
+  // under story directories. Prefixing the basename keeps the gates separate.
   return deviceRun
     ? path.join(path.dirname(base), `d${path.basename(base)}`)
     : base;
@@ -224,11 +181,10 @@ const SCRATCH = scratchRootForRun(
   process.env.TUNEL_RUN_DEVICE === '1',
 );
 
-// A port is picked here, released, and bound by tunneld a moment later. Picked
-// from the kernel's ephemeral range, any outgoing connection on the machine
-// can be handed it in between — measured: tunneld exiting with "Address already
-// in use" under a full gate. Below that range the kernel never assigns a port
-// on its own, so only another explicit bind can collide.
+// Avoid the ephemeral range: between probe release and daemon bind, the
+// kernel can assign an ephemeral port to an outgoing connection. A full
+// gate failed with "Address already in use" under that ordering. Below
+// the range only an explicit bind can collide.
 function ephemeralFloor(): number {
   try {
     const low = Number(readFileSync('/proc/sys/net/ipv4/ip_local_port_range', 'utf8').trim().split(/\s+/)[0]);
@@ -244,10 +200,8 @@ function ephemeralFloor(): number {
 // than trying to duplicate each browser engine's evolving denylist.
 export const BROWSER_FIXTURE_PORT_FLOOR = 11000;
 
-/** How many random ports one tunnel port pick tries before giving up. */
 const TUNNEL_PORT_TRIES = 50;
 
-/** Random ports in the browser-safe band below the ephemeral floor. */
 function* randomTunnelPorts(floor: number): Generator<number> {
   for (let attempt = 0; attempt < TUNNEL_PORT_TRIES; attempt++) {
     yield BROWSER_FIXTURE_PORT_FLOOR
@@ -255,16 +209,15 @@ function* randomTunnelPorts(floor: number): Generator<number> {
   }
 }
 
-/** Claims the next candidate that is not in `taken` and nobody else holds,
- *  then binds `server` to it to prove it is free, and answers its port, still
- *  claimed. The claim comes first: a port another stack has picked but whose
- *  `tunneld` has not bound it yet probes as free, and only its claim says
- *  otherwise. A candidate that cannot be bound is unclaimed and skipped. */
+/** Claim before probing: another stack's selected but unbound port still
+ * probes as free. Return with the claim retained, or release and skip a
+ * candidate whose bind fails. */
 async function listenBelowEphemeral(
   server: net.Server,
   taken: number[],
   candidates: Iterator<number>,
   claimDir: string,
+  appClaimDir: string,
   floor: number,
   tried: { count: number },
 ): Promise<number> {
@@ -273,6 +226,11 @@ async function listenBelowEphemeral(
     const port = next.value;
     if (taken.includes(port)) continue;
     if (!claimPort(port, claimDir)) continue;
+    // After this claim, so an app range claimed at the same moment sees it.
+    if (appClaimHolds(port, appClaimDir)) {
+      unclaimPort(port, claimDir);
+      continue;
+    }
     const bound = await new Promise<boolean>((resolve) => {
       server.once('error', () => resolve(false));
       server.listen(port, '127.0.0.1', () => resolve(true));
@@ -280,25 +238,23 @@ async function listenBelowEphemeral(
     if (bound) return port;
     unclaimPort(port, claimDir);
   }
-  // Names what a reader of a gate failure needs to tell a full or stale claim
-  // directory from a busy port range.
+  // Distinguish exhausted or stale claims from occupied ports in diagnostics.
   throw new Error(`no free, unclaimed tunnel port below the ephemeral floor ${floor} `
     + `after ${tried.count} candidates tried; claims in ${claimDir}`);
 }
 
 type PortOpts = {
-  /** The exact candidate sequence, in place of random picks in the band. */
+  /** Override random selection with a deterministic candidate sequence. */
   candidates?: readonly number[];
-  /** Where the claims are written; `TUNNEL_PORT_CLAIMS` unless a test says. */
   claimDir?: string;
+  /** App range claims a tunnel port must avoid. Tests isolate them. */
+  appClaimDir?: string;
 };
 
-/** Picks `count` distinct free ports in the browser-safe band for one stack's
- *  `tunneld`, each claimed in `TUNNEL_PORT_CLAIMS` before it is probed. The
- *  probe's socket closes on return, but the claims stay with this process
- *  until `releaseTunnelPorts`, so no other stack is offered them between this
- *  pick and `tunneld`'s bind. A pick that fails part-way releases what it
- *  claimed. A claim whose process has exited is taken over (`claimPort`). */
+/** Claim browser-safe ports before probing them. Close probe sockets on
+ * return, but retain claims until `releaseTunnelPorts` so other stacks cannot
+ * select them before the daemon binds. Release partial allocations on
+ * failure. The helper `claimPort` can replace claims from exited processes. */
 export function freeDistinctPorts(count: 2, opts?: PortOpts): Promise<[number, number]>;
 export function freeDistinctPorts(count: number, opts?: PortOpts): Promise<number[]>;
 export async function freeDistinctPorts(count: number, opts: PortOpts = {}): Promise<number[]> {
@@ -315,6 +271,7 @@ export async function freeDistinctPorts(count: number, opts: PortOpts = {}): Pro
     ? opts.candidates[Symbol.iterator]()
     : randomTunnelPorts(floor);
   const claimDir = opts.claimDir ?? TUNNEL_PORT_CLAIMS;
+  const appClaimDir = opts.appClaimDir ?? APP_PORT_CLAIMS;
   mkdirSync(claimDir, { recursive: true });
   const servers: net.Server[] = [];
   const ports: number[] = [];
@@ -324,7 +281,7 @@ export async function freeDistinctPorts(count: number, opts: PortOpts = {}): Pro
     for (let i = 0; i < count; i++) {
       const server = net.createServer();
       servers.push(server);
-      ports.push(await listenBelowEphemeral(server, ports, candidates, claimDir, floor, tried));
+      ports.push(await listenBelowEphemeral(server, ports, candidates, claimDir, appClaimDir, floor, tried));
     }
     picked = true;
     return ports;
@@ -340,30 +297,22 @@ export async function freeDistinctPorts(count: number, opts: PortOpts = {}): Pro
   }
 }
 
-/* ---------------------------------------------------------------------------
- * App ports
- * ------------------------------------------------------------------------- */
 
-/** The public app ports the daemons are compiled with (`proto::app::APP_PORTS`)
- *  and what is added to one to reach the port the app itself listens on
- *  (`APP_LOOPBACK_OFFSET`). The deployed server on this host binds the first
- *  on its tunnel address and the second on loopback whenever the operator
- *  opens an app; see `reserveAppPortRange` for when a stack takes them anyway. */
+/** Mirror `proto::app::APP_PORTS` and `APP_LOOPBACK_OFFSET`. The deployed
+ * server binds public ports on the tunnel address and their offset partners
+ * on loopback when an app opens. See `reserveAppPortRange` for collision risks. */
 const COMPILED_APP_PORTS = { lo: 8600, hi: 8799 } as const;
 export const APP_LOOPBACK_OFFSET = 10000;
 
-/** Where an app-port claim is written: one file per port, named by the port,
- *  holding the claiming process's pid. Beside both gates' scratch roots rather
- *  than inside either, because the walkthrough and the device suite can run at
- *  the same time and bind the same loopback ports. */
+/** Both gates share one PID claim file per port beside their scratch roots.
+ * Walkthrough and device workers can otherwise select the same loopback ports. */
 const APP_PORT_CLAIMS = path.join(path.dirname(SCRATCH), 'app-port-claims');
 
-/** A contiguous range of public app ports this process has claimed, for one
- *  stack's daemons to be handed as `TUNEL_TEST_APP_PORTS`. */
+/** Pass the claimed contiguous range to both daemons as `TUNEL_TEST_APP_PORTS`. */
 export interface AppPortRange {
   lo: number;
   hi: number;
-  /** Removes the claim files. Idempotent. */
+  /** Release is idempotent. */
   release(): void;
 }
 
@@ -378,7 +327,6 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-/** The pid a claim file names, or null when it names none. */
 function claimHolder(file: string): number | null {
   let text: string;
   try { text = readFileSync(file, 'utf8').trim(); } catch { return null; }
@@ -386,22 +334,17 @@ function claimHolder(file: string): number | null {
   return Number(text);
 }
 
-/** Writes the claim for one port in `dir`, or answers false when it is held.
+/** Publish claim contents atomically by writing a private file and hard-linking
+ * it to the port name. An existing name fails with `EEXIST`. Exclusive create
+ * followed by write allowed racing readers to interpret an empty file as
+ * unclaimed. Treat a claim without a PID as held for the same reason.
  *
- *  **A claim appears with its content or not at all.** It is written to a
- *  private temporary file and then hard-linked to the claim's name, which
- *  fails with `EEXIST` if the name is taken. `writeFileSync` with `wx` creates
- *  the file and then writes it, and a racing worker reading in between saw an
- *  empty claim, read it as nobody's and took a claim its owner still held.
- *  For the same reason a claim that names no pid is held, not dead.
- *
- *  A claim whose writer has exited — a worker killed mid-run — is taken over:
- *  removed, then linked like any other. Not airtight: two workers that read
- *  the same dead claim at the same instant can each remove it, the second
- *  removing the first's fresh claim, and both win. That needs a dead claim and
- *  two takers within microseconds of each other; the loser would see its app
- *  refused `port-unavailable`, loudly, not a silent pass. Exported, with `dir`
- *  a parameter, for `ports.test.ts`. */
+ * Replace claims from exited writers. Two workers can still read the same
+ * dead claim and each remove it, with the second removing the first's new
+ * claim. This requires a dead claim and two takers within a window estimated
+ * to last microseconds. If both report success, one app is refused
+ * `port-unavailable`, visibly failing the story rather than silently passing.
+ * The `dir` override allows isolated tests in `ports.test.ts`. */
 export function claimPort(port: number, dir: string = APP_PORT_CLAIMS): boolean {
   const file = path.join(dir, String(port));
   const tmp = path.join(dir, `.${port}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);
@@ -424,24 +367,43 @@ export function claimPort(port: number, dir: string = APP_PORT_CLAIMS): boolean 
   }
 }
 
-/** Removes this process's claim on one port in `dir`, and nobody else's. */
 export function unclaimPort(port: number, dir: string = APP_PORT_CLAIMS): void {
   const file = path.join(dir, String(port));
   if (claimHolder(file) === process.pid) rmSync(file, { force: true });
 }
 
-/** Where a tunnel port claim is written, one file per port like the app
- *  port claims beside it, and for the same reason beside both gates' scratch
- *  roots: every stack in every vitest worker, checkout and gate picks
- *  `tunneld`'s two ports from the same band. */
+/** Whether a live claim in `dir` holds the port. A claim from an exited
+ * process holds nothing: `claimPort` takes it over. */
+function liveClaim(port: number, dir: string): boolean {
+  const holder = claimHolder(path.join(dir, String(port)));
+  return holder !== null && pidAlive(holder);
+}
+
+/** The tunnel band (from `BROWSER_FIXTURE_PORT_FLOOR` to the ephemeral floor)
+ * holds app loopback partners, and a non-framable app range can lie in it as
+ * well. A claimed app range is not bound until an app opens, so a bind probe
+ * cannot see it. A tunnel port drawn onto one made a story's app open fail
+ * with `port-unavailable`. Each picker claims in its own directory first and
+ * then reads the other's, so of two concurrent picks at least one sees the
+ * other. */
+function appClaimHolds(port: number, appClaimDir: string): boolean {
+  return liveClaim(port, appClaimDir) || liveClaim(port - APP_LOOPBACK_OFFSET, appClaimDir);
+}
+
+function tunnelClaimHolds(appPort: number, tunnelClaimDir: string): boolean {
+  return liveClaim(appPort, tunnelClaimDir) || liveClaim(appPort + APP_LOOPBACK_OFFSET, tunnelClaimDir);
+}
+
+/** Both gates share tunnel-port claims beside their scratch roots. Workers,
+ * checkouts and gates all select the two daemon ports from the same band. */
 export const TUNNEL_PORT_CLAIMS = path.join(path.dirname(SCRATCH), 'tunnel-port-claims');
 
-/** Removes this process's claims on `ports`. Idempotent. */
 export function releaseTunnelPorts(ports: readonly number[], claimDir: string = TUNNEL_PORT_CLAIMS): void {
   for (const port of ports) unclaimPort(port, claimDir);
 }
 
-/** Runs `body`; if it throws, releases whatever `current()` returns at that moment and rethrows. */
+/** On failure, release the current pair, which may differ from the initial
+ * pair after a port replacement. */
 export async function holdingTunnelPorts<T>(
   current: () => readonly number[],
   body: () => Promise<T>,
@@ -455,15 +417,14 @@ export async function holdingTunnelPorts<T>(
   }
 }
 
-/** Picks `old.length` new ports, then releases `old`. The old ports are still
- *  claimed while the new ones are picked, so the new ones are never them. */
+/** The helper keeps the old ports claimed until replacement selection completes,
+ * preventing selection of either old port. */
 export async function replaceTunnelPorts(old: readonly number[], opts: PortOpts = {}): Promise<number[]> {
   const fresh = await freeDistinctPorts(old.length, opts);
   releaseTunnelPorts(old, opts.claimDir);
   return fresh;
 }
 
-/** Whether a port can be bound on loopback right now. */
 function bindable(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const server = net.createServer();
@@ -476,15 +437,17 @@ function overlaps(lo: number, hi: number, range: { lo: number; hi: number }): bo
   return lo <= range.hi && hi >= range.lo;
 }
 
-/** Claims `lo..hi` and checks every port and its loopback partner can be
- *  bound now; on any failure releases what it claimed and answers null. */
-async function tryClaimAppRange(lo: number, hi: number): Promise<AppPortRange | null> {
+/** Claim both endpoints inclusively and probe public ports plus loopback
+ * partners. Release the partial claim on any failure. */
+async function tryClaimAppRange(lo: number, hi: number, tunnelClaimDir: string): Promise<AppPortRange | null> {
   const claimed: number[] = [];
   let ok = true;
   for (let p = lo; p <= hi && ok; p++) {
     if (claimPort(p)) claimed.push(p);
     else ok = false;
   }
+  // After the claims, so a tunnel port picked at the same moment sees them.
+  for (let p = lo; p <= hi && ok; p++) ok = !tunnelClaimHolds(p, tunnelClaimDir);
   for (let p = lo; p <= hi && ok; p++) {
     ok = (await bindable(p)) && (await bindable(p + APP_LOOPBACK_OFFSET));
   }
@@ -504,41 +467,32 @@ async function tryClaimAppRange(lo: number, hi: number): Promise<AppPortRange | 
   };
 }
 
-/** Finds `n` contiguous public app ports whose loopback partners (`+
- *  APP_LOOPBACK_OFFSET`) are free too, and claims them.
+/** Reserve contiguous app ports and their loopback partners. The helper
+ * `freeDistinctPorts` returns scattered ports and cannot reserve a range.
+ * Per-port exclusive claim files coordinate workers without shared memory,
+ * and bind probes detect holders outside this suite. Claims last until stop.
  *
- *  `freeDistinctPorts` cannot do this: it answers scattered single ports, and
- *  an app range is a range. The claim is a file per port under
- *  `APP_PORT_CLAIMS`, created exclusively, so a second vitest worker — which
- *  shares no memory with this one — skips a range this one holds, from the
- *  moment it is claimed until the stack that holds it stops. A bind probe is
- *  still made, because a process outside this suite may hold a port with no
- *  claim file at all.
+ * By default select below the ephemeral floor, outside the compiled range
+ * and its partners. Daemons start, probe and relay apps normally, but
+ * `isFramableAppOrigin` rejects these ports because it checks the compiled
+ * range without a test override.
  *
- *  **Where the range comes from is the one choice, and it is a trade.**
- *
- *  - By default, below the kernel's ephemeral floor (where only an explicit
- *    bind can collide) and clear of the compiled range and its partners.
- *    Daemons handed such a range start, check and relay apps exactly as in
- *    production — but **the phone never frames them**: `isFramableAppOrigin`
- *    (`pwa/src/views/app-frame.ts`) checks the compiled range, deliberately
- *    with no test seam, so the screen says "not one tunel opens".
- *  - `framable: true` takes the range from the compiled one instead, scanned
- *    from the top down. That is the only way a story can see a frame drawn,
- *    in jsdom or in WebKit. The deployed server on this host hands out the
- *    same ports **from the bottom up** (`PortMap::port_for`, lowest free
- *    first) and binds their loopback partners whenever the operator opens an
- *    app; the bind probe skips any it holds. What remains is the window while
- *    a story runs: an operator opening an app the deployed server maps to a
- *    port this stack holds is refused `port-unavailable` until the story ends.
- *    The public half does not collide — the deployed relay binds the tunnel
- *    address, a stack's binds loopback. */
-export async function reserveAppPortRange(n: number, opts: { framable?: boolean } = {}): Promise<AppPortRange> {
+ * With `framable: true`, scan the compiled range from the top. Only these
+ * ports can produce an app frame in jsdom or WebKit. The deployed server
+ * allocates from the bottom through `PortMap::port_for`, and the probe skips
+ * its occupied loopback partners. During a story an operator's app can still
+ * map to a test-held port and receive `port-unavailable`. Public listeners
+ * do not collide: production binds the tunnel address, tests bind loopback. */
+export async function reserveAppPortRange(
+  n: number,
+  opts: { framable?: boolean; tunnelClaimDir?: string } = {},
+): Promise<AppPortRange> {
   if (!Number.isSafeInteger(n) || n < 1) throw new RangeError('an app port range needs at least one port');
   mkdirSync(APP_PORT_CLAIMS, { recursive: true });
+  const tunnelClaimDir = opts.tunnelClaimDir ?? TUNNEL_PORT_CLAIMS;
   if (opts.framable) {
     for (let hi = COMPILED_APP_PORTS.hi; hi - n + 1 >= COMPILED_APP_PORTS.lo; hi--) {
-      const range = await tryClaimAppRange(hi - n + 1, hi);
+      const range = await tryClaimAppRange(hi - n + 1, hi, tunnelClaimDir);
       if (range) return range;
     }
     throw new Error(`no ${n} contiguous free ports in the compiled app range ${COMPILED_APP_PORTS.lo}-${COMPILED_APP_PORTS.hi}`);
@@ -551,33 +505,30 @@ export async function reserveAppPortRange(n: number, opts: { framable?: boolean 
   for (let attempt = 0; attempt < 100; attempt++) {
     const lo = 1024 + Math.floor(Math.random() * (ceiling - 1024));
     const hi = lo + n - 1;
-    // A public port inside the compiled range, or inside the loopback ports
-    // the deployed server's own apps listen on. (A partner inside the compiled
-    // range would need a public port below 1024, which `lo` never is.)
+    // Avoid production's compiled public ports and loopback partners. A test
+    // partner could overlap the public range only if `lo` were below 1024.
     if (overlaps(lo, hi, COMPILED_APP_PORTS) || overlaps(lo, hi, compiledPartners)) continue;
-    const range = await tryClaimAppRange(lo, hi);
+    const range = await tryClaimAppRange(lo, hi, tunnelClaimDir);
     if (range) return range;
   }
   throw new Error(`no ${n} contiguous app ports with free loopback partners after 100 tries`);
 }
 
-/** One app process a stack's control plane started and recorded, read from
- *  the record `ChildAppLauncher` keeps (`app-children.json` in the store
- *  directory). */
+/** Read app identity from `ChildAppLauncher`'s `app-children.json` in the store. */
 export interface AppProcess {
   unit: string;
   pgid: number;
-  /** The folder the app runs in, read off the process itself. */
+  /** Read the working directory from the process, rather than its launch record. */
   cwd: string;
 }
 
-/** Field 22 of `/proc/<pid>/stat`, the process's start time, or null. Counted
- *  from the last `)`, since the name before it may hold spaces. */
+/** Read start time from field 22 of `/proc/<pid>/stat`. Count after the last
+ * `)` because the process name can contain spaces and parentheses. */
 function startTicks(pid: number): number | null {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    // fields[0] is field 3 (the state), so field 22 is fields[19].
+    // The sliced array starts at stat field 3, so index 19 is field 22.
     if (fields[0] === 'Z') return null;
     const ticks = Number(fields[19]);
     return Number.isSafeInteger(ticks) ? ticks : null;
@@ -586,18 +537,16 @@ function startTicks(pid: number): number | null {
   }
 }
 
-/** The live app processes the record at `stateFile` names: a recorded leader
- *  that has exited, or whose pid now belongs to another process (a different
- *  start time), is not one. */
+/** Exclude exited leaders and reused PIDs by comparing recorded start times. */
 export function liveAppProcesses(stateFile: string): AppProcess[] {
   if (!existsSync(stateFile)) return [];
   let records: { unit: string; pgid: number; start_time: number }[];
   try {
     records = JSON.parse(readFileSync(stateFile, 'utf8'));
   } catch {
-    // Read mid-replace is impossible (the launcher renames a whole file into
-    // place), so this is a file nobody can read: report nothing rather than
-    // fail a story inside a predicate.
+    // The launcher replaces the file atomically, so partial replacement is
+    // not expected. Treat an unreadable record as empty rather than failing
+    // a story from its predicate.
     return [];
   }
   const out: AppProcess[] = [];
@@ -612,13 +561,9 @@ export function liveAppProcesses(stateFile: string): AppProcess[] {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Whether a pid is a process that is still executing.
- *
- *  A zombie counts as stopped: it has run its last instruction and is only
- *  waiting for its parent to collect the status, which is exactly the point at
- *  which a launcher holding its handle can reap it and launch again. Polling
- *  for the `/proc` entry to disappear instead would wait on that parent
- *  getting round to it. */
+/** The liveness check treats zombies as stopped: execution has ended and a launcher can reap the
+ * child and relaunch. Waiting for `/proc` removal would also wait for the
+ * parent to collect its status. */
 function stillRunning(pid: string): boolean {
   let stat: string;
   try {
@@ -626,16 +571,14 @@ function stillRunning(pid: string): boolean {
   } catch {
     return false;
   }
-  // The second field is the executable name in parentheses and may contain
-  // spaces and parentheses of its own, so the state letter is found from the
-  // last `)` rather than by splitting the line.
+  // The parenthesized process name may contain spaces and parentheses.
+  // Locate the state after the final `)` rather than splitting the line.
   return !stat.slice(stat.lastIndexOf(')') + 2).startsWith('Z');
 }
 
-/** Every stack daemon this process started and has not stopped on purpose
- *  (each is removed before its signal), with its name and log. `until` checks
- *  them every turn, because a clock cannot tell a slow daemon from a dead one:
- *  a dead one fails the wait at once, quoting its own last lines. */
+/** Check unexpectedly exited daemons during `until` and fail immediately
+ * with their log tail. A deadline alone cannot distinguish a slow daemon
+ * from an exited one. Remove intentional stops before sending their signal. */
 const liveDaemons = new Map<ChildProcess, { name: string; log: string }>();
 
 function deadDaemon(): string | null {
@@ -650,12 +593,9 @@ function deadDaemon(): string | null {
   return null;
 }
 
-/** Waits for something to become true, polling. Every wait in the walkthrough
- *  is against a real server doing real work, so nothing here can be a fixed
- *  sleep long enough to be reliable without also being long enough to hurt.
- *
- *  The predicate may be asynchronous; its answer is awaited, never read as a
- *  promise. A stack daemon found dead fails the wait at once (`liveDaemons`). */
+/** Poll and await synchronous or asynchronous predicates. Fixed sleeps cannot
+ * establish server readiness. An unexpectedly exited daemon fails the wait
+ * immediately through `liveDaemons`. */
 export async function until<T>(
   what: string,
   f: () => T | Promise<T>,
@@ -673,311 +613,172 @@ export async function until<T>(
 }
 
 export interface Stack {
-  /** Where the phone connects, as the pairing bundle carries it. */
+  /** Plain WebSocket address used by walkthrough pairing and app connections. */
   wsUrl: string;
-  /** The origin a real browser loads the app from, e.g.
-   *  `https://127.0.0.1:41234`. The same origin the pairing bundle's
-   *  `ws_url` names — `connect-src 'self'` refuses anything else, and this
-   *  is the only origin in the stack that serves both the bundle and `/ws`. */
+  /** Serve both the bundle and `/ws` on this HTTPS origin. The pairing URL
+   * uses this origin because `connect-src 'self'` rejects other origins. */
   httpsUrl: string;
-  /** A URL that pairs a browser with no interaction at all: the app reads a
-   *  `#pair=` fragment and enrols on load (`pwa/src/app.ts`). Each call mints
-   *  a fresh enrolment token, because a token is redeemed once and a reused
-   *  URL fails as unknown rather than enrolling a second device. */
+  /** Pair on load through the app's `#pair=` fragment. Each call mints a fresh
+   * single-use token. Reusing a URL fails as unknown for the second device. */
   pairUrl(): string;
   serverPubHex: string;
-  /** A fresh enrolment token — one per device that pairs. */
+  /** Mint a fresh single-use token per device. */
   token(): string;
   dir: string;
-  /** Whether this control plane's latest disk observation is durably
-   * published and its exclusive admission lease has been released. This is
-   * the fixture's signal for retrying an explicitly transient admission
-   * refusal; visible proof bytes alone precede that release. */
+  /** The check requires durable disk publication and exclusive-lease release before
+   * callers retry transient admission refusal. Visible proof bytes can precede release. */
   diskPublicationComplete(): boolean;
-  /** Holds the same exclusive lease used while publishing a disk decision.
-   * The returned release resolves only after the holder exits. Tests use it
-   * to prove the legitimate nonblocking admission refusal and its recovery
-   * without trying to land on the sampler's clock. */
+  /** The helper holds the publisher's exclusive lease to reproduce nonblocking admission
+   * refusal without racing the sampler. Release resolves after the holder exits. */
   holdDiskPublicationLease(): Promise<() => Promise<void>>;
-  /** Fixed metadata from the deterministic ASR peer; never PCM/context/text. */
+  /** Return fixed ASR metadata without PCM, context or text. */
   asrJournal(): FakeAsrJournalEntry[];
-  /** Releases one accepted held request, never whichever request is newest. */
+  /** Release the named accepted request, rather than the newest request. */
   releaseAsr(ingressId: string): Promise<void>;
-  /** Selects the next deterministic response mode without restarting CP. */
+  /** Select the next response mode without restarting the control plane. */
   setAsrMode(mode: FakeAsrMode): Promise<void>;
   asrState(): Promise<FakeAsrState>;
   sendAsrPartial(ingressId: string): Promise<void>;
   sendLateAsr(ingressId: string): Promise<{ sent: boolean; closed: boolean }>;
-  /** Starts a resident in its own directory under the stack, and returns the
-   *  model id the control plane assigned it.
-   *
-   *  Always a Claude resident, by choice rather than by limitation: the CLI
-   *  underneath does take a harness word, and this deliberately does not pass
-   *  one. The operator's own way of starting a Codex resident is the app's
-   *  inline launch composition, so a story that wants one launches it the way a person
-   *  does rather than through a seam that exists only in a test. */
+  /** Launch Claude through the CLI, leaving its harness default in effect.
+   * Codex stories use the app's inline launch controls to test the operator's
+   * actual route rather than a fixture-only harness override. */
   startResident(name: string): Promise<string>;
-  /** Waits for a fresh resident's registered, running harness session before
-   * positive fixture setup. Launch acknowledgement alone does not imply this.
-   * Does not retry a chat or establish readiness after a reconnect. */
+  /** The helper requires a registered running harness session before fixture setup.
+   * Launch acknowledgement does not establish readiness. This neither retries
+   * chat nor establishes readiness after reconnect. */
   waitForResidentSession(modelId: string): Promise<void>;
-  /** Sends one chat message to a resident as a genuine second device, and
-   *  returns once the control plane has acked its delivery. The fake harness
-   *  echoes whatever text it is sent back into the trace
-   *  (`fixtures/fake-harness.sh`), so this is how a story seeds many
-   *  records fast — through the real `chat` channel and a real Noise
-   *  session, paired once on first use and kept open, rather than through
-   *  the composer and Send slider a person actually taps. Sixty of those
-   *  would each cost a real UI round trip; this costs one handshake and
-   *  sixty acked frames.
+  /** Seed trace through a real second device and Noise session, paired on first
+   * use and reused. The fake harness echoes chat. This avoids one UI interaction
+   * per seed message while retaining the real chat and acknowledgement paths.
    *
-   *  Three things a caller has to know about what actually lands, not
-   *  guessed but read off `deliver_chat` in
-   *  `crates/tunel-cp/src/daemon/commands.rs`:
+   * Each call produces two records: `deliver_chat` records the user message via
+   * `user_message_trace_value`, then the harness records its echo. A channel
+   * exceeding the phone's 512-frame `TraceCache` evicts its oldest frames, so
+   * large seeds can yield eviction gaps rather than the expected records.
    *
-   *  - **One call writes two trace records, not one.** `deliver_chat` records
-   *    the operator's own message via `user_message_trace_value` *and* sends
-   *    it to the resident, whose reply (here, the fake harness's echo) is a
-   *    second, separate record. A seed of `n` calls produces `2n` records in
-   *    the trace, not `n`.
-   *  - **The phone's own `TraceCache` caps each channel at 512
-   *    (`new TraceCache(512)`, `pwa/src/cache.ts`).** A seed that pushes a
-   *    channel's total past that — easy to do once the doubling above is
-   *    accounted for — evicts from the front, and a story reading the tail
-   *    afterward sees eviction gap markers rather than the trace it thought
-   *    it had written.
-   *  - **This returns once the control plane has acked delivery to the
-   *    resident's shim — not once the echo has been recorded or rendered.**
-   *    A caller still waits on the record it cares about actually appearing
-   *    on screen (`Screen.waitForText`), never on the seeding loop having
-   *    finished. The ack is awaited because chat has real backpressure:
-   *    inbound frames are handled by at most `MAX_INBOUND_WORKERS` (32)
-   *    threads, and a chat arriving above that capacity is *refused* — acked
-   *    `delivered: false` and never queued, because `deliver_chat` has no
-   *    queue or retry by design. An earlier version of this connection was
-   *    send-only, so a sixty-message seeding loop went out as one unpaced
-   *    burst; under gate-wide load the drain fell behind the burst, every
-   *    frame past the cap was refused with nobody listening, and the story
-   *    then spent its whole bound waiting for a line the server had already
-   *    declined to deliver
-   *    (measured 21 August 2026). Awaiting each
-   *    ack keeps this driver to one frame in flight — flow control, not a
-   *    retry; nothing is ever resent — and a refusal now fails the story at
-   *    the send that was refused, with the server's own reason, instead of
-   *    as a timeout thirty seconds downstream. */
+   * Return on `chat_ack` for delivery to the shim, before echo storage or
+   * rendering. Callers must await the required screen text separately.
+   * The control plane processes at most `MAX_INBOUND_WORKERS` inbound frames
+   * concurrently and refuses excess chat with `delivered: false`, without
+   * queueing or retry. On 21 August 2026, an unpaced sixty-message seed exceeded
+   * that capacity under gate load and timed out awaiting refused records.
+   * Awaiting each acknowledgement keeps each seeding loop to one frame in
+   * flight. Refusal fails at the send with its reason. Nothing is resent. */
   emitRecord(modelId: string, text: string): Promise<void>;
-  /** Kills a resident's shim out from under the control plane — not the
-   *  documented stop (that goes through `tunel-cp`, declares itself in the
-   *  registry first, and is what a phone's Stop button drives), but a bare
-   *  SIGKILL, the same as the OOM killer or an out-of-band `systemctl kill`
-   *  would do. The registry still says `running` until the daemon notices the
-   *  connection ended and confirms the process gone — a real gap, since that
-   *  confirmation is on the launcher's own clock — which is what a story
-   *  about a message arriving with nowhere left to go needs: a model this
-   *  device still believes is live, and genuinely is not. */
+  /** Send bare SIGKILL, as an OOM kill or out-of-band kill would, without
+   * recording a Stop first. The registry remains `running` until connection
+   * loss and launcher confirmation establish exit. This lets a story send to
+   * a dead resident that is still displayed as live. */
   killResident(modelId: string): void;
-  /** Kills a resident and takes away the evidence a launcher would use to
-   *  confirm it gone, which is what leaves a record `unreachable`: the shim's
-   *  connection ends, the launcher answers neither "alive" nor "gone", and a
-   *  death nothing can confirm is not a stop.
+  /** Remove the launch record before killing the resident so the launcher can
+   * confirm neither alive nor gone, resulting in `unreachable`. Killing first
+   * would let connection-close processing read the record and settle `stopped`.
    *
-   *  Only a resident this process did not launch can reach that answer, so
-   *  this belongs to `startResident`'s residents and not to one launched from
-   *  the app: a launcher holding a child handle reads liveness straight off
-   *  it. For the rest it reads the launch record beside the adapter socket,
-   *  and with that gone it has nothing left to read — the same position
-   *  `systemctl` leaves the server in when it cannot answer for a unit.
-   *
-   *  Ordered kill-last so the record is already unreadable when the shim's
-   *  close is processed; the other way round the close would find the record
-   *  and settle the resident `stopped`. */
+   * Use only for CLI-launched `startResident` residents. For app-launched
+   * children the daemon retains a child handle and can determine liveness
+   * without the record. Removing the CLI launch record reproduces the
+   * uncertainty of a failed systemd unit query. */
   strandResident(modelId: string): void;
-  /** Hands a resident to a terminal the way the operator does — `tunel-cp
-   *  handoff`, in its own process, the way it is typed on the server — and
-   *  returns the session id from the resume line it prints. That line names
-   *  the harness the resident actually is (`claude --resume <id>` or
-   *  `codex resume <id>`), so this reads either rather than assuming one.
-   *
-   *  The kill is finished here rather than by that command. Outside systemd a
-   *  launcher can only signal children of its own process, so a one-shot
-   *  handoff finds nothing to reap for a resident `serve` launched, records
-   *  the handover on that answer, and leaves the resident itself up. Killing
-   *  it here, after the record is written, is what makes this stack look the
-   *  way a server does once a handoff has run: the record `handed-off`, the
-   *  transcript unheld, and no process left on it.
-   *
-   *  Two things about that kill. It goes second: a kill first would settle the
-   *  record `stopped` before the handoff had declared anything, and every
-   *  story below would be about the wrong state. And it is waited on rather
-   *  than merely sent, because a launcher refuses to relaunch a unit whose
-   *  child has not finished — a pick-up arriving in that window is answered
-   *  "already running", which is not what any story here is about. */
+  /** Run CLI handoff and parse either harness's resume command for the session ID.
+   * Under `--no-systemd` the one-shot command cannot reap a child of `serve`,
+   * so the fixture kills the resident after handoff records `handed-off`.
+   * Killing first could settle `stopped`, testing the wrong state. Wait for
+   * exit because pick-up before the child finishes is refused as already running.
+   * After return the transcript is unheld and no resident remains on it. */
   handoffResident(modelId: string): string;
-  /** The state the control plane has recorded for a resident, read from its
-   *  own registry file — the server's answer, not the phone's picture of it.
-   *  `absent` for a record that is not there at all, which is what a removal
-   *  leaves behind. */
+  /** Read authoritative registry state independently of the phone.
+   * Return `absent` when removal has deleted the record. */
   registryState(modelId: string): string;
-  /** Makes every later launch (a resident, a pick-up, a write-grant
-   *  relaunch, an app) refused the way a server whose sandbox helper is
-   *  missing or out of date refuses it, or stops doing so. Through the debug
-   *  build's own switch, so what reaches the phone is what the control plane
-   *  writes for the real failure, not a record a story made up. */
+  /** The helper uses the debug-only switch to reproduce the real missing or outdated sandbox
+   * refusal for launch, pick-up, grant relaunch and apps. The phone receives
+   * the daemon's actual failure output. */
   refuseSandbox(on: boolean): void;
-  /** Every message the Codex fixtures in this stack were sent, oldest first,
-   *  read from the journal they append to (`fixtures/fake-codex.mjs`).
+  /** Read sent messages and replies from the fake Codex journal. Trace records
+   * cannot establish what the client requested: accepting
+   * `capabilities.optOutNotificationMethods` yields no trace record, and an
+   * unsupported parameter can also be ignored without error.
    *
-   *  What a trace cannot answer. A resident's records say what the harness
-   *  said; they say nothing about what the client *asked for* — and the
-   *  handshake's `capabilities.optOutNotificationMethods` is exactly that
-   *  kind of claim: opting out of the delta stream produces no record when it
-   *  works, and none when it silently does not. A param this server has never
-   *  had is accepted in silence, so the absence of an error proves nothing
-   *  either. This is the only place a story can read the bytes that were
-   *  sent.
-   *
-   *  Empty until a Codex resident has spoken, and shared by every Codex
-   *  resident in the stack — each entry carries the `pid` and `cwd` that
-   *  wrote it. */
+   * The journal is empty before Codex runs and shared across stack residents.
+   * Each entry carries the writer's `pid` and `cwd`. */
   codexJournal(): CodexJournalEntry[];
-  /** Every request the fake Ollama received (`StackOptions.ollama`), in order.
-   *  Empty on a stack that started none. */
+  /** Return requests in order, or an empty list if the stack started no fake Ollama. */
   ollamaJournal(): OllamaJournalEntry[];
-  /** Restarts the control plane, which is what every deploy does. `tunneld`
-   *  keeps running, so a phone's session survives it — exactly as on the
-   *  server, where the two are separate units.
-   *
-   *  Returns once the replacement has linked up, not once it has been
-   *  spawned. */
+  /** Restart only the control plane while keeping `tunneld` and the phone's
+   * session active. Return after the replacement links, rather than at spawn. */
   restartControlPlane(): Promise<void>;
   /** Pauses the stack's real control plane, lets a deterministic test fixture
    *  append durable registry/trace state, then restarts it so the ordinary
    *  daemon readers publish that state. The callback receives only paths
    *  below this stack's task-scoped scratch directory. */
   withControlPlaneStopped(mutate: (paths: { registryPath: string; traceDir: string }) => void): Promise<void>;
-  /** Restarts `tunneld`, which is what every deploy does to it, and which is
-   *  the condition a phone opening a long conversation actually meets: the
-   *  in-memory ring a replay used to be served from is gone, and only the
-   *  control plane's store still holds the conversation. A stack that has
-   *  never restarted it cannot tell a reply read off disk from one that came
-   *  out of the ring, because the ring still has everything.
+  /** Empty the in-memory ring so a history story can distinguish store-backed
+   * replay from ring replay. Files retain keys, enrolments and trace, allowing
+   * the paired phone and control plane to reconnect on their own backoffs.
+   * Return after the control plane links so store queries can be answered.
    *
-   *  The keys, the enrolment registry and the trace store are all files, so
-   *  the replacement is the same server to a phone that already paired; it
-   *  reconnects on its own backoff. The control plane redials the loopback
-   *  socket the same way.
-   *
-   *  Returns once a control plane has linked up with the replacement, not once
-   *  it has been spawned — until that has happened nothing the phone asks for
-   *  can be answered from the store, and a story would be asserting against a
-   *  server that is still half up.
-   *
-   *  `whileDown`, when given, runs after the old daemon has exited and before
-   *  the replacement is spawned, so a story can act on a phone in the stretch
-   *  where it has no link at all — which is where a person opening a
-   *  conversation during a deploy actually is. Without it the restart is
-   *  exactly as it was. */
+   * Run `whileDown` after the old daemon exits and before spawning its
+   * replacement, allowing a story to act during the actual link outage. */
   restartTunnel(whileDown?: () => Promise<void>): Promise<void>;
-  /** How many times a control plane has linked up with `tunneld` on this
-   *  stack, read from the daemon's own log.
-   *
-   *  A story that restarts the control plane rests everything after that on
-   *  the restart having happened, and a restart that silently did not is
-   *  indistinguishable from one that did — every later assertion simply
-   *  restates what was already true. This is what makes it assertable. */
+  /** The helper counts control-plane links from the log to verify a restart occurred.
+   * Without this check, assertions could pass against unchanged pre-restart state. */
   cpLinks(): number;
-  /** How many times `tunneld`'s own `cardlink.rs` has connected to the fake
-   *  updater, read from the shared `server.log` the same way `cpLinks()`
-   *  reads the control-plane link count — `cardlink.rs` logs `"connected to
-   *  the updater"` on every successful dial, including a reconnect after
-   *  `restartTunnel()`. What makes a restart-survival story assertable: a
-   *  restart that silently failed to relink would leave the updater's own
-   *  state unreachable and every assertion after it would be checking
-   *  nothing. */
+  /** The helper counts updater-link log entries, including reconnects after tunnel restart.
+   * Stories use the count to verify updater state becomes reachable again. */
   updaterLinks(): number;
-  /** Asks the fake updater (over its test-only `stage.sock` control channel
-   *  — see `fixtures/fake-updater.mjs`'s own module doc; this is NOT the
-   *  real tar-bundle wire a resident's stager speaks) to quarantine a build
-   *  and offer it to the phone. Returns once the updater has acknowledged
-   *  the stage and pushed the resulting `deploy_card` onto whichever
-   *  `card.sock` connections it currently holds — not once a phone has seen
-   *  it; a story that cares whether the card actually reached `tunneld`'s
-   *  own ring needs `waitForUpdateFrame` below, because a push into a
-   *  socket buffer is not the same fact as `tunneld` having read, parsed
-   *  and ingested it. */
+  /** Stage through the fake updater's test-only JSON control socket, rather
+   * than the real tar-bundle staging protocol. Return after acknowledgement
+   * and writes to current card sockets. Use `waitForUpdateFrame` to establish
+   * that `cardlink.rs` has parsed and ingested the card into the tunnel ring.
+   * A successful socket write alone does not establish ingestion. */
   stageDeployCard(opts?: DeployStageOptions): Promise<{ requestId: string; serial: number }>;
-  /** Asks the fake updater to offer a root card, as `tunel-updated` does when
-   *  a resident's `tunel-resident sudo` asks: the command, the folder, and the
-   *  session that asked. Returns once the card is pushed onto the card link. */
+  /** Offer a root card containing command, folder and requesting session.
+   * Return after writing the card link, before phone rendering. */
   stageRootCard(opts: RootStageOptions): Promise<{ requestId: string }>;
-  /** The asking session stopped waiting: the updater publishes `withdrawn`. */
+  /** Publish `withdrawn` when the requesting session stops waiting. */
   withdrawRootCard(requestId: string): Promise<void>;
-  /** A verified approval of a card staged with `quiet` starts: the updater
-   *  publishes `running`. */
+  /** Publish `running` for a verified card staged with `quiet`. */
   startRootCommand(requestId: string): Promise<void>;
-  /** A command approved on a card staged with `hold` ends: the updater
-   *  publishes `ran` with `exitCode`. */
+  /** Publish `ran` with `exitCode` for a card staged with `hold`. */
   finishRootCommand(requestId: string, exitCode: number): Promise<void>;
-  /** Every root answer the fake updater received, with whether its inner
-   *  signature verified over the card's own argv and cwd. */
+  /** Return each root answer received by the fake updater, including whether
+   * its inner signature verified over the card's own argv and cwd. */
   rootResponses(): Promise<RootResponseRecord[]>;
-  /** Confirms a frame actually reached `tunneld`'s own `update`-channel
-   *  ring — not merely that `stageDeployCard`'s own push into the socket
-   *  returned, which says nothing about whether `cardlink.rs` has read,
-   *  parsed and `Hub::ingest`ed it yet. A throwaway device, paired once and
-   *  reused across calls, subscribes `update` `backlog` (`after_seq: 0,
-   *  tail: 0` — the ring, matching `Conn.subscribe`'s own doc comment on why
-   *  this channel is answered from the ring and never from the store) and
-   *  this resolves the moment a frame satisfying `match` arrives — whether
-   *  that is in the immediate replay (already there when this subscribed)
-   *  or live moments later (arrives while this is waiting). Both are real
-   *  paths a phone's own subscribe can take, so waiting on either is waiting
-   *  on the actual condition a story needs, never on an implementation
-   *  detail of which one happened to fire first. */
+  /** Wait for a matching frame from the tunnel's `update` ring, establishing
+   * parsing and `Hub::ingest` after a stage write. Pair a reusable subscriber
+   * and request backlog with `after_seq: 0, tail: 0`. This channel is ring-backed,
+   * not store-backed. Match either immediate replay or a subsequent live frame,
+   * since both are valid phone subscription orderings. */
   waitForUpdateFrame(match: (frame: Frame) => boolean, timeoutMs?: number): Promise<Frame>;
-  /** Every request `tunneld` made to the fake WireGuard helper, oldest first,
-   *  read from the journal it appends to (`fixtures/fake-wg-helper.mjs`).
-   *
-   *  What a screen cannot answer. A row leaving the devices list says the
-   *  identity went; it says nothing about whether the tunnel peer was asked
-   *  about at all — and a revoke that removed an enrolment without ever
-   *  reaching the peer is exactly the partial removal the whole ordering
-   *  exists to prevent. This is the only place a story can read what the
-   *  daemon actually asked for.
-   *
-   *  Empty on a stack that did not ask for `fakeTunnelAddresses`, which is
-   *  every stack that spawns no helper. */
+  /** Read the fake WireGuard helper's requests in order. A removed device row
+   * only establishes enrolment removal. The journal establishes whether
+   * `tunneld` requested peer removal first, as required to prevent partial
+   * revocation. Return empty without `fakeTunnelAddresses` and its helper. */
   helperRequests(): Record<string, unknown>[];
-  /** The public app ports both daemons were handed (`StackOptions.appPorts`),
-   *  or null on a stack that asked for none — whose daemons would use the
-   *  compiled range, which no story may open an app on. */
+  /** The field holds the configured range, or null without `appPorts`. Tests must not
+   * open apps on an unclaimed compiled range. */
   appPorts: { lo: number; hi: number } | null;
-  /** Every app process this stack's control plane has running, read from the
-   *  launcher's own record and checked against `/proc`. Under `--no-systemd`
-   *  an app is a child in a process group of its own, so neither the control
-   *  plane's group kill nor the residents' `pkill` reaches it; this is how a
-   *  story asks whether one is still there, and `stop()` kills what it lists. */
+  /** Read launcher records and verify `/proc` identity. Under `--no-systemd`,
+   * apps have independent process groups unreachable by the control-plane
+   * group kill and resident `pkill`. Teardown kills these processes separately. */
   appProcesses(): AppProcess[];
   stop(): void;
 }
 
-/** What `Stack.stageRootCard` sends the fake updater. */
 export interface RootStageOptions {
   argv: string[];
   cwd: string;
   model_id?: string;
   request_id?: string;
   ttl_ms?: number;
-  /** Answer as the current updater does: a verified approval publishes
-   *  `running`, and `ran` waits for `finishRootCommand`. Absent, the fixture
-   *  answers as an updater from before `running`, straight to `ran`. */
+  /** Publish `running` on verified approval and wait for `finishRootCommand`
+   * to publish `ran`. Without `hold`, model an older updater that publishes
+   * `ran` immediately. */
   hold?: boolean;
-  /** As `hold`, but a verified approval publishes nothing until
-   *  `startRootCommand`: the updater has not answered yet. */
+  /** Like `hold`, but publish nothing after approval until `startRootCommand`. */
   quiet?: boolean;
 }
 
-/** One root answer as the fake updater recorded it. */
 export interface RootResponseRecord {
   request_id: string;
   decision: string;
@@ -985,21 +786,10 @@ export interface RootResponseRecord {
   device_id: string;
 }
 
-/** What `Stack.stageDeployCard` accepts, all optional — every field the fake
- *  updater does not receive is minted or defaulted the way a real staging
- *  attempt's own inputs would be (a fresh `request_id`, a fresh
- *  `bundle_sha256`-shaped hex string, a 15-minute `expires_at`). `ttl_ms` is
- *  the one field with no real-daemon equivalent name — quarantine computes
- *  `expires_at` itself and nothing upstream configures the window's width —
- *  so a story that needs a card already past its expiry (`deploy-card-
- *  expires`) has a seam to ask for a short one without waiting real minutes. */
-/** One line of `fixtures/fake-codex.mjs`'s journal: a message the client sent
- *  it, or an answer coming back to one of its own questions. Everything but
- *  the provenance is optional because the three kinds of line carry different
- *  fields — a request has `method` and `id`, a notification only `method`, an
- *  answer `answerTo`, and a line that was not JSON at all only `unreadable`,
- *  which is recorded even though the fixture deliberately says nothing back to
- *  it. */
+/** Journal provenance is present on every line. Other fields depend on the
+ * message: requests carry `method` and `id`, notifications `method`, answers
+ * `answerTo`, and invalid JSON `unreadable`. The fixture records invalid input
+ * without replying. */
 export interface CodexJournalEntry {
   at: number;
   pid: number;
@@ -1014,17 +804,20 @@ export interface CodexJournalEntry {
   result?: unknown;
   error?: unknown;
   unreadable?: string;
-  /** The fixture's own argv, on the first line it writes. */
+  /** The first journal line records argv. */
   argv?: string[];
 }
 
-/** One request the fake Ollama received (`fixtures/fake-ollama.mjs`). */
 export interface OllamaJournalEntry {
   method: string;
   path: string;
   body: string;
 }
 
+// Unspecified staging fields default to a fresh request ID, bundle hash
+// and 15-minute expiry. The test-only `ttl_ms` allows expiry stories without
+// waiting minutes. Real quarantine computes `expires_at` without a caller
+// override for the window.
 export interface DeployStageOptions {
   request_id?: string;
   bundle_sha256?: string;
@@ -1035,214 +828,141 @@ export interface DeployStageOptions {
   provenance?: string;
 }
 
-/** What a story may vary about the stack it boots.
- *
- *  Deliberately not fields a story assigns to the `Stack` afterwards: by the
- *  time a story body runs, both daemons are up with their configs already
- *  written and read, so a later assignment reaches nothing. Anything that has
- *  to be in a config file has to be an argument to this function. */
+/** Supply configuration before startup. Both daemons have read their config
+ * when the story body begins, so later assignments to `Stack` cannot change it. */
 export interface StackOptions {
-  /** Deterministic statvfs observation, debug builds only; never fills a disk. */
+  /** Inject debug-only statvfs observations without filling a disk. */
   diskStats?: string;
   /** Start the deterministic ASR protocol peer before the control plane. */
   asrMode?: FakeAsrMode;
-  /** A real harness in place of the fake one, for the sub-agent smoke
-   *  (`test/device/subagent-smoke.test.ts`) and nothing else: it spends real
-   *  turns. Each names an executable taking the harness's own argv. */
+  /** Override the fake with a real executable only for the sub-agent smoke
+   * in `test/device/subagent-smoke.test.ts`, which spends real turns. */
   claudeBin?: string;
   codexBin?: string;
-  /** The deterministic adapter exercise. These flags are inherited only
-   *  by the fake daemon/harness stack and unlock debug-build-only MCP relay,
-   *  delegation, and authority-attestation seams; no real harness binary is
-   *  launched and no live-model compatibility evidence is implied. */
+  /** Enable debug-only synthetic MCP relay, delegation and authority
+   * attestation in the fake stack. These flags do not start a real harness
+   * or establish live-model compatibility. */
   syntheticMcp?: boolean;
-  /** How long a preview token lives, in milliseconds — `tunneld`'s
-   *  `preview_expiry_ms`, which replaces both of the windows `preview.rs`
-   *  declares.
-   *
-   *  Absent on every stack but the one story that watches a token stop
-   *  working. The shipped windows are two and ten minutes, for reasons stated
-   *  where they are declared, and neither a story's timeout nor an operator's
-   *  patience is that long. */
+  /** Override `tunneld`'s `preview_expiry_ms` in milliseconds for both preview
+   * windows. Expiry stories need a shorter interval than the shipped two- and
+   * ten-minute windows, whose rationale is recorded at their declarations. */
   previewExpiryMs?: number;
 
-  /** Write no `preview_socket` into either config, leaving both daemons to
-   *  derive it from the control-plane socket they already agree on.
+  /** Omit `preview_socket` from both configs to exercise derivation from the
+   * shared control-plane socket. A phone deploy bundle allows only `bin/*`,
+   * `pwa/` and `meta.json`, so it cannot add configuration keys. Explicit-key
+   * preview stories do not cover an installation lacking that desk-written key.
    *
-   *  This is the shape of a server that has only ever been deployed from a
-   *  phone. A deploy bundle allows `bin/*`, `pwa/` and `meta.json` and
-   *  nothing else — deliberately, so a bundle can never carry configuration —
-   *  so the key can only ever arrive from somebody at the machine's keyboard.
-   *  Every other stack here writes it, which means every other preview story
-   *  proves the feature works in the one configuration a phone-updated server
-   *  never has.
-   *
-   *  It resolves to the same file the key names, because this stack's sockets
-   *  sit flat in its own directory. That is what makes it a test of the
-   *  derivation and of nothing else: the same story, the same bytes on
-   *  screen, with the two lines deleted. */
+   * This stack keeps sockets in one directory, so derivation selects the same
+   * file as the explicit key. Only the two config lines differ. */
   derivePreviewSocket?: boolean;
 
-  /** Scan for Claude Code processes a resident started every
-   *  `FOUND_SCAN_MS`, not only once per sweep.
-   *
-   *  Absent on every stack but the found-session stories, which watch a row
-   *  appear and go and could not wait out a whole reconcile interval each
-   *  time. See `FOUND_SCAN_MS` for what the scan costs. */
+  /** Scan every `FOUND_SCAN_MS` in addition to sweeps for found-session stories.
+   * Waiting a full reconcile interval per appearance would exceed story bounds.
+   * The constant's comment describes the scan cost. */
   foundScan?: boolean;
 
-  /** The control plane's `trace_cap_bytes` — how many bytes of one channel's
-   *  trace the store keeps on disk before it drops the oldest records.
-   *
-   *  Absent on every stack but the one that watches a conversation outgrow its
-   *  own store. The shipped ceiling is tens of megabytes, which no story here
-   *  could reach without writing for minutes; a few tens of kilobytes reaches
-   *  it in one `say-a-lot`. What that buys is the only condition under which
-   *  the gap marker can be asked for records the server no longer has — the
-   *  case `seq_bounds`'s own doc warns about, where a walk could ask for a
-   *  span nothing will ever answer. */
+  /** Override the per-channel store cap to exercise eviction quickly. Shipped
+   * caps require minutes of output. Tens of kilobytes overflow in one
+   * `say-a-lot`, allowing a gap request for records no longer in the store and
+   * testing the unanswerable-span case described by `seq_bounds`. */
   traceCapBytes?: number;
 
-  /** Give every device that pairs with this stack an invented tunnel address,
-   *  and spawn a fake WireGuard helper that answers about them.
-   *
-   *  Absent on every stack but the revocation stories. A real device's address
-   *  is learned from the socket it arrives on, and the daemon refuses to
-   *  record loopback on purpose (`Registry::note_seen`) — so on a stack whose
-   *  phones, daemons and residents are all one host, no record ever carries an
-   *  address, no row is revocable, and a story about taking a device's access
-   *  away can only ever exercise the desk-instruction branch. This is the knob
-   *  that makes the slider reachable at all.
-   *
-   *  Two things it turns on together, because neither is any use alone:
-   *  `test_tunnel_address_base` in `tunneld.toml`, and the helper the daemon
-   *  dials once a revoke has an address to remove. */
+  /** Assign fake tunnel addresses and start the fake WireGuard helper together
+   * for revocation stories. The daemon normally derives addresses from sockets,
+   * but `Registry::note_seen` rejects loopback. Without this override no device
+   * row in the single-host stack is revocable through the slider. Set both
+   * `test_tunnel_address_base` and the helper it dials for peer removal. */
   fakeTunnelAddresses?: boolean;
 
-  /** Write `registry.json` by hand before either daemon starts.
-   *
-   *  The one thing a story cannot otherwise arrange: a record that this stack
-   *  could never produce. A device enrolled before the address field existed
-   *  carries none, and a device whose address the live interface no longer
-   *  holds carries one nothing answers for — both are real states of a real
-   *  server's registry, and neither can be reached by pairing a phone.
-   *
-   *  Called after `provision` and before anything is spawned, with the path
-   *  the daemon will read. Whatever it writes survives: every later write goes
-   *  through `Registry::load_or_create`, which reads the file first. */
+  /** Seed registry states pairing cannot produce, such as an enrolment without
+   * an address or with an address absent from the interface. Run after provision
+   * and before daemon startup. Subsequent `Registry::load_or_create` calls read
+   * this file before writing, preserving the seeded records. */
   seedRegistry?: (registryPath: string) => void;
 
-  /** Claim this many contiguous public app ports (`reserveAppPortRange`) and
-   *  hand them to both daemons as `TUNEL_TEST_APP_PORTS`, which a debug build
-   *  reads in place of the compiled range.
-   *
-   *  Absent on every stack but the app stories. A stack without it would
-   *  open an app on the compiled range, whose loopback half the deployed
-   *  server's own apps listen on, unclaimed. */
+  /** Claim contiguous app ports and give both debug daemons the range through
+   * `TUNEL_TEST_APP_PORTS`. Without this, tests could use production's compiled
+   * range and collide with unclaimed live app loopback ports. */
   appPorts?: number;
 
-  /** Take `appPorts` from the top of the compiled range, so the phone frames
-   *  what it opens. Only for a story that has to see the frame: the trade is
-   *  written on `reserveAppPortRange`. */
+  /** Use compiled ports only for stories requiring a frame. The helper
+   * `reserveAppPortRange` documents the possible production collision. */
   framableAppPorts?: boolean;
 
-  /** Start a fake Ollama listing these model names, in this order, and point
-   *  both the control plane and every resident at it through
-   *  `TUNEL_TEST_OLLAMA_URL` (read by a debug build only).
-   *
-   *  Absent, the stack still sets that variable, to a port nothing listens
-   *  on, so a story never reaches a real Ollama on the developer's machine. */
+  /** Point the control plane and residents at the ordered fake model list
+   * through debug-only `TUNEL_TEST_OLLAMA_URL`. Without a fake, set the variable
+   * to a refused loopback port to avoid the developer's Ollama. */
   ollama?: string[];
 
-  /** Have the fake Ollama also answer as Ollama's cloud catalogue, listing
-   *  these names, and point `TUNEL_TEST_OLLAMA_CATALOG_URL` at it. Absent, the
-   *  catalogue address refuses every connection, so the catalogue counts as
-   *  unread. With no `ollama` beside it, the fake is started for the
-   *  catalogue alone and the local Ollama still refuses. */
+  /** Serve this cloud catalogue through `TUNEL_TEST_OLLAMA_CATALOG_URL`. Without
+   * it, refuse catalogue connections. A catalogue-only stack starts the fake
+   * without enabling the local Ollama endpoint. */
   ollamaCatalog?: string[];
 
-  /** `FAKE_CODEX_MODEL_LIST` for every fake Codex this stack starts, the
-   *  control plane's model-list checks included (`fixtures/fake-codex.mjs`). */
+  /** Set `FAKE_CODEX_MODEL_LIST` for fake Codex residents and model-list probes. */
   codexModelList?: 'many';
 
-  /** `FAKE_CODEX_MODEL_LIST_FILE`: a file of visible Codex model ids the fake
-   *  reads at each `model/list`, so a story can change the list while the
-   *  stack runs. Sets `TUNEL_TEST_USAGE_CACHE_MS` to 0 as well, because the
-   *  control plane keeps a Codex list as long as it keeps a usage reading,
-   *  and a cached list would never see the change. */
+  /** Read visible model IDs from `FAKE_CODEX_MODEL_LIST_FILE` on each `model/list`.
+   * Also set `TUNEL_TEST_USAGE_CACHE_MS` to 0 because Codex model lists share the
+   * usage cache lifetime, which would otherwise hide file changes. */
   codexModelListFile?: string;
 
-  /** The ports `tunneld`'s first start is handed, in place of fresh picks:
-   *  for `ports.test.ts`, which occupies one on purpose to prove that a start
-   *  meeting "Address already in use" moves to fresh ports rather than
-   *  failing the story. Nothing else sets it. */
+  /** Inject first-start ports for `ports.test.ts`. Occupying one lets the test
+   * verify replacement after "Address already in use". Other stacks pick fresh ports. */
   firstTunnelPorts?: { ws: number; https: number };
 }
 
-/** How many times `startStack` starts `tunneld` on fresh ports after a start
- *  that met "Address already in use". Each pick lies in a band of thousands of
- *  ports, so a second collision in a row is already rare; a fifth is a host
- *  whose band is full, and the story should fail saying so. */
+/** The bound limits fresh-port startup attempts after "Address already in use".
+ * Repeated collisions across a band of thousands should fail with diagnostics
+ * rather than retry indefinitely. */
 export const TUNNEL_PORT_ATTEMPTS = 5;
 
 export async function startStack(name: string, opts: StackOptions = {}): Promise<Stack> {
-  // AF_UNIX paths are short on this host. Evidence roots are intentionally
-  // nested below a caller-selected evidence directory, so hash longer story
-  // labels into bounded, still-repeatable stack directory names there.
+  // Hash long story labels to fit AF_UNIX socket paths under configured
+  // evidence roots while retaining repeatable directory names.
   const scratchName = configuredScratch && name.length > 18
     ? `${name.slice(0, 8)}-${createHash('sha256').update(name).digest('hex').slice(0, 8)}`
     : name;
   const dir = path.join(SCRATCH, scratchName);
-  // Task evidence runs opt into a fresh root and must never erase prior
-  // evidence. Refuse a colliding story path rather than cleaning it. The
-  // ordinary developer default retains its historical rerun behavior.
+  // Refuse existing configured evidence paths to preserve prior artifacts.
+  // Default scratch permits rerunning the same story.
   if (configuredScratch && existsSync(dir)) {
     throw new Error(`walkthrough scratch already exists; choose a new task root: ${dir}`);
   }
   if (!configuredScratch) rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
 
-  // Claimed, probed, and bound by `tunneld` a moment later. The claim keeps
-  // every other stack (another vitest worker, checkout or gate) from being
-  // offered either port in between; a process that does not claim (anything
-  // that is not a stack) can still take one, and `firstStartTunnel` below
-  // answers that by starting again on fresh ports when the bind is refused.
-  // `let`, because that moves them.
+  // Claims exclude other stacks between probe and bind. Processes outside
+  // the claim protocol can still occupy a selected port. The first start
+  // then replaces the ports, so these variables must remain mutable.
   let [wsPort, httpsPort] = opts.firstTunnelPorts
     ? [opts.firstTunnelPorts.ws, opts.firstTunnelPorts.https]
     : await freeDistinctPorts(2);
-  // Everything after the pick runs holding it: a stack that fails anywhere
-  // before it reaches the caller releases the pair it holds at that moment,
-  // which after a retry is the replacement (the old pair went with the
-  // replacement). `stop()` releases it once the stack is up.
+  // Release the currently claimed pair on startup failure, including any
+  // replacement. A successful stack releases its pair in `stop()`.
   return holdingTunnelPorts(() => [wsPort, httpsPort], async (): Promise<Stack> => {
-    // Claimed before anything is spawned and released by `stop()`, or by the
-    // catch below if the stack never comes up.
+    // Claim app ports before spawning. Release at stop or on startup failure.
     const appRange = opts.appPorts === undefined
       ? null
       : await reserveAppPortRange(opts.appPorts, { framable: opts.framableAppPorts === true });
     const appPortsEnv: Record<string, string> = appRange
       ? { TUNEL_TEST_APP_PORTS: `${appRange.lo}-${appRange.hi}` }
       : {};
-    // Where `ChildAppLauncher` records the apps it started: the control plane's
-    // store directory (`store_dir` below), as `bin/tunel-cp.rs` names it.
+    // Match `bin/tunel-cp.rs`: app records live under `store_dir`.
     const appChildren = path.join(dir, 'traces', 'app-children.json');
-    // `serve()` computes the bound HTTPS address but `tunneld run` never prints
-    // it, so an ephemeral `:0` leaves a test process with no way to learn the
-    // port. Allocating it here is the whole fix and needs no Rust change.
+    // Choose HTTPS ports before startup because `tunneld run` does not print
+    // the bound HTTPS address. An ephemeral `:0` would leave it unknown.
     let httpsUrl = `https://127.0.0.1:${httpsPort}`;
-    // The directory the real bundle is built into. A device story depends on
-    // `npm run build` the way the walkthrough depends on `cargo build`.
+    // Device stories require the real built bundle, as walkthroughs require built daemons.
     const distDir = path.resolve(REPO, 'pwa', 'dist');
-    // The fake updater's two sockets — see `fixtures/fake-updater.mjs`'s own
-    // module doc for what each protocol actually is. `cardSocket` is written
-    // into `tunneld.toml` below, the real config field `cardlink.rs` dials;
-    // `stageSocket` is a test-only control channel nothing in `tunneld` or
-    // `tunel-cp` ever reaches, only `Stack.stageDeployCard`.
+    // Configure `cardSocket` for the real `cardlink.rs` protocol. The separate
+    // `stageSocket` is test-only JSON control used by staging helpers, not
+    // by either daemon. Protocol details are in `fixtures/fake-updater.mjs`.
     const cardSocket = path.join(dir, 'card.sock');
     const stageSocket = path.join(dir, 'stage.sock');
-    /** One command to the fake updater's test-only control socket, answered
-     *  with one JSON line; a refusal rejects with the fixture's own reason. */
+    /** Exchange one JSON line with the test-only updater control socket.
+     * Reject a refusal with the fixture's reason. */
     const updaterCommand = (cmd: Record<string, unknown>): Promise<Record<string, unknown>> =>
       new Promise((resolve, reject) => {
         const sock = net.connect(stageSocket);
@@ -1267,40 +987,29 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         });
         sock.on('error', (err) => { clearTimeout(timer); reject(err); });
       });
-    // Where a file to be previewed is handed from the control plane to the
-    // tunnel as an open descriptor, and the one key both daemons must spell the
-    // same way: `tunel-cp` connects to it and `tunneld` binds it. Written into
-    // both configs below, because a stack that left it out of either would serve
-    // no previews at all — a device that asks is answered by a line in the
-    // server's log and silence on the wire, which is exactly the shape a working
-    // preview's absence takes. Every story about a document on screen would then
-    // be a story about that silence.
+    // Share the preview descriptor-handoff path: the control plane connects
+    // and the tunnel binds. Write the key in both configs to test explicit
+    // configuration. The `preview-derived-socket` story instead checks omission:
+    // both daemons derive this same sibling of `cp.sock`. A failed handoff
+    // logs its cause without announcing a token or sending a refusal, so a
+    // preview story must require a document rather than accept no response.
     //
-    // Beside `cp.sock` and `card.sock` rather than under a `state/` directory as
-    // the installers write it. On a real server that directory is the only place
-    // `tunneld` may write and the only one the operator's account can traverse
-    // into, because the daemon is a separate system user under `ProtectHome`;
-    // here both daemons and every resident are the invoking user, and this
-    // stack's other two sockets already sit flat in the stack directory.
+    // Production uses `state/` because `tunneld` runs as a separate user under
+    // `ProtectHome`, with write and traversal restrictions. These daemons run
+    // as the invoking user, so their sockets share the flat stack directory.
     const previewSocket = path.join(dir, 'preview.sock');
-    // Where the fake WireGuard helper listens, and where the daemon dials for
-    // the one step of a revoke it cannot take itself. Written into
-    // `tunneld.toml` on every stack, not only the ones that spawn the fixture:
-    // an absent key derives a path beside `cp.sock` anyway, and naming it keeps
-    // "nothing is listening there" the state of a stack that started no helper
-    // rather than an accident of the derivation. That silence is what a real
-    // server with no helper installed answers with, which is a state worth
-    // being in on purpose.
+    // Name the helper path even without a fake helper. Absence would derive
+    // a sibling of `cp.sock`, but explicit configuration makes no listener
+    // an intentional state, reproducing a server without the helper installed.
     const wgHelperSocket = path.join(dir, 'wg.sock');
     const helperJournal = path.join(dir, 'helper-requests.jsonl');
-    // The desk door. Derived from `unix_socket` when absent, which would put it
-    // in this same directory; named so the derivation is not the thing under
-    // every story about it.
+    // Name the admin socket explicitly so desk stories do not depend on
+    // derivation from `unix_socket`.
     const adminSocket = path.join(dir, 'admin.sock');
     execFileSync(TUNNELD, ['provision', '--host', '127.0.0.1', '--out-dir', dir]);
     tls.setDefaultCACertificates([...tls.getCACertificates('default'), readFileSync(path.join(dir, 'ca.crt'), 'utf8')]);
     const tunneldToml = path.join(dir, 'tunneld.toml');
-    // A function, because a start refused its ports writes it again on new ones.
+    // Rewrite the config after a first-start port collision.
     const writeTunneldToml = (): void => writeFileSync(tunneldToml, [
       `listen = "127.0.0.1:${wsPort}"`,
       `unix_socket = "${dir}/cp.sock"`,
@@ -1311,34 +1020,25 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
       `card_socket = ${JSON.stringify(cardSocket)}`,
       `wg_helper_socket = ${JSON.stringify(wgHelperSocket)}`,
       `admin_socket = ${JSON.stringify(adminSocket)}`,
-      // A test knob, and absent unless a story asked for one — with no line here
-      // the daemon records the address a device connected from, which on this
-      // stack is loopback and is refused. Above the `[wg]` header with every
-      // other top-level key: below it TOML reads this as `wg.…` and
-      // `deny_unknown_fields` refuses the config outright.
+      // Without this override, loopback peers receive no recorded tunnel
+      // address. Keep the key above `[wg]`: a key below the header is parsed
+      // as part of that table and rejected by `deny_unknown_fields`.
       ...(opts.fakeTunnelAddresses
         ? [`test_tunnel_address_base = ${JSON.stringify(TEST_TUNNEL_ADDRESS_BASE)}`]
         : []),
-      // Explicitly off, and it has to be said out loud: an absent key means the
-      // check is ON at `tunel-cp.service`, which is the right default for a real
-      // server and impossible here. This stack runs the control plane as a plain
-      // child of the test runner (`--no-systemd`), so its cgroup names no unit
-      // at all and every connection on `cp.sock` would be refused — the link
-      // would be down before a single story ran.
+      // An absent key enables the check against `tunel-cp.service`. This
+      // `--no-systemd` control plane runs as a test child without that unit
+      // in its cgroup, so the default would refuse every control-plane link.
       'cp_peer_check = false',
       ...(opts.derivePreviewSocket ? [] : [`preview_socket = ${JSON.stringify(previewSocket)}`]),
-      // A test knob, and absent unless a story asked for one: with no line here
-      // the daemon uses the windows it ships with. Written above the `[wg]`
-      // header with everything else — a top-level key placed below a table
-      // header parses as that table's, and `deny_unknown_fields` then refuses
-      // the config outright.
+      // Retain shipped expiry windows unless overridden. Keep the key above
+      // `[wg]` or TOML assigns it to that table and `deny_unknown_fields`
+      // rejects the config.
       ...(opts.previewExpiryMs === undefined
         ? []
         : [`preview_expiry_ms = ${opts.previewExpiryMs}`]),
-      // Same origin as the bundle, which is what production pins
-      // (crates/tunneld/tests/install_dryrun.rs) and what `connect-src 'self'`
-      // requires. The plain-ws port stays bound for `Stack.wsUrl`, which the
-      // pairing helpers dial directly rather than through the app.
+      // Match the bundle origin required by `connect-src 'self'` and checked
+      // by `install_dryrun.rs`. Pairing helpers use the separate plain listener.
       `ws_url_hint = "wss://127.0.0.1:${httpsPort}/ws"`,
       'http_listen = "127.0.0.1:0"',
       `tls_cert_path = "${dir}/tls.crt"`,
@@ -1351,88 +1051,64 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
     ].join('\n'));
     writeTunneldToml();
 
-    // Before either daemon has read anything: a story that needs a record this
-    // stack could never produce writes it here, and every later write preserves
-    // it (`Registry::load_or_create` reads the file first, and `issue-token`
-    // rewrites it whole from what it read).
+    // Seed before startup. Later registry operations load existing records
+    // before rewriting the file, including `issue-token`.
     opts.seedRegistry?.(path.join(dir, 'registry.json'));
 
-    // One session id per stack, and per run. The control plane decides whether a
-    // terminal still holds a transcript by scanning the whole process table for
-    // the id as a complete argument — every process on the machine, not only
-    // this stack's — so any `--resume <id>` harness anywhere answers for it. A
-    // shared id would let one story's resident, still shutting down, read as a
-    // live writer on the next story's session; an id shared across runs would
-    // let a second run, or a `--hold-open` holder an aborted one left behind, do
-    // the same. The pid is what makes it this run's.
+    // Use session IDs unique to stack and invocation. Holder detection scans
+    // the whole machine for a complete session-ID argument. Shared IDs could
+    // match another story's shutting-down resident or an earlier interrupted
+    // run's `--hold-open` process. The PID separates invocations.
     //
-    // The Codex fixture is given its thread id the same way and for the same
-    // reason, and the journal it appends to — which is how a story reads what
-    // the client actually *sent*, in particular the notification opt-outs of its
-    // `initialize`, a claim about the delta stream that no record in a trace can
-    // settle. Both are per stack, so two stacks running at once never read each
-    // other's.
+    // Keep the Codex journal per stack too, so concurrent stacks cannot read
+    // each other's client requests, including initialize notification opt-outs
+    // that trace output cannot establish.
     const codexJournalPath = path.join(dir, 'codex-journal.jsonl');
     const residentEnv = {
       ...process.env,
       FAKE_SESSION_ID: `sess-${name}-${process.pid}`,
       FAKE_CODEX_JOURNAL: codexJournalPath,
-      // The control plane's usage check starts both fakes itself, inheriting
-      // this environment. The Claude fake counts each `get_usage` here (the
-      // Codex one counts in its journal above), and `CODEX_HOME` points the
-      // check at a folder this stack owns — absent, so it names no MCP server —
-      // rather than at the developer's own `~/.codex/config.toml`, whose
-      // contents would otherwise decide what a story sees (fake Codex only; see below).
+      // Record Claude usage probes here, with Codex probes in its journal.
+      // The fake-only `CODEX_HOME` directory is absent, so it names no MCP
+      // servers and isolates usage checks from `~/.codex/config.toml`.
       FAKE_CLAUDE_USAGE_JOURNAL: path.join(dir, 'claude-usage.jsonl'),
-      // The control plane's usage cache, shortened for every stack (a debug
-      // build honours this; a release build never reads it).
+      // Shorten usage caching only in debug builds.
       TUNEL_TEST_USAGE_CACHE_MS: String(opts.codexModelListFile === undefined ? USAGE_CACHE_MS : 0),
       ...(opts.codexModelList === undefined ? {} : { FAKE_CODEX_MODEL_LIST: opts.codexModelList }),
       ...(opts.codexModelListFile === undefined ? {} : { FAKE_CODEX_MODEL_LIST_FILE: opts.codexModelListFile }),
-      // The daemons' temporary directory, inside the stack: an Ollama
-      // resident's Codex catalog is written there, so it goes with the stack
-      // rather than accumulating in the machine's own.
+      // Keep temporary Codex catalogues for Ollama residents inside the stack.
       TMPDIR: path.join(dir, 'tmp'),
       TUNEL_TEST_ONLY_DISK_STATS: path.join(dir, 'disk-stats.json'),
-      // A file that, while it exists, makes every launch the control plane
-      // makes refused as if the server's sandbox helper were missing (a debug
-      // build reads this; a release build never does). Named on every stack
-      // and absent until a story calls `refuseSandbox(true)`, which can come
-      // after a first launch: the file is read at each launch.
+      // Debug builds read this path at each launch. Keep it absent until
+      // `refuseSandbox(true)`, allowing refusal after a successful first launch.
       TUNEL_TEST_ONLY_SANDBOX_REFUSAL: path.join(dir, 'sandbox-refused'),
-      // The found-process scan, run between sweeps as well as once per sweep
-      // (a debug build honours this; a release build never reads it), so a
-      // story sees a found Claude Code appear and go without waiting out a
-      // whole reconcile interval each time. Only where a stack asked for it.
+      // Enable debug-only scans between sweeps for found-session stories,
+      // avoiding a full reconcile interval per appearance or disappearance.
       ...(opts.foundScan ? { TUNEL_TEST_ONLY_FOUND_SCAN_MS: String(FOUND_SCAN_MS) } : {}),
-      // Where the control plane looks for a found Claude Code's transcript: a
-      // folder this stack owns, never the developer's own `~/.claude/projects`.
+      // Isolate found transcripts from the developer's `~/.claude/projects`.
       TUNEL_TEST_ONLY_CLAUDE_PROJECTS_DIR: path.join(dir, 'projects'),
-      // Only for the fake: a real Codex (the sub-agent smoke passes `codexBin`)
-      // refuses a `CODEX_HOME` that does not exist and has no login there, so it
-      // keeps the caller's environment.
+      // Preserve caller environment for real Codex smoke runs: a missing fake
+      // `CODEX_HOME` has no login and real Codex refuses it.
       ...(opts.codexBin === undefined || opts.codexBin === FAKE_CODEX
         ? { CODEX_HOME: path.join(dir, 'codex-home') }
         : {}),
       // Only the debug resident shim's exact fake-Codex wrapper consumes this
-      // opt-in; it passes each resident's stable id directly to that fake.
+      // opt-in. It passes each resident's stable id directly to that fake.
       TUNEL_TEST_FAKE_CODEX_IDENTITY: '1',
-      // Never the shipped address: a story that started no fake Ollama sees
-      // one that refuses every connection. Replaced below when it started one.
+      // Refuse connections to local Ollama unless a fake is started below.
       TUNEL_TEST_OLLAMA_URL: NO_OLLAMA_URL,
-      // Nor ollama.com: a debug build reads no catalogue unless this names one.
+      // Debug builds read no cloud catalogue unless this variable names one.
       TUNEL_TEST_OLLAMA_CATALOG_URL: `${NO_OLLAMA_URL}/api/tags`,
-      // The app ports this stack claimed, for the control plane's supervisor
-      // (`proto::app::app_ports`). `tunneld` is handed the same value below.
+      // Give both daemons the same claimed range through `appPortsEnv`.
       ...appPortsEnv,
       ...(opts.syntheticMcp ? {
         TUNEL_TEST_MCP_LAUNCH_RESIDENT: '1',
         TUNEL_TEST_MCP_RELAY: '1',
         TUNEL_TEST_SYNTHETIC_AUTHORITY: '1',
-        // `TUNEL_TEST_CLAUDE_CORRELATED_ECHO_FIXTURE` is deliberately not set:
-        // no Claude version is admitted for echo acceptance, so a Claude
-        // recipient here takes the production path and reports `delivered` the
-        // moment the text is written. The echo path keeps its unit tests.
+        // Leave `TUNEL_TEST_CLAUDE_CORRELATED_ECHO_FIXTURE` unset because no
+        // Claude version is accepted for echo confirmation. Claude recipients
+        // use production delivery semantics: report `delivered` on text write.
+        // Unit tests cover echo confirmation separately.
         TUNEL_TEST_RESIDENT_BIN: RESIDENT,
         FAKE_CODEX_SYNTHETIC_CHILD_DIR: path.join(dir, 'work', 'alpha', 'delegated-child'),
         FAKE_CODEX_SYNTHETIC_GRANT_PATH: path.join(dir, 'work', 'mr-grant-root'),
@@ -1458,28 +1134,22 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
       `tunnel_socket = ${JSON.stringify(path.join(dir, 'cp.sock'))}`,
       `resident_bin = ${JSON.stringify(RESIDENT)}`,
       `claude_bin = ${JSON.stringify(opts.claudeBin ?? FAKE_HARNESS)}`,
-      // Configured on every stack, not only the ones with a Codex story: the key
-      // defaults to the bare word `codex`, so a stack that left it out would
-      // launch the operator's real Codex — against their real account — the
-      // first time anything in the app picked that harness.
+      // Override the default bare `codex` on every stack. Otherwise choosing
+      // Codex could launch the operator's real harness and account.
       `codex_bin = ${JSON.stringify(opts.codexBin ?? FAKE_CODEX)}`,
       `browse_root = ${JSON.stringify(path.join(dir, 'work'))}`,
-      // The same path `tunneld.toml` names. The control plane opens the file and
-      // sends the descriptor; the tunnel binds the socket and serves it.
+      // Match the tunnel's descriptor-handoff socket.
       ...(opts.derivePreviewSocket ? [] : [`preview_socket = ${JSON.stringify(previewSocket)}`]),
-      // Fast, because the activity map only reaches the phone on a heartbeat
-      // tick and a story should not have to wait seconds to see one.
+      // Publish activity maps on a short heartbeat so stories need not wait seconds.
       'heartbeat_ms = 200',
-      // Absent unless a story asked for one, and then the store's own default
-      // applies — which is what every other story here is written against.
+      // Retain the shipped store cap unless a story explicitly overrides it.
       ...(opts.traceCapBytes === undefined ? [] : [`trace_cap_bytes = ${opts.traceCapBytes}`]),
     ].join('\n'));
     mkdirSync(path.join(dir, 'work'), { recursive: true });
     mkdirSync(path.join(dir, 'tmp'), { recursive: true });
 
-    // Both daemons log to their own file in the stack directory. A story that
-    // fails says what the screen showed; what the server was doing at the time is
-    // the other half of that, and it is gone the moment the stack is torn down.
+    // Retain both daemons' output in one stack log to accompany failed screen
+    // assertions after teardown.
     const logPath = path.join(dir, 'server.log');
     const logs = openSync(logPath, 'a');
     const asrJournalPath = path.join(dir, 'asr-journal.jsonl');
@@ -1487,43 +1157,28 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
     const asrControlPath = path.join(dir, 'asr-control.sock');
     let asr: ChildProcess | null = null;
 
-    /** How many times tunneld has accepted a control plane on its loopback
-     *  socket.
-     *
-     *  This is what a start has to wait for, and waiting on the adapter socket
-     *  file instead is what made a restart a no-op: killing the control plane
-     *  leaves that path behind, so `existsSync` was already true the instant the
-     *  replacement was spawned and every caller carried on against a process
-     *  that had not linked up — or, in a story that ended soon after, had not
-     *  started. A restart that silently does not happen makes every assertion
-     *  after it a restatement of what was already true. */
+    /** Wait for a new logged link rather than the adapter socket file.
+     * The file remains after control-plane exit, so its existence could
+     * allow a restart test to continue before the replacement even starts. */
     const cpLinkCount = (): number => {
       if (!existsSync(logPath)) return 0;
       return readFileSync(logPath, 'utf8').split('control plane connected').length - 1;
     };
 
-    /** How many times `tunneld`'s own `cardlink.rs` has connected to the fake
-     *  updater — `cardlink.rs` logs `"connected to the updater"` on every
-     *  successful dial (including a redial after `restartTunnel()`), and
-     *  `fake-updater.mjs` logs the identical phrase from its own side of the
-     *  same event. Counting either side's occurrences works; this counts
-     *  whichever appears in the shared log, which is both. */
+    /** The helper counts the shared log's "connected to the updater" entries. Both
+     * `cardlink.rs` and the fake updater log that phrase, so a connection
+     * may contribute two entries. Only an increase is used for readiness. */
     const updaterLinkCount = (): number => {
       if (!existsSync(logPath)) return 0;
       return readFileSync(logPath, 'utf8').split('connected to the updater').length - 1;
     };
 
-    // Every process this function starts, in the order it started them. A stack
-    // that fails to come up part-way — a daemon that never says it is
-    // listening, a control plane that never links — used to leave everything it had
-    // already spawned running, because `stop()` is the only thing that kills them
-    // and it does not exist until this function returns. Each orphan holds a bound
-    // socket and, for the fixture, about 50 MB of node; they were found alive long
-    // after the run that started them.
+    // Retain spawned processes for cleanup if startup fails before `stop()`
+    // is returned. Otherwise they retain bound sockets and about 50 MB for
+    // a Node fixture, as observed after failed runs.
     const spawned: ChildProcess[] = [];
     try {
-      // Bound before tunel-cp starts its dictation dial loop; readiness is an
-      // observed socket-service condition, never a sleep guessed from startup.
+      // Establish ASR readiness before starting the control-plane dial loop.
       if (opts.asrMode) {
         const storeDir = path.join(dir, 'traces');
         mkdirSync(storeDir, { recursive: true });
@@ -1536,9 +1191,8 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         await until('the fake ASR service is ready', () =>
           existsSync(logPath) && readFileSync(logPath, 'utf8').includes('[fake-asr] ready'), 10000);
       }
-      // The fake updater binds both its sockets before anything else starts, so
-      // neither `tunneld` dialling `card_socket` nor a story's own
-      // `stageDeployCard` can ever race a socket file that does not exist yet.
+      // Wait for both updater sockets before starting clients, avoiding
+      // missing-socket races in `cardlink.rs` and staging helpers.
       const updater = spawn(process.execPath, [
         FAKE_UPDATER, '--card-socket', cardSocket, '--stage-socket', stageSocket,
       ], { stdio: ['ignore', logs, logs] });
@@ -1550,11 +1204,8 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         5000,
       );
 
-      // The fake WireGuard helper, when a story asked for tunnel addresses at
-      // all. Bound before `tunneld` starts for the reason the updater is: a
-      // revoke dials this socket, and a story racing a socket file that does not
-      // exist yet would read as `helper-unavailable` — a real refusal, and the
-      // wrong one.
+      // Start the helper before the tunnel. Racing helper startup would
+      // produce `helper-unavailable` instead of the revocation outcome under test.
       let wgHelper: ChildProcess | null = null;
       if (opts.fakeTunnelAddresses) {
         wgHelper = spawn(process.execPath, [
@@ -1572,8 +1223,7 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         );
       }
 
-      // The fake Ollama, before the control plane, which reads its address from
-      // the environment it is spawned with.
+      // Start Ollama before spawning the control plane with its endpoint environment.
       let ollama: ChildProcess | null = null;
       if (opts.ollama || opts.ollamaCatalog) {
         ollama = spawn(process.execPath, [
@@ -1591,24 +1241,22 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         }
       }
 
-      // tunneld binds the loopback socket the control plane dials, so it has to be
-      // listening first: it logs that line once `serve` has bound it and the
-      // plain-ws port.
+      // Wait for the tunnel listener before starting the control-plane dialer.
+      // The log entry follows both control-plane and plain-WebSocket binds.
       const tunnelUps = (): number => {
         if (!existsSync(logPath)) return 0;
         return readFileSync(logPath, 'utf8').split('tunneld listening').length - 1;
       };
       const spawnTunnel = (): ChildProcess => {
-        // The same app range the control plane was handed: `tunneld` refuses to
-        // relay a port outside the range it reads itself.
+        // The tunnel rejects relays outside its own configured app range.
         const child = spawn(TUNNELD, ['run', '--config', tunneldToml], {
           stdio: ['ignore', logs, logs], env: { ...process.env, ...appPortsEnv },
         });
         spawned.push(child);
         return child;
       };
-      // A restart keeps the ports it has: the phone, its pairing and its cached
-      // origin are all on them, and moving them would be a different server.
+      // Preserve ports on restart because pairing and the phone's cached origin
+      // identify this server by those addresses.
       const startTunnel = async (): Promise<ChildProcess> => {
         const upsBefore = tunnelUps();
         const child = spawnTunnel();
@@ -1616,12 +1264,9 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         await until('tunneld is listening', () => tunnelUps() > upsBefore, 10000);
         return child;
       };
-      // The first start may move to fresh ports. `tunneld` logs "listening" only
-      // once all three listeners are bound, and exits with "Address already in
-      // use" when one is not, which is the one exit worth another try: the ports
-      // were free when they were picked (see `wsPort` above), so this is a
-      // collision, not a broken stack. Any other exit fails the story as before,
-      // with the log's tail.
+      // Retry only first-start address collisions. The tunnel logs listening
+      // after all three binds and exits on "Address already in use" if one
+      // collides. Other exits fail immediately with the log tail.
       const firstStartTunnel = async (): Promise<ChildProcess> => {
         for (let attempt = 1; ; attempt++) {
           const upsBefore = tunnelUps();
@@ -1642,45 +1287,31 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
           const [ws, https] = await replaceTunnelPorts([wsPort, httpsPort]);
           appendFileSync(logPath, `[walkthrough] ws ${wsPort} or https ${httpsPort} was taken before tunneld `
             + `bound it; starting again on ws ${ws}, https ${https}\n`);
-          // Two in, two out: `replaceTunnelPorts` picks as many as it is given.
           [wsPort, httpsPort] = [ws!, https!];
           httpsUrl = `https://127.0.0.1:${httpsPort}`;
           writeTunneldToml();
         }
       };
       let daemon = await firstStartTunnel();
-      // `card_socket` is configured, so `cardlink.rs`'s own dial loop starts
-      // trying the instant `tunneld` is up — but nothing here blocks `startStack`
-      // on it actually landing.
+      // Do not block initial startup on the card link. Staging talks directly
+      // to the fake updater, and `waitForUpdateFrame` covers its normally
+      // sub-second initial dial delay. Stories needing relink confirmation
+      // use `updaterLinkCount`, including `restartTunnel`. A synchronous wait
+      // would add an unrelated network round trip to every stack's startup,
+      // including stories that never use deploy cards.
       //
-      // A synchronous wait here (an earlier version of this file had one) put a
-      // second, unrelated network round trip on the boot path of every single
-      // stack — including the great majority that never touch a deploy card at
-      // all — and measurement showed it made the device suite's own pre-existing
-      // flake (`pwa/test/device/screen.ts`'s `Screen.tap`/`box`, `open()` racing
-      // the control channel's first frame — see `stories.test.ts`'s `cold-open`)
-      // measurably worse without being its cause: five baseline runs at 2, 4, 3,
-      // 3, 1 failures against five runs with the wait removed at 2, 2, 0, 3, 3 —
-      // a real reduction, not an elimination, of a race that already reproduced
-      // on a clean tree with zero product changes
-      // (measured 17 August 2026).
-      //
-      // Removing it is safe because nothing here actually needs it: a story's
-      // own `stageDeployCard` talks directly to the fake updater's `stage.sock`,
-      // never through `tunneld` at all, so it does not care whether the card
-      // link exists yet; and `waitForUpdateFrame`'s own generous timeout already
-      // absorbs the normally sub-second delay before `cardlink.rs`'s first dial
-      // lands. `updaterLinkCount()` stays available below for a caller that
-      // genuinely needs to confirm the link — `restartTunnel()` still waits on
-      // its own post-restart relink, a cost only a story that actually restarts
-      // `tunneld` pays.
+      // On 17 August 2026, five baseline device runs failed 2, 4, 3, 3 and 1
+      // cases, versus 2, 2, 0, 3 and 3 with the extra startup wait removed.
+      // The wait worsened the `Screen.tap`/`box` race between open and the first
+      // control frame in `test/device/stories.test.ts`'s `cold-open` story.
+      // That race also reproduced on a clean tree without product changes.
+      // Removing the wait reduced failures without eliminating the race.
 
       let cp: ChildProcess | null = null;
       const startCp = async () => {
         const linkedBefore = cpLinkCount();
-        // Its own process group: `--no-systemd` residents are children of whichever
-        // process launched them, and killing the group is what stops a story
-        // leaving a resident behind on the developer's machine.
+        // Use a separate group so teardown also kills residents launched as
+        // children under `--no-systemd`.
         cp = spawn(CP, ['--config', cpToml, '--no-systemd', 'serve'], {
           stdio: ['ignore', logs, logs], detached: true, env: residentEnv,
         });
@@ -1691,17 +1322,15 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
           () => cpLinkCount() > linkedBefore,
           10000,
         );
-        // Link readiness and even valid proof bytes precede publication's EX
-        // release. Verify a real shared lease before declaring the stack ready.
+        // Require a shared lease: link readiness and visible proof bytes can
+        // precede the disk publisher's exclusive-lease release.
         await until('this control plane has completed its first disk publication',
           () => cp?.pid !== undefined && diskObservationPublished(path.join(dir, 'adapter.sock'), cp.pid), 10000);
       };
       await startCp();
-      // A dictation story can open its composer as soon as the ordinary control
-      // link is live, but dictation uses a second independently dialled socket.
-      // Wait for that link as part of this fixture's readiness or a first press
-      // can honestly receive `unavailable` merely because startup is still in
-      // flight. Non-dictation stories do not pay this extra readiness wait.
+      // Dictation uses a separately dialed socket. Wait for it before allowing
+      // a press, which would otherwise receive a startup `unavailable` refusal.
+      // Only ASR stacks require this extra readiness condition.
       if (opts.asrMode) {
         await until(
           'the control plane dictation relay has linked up with tunneld',
@@ -1711,18 +1340,13 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         );
       }
 
-      // `--model-id <id>` is on the shim's own command line (see `shim_argv` in
-      // launcher.rs) and on nothing else's in this stack, so this reaches only the
-      // one resident. `-9`: no grace period to catch or ignore, the same as the
-      // kills this stands in for. Shared by the three helpers that end a resident
-      // out from under the control plane, which differ only in what they leave the
-      // control plane able to work out about it afterwards.
+      // Match the unique model ID on the shim command line, as constructed by
+      // `shim_argv` in `launcher.rs`. Use uncatchable SIGKILL for unexpected-exit
+      // scenarios. The three helpers differ in what evidence the daemon retains.
       //
-      // Returns when the resident has actually stopped running, not when the
-      // signal has been sent. A launcher refuses to launch a unit whose recorded
-      // child has not finished, and it learns that a child has by reaping it — so
-      // a pick-up that arrives between the signal and the exit is refused as
-      // already running. Signal delivery says nothing about either.
+      // Wait for execution to stop. Signal delivery alone does not allow pick-up:
+      // the launcher must reap its previous child before relaunching, otherwise
+      // pick-up is refused as already running.
       const killShim = (modelId: string): void => {
         const pids = spawnSync('pgrep', ['-f', modelId]).stdout.toString()
           .split('\n').map((line) => line.trim()).filter((line) => line.length > 0);
@@ -1731,9 +1355,8 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         for (const pid of pids) {
           while (stillRunning(pid)) {
             if (Date.now() > deadline) throw new Error(`pid ${pid} was killed for ${modelId} and is still running`);
-            // Synchronous by construction: every caller of this is a synchronous
-            // helper on `Stack`, and an await here would hand the story control
-            // back in the middle of a kill.
+            // Keep this synchronous because callers expose synchronous helpers.
+            // Yielding would return control to the story before the kill completes.
             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
           }
         }
@@ -1743,26 +1366,18 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         execFileSync('cat', [path.join(dir, 'keys.json')]).toString(),
       ).noise_pub as string;
 
-      // `emitRecord`'s own device, paired lazily on first use and reused after
-      // that — see the interface doc on `Stack.emitRecord` for why this exists
-      // instead of driving the composer. Built as two `Conn`s sharing one `keys`,
-      // the same shape `waitForUpdateFrame` below uses and for the same reason:
-      // this connection has to *receive* — every chat is answered by a
-      // `chat_ack` on `control`, and awaiting that ack is what keeps a seeding
-      // loop inside the control plane's inbound capacity — and `pair()` alone
-      // never wires the receiving pipeline.
+      // Pair lazily, then resume a second `Conn` with the same keys to enable
+      // receipt dispatch. Pairing alone installs no ongoing receive pipeline.
+      // Await each `chat_ack` to stay within inbound capacity, as documented
+      // on `Stack.emitRecord`.
       let emitConn: Conn | null = null;
-      // nonce -> waiter, resolved by the `chat_ack` carrying that nonce. A map
-      // rather than a single slot: nothing in `emitRecord` prevents overlapping
-      // callers, even though the awaited ack makes each *loop* sequential.
+      // Key waiters by nonce because callers may overlap even though each
+      // seeding loop awaits acknowledgements sequentially.
       const chatAckWaiters = new Map<string, (ack: { delivered: boolean; reason?: string }) => void>();
 
-      // `waitForUpdateFrame`'s own device — a throwaway subscriber, paired lazily
-      // on first use and reused after that, the same footing as `emitConn` just
-      // above. `updateFrames` is every frame it has ever seen on the `update`
-      // channel, kept rather than discarded once read: a call arriving after the
-      // frame it is waiting for has already gone by (the replay-vs-live race the
-      // interface doc describes) must still find it.
+      // Pair the update subscriber lazily and retain all received update frames.
+      // A wait begun after its frame arrives must still match that replay or
+      // live frame.
       let updateConn: Conn | null = null;
       const updateFrames: Frame[] = [];
 
@@ -1782,8 +1397,7 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
             wg_endpoint: '',
             wg_subnet_base: '',
           };
-          // base64url, matching `b64urlDecode` in pwa/src/store.ts: `+/` swapped
-          // for `-_` and the padding dropped.
+          // Match the base64url encoding decoded by `b64urlDecode` in `store.ts`.
           const b64 = Buffer.from(JSON.stringify(bundle), 'utf8').toString('base64');
           const frag = b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
           return `${httpsUrl}/#pair=${frag}`;
@@ -1838,12 +1452,9 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
           }
         },
         token: () => execFileSync(TUNNELD, ['issue-token', '--config', tunneldToml]).toString().trim(),
-        // Read line by line rather than run to completion: `tunel-cp start` prints
-        // the model id and exits, but the resident it launched inherited its
-        // stdout and holds that pipe open for as long as it lives. Anything
-        // waiting for EOF — execFileSync, spawnSync — therefore waits for the
-        // resident to die, which in these stories is the whole point of the
-        // resident not doing.
+        // Read the ID before EOF. The resident inherits the launcher's stdout
+        // and retains the pipe for its lifetime, so `execFileSync` or `spawnSync`
+        // would wait for the resident to exit.
         async startResident(residentName: string): Promise<string> {
           const projectDir = path.join(dir, 'work', residentName);
           mkdirSync(path.join(projectDir, 'agents'), { recursive: true });
@@ -1899,23 +1510,21 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
               if (e.kind !== 'frame' || e.frame.channel !== 'control' || e.frame.type !== 'chat_ack') return;
               const body = e.frame.body as { nonce?: string; delivered?: boolean; reason?: string };
               const wake = body.nonce === undefined ? undefined : chatAckWaiters.get(body.nonce);
-              if (!wake) return; // another device's send, or a replay — not one of ours
+              if (!wake) return; // no pending send matches this nonce
               chatAckWaiters.delete(body.nonce!);
               wake({ delivered: body.delivered === true, ...(typeof body.reason === 'string' ? { reason: body.reason } : {}) });
             });
             await conn.resume(state);
-            // `'live'`: acks for sends that have not happened yet are all this
-            // connection ever needs, and the subscribe goes down the same socket
-            // ahead of the first chat, so the first ack cannot outrun it.
+            // Subscribe before sending on this socket so the first acknowledgement
+            // cannot arrive before the subscription. Only future receipts are needed.
             conn.subscribe('control', 'live');
             emitConn = conn;
           }
           const nonce = emitConn.sendChat(modelId, text);
           if (nonce === null) throw new Error(`no link to send the chat "${text}" on — the emitting connection is down`);
           const ack = await new Promise<{ delivered: boolean; reason?: string }>((resolve, reject) => {
-            // Bounded, like every wait in this file: an unanswered ack is the
-            // control plane wedged or gone, and a story should say so rather
-            // than park on it.
+            // Fail if the control plane never acknowledges instead of leaving
+            // the story pending indefinitely.
             const timer = setTimeout(() => {
               chatAckWaiters.delete(nonce);
               reject(new Error(`no chat_ack for "${text}" within 10s — the control plane never answered`));
@@ -1928,8 +1537,7 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         },
         killResident: killShim,
         strandResident(modelId: string): void {
-          // `.<unit>` beside the adapter socket is where the launcher records what
-          // it started, and `unit_for` in the control plane composes that name.
+          // Match the launch record beside the adapter socket, named by `unit_for`.
           rmSync(path.join(dir, `.resident-${modelId}.service`), { force: true });
           killShim(modelId);
         },
@@ -1938,9 +1546,7 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
             { stdio: ['ignore', 'pipe', logs] }).toString();
           const sessionId = out.match(/(?:claude --resume|codex resume) (\S+)/)?.[1];
           if (!sessionId) throw new Error(`handoff printed no resume line; it said: ${out}`);
-          // The handover is recorded by the time this line runs, and this is the
-          // kill that command could not perform. Both halves, and their order, are
-          // explained on `Stack.handoffResident` above.
+          // Kill only after recording handoff, as required by `Stack.handoffResident`.
           killShim(modelId);
           return sessionId;
         },
@@ -1957,10 +1563,8 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         },
         codexJournal(): CodexJournalEntry[] {
           if (!existsSync(codexJournalPath)) return [];
-          // Whole lines only. The fixture appends one line per message with a
-          // single synchronous write, but a read that lands mid-append would
-          // otherwise throw inside a story's own assertion and read as the
-          // resident having done something wrong.
+          // Ignore a partial final append so journal reads inside assertions do
+          // not report incomplete fixture output as a resident failure.
           return readFileSync(codexJournalPath, 'utf8')
             .split('\n')
             .filter((line) => line.trim().length > 0 && line.endsWith('}'))
@@ -2000,25 +1604,20 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
           const updaterLinkedBefore = updaterLinkCount();
           liveDaemons.delete(daemon);
           daemon.kill('SIGKILL');
-          // The port has to be free again before the replacement can take it, and
-          // a kill only asks. Waiting on the process rather than sleeping keeps
-          // this from being a race that passes on a fast machine.
+          // Wait for exit before rebinding. Sending a kill alone does not
+          // establish port release.
           await until('the old tunnel has exited', () => daemon.exitCode !== null || daemon.signalCode !== null, 10000);
           if (whileDown) await whileDown();
           daemon = await startTunnel();
-          // The control plane is on its own redial backoff, up to four seconds,
-          // and nothing it publishes reaches a phone until it is back.
+          // Wait through the control plane's up-to-four-second redial backoff.
+          // Its publications cannot reach the phone until relink.
           await until(
             'a control plane has linked up with the replacement tunnel',
             () => cpLinkCount() > linkedBefore,
             20000,
           );
-          // The fake updater is never restarted by this call — production does
-          // not restart `tunel-updated` when `tunneld` restarts either, only the
-          // other way round (a deploy's own last two steps) — so this is a real
-          // reconnect of a live client against a process that was up the whole
-          // time, replaying whatever state it still holds the moment the new
-          // `tunneld` dials in.
+          // Keep the updater running, matching production tunnel restarts.
+          // Relink must replay retained state from that existing updater process.
           await until(
             'tunneld has relinked with the fake updater after the restart',
             () => updaterLinkCount() > updaterLinkedBefore,
@@ -2084,15 +1683,10 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         },
         async waitForUpdateFrame(match: (frame: Frame) => boolean, timeoutMs = 8000): Promise<Frame> {
           if (!updateConn) {
-            // Two `Conn`s sharing one `keys`, the same shape `Phone.open()`
-            // uses (there, `pairConn` then the one `run()` builds internally):
-            // `pair()` alone never wires the ongoing dispatch pipeline (rejoin,
-            // gap tracking, the cache, the `frame` event) — its own `onBinary`
-            // closure only ever looks for `paired`/`error` and silently ignores
-            // everything else, which is exactly why `emitRecord`'s own
-            // paired-and-kept-open `Conn` above is used only to *send*, never to
-            // receive. `resume()` on a second `Conn` built from the same keys is
-            // what actually starts that pipeline.
+            // Pair first, then resume a second `Conn` with the same keys. The
+            // pairing receive callback accepts only `paired` and `error`. Resume
+            // installs rejoin, gap tracking, cache and frame dispatch, as also used
+            // by `Phone.open()` and `emitRecord` for receiving acknowledgements.
             const keys = generateDeviceKeys();
             const pairConn = new Conn({
               keys, cache: new TraceCache(1), connect: () => wsTransport(this.wsUrl),
@@ -2112,10 +1706,8 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
               if (e.kind === 'frame' && e.frame.channel === 'update') updateFrames.push(e.frame);
             });
             await conn.resume(state);
-            // `'backlog'`: `after_seq: 0, tail: 0` — the exact shape the real
-            // app subscribes `update` with (`app.ts`'s own comment). Whatever is
-            // already in the ring at this instant is replayed immediately;
-            // anything staged afterward arrives live on the same subscription.
+            // Match the app's `update` subscription with `after_seq: 0, tail: 0`.
+            // Existing frames replay from the ring and later frames arrive live.
             conn.subscribe('update', 'backlog');
             updateConn = conn;
           }
@@ -2130,8 +1722,8 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         appProcesses: () => liveAppProcesses(appChildren),
         stop(): void {
           for (const child of spawned) liveDaemons.delete(child);
-          // Before the control plane goes, though nothing depends on the order:
-          // an app is in a process group of its own and outlives it either way.
+          // Apps have independent process groups and outlive the control plane,
+          // so kill them separately.
           for (const app of liveAppProcesses(appChildren)) {
             try { process.kill(-app.pgid, 'SIGKILL'); } catch { /* gone meanwhile */ }
           }
@@ -2140,32 +1732,27 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
           emitConn?.dispose();
           updateConn?.dispose();
           killGroup(cp);
-          // SIGTERM first, so a process that can close its listening sockets and
-          // its open connections gets to — a peer killed outright leaves the
-          // other end of a live socket to discover it as a reset, and a reset
-          // nothing is listening for fails a vitest run that had no failing
-          // assertion in it. SIGKILL a second later is the guarantee that the
-          // process is gone either way. This has to stay synchronous: every
-          // story's teardown net calls `stop()` without awaiting it, so the
-          // timer is `unref()`'d and never holds the run open.
+          // Allow SIGTERM to close sockets cleanly. Immediate SIGKILL can reset
+          // peers and produce unhandled errors without a failed assertion. Follow
+          // with SIGKILL after one second to ensure exit. Teardown calls this
+          // synchronously, so unref the timer to avoid retaining the test process.
           endProcess(daemon);
           endProcess(updater);
           if (asr) endProcess(asr);
           if (wgHelper) endProcess(wgHelper);
           if (ollama) endProcess(ollama);
-          // Residents outlive the process that launched them — `start` is its own
-          // short-lived process — so they are matched by the one thing that is
-          // unique to this stack and on every one of their command lines.
+          // CLI-launched residents outlive `start`. Match the adapter socket,
+          // which is unique to this stack and on every resident command line.
           spawnSync('pkill', ['-f', adapterSocket]);
-          // A desk run (`addDevice`) still waiting at a prompt when the story
-          // ended. Killed outright: it holds nothing the next story could need.
+          // Kill desk commands still waiting at a prompt. They retain no state
+          // needed by subsequent stories.
           for (const desk of desksOf.get(dir) ?? []) killGroup(desk);
           desksOf.delete(dir);
         },
       };
       return stack;
     } catch (err) {
-      // The stack never reached the caller, so nothing else will ever kill these.
+      // Startup failed before returning `stop()`, so clean up here.
       for (const child of spawned) {
         liveDaemons.delete(child);
         killGroup(child);
@@ -2176,7 +1763,6 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
   });
 }
 
-/** SIGTERM now, SIGKILL in a second if it is still there. */
 function endProcess(child: ChildProcess): void {
   child.kill('SIGTERM');
   setTimeout(() => child.kill('SIGKILL'), 1000).unref();
@@ -2187,47 +1773,34 @@ function killGroup(child: ChildProcess | null): void {
   try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
 }
 
-/** Every `tunneld add-device` a story started, by the stack directory it
- *  serves, so `Stack.stop()` reaps one the story never finished. */
+/** The map tracks desk commands by stack so teardown can stop unfinished commands. */
 const desksOf = new Map<string, Set<ChildProcess>>();
 
-/** `sudo tunneld add-device` at the computer, as a child process typed into
- *  by the story. What a person sees in the terminal is `output()`; what they
- *  type is `type()`; Ctrl-C is `interrupt()`.
+/** Drive the real `tunneld add-device` command through terminal input and
+ * combined output, using the stack config and admin socket. Stub the two
+ * external commands to avoid real interface or deploy-key changes:
  *
- *  Run against the stack's own `tunneld.toml` and `admin.sock`, so the
- *  pairing step it opens and approves is the real daemon's. Two things on
- *  the computer are stubs, because a story may never touch either for real:
+ * - The `wg` stub records non-show calls and reports handshakes for scratch
+ *   `wg0.conf` peers, reproducing a phone whose tunnel is enabled.
+ * - The updater stub lists only fingerprints enrolled through the fake
+ *   updater, using the real `audit_text` format, and records `trust <fp>`.
  *
- *  - `wg` (`--wg-command`). `set` is recorded in `wgCalls()` and succeeds.
- *    `show <iface> latest-handshakes` reports a handshake for every peer in
- *    the scratch `wg0.conf`, which is what a phone that turned its tunnel on
- *    looks like.
- *  - `tunel-updated` (`--updated-command`). `list` prints, in the real
- *    command's format (`audit_text`), every fingerprint the stack's fake
- *    updater logged an enrolment for, so a candidate is listed only once a
- *    phone has sent its key. `trust <fp>` is recorded in `trustCalls()`.
- *
- *  `wg0.conf` is a scratch file under the stack directory holding only an
- *  `[Interface]` block, so the run hands out the first address. */
+ * The scratch config initially contains only `[Interface]`, so the command
+ * allocates the first device address. */
 export interface DeskRun {
-  /** Everything the command has printed, stdout and stderr together. */
+  /** Combine stdout and stderr in arrival order. */
   output(): string;
-  /** How many times `text` appears in the output so far. */
   count(text: string): number;
-  /** Waits until `text` has appeared more than `seen` times. */
+  /** Wait for an occurrence count greater than `seen`. */
   waitFor(text: string, seen?: number, timeoutMs?: number): Promise<void>;
-  /** Types a line and presses Enter. */
   type(line: string): void;
-  /** Ctrl-C at the terminal: SIGINT to the command's process group. */
+  /** Send SIGINT to the command's entire process group. */
   interrupt(): void;
-  /** Settles with the exit code once the command has ended. */
   exited: Promise<number | null>;
-  /** Every `wg` call other than `show`, one line each, oldest first. */
+  /** Exclude `show` calls and preserve call order. */
   wgCalls(): string[];
-  /** Every `tunel-updated trust` call, as `trust <fp>`. */
+  /** Return trust calls in `trust <fp>` format. */
   trustCalls(): string[];
-  /** The scratch `wg0.conf` as it is now, and as it was before the run. */
   wgConf(): string;
   readonly wgConfBefore: string;
 }
@@ -2283,8 +1856,7 @@ export function addDevice(stack: Stack, opts: { keyOnly?: boolean } = {}): DeskR
     '--updated-command', updated,
     ...(opts.keyOnly ? ['--key-only'] : []),
   ], {
-    // Its own process group, as a terminal's foreground job is, so Ctrl-C
-    // reaches the command and nothing of the test runner's.
+    // Isolate the foreground command group so Ctrl-C cannot signal the runner.
     detached: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });

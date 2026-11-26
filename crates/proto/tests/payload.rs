@@ -1,25 +1,26 @@
 //! What a server→device body is allowed to say.
 //!
-//! Every accepted exemplar here is the **literal body a construction site
-//! builds today**, copied from it rather than invented, and each is asserted
-//! twice: that it reads back into the type, and that the type writes it out
-//! again byte for byte. A payload type that parsed the wire but re-emitted a
-//! different shape would silently rewrite the protocol the first time a
-//! handler was ported onto it.
+//! Unless a test says otherwise, each accepted exemplar here is the
+//! **literal body a construction site builds**, copied from that site rather
+//! than invented. Each is asserted twice: it reads back into the type, and the
+//! type writes it out again byte for byte. A payload type that parsed the wire
+//! but wrote a different shape would change the protocol without any error
+//! as soon as a handler used it.
 //!
-//! Three rules are on trial, and the tests are grouped by them:
+//! The tests are grouped by three rules:
 //!
-//! * **present-but-wrongly-typed is refused** — the shape of all three of this
-//!   round's live defects, where a field of the wrong type was read through a
-//!   default and acted on;
-//! * **absent is tolerated**, so a server that predates a field is still
-//!   legible, which is what allows an additive change without a version bump;
-//! * **unknown fields are tolerated**, everywhere. Only a *signed* payload is
-//!   closed, and none of these is signed.
+//! * **a present field of the wrong type is refused**. Reading such a field
+//!   through a default and acting on the default is the fault class this
+//!   typed boundary was built to prevent.
+//! * **an absent field is tolerated**, so a body from a server that predates
+//!   a field still parses, which allows an additive change without a version
+//!   bump.
+//! * **unknown fields are tolerated** everywhere. Only a *signed* payload
+//!   refuses them, and none of these is signed.
 //!
-//! `null` is the fourth case and it does not follow from the other three, so
-//! it is asserted field by field: it is refused wherever the server never
-//! sends one, and accepted at the exactly three places the server does.
+//! `null` is a fourth case that does not follow from the other three, so it
+//! is asserted field by field: it is refused wherever the server never sends
+//! one, and accepted at exactly the three places where the server does.
 
 use proto::frame::{now_ms, Frame, PROTO_V};
 use proto::harness::Harness;
@@ -34,8 +35,8 @@ use proto::payload::{
     NOTIFY_STATE, PREVIEW_READY, REFUSED, RESIDENT_EXITED, RESUME_ACK, STOP_ACK,
 };
 
-/// A whole record on the control channel: what every one of these kinds
-/// actually rides in.
+/// A whole (unsplit) record on the control channel, which is the frame every
+/// one of these kinds is sent in.
 fn frame_of(kind: &str, body: serde_json::Value) -> Frame {
     Frame {
         v: PROTO_V,
@@ -86,8 +87,8 @@ fn a_command_ack_is_the_same_shape_under_three_kinds() {
 
 #[test]
 fn a_chat_ack_says_whether_the_words_landed() {
-    // The undelivered shape, whose `reason` the daemon sends as an explicit
-    // null when it has nothing to say.
+    // In the undelivered shape the daemon sends `reason` as an explicit null
+    // when it has no reason to give.
     let body = serde_json::json!({
         "model_id": "m1", "nonce": "n1", "delivered": false, "reason": serde_json::Value::Null
     });
@@ -162,9 +163,9 @@ fn a_listing_carries_the_directory_it_read() {
 
 #[test]
 fn a_refused_listing_carries_no_root_and_no_here_sessions() {
-    // The error arm of `serve_browse` omits both fields outright, so a type
-    // that required either would refuse every browse failure — the answer the
-    // operator most needs to see.
+    // The error arm of `serve_browse` omits both fields, so a type that
+    // required either would refuse every browse failure, which is the answer
+    // the operator most needs to see.
     let body = serde_json::json!({
         "path": "/srv/work/gone",
         "parent": serde_json::Value::Null,
@@ -179,18 +180,17 @@ fn a_refused_listing_carries_no_root_and_no_here_sessions() {
     assert_eq!(listing.to_body(), body);
 }
 
-// The three bodies a file explorer inside a conversation is answered with.
-// Unlike every other exemplar in this file these are not copied from a
-// construction site, because none exists yet: they are the shapes the design
-// states, and the handler that comes to build them is held to these bytes
-// rather than the other way round.
+// The three bodies that answer the file explorer inside a conversation.
+// Unlike the other exemplars in this file these were written from the design
+// rather than copied from a construction site, and the control plane's
+// `read.rs`, which builds them, must match these bytes.
 
 #[test]
 fn a_file_listing_carries_one_directory_inside_a_session() {
     let body = serde_json::json!({
         "model_id": "tunel-a1b2",
-        // Relative to the session root, so that nothing above the resident's
-        // own directory is nameable in what the phone holds; "" is the root.
+        // The path is relative to the session root, so no path the phone holds
+        // can name anything above the resident's own directory. "" is the root.
         "path": "src",
         "entries": [
             { "name": "views", "kind": "dir", "size": 4096, "modified": 1_700_000_000_000u64 },
@@ -203,18 +203,18 @@ fn a_file_listing_carries_one_directory_inside_a_session() {
     assert_eq!(listing.entries.len(), 2);
     assert_eq!(listing.entries[0].kind, "dir");
     assert_eq!(listing.entries[1].size, 128);
-    // An uncapped listing carries no `truncated` key at all, rather than a
-    // zero: a count of what was left out is a thing to say only when something
-    // was.
+    // An uncapped listing omits the `truncated` key rather than sending zero.
+    // The count is sent only when entries were left out.
     assert_eq!(listing.truncated, None);
     assert_eq!(listing.to_body(), body);
 }
 
 #[test]
 fn a_capped_file_listing_says_how_many_it_left_out() {
-    // Without a cap a `node_modules` listing exceeds what the link will carry
-    // and is replaced wholesale by the oversize marker, so the directory can
-    // never be seen at all. The count is what lets the app say so.
+    // Without a cap a `node_modules` listing exceeds the link's frame limit
+    // and is replaced entirely by the oversize marker, so the directory could
+    // never be shown. The count lets the app report how many entries were
+    // left out.
     let body = serde_json::json!({
         "model_id": "tunel-a1b2",
         "path": "node_modules",
@@ -245,9 +245,9 @@ fn a_failed_file_listing_carries_the_reason_and_no_entries() {
 
 #[test]
 fn a_file_window_carries_the_whole_size_as_well_as_the_piece_it_read() {
-    // `total` is the whole file, so the scroll rail can size itself without a
-    // second round trip; `offset` and `length` are the window's own byte range,
-    // snapped outward to a character boundary.
+    // `total` is the size of the whole file, so the scroll rail can size
+    // itself without a second round trip. `offset` and `length` are the
+    // window's byte range, widened outward to character boundaries.
     let body = serde_json::json!({
         "model_id": "tunel-a1b2",
         "path": "src/main.rs",
@@ -268,9 +268,9 @@ fn a_file_window_carries_the_whole_size_as_well_as_the_piece_it_read() {
 
 #[test]
 fn a_file_window_the_server_did_not_count_the_lines_of_omits_the_line_number() {
-    // Best effort above the line-count ceiling, where the reader shows a
-    // percentage instead. Absent and not null, and not a zero either: a
-    // 1-based number has no value that means "unknown".
+    // Above the line-count ceiling the server does not count lines, and the
+    // reader shows a percentage instead. The field is absent, neither null
+    // nor zero, because a 1-based line number has no value meaning "unknown".
     let body = serde_json::json!({
         "model_id": "tunel-a1b2",
         "path": "vendor/bundle.js",
@@ -291,9 +291,9 @@ fn a_file_window_the_server_did_not_count_the_lines_of_omits_the_line_number() {
 
 #[test]
 fn a_refused_file_window_carries_the_word_instead_of_the_text() {
-    // `not_text`, `unreadable` or `too_large`, set instead of the text. The
-    // reason travels as a machine word the app writes a sentence from, in the
-    // shape a refusal already takes elsewhere on this wire.
+    // `refused` holds `not_text`, `unreadable` or `too_large` in place of the
+    // text. The reason is sent as a machine word that the app turns into a
+    // sentence, the same shape refusals take elsewhere on this wire.
     for word in ["not_text", "unreadable", "too_large"] {
         let body = serde_json::json!({
             "model_id": "tunel-a1b2",
@@ -314,11 +314,11 @@ fn a_refused_file_window_carries_the_word_instead_of_the_text() {
 
 #[test]
 fn a_found_transcript_page_reads_back() {
-    // One page of a Claude Code conversation a resident started with a shell
-    // command, read-only on the phone. `from` and `end` are the byte offsets of
-    // the first line served and of the line after the last, `size` the file as
-    // the server saw it; `too_large` counts lines stepped over and is omitted
-    // when there were none.
+    // One page of a Claude Code conversation that a resident started with a
+    // shell command, shown read-only on the phone. `from` and `end` are the
+    // byte offsets of the first line served and of the line after the last,
+    // and `size` is the file size the server read. `too_large` counts lines
+    // skipped and is omitted when there were none.
     let body = serde_json::json!({
         "model_id": "found/tunel-a1b2/4242-987654",
         "records": [
@@ -366,8 +366,8 @@ fn a_found_transcript_page_reads_back() {
 
 #[test]
 fn a_refused_found_transcript_carries_the_word_and_no_records() {
-    // Set instead of records, one machine word per reason the app draws a
-    // sentence for: `model/found-words.ts` holds the sentences.
+    // `refused` is set in place of records, one machine word per reason. The
+    // app's sentences for them are in `model/found-words.ts`.
     assert_eq!(
         FOUND_TRANSCRIPT_REFUSALS,
         [
@@ -399,9 +399,9 @@ fn a_refused_found_transcript_carries_the_word_and_no_records() {
 
 #[test]
 fn a_found_models_row_round_trips_with_no_task_label() {
-    // A found row says what it is through `origin`, never through
-    // `native_task_label`: that field admits only `[a-z0-9_-]`, and the row's
-    // label is prose the app draws for itself.
+    // A found row identifies itself through `origin`, never through
+    // `native_task_label`. That field admits only `[a-z0-9_-]`, and the app
+    // writes the row's label itself.
     let row: ModelRow = serde_json::from_value(serde_json::json!({
         "id": "found/tunel-a1b2/4242-987654",
         "state": "running",
@@ -439,11 +439,10 @@ fn a_preview_ready_names_the_token_the_app_will_frame() {
     assert_eq!(ready.to_body(), body);
 }
 
-/// A preview is a PDF and nothing else. A body naming any other kind — the
-/// page kind an earlier server sent included — is refused, so nothing
-/// downstream is handed a token for a document no route serves. The app's
-/// parser refuses the same bodies, and the conformance vectors hold the two
-/// together.
+/// A preview is always a PDF. A body naming any other kind, including the
+/// page kind an earlier server sent, is refused, so no code receives a token
+/// for a document no route serves. The app's parser refuses the same bodies,
+/// and the conformance vectors check that the two agree.
 #[test]
 fn a_preview_ready_of_kind_html_is_refused() {
     for kind in ["html", "txt", "PDF"] {
@@ -464,8 +463,8 @@ fn a_preview_ready_of_kind_html_is_refused() {
     )
     .expect("the one kind there is");
     assert_eq!(pdf.kind, "pdf");
-    // What an earlier server wrote beside the page kind is an unknown field
-    // now, and unknown fields are tolerated on this surface.
+    // The field an earlier server wrote beside the page kind is now unknown,
+    // and server bodies tolerate unknown fields.
     read::<PreviewReady>(
         PREVIEW_READY,
         serde_json::json!({ "model_id": "m1", "token": "t1", "kind": "pdf", "scripts": false }),
@@ -483,15 +482,15 @@ fn a_heartbeat_carries_its_clock() {
 
 #[test]
 fn an_activity_map_carries_a_row_per_resident() {
-    // `models_body` omits `reason` where there is nothing to explain, and
-    // `with_pending_approval_counts` adds `pending_approvals` only to the rows
-    // that have one — so within one map some rows carry each field and some do
-    // not, and both readings have to work.
+    // `models_body` omits `reason` when there is nothing to explain, and
+    // `with_pending_approval_counts` adds `pending_approvals` only to rows with
+    // pending approvals. Within one map some rows carry each field and some do
+    // not, and both must parse.
     let body = serde_json::json!({ "models": [
         {
             "id": "tunel-a1b2",
-            // Kebab-case: the lifecycle's own wire words, not the snake_case
-            // of the `tunel` record subtypes.
+            // The lifecycle's wire words are kebab-case, unlike the snake_case
+            // `tunel` record subtypes.
             "state": "handed-off",
             "last_activity": 1_700_000_000_000u64,
             "dir": "/srv/work/a",
@@ -527,7 +526,7 @@ fn a_resident_exit_carries_a_code_or_says_there_was_none() {
     assert_eq!(exit.code, Some(1));
     assert_eq!(exit.to_body(), coded);
 
-    // The shim path reports no code at all, as an explicit null. A type that
+    // The shim path reports no exit code, as an explicit null. A type that
     // required a number here would refuse every resident that ended by its
     // connection closing, which is most of them.
     let uncoded = serde_json::json!({ "model_id": "m1", "code": serde_json::Value::Null });
@@ -553,8 +552,8 @@ fn an_approval_ack_names_the_request_it_answers() {
 
 #[test]
 fn a_refusal_carries_the_two_machine_words_the_app_writes_a_sentence_from() {
-    // The literal `publish_homeless_refusal` builds: a command the boundary
-    // turned away that had no session to be recorded against.
+    // The literal that `publish_homeless_refusal` builds for a refused
+    // command that has no session to be recorded against.
     let body = serde_json::json!({ "command": "launch", "because": "missing_field" });
     let refusal: Refused = read(REFUSED, body.clone()).expect("the shape the daemon publishes");
     assert_eq!(refusal.command, "launch");
@@ -564,10 +563,10 @@ fn a_refusal_carries_the_two_machine_words_the_app_writes_a_sentence_from() {
 
 #[test]
 fn a_refusal_is_minted_from_the_closed_sets_and_not_from_free_text() {
-    // The two words are the ones a refusal already travels the internal link
-    // as. Building the body from them rather than from strings is what keeps a
-    // sender's own bytes — an unknown field's name is the sender's text
-    // verbatim — out of a record the operator reads.
+    // The two words are the ones a refusal already carries on the internal
+    // link. Building the body from the closed sets rather than from strings
+    // keeps text the sender chose, such as an unknown field's name, out of a
+    // record the operator reads.
     assert_eq!(
         Refused::new(RefusedCommand::Launch, RefusalReason::MissingField).to_body(),
         serde_json::json!({ "command": "launch", "because": "missing_field" }),
@@ -584,11 +583,11 @@ fn a_refusal_is_minted_from_the_closed_sets_and_not_from_free_text() {
 
 #[test]
 fn a_refusal_that_cannot_say_which_command_or_why_is_refused() {
-    // Both are required, for the reason a nonce is: a refusal that names no
-    // command, or gives no reason, is a line on the operator's list that says
-    // nothing — and a refusal nobody can read is the state the record exists
-    // to end. The client's own parser requires both, and this is the side
-    // that writes them.
+    // Both fields are required, unlike most fields here, because they are
+    // the record's whole content. A refusal that names no command or gives no
+    // reason shows the operator a line with no content, and the record exists
+    // so that every refusal is readable. The client's parser requires both,
+    // and this is the side that writes them.
     refused::<Refused>(REFUSED, serde_json::json!({ "because": "missing_field" }));
     refused::<Refused>(REFUSED, serde_json::json!({ "command": "launch" }));
     refused::<Refused>(
@@ -603,12 +602,11 @@ fn a_refusal_that_cannot_say_which_command_or_why_is_refused() {
 
 #[test]
 fn a_refusal_word_this_reader_does_not_know_is_still_a_refusal() {
-    // Open strings rather than the closed enums they are minted from, for the
-    // reason a row's `state` is open: a word this reader does not have is a
-    // newer server, and refusing the whole record over it would leave the
-    // operator with nothing at all where the point of the record is that they
-    // are told. Which words have a sentence is decided where the sentences
-    // live, on the phone.
+    // The fields are open strings rather than the closed enums they are built
+    // from, for the same reason a row's `state` is open. An unknown word comes
+    // from a newer server, and refusing the whole record over it would show
+    // the operator nothing, although the record exists to inform them. The
+    // phone, which holds the sentences, decides which words have one.
     let body = serde_json::json!({ "command": "teleport", "because": "whimsy" });
     let refusal: Refused = read(REFUSED, body.clone()).expect("a word from a later server");
     assert_eq!(refusal.command, "teleport");
@@ -627,9 +625,9 @@ fn notify_state_carries_the_sessions_one_device_asked_about() {
 
 #[test]
 fn a_correlation_token_of_the_wrong_type_is_refused() {
-    // The nonce is what an ack is matched against. A number here used to
-    // survive the read and match nothing, so the tap that asked was left
-    // waiting on an answer that had already arrived.
+    // An ack is matched to its request by the nonce. A number read through a
+    // default matches nothing, so the request waits for an answer that has
+    // already arrived.
     refused::<CommandAck>(
         STOP_ACK,
         serde_json::json!({ "model_id": "m1", "nonce": 1, "result": "stopped" }),
@@ -642,9 +640,8 @@ fn a_correlation_token_of_the_wrong_type_is_refused() {
 
 #[test]
 fn a_delivery_flag_that_is_not_a_boolean_is_refused() {
-    // `"false"` is the exact shape of this round's `notify` defect from the
-    // other direction: a string that is not a boolean, read through a default
-    // that turns it into the wrong answer rather than into a refusal.
+    // The string `"false"` is not a boolean. Read through a default, it
+    // would produce the wrong answer instead of a refusal.
     refused::<ChatAck>(
         CHAT_ACK,
         serde_json::json!({ "model_id": "m1", "nonce": "n1", "delivered": "false" }),
@@ -653,8 +650,8 @@ fn a_delivery_flag_that_is_not_a_boolean_is_refused() {
 
 #[test]
 fn a_listing_whose_entries_are_not_a_list_is_refused() {
-    // `?? []` only fires on a missing field, so a string here reached code
-    // that expected an array.
+    // The app's `?? []` applies only to a missing field, so a string here
+    // would reach code that expects an array.
     refused::<Listing>(
         LISTING,
         serde_json::json!({ "path": "/a", "parent": serde_json::Value::Null, "entries": "b" }),
@@ -663,10 +660,10 @@ fn a_listing_whose_entries_are_not_a_list_is_refused() {
 
 #[test]
 fn a_listing_entry_missing_a_field_refuses_the_whole_listing() {
-    // Not carried through with a gap in it: a half-read entry is what renders
-    // "undefined sessions running" on a row.
-    // One case per field, because a single exemplar missing one of the three
-    // says nothing about the other two.
+    // An entry with a missing field is not passed on, because a partly read
+    // entry renders "undefined sessions running" on a row. There is one case
+    // per field, because an exemplar missing one field does not test whether
+    // the other two are required.
     for entry in [
         serde_json::json!({ "sessions": 0, "modified": 1 }),
         serde_json::json!({ "name": "b", "modified": 1 }),
@@ -686,10 +683,10 @@ fn a_listing_entry_missing_a_field_refuses_the_whole_listing() {
 
 #[test]
 fn a_file_entry_read_with_a_gap_in_it_refuses_the_whole_file_listing() {
-    // The same rule the launch picker's entries are held to, and for the same
-    // reason: a row that says a file is `undefined` bytes is worse than a
-    // listing the operator is told failed. One case per field, because a single
-    // exemplar missing one of the four says nothing about the other three.
+    // The launch picker's entries follow the same rule for the same reason: a
+    // row showing a file of `undefined` bytes is worse than a listing reported
+    // as failed. There is one case per field, because an exemplar missing one
+    // field does not test whether the other three are required.
     for entry in [
         serde_json::json!({ "kind": "file", "size": 1, "modified": 1 }),
         serde_json::json!({ "name": "a", "size": 1, "modified": 1 }),
@@ -709,10 +706,10 @@ fn a_file_entry_read_with_a_gap_in_it_refuses_the_whole_file_listing() {
 
 #[test]
 fn a_file_windows_measurements_are_numbers_or_the_window_is_refused() {
-    // The rail positions itself from these three and the reader draws a line
-    // number from the fourth. A string read through a default here is the exact
-    // shape of the defects this module exists for — the window would render at
-    // the wrong place in a file with nothing observably breaking.
+    // The rail positions itself from the first three fields and the reader
+    // takes a line number from the fourth. A string read through a default
+    // here would render the window at the wrong place in the file with no
+    // visible error.
     let whole = serde_json::json!({
         "model_id": "m1", "path": "a.txt", "total": 12u64, "offset": 0u64, "length": 12u64,
         "first_line": 1u64, "text": "hello world\n",
@@ -744,10 +741,10 @@ fn a_file_listing_whose_entries_are_not_a_list_is_refused() {
 
 #[test]
 fn a_preview_that_cannot_say_which_token_is_refused() {
-    // Both are required, unlike almost everything else here: the token *is* the
-    // capability the app is about to fetch, and the kind is what says the
-    // answer is the one document a preview can be. A preview_ready that names
-    // neither is a URL the app cannot build.
+    // Unlike most fields here, both are required. The token is the capability
+    // the app fetches with, and the kind confirms the answer is a PDF, the
+    // only document a preview can be. Without them the app cannot build the
+    // URL.
     refused::<PreviewReady>(
         PREVIEW_READY,
         serde_json::json!({ "model_id": "m1", "kind": "pdf", "nonce": "n1" }),
@@ -760,8 +757,8 @@ fn a_preview_that_cannot_say_which_token_is_refused() {
         PREVIEW_READY,
         serde_json::json!({ "model_id": "m1", "token": 7, "kind": "pdf" }),
     );
-    // Empty rather than absent, and a different fault: a token that redeems
-    // nothing is not a token the reader may go and spend.
+    // An empty token is a different fault from an absent one: it redeems
+    // nothing, so the reader must not try to fetch with it.
     assert!(matches!(
         refused::<PreviewReady>(
             PREVIEW_READY,
@@ -773,8 +770,8 @@ fn a_preview_that_cannot_say_which_token_is_refused() {
 
 #[test]
 fn an_activity_row_missing_what_names_it_refuses_the_whole_map() {
-    // This body is the session list. A row with no id or no state is a row the
-    // view cannot draw, and half a map is worse than none.
+    // This body is the session list. The view cannot draw a row with no id
+    // or no state, and a map with rows missing is worse than none.
     for row in [
         serde_json::json!({ "state": "running", "last_activity": 1 }),
         serde_json::json!({ "id": "m1", "last_activity": 1 }),
@@ -800,17 +797,17 @@ fn notify_state_that_is_not_a_list_of_session_ids_is_refused() {
 
 #[test]
 fn a_heartbeat_with_no_clock_is_refused() {
-    // The one field that *is* the payload. Leniency exists for a server that
-    // predates a field; nothing predates this one.
+    // `t` is the heartbeat's only field. Absent fields are tolerated for
+    // servers that predate a field, and no server predates this one.
     refused::<Heartbeat>(HEARTBEAT, serde_json::json!({}));
     refused::<Heartbeat>(HEARTBEAT, serde_json::json!({ "t": "now" }));
 }
 
 #[test]
 fn a_correlation_token_that_correlates_with_nothing_is_refused() {
-    // Empty rather than absent: the reader can tell the two apart, and an
-    // empty nonce is a token that matches every pending entry or none,
-    // depending on how it is looked up. Neither is an answer.
+    // An empty token, as distinct from an absent one, matches either every
+    // pending entry or none, depending on the lookup. Neither result answers
+    // a request.
     refused::<CommandAck>(
         STOP_ACK,
         serde_json::json!({ "model_id": "m1", "nonce": "", "result": "stopped" }),
@@ -827,15 +824,13 @@ fn a_correlation_token_that_correlates_with_nothing_is_refused() {
 
 #[test]
 fn a_correlation_token_that_is_absent_altogether_is_refused_as_a_missing_field() {
-    // The same refusal from the other side, and the one the leniency rule
-    // would otherwise swallow: absence is tolerated everywhere except where
-    // the field exists solely to be matched against something.
+    // Absent fields are tolerated everywhere except where the field exists
+    // only to be matched against a pending request.
     //
-    // Refused as `Malformed` and not as `Empty`, which is the point of
-    // asserting the variant: absent and empty are different faults, and a
-    // reader that reported them identically would be one that had defaulted
-    // the field and then noticed the default — the exact move this round
-    // exists to remove. `serde` names the missing field; nothing else can.
+    // The test asserts `Malformed`, not `Empty`. Absent and empty are
+    // different faults, and a reader that reported both the same way would
+    // have defaulted the field and then rejected the default, which is the
+    // pattern this module removes. Only `serde` names the missing field.
     let cases: Vec<PayloadError> = vec![
         refused::<CommandAck>(
             STOP_ACK,
@@ -885,11 +880,10 @@ fn an_empty_token_is_refused_as_an_empty_one() {
 
 #[test]
 fn a_resident_exit_names_its_session_but_is_not_refused_for_omitting_it() {
-    // The envelope names the session too, so the copy in the body is a
-    // convenience rather than the thing the record is filed under — which puts
-    // it under the ordinary leniency rule and not under the one that makes an
-    // ack's nonce required. A session id of some *other type* still names
-    // nothing and is refused.
+    // The envelope also names the session, and the record is filed under the
+    // envelope's id, so the copy in the body is optional like other fields,
+    // unlike an ack's required nonce. A session id of another type is still
+    // refused.
     let exit: ResidentExited =
         read(RESIDENT_EXITED, serde_json::json!({ "code": 0 })).expect("the envelope names it too");
     assert_eq!(exit.model_id, "");
@@ -903,9 +897,9 @@ fn a_resident_exit_names_its_session_but_is_not_refused_for_omitting_it() {
 
 #[test]
 fn a_null_where_the_server_never_sends_one_is_refused() {
-    // Null is not absence. Every one of these fields is either always sent or
-    // omitted entirely, so a null in it is a sender this server does not
-    // understand rather than an older one.
+    // Null is not absence. The server either always sends each of these
+    // fields or omits it, so a null comes from a sender that does not follow
+    // this protocol, not from an older server.
     refused::<CommandAck>(
         STOP_ACK,
         serde_json::json!({ "model_id": "m1", "nonce": "n1", "result": serde_json::Value::Null }),
@@ -928,10 +922,9 @@ fn a_null_where_the_server_never_sends_one_is_refused() {
             "reason": serde_json::Value::Null,
         }]}),
     );
-    // The file bodies add no place a null is meaningful: every optional one of
-    // them is a fact the server has or omits — how many entries it dropped,
-    // which line a window starts at, why it refused — and none has a state that
-    // a null would say.
+    // The file bodies have no field where null is meaningful. Each optional
+    // field (entries dropped, a window's first line, a refusal word) is either
+    // sent or omitted, and none has a state that null would express.
     for field in ["truncated", "error", "nonce"] {
         let mut body = serde_json::json!({ "model_id": "m1", "path": "src", "entries": [] });
         body[field] = serde_json::Value::Null;
@@ -953,9 +946,9 @@ fn a_null_where_the_server_never_sends_one_is_refused() {
 
 #[test]
 fn a_null_is_accepted_at_the_three_places_the_server_sends_one() {
-    // Asserted together so that the list cannot quietly grow: these three are
-    // the whole set, and each is a construction site that writes an explicit
-    // null rather than omitting the key.
+    // The three are asserted together so that adding a fourth is a visible
+    // change here. Each is a construction site that writes an explicit null
+    // rather than omitting the key.
     let listing: Listing = read(
         LISTING,
         serde_json::json!({ "path": "/", "parent": serde_json::Value::Null, "entries": [] }),
@@ -985,11 +978,10 @@ fn a_null_is_accepted_at_the_three_places_the_server_sends_one() {
 
 #[test]
 fn an_unknown_field_is_tolerated_on_every_kind() {
-    // The envelope's own leniency, extended to the bodies: this is what makes
-    // an additive protocol change possible without a version bump, and under
-    // the operator's decision every bump is a phone that shows nothing until
-    // it is force-closed. Only a *signed* payload is closed, and none of these
-    // is signed.
+    // The envelope and unsigned bodies tolerate unknown fields so additive
+    // protocol changes need no version bump. A bump leaves a phone showing
+    // nothing until the app is force-closed. Only signed payloads refuse
+    // unknown fields, and none of these bodies is signed.
     let mut checked = 0;
     macro_rules! tolerated {
         ($ty:ty, $kind:expr, $body:expr) => {{
@@ -1072,9 +1064,8 @@ fn an_unknown_field_is_tolerated_on_every_kind() {
 
 #[test]
 fn a_field_an_older_server_would_not_send_may_be_absent() {
-    // The other half of leniency: a reader must survive a body that predates a
-    // field. Each of these is a field this server always sends today and did
-    // not always send.
+    // A reader must also accept a body that predates a field. The server now
+    // always sends each of these fields, and older servers did not.
     let ack: CommandAck = read(STOP_ACK, serde_json::json!({ "nonce": "n1" }))
         .expect("model_id and result may be absent");
     assert_eq!(ack.model_id, "");
@@ -1098,11 +1089,10 @@ fn a_field_an_older_server_would_not_send_may_be_absent() {
         read(NOTIFY_STATE, serde_json::json!({})).expect("a device with nothing turned on");
     assert!(state.models.is_empty());
 
-    // A window whose optional fields are all absent: the line number the server
-    // did not count, the refusal it did not make, and the browse token a device
-    // that sent none gets none back for. `total`, `offset` and `length` are
-    // present because they are *not* optional — see the next test, which is
-    // where that is pinned.
+    // A window with every optional field absent: no line number (not
+    // counted), no refusal word, and no nonce (a device that sent none gets
+    // none back). `total`, `offset` and `length` are present because they are
+    // required, which the next test asserts.
     let window: FileWindow = read(
         FILE_WINDOW,
         serde_json::json!({
@@ -1118,23 +1108,19 @@ fn a_field_an_older_server_would_not_send_may_be_absent() {
 
 #[test]
 fn a_window_that_cannot_say_where_it_starts_is_refused_rather_than_placed_at_zero() {
-    // The one place in this module where leniency is deliberately withheld, and
-    // the reason is that zero is a *legitimate* value here rather than an
-    // absence: offset 0 is the top of the file. A defaulted `offset` is
-    // therefore indistinguishable from a real one, so a reader handed a body
-    // without it would draw the middle of a file as its opening lines, put the
-    // rail at the top, and be wrong about it with nothing observably breaking —
-    // which is the exact shape of the three live defects the typed boundary was
-    // built to end.
+    // This is the one place in this module where an absent field is
+    // deliberately refused. Zero is a legitimate offset (the top of the file),
+    // so a defaulted `offset` cannot be told from a real one. A reader given a
+    // body without it would draw the middle of a file as its opening lines and
+    // put the rail at the top, with no visible error.
     //
-    // `total` and `length` go with it: the first sizes the rail, the second is
-    // what the reader adds to the offset to ask for the next window, so a
-    // defaulted zero there is not a short window but a rail that cannot
+    // `total` and `length` are required for the same reason. `total` sizes
+    // the rail, and the reader adds `length` to the offset to request the
+    // next window, so a defaulted zero there leaves a rail that cannot
     // advance.
     //
-    // Mutation-checked: putting `#[serde(default)]` back on any of the three
-    // makes the matching case below pass, and this test is the only thing that
-    // notices.
+    // Restoring `#[serde(default)]` on any of the three makes the matching
+    // case below pass, and no other test fails.
     for missing in ["total", "offset", "length"] {
         let mut body = serde_json::json!({
             "model_id": "m1", "path": "a.txt", "text": "x",
@@ -1155,13 +1141,12 @@ fn a_window_that_cannot_say_where_it_starts_is_refused_rather_than_placed_at_zer
 
 #[test]
 fn one_piece_of_a_split_record_is_not_a_body() {
-    // A record too large for one frame arrives as several frames sharing its
-    // sequence, each carrying `{"chunk": …}` and told apart by `part`. These
-    // types are applied *above* rejoin only; a reader that reached one below
-    // it would refuse a large record it is supposed to deliver, and the
-    // symptom is the old one — readable after reopening the session and never
-    // live. Refusing a piece by name is what makes that a loud failure rather
-    // than a puzzling one.
+    // A record too large for one frame arrives as several frames with the
+    // same sequence number, each carrying `{"chunk": …}` and distinguished by
+    // `part`. These types apply only after the pieces are rejoined. A reader
+    // applied to a piece would refuse a large record it should deliver, so the
+    // record would appear after reopening the session but never live. The
+    // named `Piece` error makes that mistake visible at once.
     let mut piece = frame_of(LISTING, serde_json::json!({ "chunk": "{\"path\":\"/a\"" }));
     piece.part = Some(0);
     piece.parts = Some(2);
@@ -1173,8 +1158,8 @@ fn one_piece_of_a_split_record_is_not_a_body() {
 
 #[test]
 fn a_body_is_not_read_out_of_a_frame_of_another_kind() {
-    // A listing carries a nonce of its own, so without this check a listing
-    // would read cleanly as an ack and be matched against a browse's token.
+    // A listing carries its own nonce, so without the kind check it would
+    // parse as an ack and be matched against a browse request's token.
     let listing = serde_json::json!({ "path": "/a", "parent": serde_json::Value::Null, "entries": [], "nonce": "n1" });
     assert!(matches!(
         CommandAck::from_frame(&frame_of(LISTING, listing)),
@@ -1194,9 +1179,9 @@ fn a_frame_with_no_body_at_all_is_refused() {
 
 #[test]
 fn every_kind_this_round_types_has_exactly_one_owner() {
-    // The kinds are declared once, here, so that a second task porting a
-    // construction site cannot invent a spelling. `stop_ack`, `resume_ack` and
-    // `forget_ack` share one shape and are the only kinds that do.
+    // Each type declares its kinds once in `KINDS`, so code that builds a body
+    // cannot use another spelling. `stop_ack`, `resume_ack` and `forget_ack`
+    // are the only kinds that share one shape.
     assert_eq!(CommandAck::KINDS, [STOP_ACK, RESUME_ACK, FORGET_ACK]);
     assert_eq!(ForgetManyAck::KINDS, [FORGET_MANY_ACK]);
     assert_eq!(ChatAck::KINDS, [CHAT_ACK]);
@@ -1215,9 +1200,9 @@ fn every_kind_this_round_types_has_exactly_one_owner() {
 
 #[test]
 fn a_body_can_be_built_without_a_frame_to_put_it_in() {
-    // The construction sites build a body and hand it to `frame(…)`, so the
-    // type has to be usable that way round too — otherwise every ported
-    // handler grows a frame it does not want in order to serialize one.
+    // Construction sites build a body and pass it to `frame(…)`, so a body
+    // must serialize without a frame. Otherwise each handler would have to
+    // build an unneeded frame to serialize its body.
     let entry = Entry {
         name: "b".into(),
         sessions: 2,
@@ -1343,9 +1328,9 @@ fn a_body_can_be_built_without_a_frame_to_put_it_in() {
 // ---------------------------------------------------------------------------
 // A row that can report how full its context is.
 //
-// Four fields, all optional, all omitted when absent. The map is published only
-// when its bytes change, so a field written on every row would rewrite every
-// row whenever any one of them moved.
+// Four fields, all optional, all omitted when absent. The activity map is
+// published only when its bytes change, so a field written on every row would
+// republish every row whenever any one row changed.
 
 #[test]
 fn a_row_that_reports_no_context_stays_the_bytes_it_is_today() {
@@ -1503,15 +1488,13 @@ fn a_context_reading_survives_a_round_trip_whole() {
 
 #[test]
 fn a_percentage_far_over_a_hundred_is_read_rather_than_refusing_the_whole_map() {
-    // The harness documents its own figure as "0-100+", and this field is a
-    // `u16` because of it.
+    // The harness documents its figure as "0-100+", so this field is a `u16`.
     //
-    // The value is 300 deliberately. A `u8` holds 140, so a test at 140 passes
-    // under the narrower type and pins nothing — that was the first draft of
-    // this test and mutating the type is what exposed it. Past 255 serde does
-    // not wrap, it errors, and because a malformed row refuses the entire
-    // activity map the operator would lose every session from the list rather
-    // than one number from one row.
+    // The value is 300 on purpose. A `u8` holds 140, so a test at 140 passes
+    // under the narrower type and checks nothing, which mutating the type
+    // showed. Above 255 serde returns an error rather than wrapping, and a
+    // malformed row refuses the entire activity map, so the operator would
+    // lose every session from the list rather than one number from one row.
     let row: ModelRow =
         serde_json::from_str(r#"{"id":"m","state":"running","last_activity":1,"context_pct":300}"#)
             .unwrap();
@@ -1520,9 +1503,9 @@ fn a_percentage_far_over_a_hundred_is_read_rather_than_refusing_the_whole_map() 
 
 #[test]
 fn a_harness_that_gave_no_window_is_told_apart_from_one_that_never_reported() {
-    // Two dash states with two different sentences behind them. If the wire
-    // cannot tell them apart the app has to explain both with one sentence, and
-    // whichever it picks is wrong half the time.
+    // The app shows a dash in both states but explains each with a different
+    // sentence. If the wire did not distinguish them, one sentence would be
+    // wrong for one of the two states.
     let never: ModelRow =
         serde_json::from_str(r#"{"id":"m","state":"running","last_activity":1}"#).unwrap();
     let no_window: ModelRow = serde_json::from_str(
@@ -1537,8 +1520,9 @@ fn a_harness_that_gave_no_window_is_told_apart_from_one_that_never_reported() {
 
 #[test]
 fn a_context_field_of_the_wrong_type_is_refused_rather_than_defaulted() {
-    // `absent_or_typed`: absent is fine, present-but-wrong is not. A string
-    // where a number belongs must not read as "no reading".
+    // `absent_or_typed` accepts an absent field and refuses a present field
+    // of the wrong type, so a string where a number belongs does not read as
+    // "no reading".
     assert!(serde_json::from_str::<ModelRow>(
         r#"{"id":"m","state":"running","last_activity":1,"context_pct":"lots"}"#
     )
@@ -1578,9 +1562,6 @@ fn a_compact_ack_with_nothing_to_add_leaves_the_detail_off() {
 // ---------------------------------------------------------------------------
 // Which model a resident's harness is running, and which it offers.
 
-/// A helper for the rows below, in the state a resident that has reported
-/// nothing about its model is published in — which is every row a shim older
-/// than these two fields produces.
 #[test]
 fn model_row_finished_metadata_defaults_omits_and_rejects_malformed() {
     let old = serde_json::json!({ "id": "m", "state": "running", "last_activity": 1 });
@@ -1635,6 +1616,9 @@ fn model_row_finished_metadata_defaults_omits_and_rejects_malformed() {
     }
 }
 
+// A row as published for a resident that has reported nothing about its
+// model, which is every row a shim older than `harness_model` and
+// `harness_models` produces.
 fn a_row_reporting_no_model() -> ModelRow {
     ModelRow {
         id: "m".into(),
@@ -1677,9 +1661,10 @@ fn a_row_reporting_no_model() -> ModelRow {
 #[test]
 fn a_row_that_reports_no_model_stays_the_bytes_it_is_today() {
     // The map is published only when its bytes change, so a field written on
-    // every row would rewrite every row whenever any one of them moved. Absent
-    // is also the fact itself here: it is what a shim older than these fields
-    // looks like, and the screen has a sentence for that rather than a blank.
+    // every row would republish every row whenever any one row changed. The
+    // absent field also carries meaning here: a shim older than these fields
+    // produces it, and the screen shows a sentence for that case rather than a
+    // blank.
     let body = serde_json::to_string(&a_row_reporting_no_model()).unwrap();
     assert!(
         !body.contains("harness_model"),
@@ -1689,8 +1674,9 @@ fn a_row_that_reports_no_model_stays_the_bytes_it_is_today() {
 
 #[test]
 fn a_reported_model_and_the_list_beside_it_survive_a_round_trip_whole() {
-    // The two are separate facts and both are read on the phone: the title
-    // draws the first, the picker draws a row per entry of the second.
+    // The phone reads both fields separately: the title shows
+    // `harness_model`, and the picker shows one row per entry of
+    // `harness_models`.
     let row = ModelRow {
         harness_model: Some("claude-opus-5".into()),
         harness_models: Some(vec!["opus".into(), "sonnet".into()]),
@@ -1709,10 +1695,10 @@ fn a_reported_model_and_the_list_beside_it_survive_a_round_trip_whole() {
 
 #[test]
 fn a_model_field_that_is_present_and_not_a_model_is_refused_rather_than_defaulted() {
-    // `absent_or_typed` on both, which buys the `null` half of this: a plain
-    // `Option` reads an explicit null as `None`, and `None` here is the claim
-    // that nothing was reported — a different fact, answered with a different
-    // sentence, from a server that reported a null it never sends.
+    // Both fields use `absent_or_typed`, which also refuses `null`. A plain
+    // `Option` reads an explicit null as `None`, and `None` here means nothing
+    // was reported, which the app explains with a different sentence. The
+    // server never sends a null in these fields.
     for body in [
         r#"{"id":"m","state":"running","last_activity":1,"harness_model":7}"#,
         r#"{"id":"m","state":"running","last_activity":1,"harness_model":null}"#,
@@ -1728,8 +1714,8 @@ fn a_model_field_that_is_present_and_not_a_model_is_refused_rather_than_defaulte
 
 #[test]
 fn a_row_from_a_server_that_predates_these_fields_still_reads() {
-    // The leniency rule: absent is tolerated, so a server older than a field is
-    // still legible and an additive change needs no version bump.
+    // Absent fields are tolerated, so a body from a server older than a field
+    // still parses and an additive change needs no version bump.
     let row: ModelRow =
         serde_json::from_str(r#"{"id":"m","state":"running","last_activity":1}"#).unwrap();
     assert_eq!(row.harness_model, None);
@@ -1768,9 +1754,9 @@ fn a_harness_model_ack_with_nothing_to_add_leaves_the_detail_off() {
 
 #[test]
 fn a_harness_model_ack_carries_the_sentence_that_explains_a_refusal() {
-    // A refusal's whole content is its sentence: two of them are possible and
-    // they are answered differently, so dropping the detail leaves the operator
-    // with a word that cannot tell them apart.
+    // A refusal has two possible causes with different remedies, and only the
+    // `detail` sentence says which one applies. Without it the operator sees
+    // a word that does not distinguish them.
     let ack = HarnessModelAck {
         model_id: "m".into(),
         nonce: "n".into(),
@@ -2092,8 +2078,8 @@ fn launch_models_answer_keeps_place_and_default_off_the_wire_when_absent() {
 #[test]
 fn an_unknown_place_word_is_refused() {
     use proto::payload::{LaunchModelsAnswer, LAUNCH_MODELS_ANSWER};
-    // A place is drawn as a tag on the wheel; a word with no tag is not a
-    // place this reader can say anything true about.
+    // The wheel draws a place as a tag, and an unknown word has no tag the
+    // app could draw truthfully.
     refused::<LaunchModelsAnswer>(
         LAUNCH_MODELS_ANSWER,
         serde_json::json!({
@@ -2125,16 +2111,17 @@ fn a_refusal_carries_its_nonce_only_when_it_has_one() {
     );
     let back: Refused = read(REFUSED, with.to_body()).unwrap();
     assert_eq!(back.nonce.as_deref(), Some("0a1b2c3d4e5f6071"));
-    // An older record, with no nonce at all, reads as before.
+    // An older record with no nonce still parses.
     let old: Refused = read(
         REFUSED,
         serde_json::json!({ "command": "launch", "because": "stale" }),
     )
     .unwrap();
     assert_eq!(old.nonce, None);
-    // A nonce that is not short lowercase hex is not carried: the record's rule
-    // that a refused frame's own bytes do not travel stays true for anything
-    // that could be a sender's text.
+    // A nonce that is not lowercase hex of at most `CARRIED_NONCE_MAX`
+    // characters is dropped.
+    // A refusal record never carries the refused frame's own bytes, and a
+    // nonce in any other form could be text the sender chose.
     for not_hex in ["", "ABCDEF", "n-1", &"a".repeat(65), "0a1b\n"] {
         let without =
             Refused::new(RefusedCommand::Launch, RefusalReason::Stale).carrying(Some(not_hex));
@@ -2151,9 +2138,9 @@ fn a_refusal_carries_its_nonce_only_when_it_has_one() {
 
 // ------------------------------------------------------------ resolve_paths
 
-/// The direct request/answer envelope, whose resident id is absent. Both
-/// counters are at their last value so the measurement below does not lean
-/// on today's shorter stamps.
+/// The envelope of a direct request or answer, which has no resident id.
+/// `seq` and `ts` are at their maximum so the size measurement does not
+/// depend on the current, shorter values.
 fn widest_frame(kind: &str, body: serde_json::Value) -> Frame {
     Frame {
         v: PROTO_V,
@@ -2171,8 +2158,8 @@ fn widest_frame(kind: &str, body: serde_json::Value) -> Frame {
 }
 
 /// The serialized size of the largest request with `count` candidates of
-/// `bytes` bytes each. Every byte of every string the device controls is a
-/// control character, which JSON writes as six bytes and nothing writes wider.
+/// `bytes` bytes each. Every byte of every device-controlled string is a
+/// control character, which JSON escapes to six bytes, the widest escape.
 fn maximal_request_frame_bytes(count: usize, bytes: usize) -> usize {
     use proto::payload::{ResolvePaths, MAX_NONCE_BYTES, RESOLVE_PATHS};
     let widest = "\u{1}".repeat(MAX_NONCE_BYTES);
@@ -2188,9 +2175,9 @@ fn maximal_request_frame_bytes(count: usize, bytes: usize) -> usize {
 }
 
 /// The serialized size of the largest answer with `count` results of `bytes`
-/// bytes each. A resolved path carries no control character, so its widest
-/// character is one JSON escapes to two bytes; the nonce is the device's and
-/// is measured at six.
+/// bytes each. A resolved path contains no control character, so its widest
+/// character is one that JSON escapes to two bytes. The nonce comes from the
+/// device and is measured at six bytes per character.
 fn maximal_answer_frame_bytes(count: usize, bytes: usize) -> usize {
     use proto::payload::{ResolvePathsAnswer, ResolvedPath, MAX_NONCE_BYTES, RESOLVE_PATHS_ANSWER};
     let answer = ResolvePathsAnswer::results(
@@ -2219,7 +2206,7 @@ fn resolve_paths_body_bounds() {
             "candidates": vec!["c".repeat(bytes); count],
         })
     };
-    // Exactly at every bound is a request.
+    // A request exactly at every bound is accepted.
     let widest = ResolvePaths::from_body(&body(
         MAX_RESOLVE_CANDIDATES,
         MAX_RESOLVE_CANDIDATE_BYTES,
@@ -2229,7 +2216,7 @@ fn resolve_paths_body_bounds() {
     assert_eq!(widest.candidates.len(), MAX_RESOLVE_CANDIDATES);
     assert_eq!(widest.model_id, "tunel-a1b2");
 
-    // One past each bound is not, and each is refused for its own field.
+    // One past any bound is refused, naming the field that exceeded it.
     let field = |body: serde_json::Value| match ResolvePaths::from_body(&body) {
         Err(PayloadError::Invalid { field, .. }) => field,
         other => panic!("{body} was not refused as invalid: {other:?}"),
@@ -2244,7 +2231,7 @@ fn resolve_paths_body_bounds() {
     wide_id["model_id"] = "m".repeat(MAX_NONCE_BYTES + 1).into();
     assert_eq!(field(wide_id), "model_id");
 
-    // The two tokens that exist to be matched match nothing when empty.
+    // An empty `nonce` or `model_id` matches nothing, so each is refused.
     for empty in ["nonce", "model_id"] {
         let mut b = body(1, 1, 16);
         b[empty] = "".into();
@@ -2253,9 +2240,8 @@ fn resolve_paths_body_bounds() {
             "an empty {empty} was read"
         );
     }
-    // Nothing to resolve is still a question with an answer.
+    // An empty candidate list is still a valid request.
     assert!(ResolvePaths::from_body(&body(0, 0, 16)).is_ok());
-    // A candidate that is not a string is refused by type, like any field.
     assert!(matches!(
         ResolvePaths::from_body(
             &serde_json::json!({ "model_id": "m1", "nonce": "n1", "candidates": [7] })
@@ -2270,8 +2256,9 @@ fn resolve_paths_answer_round_trips_busy_and_results() {
         ResolvePathsAnswer, ResolvedPath, MAX_RESOLVED_PATH_BYTES, MAX_RESOLVE_CANDIDATES,
         RESOLVE_PATHS_ANSWER,
     };
-    // Busy says nothing about any candidate, and says so in its bytes: it is
-    // not an empty list, which would read as "none of them is a file".
+    // A busy answer makes no claim about any candidate, so it is encoded as
+    // `busy: true`, not as an empty list, which would mean that no candidate
+    // is a file.
     let busy = ResolvePathsAnswer::busy("n1".into());
     let busy_body = serde_json::json!({ "nonce": "n1", "busy": true });
     assert_eq!(busy.to_body(), busy_body);
@@ -2280,7 +2267,7 @@ fn resolve_paths_answer_round_trips_busy_and_results() {
     assert_eq!(back.results, None);
     assert_eq!(back.to_body(), busy_body);
 
-    // One result per candidate, in order; an unresolved one is a null.
+    // One result per candidate, in order, with null for an unresolved one.
     let found = |path: &str| Some(ResolvedPath { path: path.into() });
     let results = ResolvePathsAnswer::results(
         "n2".into(),
@@ -2295,7 +2282,6 @@ fn resolve_paths_answer_round_trips_busy_and_results() {
     assert!(!back.busy);
     assert_eq!(back, results);
     assert_eq!(back.to_body(), results_body);
-    // An answer for no candidates is a list, not busy.
     let none: ResolvePathsAnswer = read(
         RESOLVE_PATHS_ANSWER,
         serde_json::json!({ "nonce": "n3", "results": [] }),
@@ -2303,7 +2289,7 @@ fn resolve_paths_answer_round_trips_busy_and_results() {
     .unwrap();
     assert_eq!(none.results, Some(vec![]));
 
-    // Neither, and both, are not answers.
+    // An answer must be exactly one of busy or a well-formed result list.
     for body in [
         serde_json::json!({ "nonce": "n1" }),
         serde_json::json!({ "nonce": "n1", "busy": false }),
@@ -2315,7 +2301,7 @@ fn resolve_paths_answer_round_trips_busy_and_results() {
     ] {
         refused::<ResolvePathsAnswer>(RESOLVE_PATHS_ANSWER, body);
     }
-    // A path the server would have answered null for is not one it writes.
+    // A path the server would have resolved to null is refused in an answer.
     let too_long = "p".repeat(MAX_RESOLVED_PATH_BYTES + 1);
     for path in [
         "",
@@ -2347,7 +2333,8 @@ fn resolve_paths_answer_round_trips_busy_and_results() {
         serde_json::json!({ "nonce": "n1", "results": [{ "path": at_bound }] }),
     )
     .expect("a path at the bound is one the server writes");
-    // More results than a request may carry candidates answers no request.
+    // An answer with more results than a request may carry candidates
+    // matches no request.
     refused::<ResolvePathsAnswer>(
         RESOLVE_PATHS_ANSWER,
         serde_json::json!({
@@ -2475,8 +2462,8 @@ fn a_maximal_request_and_a_maximal_escaped_answer_each_fit_one_frame() {
     const C: usize = MAX_RESOLVE_CANDIDATE_BYTES;
     const P: usize = MAX_RESOLVED_PATH_BYTES;
 
-    // The two bodies measured are ones the checks admit, or the measurement
-    // would be of something that never travels.
+    // Both measured bodies must pass the checks, or the measurement would be
+    // of a body that is never sent.
     let widest = "\u{1}".repeat(MAX_NONCE_BYTES);
     ResolvePaths::from_body(&serde_json::json!({
         "model_id": widest, "nonce": widest, "candidates": vec!["\u{1}".repeat(C); N],
@@ -2499,8 +2486,8 @@ fn a_maximal_request_and_a_maximal_escaped_answer_each_fit_one_frame() {
     assert!(request <= MAX_FRAME_BYTES, "a maximal request is {request}");
     assert!(answer <= MAX_FRAME_BYTES, "a maximal answer is {answer}");
 
-    // And the bounds are the frame's, not round numbers under it: one more of
-    // anything is a frame the tunnel drops.
+    // The bounds are set by the frame limit, not rounded below it: one more
+    // candidate or byte produces a frame the tunnel drops.
     assert!(maximal_request_frame_bytes(N, C + 1) > MAX_FRAME_BYTES);
     assert!(maximal_answer_frame_bytes(N, P + 1) > MAX_FRAME_BYTES);
     assert!(maximal_request_frame_bytes(N + 1, C) > MAX_FRAME_BYTES);

@@ -1,4 +1,4 @@
-import { el, relativeTime } from './parts.js';
+import { backLabel, el, relativeTime } from './parts.js';
 import type { Handlers, BrowseView, Harness, LaunchModelsView, LaunchOn, LaunchRow, Provider } from './types.js';
 import { mountWheel, type Wheel } from './model-wheel.js';
 import { openingId, orderWheel } from '../model/launch-models.js';
@@ -6,9 +6,7 @@ import { folderBasename, predictDefaultName } from '../model/default-name.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-/** A minimal inline icon, built with the SVG namespace directly — `el()`
- *  cannot be used here because `document.createElement` on an SVG tag name
- *  produces an unknown HTML element rather than a real, rendering one. */
+/** The icon helper uses the SVG namespace. The HTML `el` helper cannot create rendering SVG nodes. */
 function icon(paths: string[], className = 'i'): SVGElement {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('class', className);
@@ -26,34 +24,21 @@ const chevronIcon = () => icon(['M9 5l7 7-7 7'], 'i chev');
 const folderIcon = () =>
   icon(['M3 7.5A1.5 1.5 0 014.5 6h4.2l2 2.4h8.8A1.5 1.5 0 0121 9.9V18a1.5 1.5 0 01-1.5 1.5h-15A1.5 1.5 0 013 18z'], 'i fold');
 
-/** Joins a listed name onto the path it was listed under. The control plane
- *  re-validates whatever this produces, so a malformed join is a refusal
- *  rather than a way out of the root. */
+/** The control plane validates joined paths. A malformed join cannot bypass
+ *  its root boundary. */
 function childPath(path: string, name: string): string {
   return path.endsWith('/') ? `${path}${name}` : `${path}/${name}`;
 }
 
-/** The trail from the browse root down to `path`, each crumb carrying the
- *  absolute path it navigates to.
- *
- *  The root is labelled `~` rather than its real path: it is the operator's
- *  own home on their own server, and the full path is already shown beneath.
- *  A path that does not sit under the root yields a single crumb for itself —
- *  the server decides what is reachable, and the view never computes it.
- */
+/** Label the browse root `~` for brevity because the full path is shown
+ *  separately. For paths outside that root, display a single crumb rather than
+ *  infer ancestry. The server remains authoritative for reachable paths. */
 export function crumbsFor(path: string, root: string): { label: string; path: string }[] {
-  // A root of exactly '/' is kept as-is; anything else has its trailing
-  // slash(es) stripped before use. Joining below assumes a bare root has
-  // none to begin with — feeding it '/' unstripped produced '//home',
-  // '//home/op', … for every crumb, which is currently invisible only
-  // because the server's own path resolution normalises repeated
-  // separators before it ever reaches the filesystem. That is an accident
-  // on the other end of the wire, not a guarantee this file gets to lean on.
+  // Keep `/` as the root crumb, but strip trailing slashes from other roots.
+  // Joining must not produce `//home` and depend on server normalization.
   const trimmedRoot = root === '/' ? '/' : root.replace(/\/+$/, '');
-  // Segment-wise, because `/home/opatt` shares a character prefix with
-  // `/home/op` and is not inside it. The containment that matters is
-  // decided in Rust; this one decides only what the trail says, and a trail
-  // that lies about where you are is worth the three lines.
+  // Compare segments: `/home/opatt` is not under `/home/op`. This is display
+  // ancestry only, independent of Rust's containment enforcement.
   const isUnder = (p: string, r: string): boolean => {
     const pSegs = p.split('/').filter(Boolean);
     const rSegs = r.split('/').filter(Boolean);
@@ -71,10 +56,9 @@ export function crumbsFor(path: string, root: string): { label: string; path: st
   return crumbs;
 }
 
-/** One child directory, as a stretched hit target rather than a bare button:
- *  `data-launch-here` already needs the row's own container to carry
- *  `data-dir`/`data-occupied`, and a `<button>` cannot contain another
- *  `<button>` without the browser splitting the DOM apart around it. */
+/** The directory row keeps metadata on its container and navigation on its child
+ *  button. Nesting another button inside a button is invalid HTML and can make
+ *  the browser split the row's DOM. */
 function dirRow(
   path: string, e: { name: string; sessions: number; modified: number }, now: number,
   onBrowse: (path: string) => void,
@@ -83,8 +67,7 @@ function dirRow(
   row.setAttribute('data-dir', e.name);
   if (e.sessions > 0) row.setAttribute('data-occupied', '');
 
-  // Occupied rows still descend: a directory whose resident is running is a
-  // place to navigate through, and the launch itself is what refuses.
+  // Existing residents must not prevent navigating through a directory.
   const hit = el('button', { className: 'rowhit' });
   hit.setAttribute('aria-label', `Open ${e.name}`);
   hit.onclick = () => onBrowse(childPath(path, e.name));
@@ -96,11 +79,8 @@ function dirRow(
   main.appendChild(el('div', { className: 'name' }, e.name));
 
   const meta = el('div', { className: 'meta' });
-  // Assembled as parts joined by a separator, rather than a fixed two-slot
-  // layout, because either can be absent: `modified` is 0 when the server
-  // could not stat the directory (a symlink to nowhere, a permission
-  // problem), and reporting a confident "19675 days ago" for that is worse
-  // than saying nothing.
+  // Either metadata part may be absent. A zero modification time means stat
+  // failed, such as for a broken symlink or denied access, not an epoch date.
   const parts: HTMLElement[] = [];
   if (e.sessions > 0) {
     const pill = el('span', { className: 'statepill is-live' });
@@ -122,16 +102,9 @@ function dirRow(
   return row;
 }
 
-/** Whether a typed folder name can be created here, and what to tell the
- *  operator when it cannot.
- *
- *  This is not a security check and it is not the containment boundary —
- *  `crates/tunel-cp/src/browse.rs` remains the single interpreter of any
- *  device-supplied path, and the control plane re-validates whatever this
- *  produces. It exists because an empty or already-taken name previously
- *  reached `if (!name) return;` and did nothing at all: no error, no motion,
- *  nothing to diagnose. A refusal the operator can read is the whole point.
- */
+/** Explain invalid names instead of silently ignoring creation. This is local
+ *  feedback, not containment enforcement: `crates/tunel-cp/src/browse.rs`
+ *  validates all device-supplied paths. */
 export function validateFolderName(name: string, taken: string[]): { ok: boolean; hint: string } {
   const n = name.trim();
   if (n === '') return { ok: false, hint: 'Enter a folder name to create one.' };
@@ -141,7 +114,7 @@ export function validateFolderName(name: string, taken: string[]): { ok: boolean
   return { ok: true, hint: '' };
 }
 
-/** The same resident-name ceiling enforced by the control plane. */
+/** The resident name limit matches the control plane's limit in Unicode scalar values. */
 export const MAX_RESIDENT_NAME_LENGTH = 80;
 
 /** JavaScript strings are UTF-16. Array iteration counts an unpaired
@@ -161,10 +134,8 @@ function hasUnpairedSurrogate(value: string): boolean {
   return false;
 }
 
-/** Fast feedback mirroring the control plane's trim, length, and global-name
- *  uniqueness checks. The signed launch remains subject to server validation.
- *  A blank name is no name — the server names that launch after its folder —
- *  so it is valid here and carries no hint of its own. */
+/** Mirror server validation for immediate feedback without replacing it. Blank
+ *  names are valid: the server chooses a name based on the launch folder. */
 export function validateResidentName(name: string, taken: readonly string[]): { ok: boolean; hint: string } {
   const n = name.trim();
   if (n === '') return { ok: true, hint: '' };
@@ -178,33 +149,26 @@ export function validateResidentName(name: string, taken: readonly string[]): { 
   return { ok: true, hint: '' };
 }
 
-/** Full harness labels for the launch radio group. Every row opens a model
- *  wheel; the Ollama row runs Codex on a model Ollama serves. */
+/** The Ollama option runs Codex using an Ollama-served model. */
 const HARNESS_CHOICES: { harness: Harness; provider?: Provider; label: string }[] = [
   { harness: 'claude-code', label: 'Claude Code' },
   { harness: 'codex', label: 'Codex' },
   { harness: 'codex', provider: 'ollama', label: 'Ollama' },
 ];
 
-/** What the Ollama row says in place of a list it cannot offer. */
 export const OLLAMA_UNREACHABLE = 'Ollama is not answering on this computer.';
 export const OLLAMA_EMPTY = 'Ollama has no models yet. Pull one on this computer first.';
 
 const sameRow = (a: LaunchRow, b: LaunchRow): boolean =>
   a.harness === b.harness && a.provider === b.provider;
 
-/** The wheel mounted in each models slot, kept across renders so a redraw
- *  with the same answer patches it rather than rebuilding it under a finger. */
+/** The wheel map preserves wheel nodes across redraws so unchanged answers do not interrupt gestures. */
 const wheels = new WeakMap<HTMLElement, Wheel>();
 
-/** Draws the chosen row's models into its slot, and returns the wheel on
- *  screen, if one is. A view for another row is not drawn: until this row's
- *  arrives the slot reads as still asking. The wheel is mounted once per ask
- *  (choosing a row empties the slot first) and only patched after that, so a
- *  heartbeat redraw keeps its node and its scroll position. The slot is in
- *  the document and shown when the wheel is mounted, which `mountWheel`'s
- *  centring needs: an engine ignores `scrollTop` on a node it has not laid
- *  out. */
+/** The model renderer never displays another harness row's answer while this row is pending.
+ *  Mount once per request, then patch to preserve node and scroll position.
+ *  The slot must be attached and visible first: centring through `scrollTop`
+ *  is ignored on nodes the browser has not laid out. */
 function drawLaunchModels(
   slot: HTMLElement, row: LaunchRow | undefined, view: LaunchModelsView | undefined,
 ): Wheel | undefined {
@@ -247,8 +211,7 @@ function drawLaunchModels(
   };
   if (v.state === 'asking') line('Loading…');
   else if (v.state === 'refused') line(v.sentence).setAttribute('data-launch-models-refused', '');
-  // Claude Code and Codex with nothing to offer draw nothing: their launch
-  // still goes, on the harness's own default.
+  // Empty Claude Code and Codex offers still permit launch on the harness default.
   else if (ollama) {
     line(v.state === 'unreachable' ? OLLAMA_UNREACHABLE : OLLAMA_EMPTY)
       .setAttribute('data-ollama-models-note', '');
@@ -271,8 +234,8 @@ interface LaunchComposition {
   createLaunch: HTMLButtonElement;
 }
 
-/** One launch form keeps required choices, consequences, and final actions in
- *  the same visible flow. Optional capability detail is the only disclosure. */
+/** The launch form keeps required choices, consequences and actions visible together. Disclose
+ *  only optional capability details. */
 function launchComposition(asks: boolean): LaunchComposition {
   const dock = el('div', { className: 'dock launch-dock' });
   const heading = el('div', { className: 'launch-heading' });
@@ -294,8 +257,7 @@ function launchComposition(asks: boolean): LaunchComposition {
   helpContent.textContent = 'A coordinator can message other residents.';
   dock.appendChild(helpContent);
 
-  // Optional: left empty, the launch carries no name and the server gives it
-  // the folder's. The placeholder, set per render, says which name that is.
+  // An empty name delegates naming to the server. The placeholder predicts it.
   const residentField = el('label', { className: 'launch-field-label' }, 'Name (optional)');
   const residentInput = el('input') as HTMLInputElement;
   residentInput.setAttribute('data-resident-name', '');
@@ -313,19 +275,18 @@ function launchComposition(asks: boolean): LaunchComposition {
   harnessGroup.appendChild(el('legend', {}, 'Harness'));
   const harnessInputs: HTMLInputElement[] = [];
   for (const { harness, provider, label } of HARNESS_CHOICES) {
-    // A screen with no way to ask Ollama draws no row that would need it.
+    // Omit Ollama when the screen cannot request models: it needs discovery,
+    // while Claude Code and Codex can use a harness default.
     if (provider !== undefined && !asks) continue;
     const choice = el('label', { className: 'launch-harness-choice' });
     const input = el('input') as HTMLInputElement;
     input.type = 'radio';
     input.name = 'launch-harness';
     input.value = harness;
-    // The Ollama row's own word, so `[data-harness="codex"]` names exactly
-    // one row. Its value is still the harness the launch signs.
+    // Give Ollama a distinct DOM marker while signing `codex` as the harness.
     input.setAttribute('data-harness', provider === undefined ? harness : `${harness}-${provider}`);
     if (provider !== undefined) input.setAttribute('data-provider', provider);
-    // The input keeps its 44px box, made transparent over a small drawn ring,
-    // so the tap area and keyboard focus are the native control's own.
+    // Keep a native 44px input target over the smaller decorative radio ring.
     const radio = el('span', { className: 'launch-radio' });
     radio.append(input, el('i'));
     choice.append(radio, el('span', {}, label));
@@ -337,7 +298,6 @@ function launchComposition(asks: boolean): LaunchComposition {
   harnessHint.setAttribute('data-launch-harness-hint', '');
   harnessHint.setAttribute('aria-live', 'polite');
   dock.appendChild(harnessHint);
-  // The chosen row's models: a wheel, or what stands in for one.
   const modelsSlot = el('div', { className: 'launch-models-slot' });
   modelsSlot.setAttribute('data-launch-models-slot', '');
   dock.appendChild(modelsSlot);
@@ -346,8 +306,7 @@ function launchComposition(asks: boolean): LaunchComposition {
   const coordinatorInput = el('input') as HTMLInputElement;
   coordinatorInput.type = 'checkbox';
   coordinatorInput.setAttribute('data-coordinator', '');
-  // The landing's edit-mode checkbox, reused: a transparent 44px input over
-  // a drawn box.
+  // Reuse the landing's checkbox styling for a native 44px target.
   const coordinatorBox = el('span', { className: 'bulk-row-select' });
   coordinatorBox.append(coordinatorInput, el('span', { className: 'bulk-row-box' }));
   coordinatorLabel.append(coordinatorBox, el('span', {}, 'Coordinator'));
@@ -381,24 +340,13 @@ function launchComposition(asks: boolean): LaunchComposition {
 }
 
 export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, now: number = Date.now()): void {
-  // '' is the placeholder app.ts sets in onOpenBrowser before the server's
-  // first listing has come back — it does not name the root or anywhere else
-  // yet. A tap on "Launch here" against it would ask to launch an empty path,
-  // which every caller down to the wire refuses ("a launch must name a
-  // directory"); offering that control before there is a real path to launch
-  // into would only earn the user that confusing refusal.
+  // The empty path is the initial loading placeholder, not the root. Hide
+  // launch controls until a listing supplies a path that launch can accept.
   const loading = view.path === '';
 
-  // Reuse the shell rather than rebuilding it. The control plane sends a
-  // heartbeat every few seconds and `app.ts` re-renders on every frame, so
-  // this function runs constantly while the user is standing still — and
-  // destroying a focused input is what dismisses the keyboard on iOS, mid-word,
-  // losing whatever had been typed. `renderModelDetail` guards its chat input
-  // the same way and for the same reason.
-  //
-  // The one thing worth rebuilding for is crossing the loading boundary, since
-  // the launch controls exist on one side of it and not the other. That happens
-  // once, before anything can have been typed.
+  // Preserve inputs across redraws to retain typed text and the iOS keyboard.
+  // Rebuild at the loading boundary because launch controls are absent during
+  // initial loading, before the operator can type into them.
   let shell = root.firstElementChild as HTMLElement | null;
   const fresh = !shell
     || shell.getAttribute('data-browser-shell') === null
@@ -410,23 +358,18 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
     shell.setAttribute('data-browser-shell', '');
     shell.setAttribute('data-loading', String(loading));
 
-    const back = el('button', { className: 'back-btn' }, '‹ Workspaces');
+    const back = el('button', { className: 'back-btn' });
+    back.replaceChildren(backLabel('Workspaces'));
     back.setAttribute('data-close-browser', '');
     shell.appendChild(back);
 
-    // The crumb trail and the full path both change on every listing, so
-    // both live in slots refreshed below rather than being built once here —
-    // rebuilding the shell for them would be the same iOS keyboard bug this
-    // function exists to avoid, just moved from the chat input to the
-    // new-directory one.
+    // Refresh crumbs and path separately so listing changes preserve inputs.
     shell.appendChild(el('div', { className: 'crumbs-slot' }));
 
     const here = el('div', { className: 'browse-path' });
     here.setAttribute('data-browse-path', '');
     shell.appendChild(here);
 
-    // Slots refreshed below, so what changes can change without taking the
-    // input with it.
     shell.appendChild(el('div', { className: 'error-slot' }));
     shell.appendChild(el('div', { className: 'notice-slot' }));
     shell.appendChild(el('div', { className: 'banner-slot' }));
@@ -437,8 +380,6 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
       wait.setAttribute('role', 'status');
       shell.appendChild(wait);
     } else {
-      // Inputs and choices remain mounted across live listing refreshes, so a
-      // heartbeat cannot dismiss the keyboard or erase an in-progress choice.
       shell.appendChild(launchComposition(h.onAskLaunchModels !== undefined).dock);
     }
     root.appendChild(shell);
@@ -450,8 +391,7 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
   const crumbsSlot = s.querySelector('.crumbs-slot') as HTMLElement;
   crumbsSlot.replaceChildren();
   if (!loading) {
-    // Absent until the server has said where the root turned out to be; '/'
-    // is a safe stand-in for a trail that has not been told its own top yet.
+    // Use `/` until the server reports the browse root, without labelling it `~`.
     const rootPath = view.root ?? '/';
     const noRoot = view.root === undefined;
     const crumbs = crumbsFor(view.path, rootPath)
@@ -463,8 +403,7 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
       const crumb = el('button', { className: 'crumb' }, c.label);
       crumb.setAttribute('data-crumb', '');
       if (isHere) {
-        // The crumb for where the user already is does not re-navigate —
-        // tapping it should do nothing, not re-fetch the current listing.
+        // The current crumb must not refetch its own listing.
         crumb.setAttribute('aria-current', 'page');
       } else {
         crumb.onclick = () => h.onBrowse(c.path);
@@ -493,10 +432,8 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
     noticeSlot.appendChild(line);
   }
 
-  // How many residents are already in the folder being shown right now —
-  // distinct from `sessions` on each entry, which counts a *child*. Read
-  // fresh every render rather than baked into the shell, since another
-  // device can start a session here while this one sits on the same listing.
+  // This counts the current folder, unlike each child entry's `sessions`.
+  // Refresh because another device may launch without navigation on this one.
   const hereSessions = view.here_sessions ?? 0;
   const occupiedWorkspace = view.occupied_workspace ?? hereSessions > 0;
 
@@ -507,21 +444,14 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
     banner.setAttribute('data-occupied-warning', '');
     banner.setAttribute('role', 'status');
     const main = el('div', { className: 'b-main' });
-    // Italic rather than bold, and the consequence on its own line: read on a
-    // phone, a bold clause with the next sentence running straight on from it
-    // is one dense block. The operator asked for both.
+    // Keep the warning italic and on its own line for phone readability,
+    // as requested by the operator.
     main.appendChild(el('em', {}, 'This workspace already has a resident.'));
     banner.appendChild(main);
-    // Opening the resident is the only way to reach its session controls from
-    // here, so the banner's action is navigation. Absent when the app cannot
-    // name the resident holding the folder: a button that opens nothing is
-    // worse than a sentence.
+    // Offer navigation to session controls only when the resident id is known.
     if (view.occupant !== undefined) {
-      // `b-act`, not the full-width `btn`: a banner's action sits beside its
-      // text. A `btn--wide` here is `width:100%`, and as a flex sibling it
-      // claims the whole row, squeezing the sentence into a column narrow
-      // enough to wrap to five hundred pixels of height and shove the listing
-      // off the screen. Measured at 536px before this.
+      // Use the banner action class. A full-width flex sibling squeezed the
+      // sentence to a measured 536px height and pushed the listing offscreen.
       const open = el('button', { className: 'b-act' }, 'Open it');
       open.setAttribute('data-open-occupant', '');
       open.onclick = () => h.onOpenModel(view.occupant!);
@@ -536,9 +466,7 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
     entriesSlot.appendChild(dirRow(view.path, e, now, h.onBrowse));
   }
 
-  // Re-pointed every render, by assignment rather than addEventListener: a
-  // reused shell must not keep a handler aimed at a directory the user has
-  // since navigated away from, nor accumulate one per render.
+  // Replace handlers on redraw so they neither accumulate nor retain old paths.
   (s.querySelector('[data-close-browser]') as HTMLElement).onclick = () => h.onCloseBrowser();
 
   if (!loading) {
@@ -576,19 +504,17 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
       return { harness: input.value as Harness, ...(provider ? { provider } : {}) };
     };
     const onOllama = () => selectedRow()?.provider === 'ollama';
-    // What this render knows of the chosen row's models. A handler choosing a
-    // row moves it to `asking` at once, so the rest of that handler never
-    // draws or judges by the answer to the previous ask.
+    // Set `asking` on row changes before drawing or validating, so the previous
+    // row's answer cannot determine the new row's launch state.
     let modelsView = view.launchModels;
     let wheel: Wheel | undefined;
     const rowView = (): LaunchModelsView | undefined => {
       const row = selectedRow();
       return row !== undefined && modelsView !== undefined && sameRow(modelsView.row, row) ? modelsView : undefined;
     };
-    // What the launch carries beyond the harness, read from the wheel at the
-    // moment it is asked so a tap mid-turn sends the row in the band. `null`
-    // when the Ollama row has no model to run: that launch cannot go. Claude
-    // Code and Codex with no wheel carry no model, the harness's own default.
+    // Read the wheel at launch time, including mid-scroll. Ollama requires a
+    // model, while Claude Code and Codex may launch with the harness default.
+    // Null blocks launch. Undefined omits explicit model selection.
     const launchOn = (): LaunchOn | undefined | null => {
       const row = selectedRow();
       if (row === undefined) return undefined;
@@ -596,7 +522,6 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
       if (row.provider !== undefined) return id === undefined ? null : { provider: row.provider, harnessModel: id };
       return id === undefined ? undefined : { harnessModel: id };
     };
-    // The Ollama row with nothing to offer has no launch at all.
     const nothingToRun = () => {
       const v = rowView();
       return onOllama() && v !== undefined
@@ -613,20 +538,16 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
     const judgeFolder = () => {
       const { ok, hint: msg } = validateFolderName(nameInput.value, taken);
       hint.textContent = msg;
-      // Nothing typed yet is not a refusal — it is the default instruction,
-      // and colouring it halt would read as an error before anyone has done
-      // anything. Invalid values get the halt colour; a valid name is already
-      // visible in the field and needs no success caption or extra row.
+      // Do not style an untouched field as an error. Valid text needs no
+      // additional success caption because it is already visible in the field.
       const untouched = nameInput.value.trim() === '';
       hint.className = `hint${untouched || ok ? '' : ' is-halt'}`;
       createBtn.disabled = !canCreate();
     };
     const judgeResident = () => {
-      // What an empty field will be called: a prediction by the server's own
-      // rule against every name this phone knows, never sent — the launch
-      // carries no name and the server's answer is the truth. Create & launch
-      // is named after the folder it creates, so a typed folder name is what
-      // the prediction follows; otherwise it is the folder being shown.
+      // Predict using all known resident names and the new folder name when
+      // supplied, otherwise the current folder. Do not send the prediction:
+      // the server chooses the authoritative name when launch omits one.
       const newFolder = nameInput.value.trim();
       const predicted = predictDefaultName(newFolder !== '' ? newFolder : folderBasename(view.path), residentNames);
       residentInput.placeholder = predicted ?? '';
@@ -648,9 +569,8 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
     residentInput.oninput = () => { judgeResident(); judgeFolder(); };
     for (const input of harnessInputs) {
       input.onchange = () => {
-        // Asked each time a row is chosen, so the list is as it stands now.
-        // The previous answer is dropped with the old drawing, and the wheel
-        // for this ask is mounted fresh when its answer arrives.
+        // Refresh the offer on every row choice. Discard the previous wheel
+        // before requesting a fresh list to avoid using stale models.
         const row = selectedRow();
         if (row !== undefined && h.onAskLaunchModels !== undefined) {
           drawLaunchModels(modelsSlot, undefined, undefined);

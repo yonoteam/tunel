@@ -1,20 +1,21 @@
 //! A Codex model catalog for the models an Ollama session offers.
 //!
-//! Codex carries a catalog of OpenAI models, and a model outside it runs on
-//! generic ("fallback") settings while every turn prints "Model metadata for
+//! Codex carries a catalog of OpenAI models. A model outside it runs on
+//! generic ("fallback") settings, and every turn prints "Model metadata for
 //! `<model>` not found. Defaulting to fallback metadata". Codex accepts a
 //! replacement catalog through `-c model_catalog_json=<path>`, so an Ollama
 //! session is given one entry per model it offers.
 //!
 //! Each entry's `base_instructions` is Codex's own first developer message
-//! under fallback metadata, generated from a real `codex exec` capture by
-//! a script that diffs the request Codex sends under each catalog. The other fields (`ollama-catalog-entry.json`) are
-//! the ones Codex requires of an entry. With both, the request Codex sends was
-//! measured equal to the fallback one apart from message ids, the cache key,
-//! client metadata and `spawn_agent`'s list of model overrides (which names the
-//! catalog's models, since the catalog replaces Codex's own). That holds for
-//! the Codex build the text was taken from; the same script's default mode is
-//! the check that says when an update has changed it.
+//! under fallback metadata. It was generated from a real `codex exec` capture
+//! by a script that diffs the request Codex sends under each catalog. The
+//! other fields (`ollama-catalog-entry.json`) are the ones Codex requires of
+//! an entry. With both, the request Codex sends was measured equal to the
+//! fallback one apart from message ids, the cache key, client metadata and
+//! `spawn_agent`'s list of model overrides, which names the catalog's models
+//! because the catalog replaces Codex's own. That equality holds for the Codex
+//! build the text was taken from. The same script's default mode detects when
+//! a Codex update has changed it.
 //!
 //! The file is written per session into a directory the caller names, never
 //! into the operator's `~/.codex`.
@@ -29,7 +30,8 @@ pub const FALLBACK_INSTRUCTIONS: &str = include_str!("ollama-fallback-instructio
 /// `base_instructions`, which are filled per model.
 const ENTRY_TEMPLATE: &str = include_str!("ollama-catalog-entry.json");
 
-/// `{"models":[…]}` with one entry per id, each named by the id itself.
+/// Returns `{"models":[…]}` with one entry per id, used as both its `slug`
+/// and its `display_name`.
 pub fn catalog_json(ids: &[String]) -> String {
     let template: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(ENTRY_TEMPLATE).expect("the entry template is a JSON object");
@@ -46,7 +48,6 @@ pub fn catalog_json(ids: &[String]) -> String {
     serde_json::json!({ "models": models }).to_string()
 }
 
-/// Where a session's catalog lives inside `dir`.
 pub fn catalog_path(dir: &Path, model_id: &str) -> PathBuf {
     dir.join(format!("tunel-codex-catalog-{model_id}.json"))
 }

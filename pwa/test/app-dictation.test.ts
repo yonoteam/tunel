@@ -21,8 +21,8 @@ const mocks = vi.hoisted(() => ({
   startCapture: vi.fn<(onChunk: (bytes: Uint8Array) => void) => Promise<CaptureSession>>(),
 }));
 
-// The real module's other exports stay: the session view imports
-// `MEDIA_SETTLED_EVENT` from it, and only the capture itself is faked here.
+// Keep the real `MEDIA_SETTLED_EVENT` export because the session view imports it. Mock
+// only capture.
 vi.mock('../src/audio-capture.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/audio-capture.js')>()),
   startPcmCapture: (onChunk: (bytes: Uint8Array) => void) => mocks.startCapture(onChunk),
@@ -103,9 +103,9 @@ test.each(['success', 'denial'] as const)(
     const app = await openApp();
     const dictate = app.root.querySelector('[data-dictate]') as HTMLButtonElement;
     const status = app.root.querySelector('[data-dictation-status]') as HTMLElement;
-    dictate.setPointerCapture = vi.fn();
+    // A second tap while the permission is still unanswered stops it.
     dictate.dispatchEvent(pointer('pointerdown'));
-    dictate.dispatchEvent(pointer('pointerup'));
+    dictate.dispatchEvent(pointer('pointerdown'));
 
     app.h.onOpenSpawnedPane?.('resident-a');
     const spawned = app.root.querySelector('[data-spawned-pane]') as HTMLElement;
@@ -130,24 +130,21 @@ test.each(['success', 'denial'] as const)(
 
 test('an ordinary same-composer app rerender preserves the permitted late outcome', async () => {
   const permission = deferred<CaptureSession>();
-  const cancel = vi.fn(async () => {});
   mocks.startCapture.mockReturnValue(permission.promise);
   const app = await openApp();
   const dictate = app.root.querySelector('[data-dictate]') as HTMLButtonElement;
   const status = app.root.querySelector('[data-dictation-status]') as HTMLElement;
-  dictate.setPointerCapture = vi.fn();
   dictate.dispatchEvent(pointer('pointerdown'));
-  dictate.dispatchEvent(pointer('pointerup'));
+  dictate.dispatchEvent(pointer('pointerdown'));
 
-  // This takes the production connection-event/rerender path while leaving
-  // the ordinary resident composer as the route owner.
+  // Exercise the connection-event redraw path while navigation still targets the
+  // resident composer.
   mocks.onCb!({ kind: 'heartbeat-ok' });
   expect(app.root.querySelector('[data-dictation-status]')).toBe(status);
-  permission.resolve({ interrupted: new Promise(() => {}), stop: vi.fn(async () => {}), cancel });
-  // Readiness is reported only after the first capture has actually closed,
-  // so an immediate retry cannot overlap WebKit's AudioContext cleanup.
+  // A late success says nothing. A late denial is a failure and is said.
+  permission.reject(new DOMException('private detail', 'NotAllowedError'));
   for (let i = 0; i < 4; i += 1) await Promise.resolve();
-  expect(status.textContent).toBe('Microphone ready — hold to dictate.');
-  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(status.textContent).toBe('Microphone access is off.');
+  expect(dictate.hasAttribute('data-dictation-busy')).toBe(false);
   app.stop();
 });

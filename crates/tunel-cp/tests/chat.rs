@@ -10,12 +10,8 @@ use tunel_cp::launcher::ChildLauncher;
 use tunel_cp::registry::ResidentState;
 use tunel_cp::testing::CpBuilder;
 
-/// Mirrors `TraceStore::file_for`'s percent-encoding exactly (see
-/// `crates/tunel-cp/src/store.rs`): every byte outside `[A-Za-z0-9_-]` is
-/// percent-encoded rather than collapsed, so `trace/<id>` and a literal
-/// `trace_<id>` can never collide. Computing this path as `trace_<id>.jsonl`
-/// is wrong for exactly that reason — the `/` in `trace/<id>` becomes `%2F`,
-/// not `_`.
+/// The helper matches `TraceStore::file_for`: it percent-encodes every byte outside `[A-Za-z0-9_-]` so
+/// `trace/<id>` cannot collide with `trace_<id>`. The slash becomes `%2F`, not `_`.
 fn encoded_channel_file(channel: &str) -> String {
     let mut flat = String::with_capacity(channel.len());
     for b in channel.bytes() {
@@ -66,9 +62,6 @@ fn a_chat_message_is_delivered_to_the_named_resident() {
     adapter.join().unwrap();
 }
 
-/// A message that cannot be delivered must not look delivered. With no shim
-/// ever connected for this id, `send_to_resident` has nothing to write to and
-/// must say so rather than reporting success.
 #[test]
 fn send_to_resident_errors_when_no_shim_is_connected() {
     let dir = tempfile::tempdir().unwrap();
@@ -80,11 +73,8 @@ fn send_to_resident_errors_when_no_shim_is_connected() {
     assert!(tunel_cp::testing::send_to_resident(&cp, "no-such-model", "hello").is_err());
 }
 
-/// Not delivered must not look delivered. Without an ack the phone shows a
-/// sent message over a silent screen, which is indistinguishable from a
-/// model that is simply thinking — the stop path learned this first, and
-/// chat gets the same shape: the outcome is reported rather than left to be
-/// inferred from what never arrives.
+/// Without an undelivered acknowledgement, the phone cannot distinguish a disconnected session
+/// from a model still processing the message.
 #[test]
 fn a_chat_to_a_resident_that_is_not_connected_is_acked_as_undelivered() {
     let dir = tempfile::tempdir().unwrap();
@@ -99,20 +89,15 @@ fn a_chat_to_a_resident_that_is_not_connected_is_acked_as_undelivered() {
     let mandate = proj.join("mandate.md");
     std::fs::write(&mandate, "x").unwrap();
     let id = cp.start_resident(&proj, &mandate, Some("x")).unwrap();
-    // Registered, but no shim ever connects for it — `send_to_resident` has
-    // nothing to write to.
 
-    // `run_link` rather than `run`: `run` takes `Cp` by value and wraps it in
-    // its own `Arc`, which `CpBuilder::bind` has already done here — and this
-    // test drives no shim and no heartbeat, so the dial loop `run_link` runs
-    // is everything the chat path under test needs.
+    // Use `run_link` because `CpBuilder::bind` already returns an `Arc<Cp>`, while `run` wraps
+    // a `Cp` itself. This test needs only the link loop, without a shim or heartbeat.
     std::thread::spawn(move || tunel_cp::testing::run_link(&cp));
     let (stream, _) = listener.accept().unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
 
-    // Unsigned, like every `chat` frame on the wire: authenticated by the
-    // Noise session and the device's enrolment, not by a signature.
+    // Chat is authenticated by the Noise session and device enrolment, without a signature.
     let msg = TunToCp::Inbound {
         device_id: "d1".into(),
         frame: Frame {
@@ -146,9 +131,8 @@ fn a_chat_to_a_resident_that_is_not_connected_is_acked_as_undelivered() {
         }
         let body = frame.body.as_ref().unwrap();
         assert_eq!(body["model_id"], id.as_str());
-        // The nonce rides back unchanged: it is what lets the device
-        // attribute this ack to the send that produced it, rather than to
-        // whichever chat happens to be on screen when the ack arrives.
+        // The nonce correlates the acknowledgement with its request even if another
+        // conversation is on screen.
         assert_eq!(body["nonce"], "n-1");
         assert_eq!(body["delivered"], serde_json::json!(false));
         assert!(body["reason"].as_str().is_some_and(|r| !r.is_empty()));
@@ -157,10 +141,9 @@ fn a_chat_to_a_resident_that_is_not_connected_is_acked_as_undelivered() {
     panic!("no chat_ack reached the tunnel");
 }
 
-/// A chat that names no text cannot be delivered, but it names the nonce the
-/// phone is waiting on, so it is acked undelivered by that nonce rather than
-/// left outstanding. The refusal record is written as before. No reason is
-/// given: the phone draws its own default sentence for an undelivered chat.
+/// A missing or non-string text field still requires an undelivered acknowledgement when the
+/// nonce is readable. The phone supplies the default explanation when no reason is sent. The
+/// refusal record must also be queued.
 #[test]
 fn a_chat_with_no_text_is_acked_undelivered() {
     let cp = CpBuilder::new_temp_collecting();
@@ -204,8 +187,9 @@ fn a_chat_with_no_text_is_acked_undelivered() {
         assert_eq!(ack["delivered"], serde_json::json!(false));
         assert_eq!(ack["reason"], serde_json::Value::Null);
     }
-    // The refusal records are still owed to the session, as before: this
-    // control plane is not the daemon, so they wait on disk to be written.
+    // This test runs no daemon loop to drain `marks_owed`, so the registry must retain both
+    // `MarkKind::Refused` entries for `RefusedCommand::Chat` until they can be appended to the
+    // trace.
     let registry = tunel_cp::registry::Registry::load_or_create(&cp.cfg.registry_path).unwrap();
     let owed = &registry.get("proj-chat").unwrap().marks_owed;
     let refusals: Vec<_> = owed

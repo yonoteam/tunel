@@ -76,8 +76,8 @@ fi
 [[ ! -e $outside_dir/escape && ! -e $outside_dir/tunel-asr.service ]]
 [[ ! -s $call_log ]]
 
-# Complete fake non-dry-run. The fake downloader deliberately creates the
-# Hugging Face `.cache` bookkeeping that must not reach the activated model.
+# Create Hugging Face `.cache` bookkeeping in the fake download to verify it
+# cannot enter the activated model directory in a non-dry-run install.
 fake_env="$test_root/fake-env"
 fake_store="$test_root/store"
 fake_data="$test_root/data"

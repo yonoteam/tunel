@@ -1,4 +1,4 @@
-//! Reading the mount table and remounting by it, with systemd 255's rules.
+//! Remount using the mount table and systemd 255's rules.
 
 use std::ffi::{CString, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -13,7 +13,7 @@ pub fn cstr(p: &Path) -> CString {
     CString::new(p.as_os_str().as_bytes()).expect("path with NUL")
 }
 
-/// One `/proc/self/mountinfo` line, the fields the view needs.
+/// Fields from `/proc/self/mountinfo` needed to remount without losing flags.
 pub struct MountLine {
     pub mount_point: PathBuf,
     pub fstype: String,
@@ -21,7 +21,7 @@ pub struct MountLine {
 }
 
 fn unescape(s: &str) -> PathBuf {
-    // mountinfo escapes space, tab, newline and backslash as \ooo.
+    // The mountinfo format escapes space, tab, newline and backslash as \ooo.
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -41,8 +41,8 @@ fn unescape(s: &str) -> PathBuf {
     PathBuf::from(OsString::from_vec(out))
 }
 
-/// The mount table as this process sees it. A table that cannot be read
-/// refuses: every remount decision is taken from it.
+/// Read this process's mount table. Refuse if it is unreadable because every
+/// remount requires its options.
 fn mountinfo(cx: &Ctx, step: &str) -> Vec<MountLine> {
     let text = match std::fs::read_to_string("/proc/self/mountinfo") {
         Ok(t) => t,
@@ -71,9 +71,10 @@ fn mountinfo(cx: &Ctx, step: &str) -> Vec<MountLine> {
     v
 }
 
-/// Mount points at or under `root`, each once, in mountinfo order; for a
-/// point with several stacked mounts the topmost (last) line wins, because a
-/// remount by path reaches only that one.
+/// The mount list retains mountinfo order with one entry per mount point
+/// under `root`.
+/// For stacked mounts, keep the last line: remounting by path reaches only
+/// that topmost mount.
 pub fn mounts_under(cx: &Ctx, step: &str, root: &Path) -> Vec<MountLine> {
     let mut out: Vec<MountLine> = Vec::new();
     for m in mountinfo(cx, step) {
@@ -85,8 +86,7 @@ pub fn mounts_under(cx: &Ctx, step: &str, root: &Path) -> Vec<MountLine> {
     out
 }
 
-/// The topmost line whose mount point is exactly `path` (canonicalised, as
-/// mountinfo shows canonical paths).
+/// Canonicalise `path` to match mountinfo paths and select its topmost mount.
 fn mount_at(cx: &Ctx, step: &str, path: &Path) -> Option<MountLine> {
     let c = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     mountinfo(cx, step)
@@ -95,8 +95,8 @@ fn mount_at(cx: &Ctx, step: &str, path: &Path) -> Option<MountLine> {
         .find(|m| m.mount_point == c)
 }
 
-/// The topmost mount containing `path`: the longest mount point that is a
-/// prefix of its canonical form.
+/// Select the longest mount point prefix of the canonical path, using the
+/// topmost mount when several mounts share that prefix.
 pub fn mount_containing(cx: &Ctx, step: &str, path: &Path) -> Option<MountLine> {
     let c = std::fs::canonicalize(path).ok()?;
     let mut best: Option<MountLine> = None;
@@ -116,13 +116,11 @@ pub fn opts_ro(opts: &str) -> bool {
     opts.split(',').any(|o| o == "ro")
 }
 
-/// Bind-remounts the topmost mount at `path` read-only or read-write, keeping
-/// the per-mount flags `opts` (the mountinfo per-mount options field) shows.
-/// In a user namespace those flags are locked on every mount inherited from
-/// the parent namespace, so dropping any of them would fail with EPERM; the
-/// atime mode is passed explicitly for the same reason. The flags come from
-/// mountinfo, as systemd takes them (libmount), and never from statfs: a
-/// statfs on a FUSE mount is a request to its daemon, which may refuse it.
+/// The remount preserves per-mount flags and the explicit atime mode from
+/// mountinfo when changing writability. User namespaces lock flags inherited
+/// from the parent namespace, so dropping a locked flag would fail with `EPERM`.
+/// Use mountinfo, as systemd does through libmount, rather than `statfs`:
+/// querying a FUSE mount with `statfs` contacts its daemon, which may refuse.
 fn remount(path: &Path, ro: bool, opts: &str) -> Result<(), i32> {
     let has = |o: &str| opts.split(',').any(|x| x == o);
     let mut f = libc::MS_REMOUNT | libc::MS_BIND;
@@ -163,7 +161,6 @@ fn remount(path: &Path, ro: bool, opts: &str) -> Result<(), i32> {
     Ok(())
 }
 
-/// Prints one mount the view leaves as it was, and why.
 fn ignored(step: &str, m: &MountLine, e: i32, want_ro: bool) {
     let why = if e == libc::ENOENT || e == libc::ENOTDIR {
         "not reachable at its path (obstructed by a later mount, or gone)"
@@ -192,14 +189,13 @@ fn skip_autofs(step: &str, m: &MountLine) -> bool {
     false
 }
 
-/// Remounts every mount at or under `root`, mount by mount, with systemd's
-/// rules (bind_remount_recursive_with_mountinfo, systemd 255): autofs mounts
-/// are skipped (remounting would trigger them); a failure on `root` itself is
-/// fatal; a failure on a submount is printed and ignored, whether the mount
-/// is no longer reachable at its path (obstructed by a later mount, or gone),
-/// already has the wanted state, or failed for any other reason (FUSE, NFS).
-/// The last case leaves that submount as it was, exactly as systemd does, and
-/// the line says so.
+/// Recursive remounting follows systemd 255's
+/// `bind_remount_recursive_with_mountinfo` rules.
+/// Skip autofs mounts to avoid triggering them. Failure on `root` is fatal.
+/// Log and ignore submount failures, whether the path is obstructed or gone,
+/// the mount already has the requested state, or another error occurs
+/// (including FUSE or NFS errors). A failed submount retains its prior state,
+/// as in systemd, and the log identifies that outcome.
 pub fn remount_tree(cx: &Ctx, step: &str, root: &Path, ro: bool) {
     let ms = mounts_under(cx, step, root);
     if !ms.iter().any(|m| m.mount_point == root) {
@@ -217,9 +213,8 @@ pub fn remount_tree(cx: &Ctx, step: &str, root: &Path, ro: bool) {
     }
 }
 
-/// The read-only pass of `ProtectSystem=strict`: every mount outside the API
-/// trees, one remount per mount point. `/` is the top-level mount of this
-/// pass, and a failure there is fatal, as in systemd.
+/// The sandbox matches `ProtectSystem=strict` with one read-only remount per
+/// mount point outside the API trees. Failure on `/` is fatal, as in systemd.
 pub fn remount_all_readonly(cx: &Ctx, step: &str, api_trees: &[&str]) {
     for m in mounts_under(cx, step, Path::new("/")) {
         if api_trees.iter().any(|t| m.mount_point.starts_with(t)) {
@@ -236,8 +231,7 @@ pub fn remount_all_readonly(cx: &Ctx, step: &str, api_trees: &[&str]) {
     }
 }
 
-/// Remounts the one topmost mount at `path` (a mount the sandbox itself just
-/// made); any failure is fatal.
+/// Remounting a mount the sandbox just created must succeed.
 pub fn remount_exact(cx: &Ctx, step: &str, path: &Path, ro: bool) {
     let m = match mount_at(cx, step, path) {
         Some(m) => m,
@@ -248,7 +242,7 @@ pub fn remount_exact(cx: &Ctx, step: &str, path: &Path, ro: bool) {
     }
 }
 
-/// A bind mount of `src` onto `dst`; `shown` is the path a refusal names.
+/// Bind refusals use `shown` even when binding through a descriptor path.
 pub fn bind(cx: &Ctx, step: &str, src: &Path, dst: &Path, rec: bool, shown: &Path) {
     let (s, d) = (cstr(src), cstr(dst));
     let f = libc::MS_BIND | if rec { libc::MS_REC } else { 0 };

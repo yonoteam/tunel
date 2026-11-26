@@ -51,9 +51,8 @@ if ! command -v nft >/dev/null 2>&1; then
     exit 1
 fi
 
-# Load as a single atomic transaction: `add table` + `flush table` recreates
-# the table's contents idempotently (creating it if absent, replacing it
-# wholesale if present) in one `nft -f -` call, so there is no window where
-# the host runs without these rules.
+# Apply `add table`, `flush table` and the replacement rules in one atomic
+# nft transaction. This creates an absent table or replaces an existing
+# table's contents without an interval in which the rules are absent.
 printf 'add table inet tunel\nflush table inet tunel\n%s\n' "$RULESET" | nft -f -
 echo "wg0-firewall: restricted 8080/8443/9443/8600-8799 to $WG_IFACE, dropped on every other interface host-wide"

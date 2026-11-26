@@ -4,8 +4,8 @@ import {
   independentClosureActive, nativeClosureActive, nativeClosureTerminal, nativeRemovalTerminal,
 } from './lifecycle-facts.js';
 
-/** Which surface a selection belongs to. `all` is the landing's one Edit over
- *  every workspace at once, and `children` is a parent's Spawned pane. */
+/** The `all` scope selects across landing workspaces. The `children`
+ * scope selects in a parent’s Spawned pane. */
 export type BulkRemovalScope =
   | { readonly kind: 'all' }
   | { readonly kind: 'children'; readonly parentId: string };
@@ -24,34 +24,30 @@ export interface BulkRemovalState {
   readonly selected: ReadonlySet<string>;
   readonly confirming: boolean;
   readonly outcomes: ReadonlyMap<string, string>;
-  /** A destructive tree intent is walked through the finished-children API
-   * before this reducer is allowed to confirm it. */
+  /** Enumerate the tree through the finished-children API before
+   * allowing confirmation. */
   readonly tree?: import('./tree-removal.js').TreeRemovalWalk;
   /** Hidden finished rows discovered by that complete walk. */
   readonly finishedCount?: number;
-  /** One outstanding ask is fenced by its nonce and the ids captured when
-   *  the confirmation was committed. A later selection inherits it only
-   *  while it is still pending, and never its ids as a selection. */
+  /** Capture the nonce and ids at confirmation. Later selections retain
+   * the request only while pending, without selecting its captured ids. */
   readonly request?: {
     readonly nonce: string;
     readonly modelIds: readonly string[];
     readonly state: BulkRemovalRequestState;
-    /** The walk's roots when the request was signed. The walk can be
-     *  dropped before the answer arrives (a lost link withdraws it), and the
-     *  header's outcome is still read for its root. */
+    /** The request retains signed roots after a lost link discards the walk so the
+     * header can still display its root’s outcome. */
     readonly roots?: readonly string[];
   };
 }
 
-/** Mirrors `proto::action::MAX_FORGET_MANY`, which is as many ids as one
- *  signed frame can carry at the longest id the tunnel allows. It bounds one
- *  *request*, never a selection: the connection sends a larger selection as
- *  several requests (`Conn.sendForgetMany`). */
+/** The request limit matches `proto::action::MAX_FORGET_MANY`, the number of ids that fit one signed
+ * frame at the longest permitted id length. Bound requests, not selections:
+ * `Conn.sendForgetMany` batches larger selections. */
 export const MAX_IDS_PER_REQUEST = 400;
 
-// These are the control-plane's current refusal words that positively say a
-// target is no longer eligible (or has no record) rather than merely still
-// eligible-but-unremovable, such as `attached`, `in-use`, or `busy`.
+// These results mean the target is ineligible or absent. Results such
+// as `attached`, `in-use` and `busy` instead leave it eligible for retry.
 const INELIGIBLE_RESULTS = new Set([
   'starting', 'running', 'handing-off', 'unreachable', 'reconfiguring',
   'discovered', 'cancelling', 'unknown', 'has-children', 'not-found', 'stale',
@@ -62,9 +58,8 @@ export function isBulkRemovalResultIneligible(
   requestState?: BulkRemovalRequestState,
 ): boolean {
   if (result === 'forgotten') return true;
-  // `unknown` from a timed-out request describes this device's lack of an
-  // answer, not a server state; an acknowledged native `unknown` is a real
-  // ineligibility result.
+  // An unacknowledged `unknown` means no answer arrived. An acknowledged
+  // native `unknown` identifies an ineligible lifecycle state.
   if (result === 'unknown' && requestState === 'unacknowledged') return false;
   return result !== undefined && INELIGIBLE_RESULTS.has(result);
 }
@@ -73,12 +68,10 @@ export const initialBulkRemoval: BulkRemovalState = {
   active: false, selected: new Set(), confirming: false, outcomes: new Map(),
 };
 
-/** Starts a selection on `scope`. A landing request still waiting
- *  for its answer is carried in, so the answer still settles it and its
- *  outcome is reported once this selection ends; while it waits, the toolbar
- *  holds Remove back as it does for any outstanding ask. A settled request is
- *  not carried, and a Spawned pane, which reports only in place, never takes
- *  one. */
+/** The transition retains a pending landing request across landing selections so its
+ * answer can settle and be reported after selection ends. Disable Remove
+ * while it is pending. Drop settled requests. Spawned panes report only
+ * in place and do not retain requests across selections. */
 export function enterBulkSelection(
   state: BulkRemovalState, scope: BulkRemovalScope,
 ): BulkRemovalState {
@@ -90,38 +83,33 @@ export function enterBulkSelection(
   };
 }
 
-/** Ends the selection. A landing selection keeps the request it
- *  sent and whatever came back, because confirming a removal leaves the
- *  selection at once and its outcome is still to be reported there. A
- *  Spawned pane reports in place while it is selecting, so leaving it keeps
- *  nothing. `enterBulkSelection` clears a kept request once it has settled. */
+/** The transition keeps landing requests and outcomes after selection ends because
+ * confirmation exits selection before the response arrives. Spawned panes
+ * report only in selection and clear all state on exit. A later
+ * `enterBulkSelection` drops a retained request after settlement. */
 export function leaveBulkSelection(state: BulkRemovalState): BulkRemovalState {
   if (!isTopLevelScope(state.scope) || state.request === undefined) return initialBulkRemoval;
   return { ...initialBulkRemoval, scope: state.scope, outcomes: state.outcomes, request: state.request };
 }
 
-/** Whether a row, as a descendant, is safely over: stopped for an
- *  independent resident, a terminal native state for a native one. */
+/** An independent descendant is terminal only when stopped. A native
+ * descendant uses the terminal states in `nativeClosureTerminal`. */
 export function terminalDescendant(row: ActivityRow): boolean {
   if (row.execution_kind === 'independent') return row.state === 'stopped';
   if (row.execution_kind !== 'native') return false;
   return nativeClosureTerminal(row.native_state);
 }
 
-/** The rows a removal can ever name. A found Claude Code has no record to
- *  remove — it is a process seen running inside its owner, and it goes when
- *  the process does — so it is never selected, never sent, and never stands
- *  in the way of its owner's removal. Every entry point below reads the
- *  projection through this. */
+/** Found Claude processes have no registry record to remove and
+ * disappear when the process exits. Exclude them from selection, signed ids
+ * and checks that could prevent owner removal. */
 function removable(rows: readonly ActivityRow[]): readonly ActivityRow[] {
   return rows.some((row) => row.origin === 'found') ? rows.filter((row) => row.origin !== 'found') : rows;
 }
 
-/** The exact ids one landing selection of `rootId` would send: the root
- *  first, then every descendant, breadth-first. A removal is of the whole
- *  tree or of nothing — the server retires the signed ids deepest first and
- *  refuses a parent whose child was left out, so sending a root alone would
- *  only ever be refused. */
+/** The removal closure includes the root and every descendant, root first and breadth-first.
+ * The server removes only signed ids in deepest-first order and refuses a
+ * parent with remaining children, so a root-only request would fail. */
 export function removalClosure(all: readonly ActivityRow[], rootId: string): ActivityRow[] {
   const rows = removable(all);
   const root = rows.find((row) => row.id === rootId);
@@ -129,11 +117,9 @@ export function removalClosure(all: readonly ActivityRow[], rootId: string): Act
   return [root, ...descendants(rows, rootId)];
 }
 
-/** Why a stopped root cannot be selected on the landing, in a short sentence
- *  for the disabled box beside it — or `undefined` where it can. The first
- *  blocker found is the one reported; the subtree is never trimmed to find
- *  a removable part. There is no size blocker: a removal of any size is sent
- *  in batches. */
+/** The function reports the first descendant blocking a stopped root’s selection.
+ * Do not trim the subtree to a removable subset. Size does not block a
+ * selection because requests are batched. */
 export function closureBlocker(
   all: readonly ActivityRow[], root: ActivityRow,
 ): string | undefined {
@@ -151,9 +137,9 @@ export function closureBlocker(
   return undefined;
 }
 
-/** `ids` reordered deepest first, ties kept in their given order, so that
- *  when a removal is cut into batches every descendant goes in a batch no
- *  later than its ancestor's. An id with no row counts as top level. */
+/** Order ids deepest first, preserving input order for ties, so batches
+ * never place an ancestor before its descendants. Missing rows count as
+ * top-level ids. */
 export function deepestFirst(ids: readonly string[], all: readonly ActivityRow[]): string[] {
   const parent = new Map(all.map((row) => [row.id, row.parent_id]));
   const depth = (id: string): number => {
@@ -170,8 +156,6 @@ export function deepestFirst(ids: readonly string[], all: readonly ActivityRow[]
     .map(({ id }) => id);
 }
 
-/** The top-level root a landing-scope row removes with — itself, or the
- *  ancestor at the top of its parent chain. */
 function rootOf(rows: readonly ActivityRow[], row: ActivityRow): ActivityRow | undefined {
   const seen = new Set<string>();
   let current: ActivityRow | undefined = row;
@@ -192,11 +176,9 @@ function rootEligible(root: ActivityRow, scope: BulkRemovalScope, rows: readonly
     && descendants(rows, root.id).every(terminalDescendant);
 }
 
-/** Whether a row may be in a selection on `scope`. On the landing a
- *  row qualifies as part of a removable tree: a stopped top-level root whose
- *  every descendant is over, or a descendant of such a root (it travels with
- *  it). Only the root is a unit of choice — see `toggleBulkSelection`. The
- *  Spawned pane keeps its own rule: an immediate child with nothing below. */
+/** On the landing, select only complete trees whose independent root
+ * is stopped and whose descendants are terminal. The root is the selectable
+ * unit. In Spawned panes, select only direct children with no descendants. */
 export function isBulkRemovalEligible(
   row: ActivityRow, scope: BulkRemovalScope, all: readonly ActivityRow[],
 ): boolean {
@@ -224,8 +206,8 @@ function eligibleIds(state: BulkRemovalState, rows: readonly ActivityRow[]): Set
 const isTopLevelScope = (scope: BulkRemovalScope | undefined): boolean =>
   scope?.kind === 'all';
 
-/** The ids one tap on `modelId` moves: on the landing, its whole tree —
- *  and nothing at all for a descendant, which is not a unit of choice. */
+/** A landing tap changes the entire tree. Descendants cannot be
+ * selected independently there. */
 function unitOf(state: BulkRemovalState, modelId: string, rows: readonly ActivityRow[]): string[] | undefined {
   if (!isTopLevelScope(state.scope)) return eligibleIds(state, rows).has(modelId) ? [modelId] : undefined;
   const root = rows.find((row) => row.id === modelId);
@@ -250,8 +232,8 @@ export function toggleBulkSelection(
   return { ...state, selected, confirming: false };
 }
 
-/** Everything currently eligible, in activity order. On the landing that is
- *  tree by tree: a tree with any part that cannot go is left out whole. */
+/** Select complete eligible trees in activity order on the landing.
+ * Exclude an entire tree if any part is ineligible. */
 export function selectAllBulkSelection(
   state: BulkRemovalState, all: readonly ActivityRow[],
 ): BulkRemovalState {
@@ -260,8 +242,8 @@ export function selectAllBulkSelection(
     return { ...state, selected: eligibleIds(state, rows), confirming: false };
   }
   if (!state.active) return state;
-  // Index ancestry once. Recomputing every row's eligibility for each root
-  // makes a large landing cubic.
+  // Index ancestry once to avoid cubic work from recomputing every row’s
+  // eligibility for every root.
   const children = new Map<string, ActivityRow[]>();
   const roots: ActivityRow[] = [];
   for (const row of rows) {
@@ -297,9 +279,8 @@ export function selectAllBulkSelection(
   return { ...state, selected, confirming: false };
 }
 
-/** Keeps a keyed selection only while each id still belongs to this exact
- *  surface and remains eligible in the latest activity projection. When
- *  routing changes, no same-id row is allowed to inherit the old selection. */
+/** The transition retains ids only while they remain eligible on the same surface.
+ * A route change must not transfer selection to a same-id row elsewhere. */
 export function reconcileBulkSelection(
   state: BulkRemovalState, all: readonly ActivityRow[], scope: BulkRemovalScope | undefined = state.scope,
 ): BulkRemovalState {
@@ -313,17 +294,16 @@ export function reconcileBulkSelection(
           && !isBulkRemovalResultIneligible(state.outcomes.get(id), state.request?.state);
       }))
     : new Set<string>();
-  // A later authoritative activity projection may show that a transient
-  // refusal is now eligible again (for example, a parent after its child was
-  // removed). Let that newer projection supersede the old result.
+  // New activity can supersede a transient refusal, such as when
+  // removing a child makes its parent eligible again.
   const outcomes = new Map([...state.outcomes].filter(([id, result]) => {
     if (!INELIGIBLE_RESULTS.has(result)) return true;
     const row = rows.find((candidate) => candidate.id === id);
     return row === undefined || !isBulkRemovalEligible(row, scope, rows);
   }));
   if (isTopLevelScope(scope)) {
-    // A refresh must not silently expand the destructive selection, nor
-    // leave a checked root sending only part of its newly visible tree.
+    // Do not expand a destructive selection on refresh or retain a
+    // checked root whose newly visible tree is only partly selected.
     for (const id of [...selected]) {
       const row = rows.find((candidate) => candidate.id === id)!;
       const root = rootOf(rows, row);
@@ -343,13 +323,12 @@ export function confirmBulkSelection(state: BulkRemovalState): BulkRemovalState 
   return { ...state, confirming: true };
 }
 
-/** Returns from the plural confirmation to the same selection unchanged. */
 export function cancelBulkConfirmation(state: BulkRemovalState): BulkRemovalState {
   return state.confirming ? { ...state, confirming: false } : state;
 }
 
-/** Freezes the current ordered, deduplicated selection into the one request
- *  the server will answer. Empty or unconfirmed selections cannot be sent. */
+/** Capture ordered, deduplicated ids at confirmation so later selection
+ * changes cannot alter the pending request. */
 export function beginBulkRequest(state: BulkRemovalState, nonce: string): BulkRemovalState {
   if (!state.active || !state.confirming || state.selected.size === 0 || nonce === '') return state;
   const modelIds = [...state.selected];
@@ -360,11 +339,10 @@ export function beginBulkRequest(state: BulkRemovalState, nonce: string): BulkRe
   };
 }
 
-/** Acknowledgement and timeout both settle only the exact still-pending
- *  nonce, whether or not the selection is still open. Refusals and silence
- *  remain selected while it is; only the server's explicit
- *  `forgotten` word clears a captured id. Duplicate/foreign result ids are
- *  ignored, retaining the first result in wire order. */
+/** Settle only the matching pending nonce, even after selection closes.
+ * Clear captured ids on `forgotten` or an ineligibility result. Retain other
+ * refusals and unanswered ids for retry. For duplicate result ids, keep the
+ * first in wire order and ignore ids outside the request. */
 export function settleBulkRequest(
   state: BulkRemovalState,
   nonce: string,
@@ -372,8 +350,8 @@ export function settleBulkRequest(
   results: readonly { readonly model_id: string; readonly result: string }[] = [],
 ): BulkRemovalState {
   const request = state.request;
-  // Not fenced on `active`: confirming leaves the selection before the
-  // answer arrives, and the request it kept is what the answer settles.
+  // Do not require `active`: confirmation exits selection before
+  // its retained request receives an answer.
   if (!request || request.nonce !== nonce || request.state !== 'pending') return state;
   const selected = new Set(state.selected);
   const outcomes = new Map<string, string>();
@@ -394,10 +372,9 @@ export function settleBulkRequest(
   };
 }
 
-/** Applies the correlated acknowledgement without turning a partial outcome
- *  into an all-or-nothing batch. Only explicit `forgotten` results remove a
- *  selection; refused, unknown, and unreturned ids remain selected so the
- *  operator can see and retry those specific residents. */
+/** The transition applies each outcome independently. Clear only explicit `forgotten`
+ * ids in the selected set. Retain refused, unknown and unreturned selections
+ * so the operator can inspect and retry those residents. */
 export function settleBulkSelection(
   state: BulkRemovalState,
   results: readonly { readonly model_id: string; readonly result: string }[],

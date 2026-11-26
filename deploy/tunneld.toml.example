@@ -1,176 +1,137 @@
-# tunneld config template.
+# The installer renders `tunneld.toml` from this template. Keep it consistent
+# with the fields in `tunneld::config::Config`.
 #
-# `install.sh` renders this into the prefix directory as `tunneld.toml`,
-# substituting the placeholders below via sed. Every field of
-# `tunneld::config::Config` appears here — if that struct grows a field, add
-# it here too.
+# Place every top-level key before `[wg]`. TOML assigns subsequent keys to
+# that table until another header, so a misplaced key becomes `wg.<key>`
+# and may leave a required Config field missing.
 #
-# IMPORTANT: every top-level (non-`[wg]`) field MUST appear ABOVE the `[wg]`
-# table header. In TOML a `[table]` header captures every key that follows it
-# until the next header, so any top-level key placed after `[wg]` would be
-# parsed as `wg.<key>` and `Config` would fail to load (missing field).
-#
-# NOTE: because substitution is a blind sed pass, this legend spells each
-# placeholder's name without its double-underscore wrapper below — writing
-# the wrapped form here would itself get substituted away.
-#
-# Placeholders (each written in the file as two leading/trailing underscores
-# around the name, e.g. underscore-underscore-HOST-underscore-underscore):
-#   HOST          the TLS certificate's SAN and the host embedded in
-#                 ws_url_hint (an IP or DNS name; default: the wg address).
-#                 This is NOT the wg endpoint — that's WG_ENDPOINT's job
-#   WG_ADDR       the wg interface address the control/PWA ports bind to
-#                 (default 10.7.0.1)
-#   WG_SUBNET_BASE the /24 base derived from WG_ADDR
-#   WG_SERVER_PUB contents of the prefix's wg_server.pub, from `tunneld provision`
-#   WG_ENDPOINT   host:port the phone's WireGuard client dials (public dyndns
-#                 name or IP + the UDP port forwarded on the router)
-#   PREFIX        the install prefix (default /etc/tunel) holding all state
-#   PREVIEW_SOCKET the preview handoff socket, under the prefix's state/.
-#                 install.sh holds this in one variable and substitutes it
-#                 into cp.toml too, so the daemon that binds it and the one
-#                 that dials it cannot drift apart
+# The installer substitutes every placeholder occurrence, including comments.
+# The names below omit their double-underscore wrappers to prevent substitution:
+#   HOST           TLS certificate SAN and ws_url_hint host, defaulting to the
+#                  WireGuard address. Separate from the public WG_ENDPOINT.
+#   WG_ADDR        WireGuard address for control/PWA binds, default 10.7.0.1.
+#   WG_SUBNET_BASE /24 base derived from WG_ADDR.
+#   WG_SERVER_PUB  Contents of wg_server.pub from `tunneld provision`.
+#   WG_ENDPOINT    Public host:port dialled by the phone, with the UDP port
+#                  forwarded by the router.
+#   PREFIX         Install prefix, default /etc/tunel.
+#   PREVIEW_SOCKET Preview handoff socket under state/. The installer substitutes
+#                  one value into both daemon configs so bind and dial paths match.
 
-# Address the ws control-plane link listens on (plain TCP). Loopback only:
-# this link is for processes on this host, and is NOT reachable over the wg
-# tunnel or from anywhere else on the network.
+# The plain-WebSocket control-plane TCP listener is for local processes only.
+# Loopback binding prevents access through WireGuard or other network interfaces.
 listen = "127.0.0.1:9443"
 
-# Unix socket the control plane (tunel-cp) connects to. Lives under the
-# daemon-writable state/ subdir (see keys_path).
+# The control plane connects here. Keep the socket in the daemon-writable
+# state directory described at `keys_path`.
 unix_socket = "__PREFIX__/state/cp.sock"
 
-# Unix socket this daemon binds to receive an open file descriptor from the
-# control plane, one per preview. The control plane opens the file — this
-# daemon runs under ProtectHome=true and cannot see a resident's working
-# directory at all — and passes the descriptor with SCM_RIGHTS.
+# For each preview, the control plane opens the file and passes its descriptor
+# with SCM_RIGHTS. This daemon runs with ProtectHome=true and cannot open a
+# resident's working directory itself.
 #
-# Under state/ for two reasons, both structural: tunneld.service grants
-# ReadWritePaths on that directory and nothing else under the prefix, so a
-# socket anywhere else is one this daemon cannot create; and state/ is the
-# directory install.sh makes traversable by group tunel-link, which is what
-# lets the control plane — a different account — reach the socket by name.
-# The socket file's own group is widened to tunel-link at 0660 after bind,
-# the same way cp.sock's is.
+# Keep the socket under state/: tunneld.service permits writes only there,
+# and the installer makes it traversable by group tunel-link so the
+# control plane's different account can connect. After binding, the daemon
+# sets the socket to 0660 with group tunel-link, as for cp.sock.
 #
-# Must match cp.toml's preview_socket exactly. install.sh substitutes the
-# same value into both files.
-#
-# The key is an override rather than a requirement: left out entirely, the
-# daemon uses the sibling of its own unix_socket above, which is this same
-# path. That default exists because a phone-approved deploy carries binaries
-# and static assets and can never carry a config file, so a server updated
-# only from a phone would otherwise receive the preview code and never the
-# key that switches it on.
+# This path must equal `preview_socket` in `cp.toml`. The installer substitutes
+# one value into both files. If omitted, tunneld derives `preview.sock` beside
+# `unix_socket`, matching the control plane's derivation beside `tunnel_socket`.
+# That default permits previews on servers updated only by phone, because
+# phone bundles carry binaries and static assets but cannot carry config files.
 preview_socket = "__PREVIEW_SOCKET__"
 
-# Server Noise static identity keypair. Generated on first `tunneld run` if
-# missing — do not pre-create it.
+# The daemon generates its Noise identity keypair on first run if missing.
+# Do not pre-create it.
 #
-# NOTE: keys.json / registry.json / cp.sock all live under __PREFIX__/state,
-# the ONLY directory `install.sh` makes writable by the `tunneld` user (mode
-# 0710, owner tunneld, group tunel-link). The group bit is EXECUTE ONLY: it
-# lets the control plane traverse in and open cp.sock by name, and does not let
-# it list the directory or read keys.json / registry.json. Those two files are
-# written 0600 in any case, because this file names them and a name is all an
-# attacker needs. Everything else under __PREFIX__ stays root-owned and
-# non-writable by the daemon, so the daemon can never replace a file that a
-# root systemd unit executes or reads (dyndns-update.sh/.env, the unit files).
+# The installer makes only state/ writable by tunneld, at 0710 with group
+# tunel-link. Group execute permits the control plane to traverse to known
+# socket paths without listing the directory. The daemon writes keys.json
+# and registry.json at 0600 to prevent reads even when their names are known.
+# The rest of the prefix remains root-owned and non-writable by the daemon,
+# preventing replacement of root-executed helpers, environment and unit files.
 keys_path = "__PREFIX__/state/keys.json"
 
-# Device registry (enrolled devices, tokens, replay state).
+# Device records, enrolment tokens and replay state.
 registry_path = "__PREFIX__/state/registry.json"
 
-# VAPID private key (PEM), generated by `tunneld provision`, used to sign Web
-# Push requests.
+# The command `tunneld provision` generates this PEM private key for signing
+# Web Push requests.
 vapid_key_path = "__PREFIX__/vapid.pem"
 
-# In-memory per-channel replay buffer depth.
+# Maximum number of frames buffered in memory per channel for replay.
 replay_cap = 4096
 
-# CA certificate (PEM), generated by `tunneld provision`, served plaintext at
-# GET /ca.crt for the phone to fetch and trust during pairing.
+# The command `tunneld provision` generates this PEM CA certificate. Pairing
+# serves it in plaintext at GET /ca.crt for the phone to fetch and trust.
 ca_cert_path = "__PREFIX__/ca.crt"
 
-# The wss URL embedded in the pairing QR. The port MUST match `https_listen`
-# below (8443) — the daemon binds 8443, not 443, so a bare `wss://host/ws`
-# (port 443) would be unreachable. The phone reaches this over the WireGuard
-# tunnel once enrolled.
+# The pairing QR embeds this URL, reached through WireGuard after enrolment.
+# Its port must match `https_listen`: omitting 8443 would select port 443,
+# where the daemon is not listening.
 ws_url_hint = "wss://__HOST__:8443/ws"
 
-# Plain-HTTP listener serving only GET /ca.crt, bound to the WireGuard
-# address so it is reachable only over the tunnel.
+# Serve only GET /ca.crt over plain HTTP. Binding the WireGuard address
+# limits access to the tunnel.
 http_listen = "__WG_ADDR__:8080"
 
-# Server TLS certificate/key (PEM), signed by the local CA, generated by
-# `tunneld provision`.
+# PEM TLS certificate/key signed by the local CA through `tunneld provision`.
 tls_cert_path = "__PREFIX__/tls.crt"
 tls_key_path = "__PREFIX__/tls.key"
 
-# HTTPS listener serving /ws plus the static PWA (secure context required for
-# service workers / WebCrypto / "Add to Home Screen"), bound to the WireGuard
-# address so it is reachable only over the tunnel.
+# Serve /ws and the static PWA over HTTPS for service workers, WebCrypto
+# and Add to Home Screen. Binding the WireGuard address limits access to
+# the tunnel.
 https_listen = "__WG_ADDR__:8443"
 
-# Static PWA directory.
 pwa_dir = "__PREFIX__/pwa"
 
-# The updater daemon's internal link (tunel-updated's card.sock). Optional:
-# leave unset to keep phone-approved deploys off. When set, this daemon
-# connects to it at startup and redials on drop; card.sock's own file mode
-# (0660 root:tunneld, inside /run/tunel-updated — a directory left at its
-# default 0755 deliberately, so this daemon can still traverse in to reach
-# it; see deploy/tunel-updated.service's own comment on RuntimeDirectory) is
-# the whole authentication for that channel, so nothing else needs
-# configuring here. Not under __PREFIX__: /run/tunel-updated is
-# tunel-updated's RuntimeDirectory, a fixed system path independent of where
-# tunneld itself is installed.
+# Omit this key to disable phone-approved deploys. When set, tunneld connects
+# at startup and reconnects after a disconnect. The socket mode, 0660
+# root:tunneld, authenticates the channel without other configuration.
+# The runtime directory is 0755 so tunneld can traverse it. This fixed path
+# comes from tunel-updated.service's RuntimeDirectory, independently of the
+# tunneld install prefix.
 # card_socket = "/run/tunel-updated/card.sock"
 
-# Unit name the peer of a connection on the control-plane socket
-# (unix_socket, above) must carry as a whole segment of its
-# /proc/<pid>/cgroup, checked via SO_PEERCRED before this daemon reads
-# anything the connection sends. That socket is deliberately group-readable
-# by tunel-cp's own service account (see narrow_cp_socket_group in app.rs),
-# and every resident this host runs also runs as the operator, so this check
-# raises the bar on who may speak on it rather than closing it outright — see
-# cplink::check_cp_peer's doc comment for the residual.
+# Before reading a control-plane connection, check SO_PEERCRED and the peer's
+# /proc/<pid>/cgroup for this unit name as a complete path segment.
+# Socket permissions admit the operator UID through group tunel-link.
+# The function `app.rs::widen_socket_to_link_group` sets that group access.
+# The resident sandbox hides cp.sock, but residents share that UID and manager.
+# The unit check restricts accepted peers but does not isolate residents from
+# the operator's user manager. See `cplink::check_cp_peer` for that limitation.
 #
-# LEAVING THIS COMMENTED OUT TURNS THE CHECK ON, at "tunel-cp.service". That
-# is not a typo. The default lives in the binary rather than in this file
-# because a deploy bundle carries binaries and static assets and never a
-# config file, so a protection that had to be written here could never reach
-# a server the operator updates from their phone.
+# Omitting the key enables the check at `tunel-cp.service`. The default is
+# compiled in so it also applies on servers updated only by phone: bundles
+# cannot carry config files.
 #
-# There are exactly two things to write, and no spelling for "on at the
-# default" other than saying nothing:
+# Explicit alternatives:
+#   cp_peer_check = false                disable the check
+#   cp_peer_check = "some-other.service" require a different unit
 #
-#   cp_peer_check = false               turn the check off
-#   cp_peer_check = "some-other.service"  require a different unit
+# The values true and an empty string are refused at load with a correction
+# message. The first names no unit, and the second would match every peer
+# because a cgroup path begins with an empty segment.
 #
-# `cp_peer_check = true` and `cp_peer_check = ""` are both refused at load
-# with a message naming the fix — the first names no unit, and the second
-# would match every peer, since a cgroup path's leading segment is empty.
-#
-# Before turning this on for a server that has been running without it, check
-# the answer against the live machine first: scripts/preflight-cp-peer-check.sh
-# reads the running control plane's own cgroup and says whether this daemon
-# would accept it. A wrong match takes the tunnel down.
+# Before enabling the check on a server that ran without it, run
+# `scripts/preflight-cp-peer-check.sh`. It compares the live control plane's
+# cgroup with the required unit. A mismatch disconnects the control plane.
 # cp_peer_check = "tunel-cp.service"
 
-# --- WireGuard params (TABLE — keep LAST; see IMPORTANT note in the header) ---
+# --- WireGuard params (TABLE — keep LAST; see top-level key ordering in the header) ---
 [wg]
-# This server's WireGuard public key, printed by `tunneld provision` and
-# copied from __PREFIX__/wg_server.pub.
+# The command `tunneld provision` writes this public key to wg_server.pub
+# under the install prefix.
 server_pub = "__WG_SERVER_PUB__"
 
-# Public host:port the phone's WireGuard client dials — the dyndns name (or
-# static IP) plus the UDP port forwarded on the router to this host.
+# Public DNS name or IP and UDP port forwarded by the router to this host.
+# The phone dials this address before the WireGuard tunnel exists.
 endpoint = "__WG_ENDPOINT__"
 
-# Base of the /24 the server hands out client addresses from (server is
-# always .1; devices get .2, .3, ...).
+# Address-allocation /24 base. The server uses .1 and devices receive .2 onward.
 subnet_base = "__WG_SUBNET_BASE__"
 
-# Optional DNS server pushed to WireGuard clients. Leave unset to omit.
+# Leave unset to omit a DNS server from WireGuard client configurations.
 # dns = "1.1.1.1"

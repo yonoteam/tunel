@@ -1,10 +1,6 @@
-// Every ordering of a small, explicit event set for one model's two chat
-// sends, folded through `apply`. Two sends `a` then `b` are recorded for `m`,
-// and each one's receipt can arrive (delivered or not), arrive late, or never
-// arrive, in any order relative to the other's.
-//
-// What is inspected: the chat slice either side of each step, and the effects
-// the step returned. Effects are never executed.
+// Enumerate outcomes for two recorded sends, `a` then `b`, including late
+// receipts and deadlines. Compare the chat slice and returned effects at each
+// step without executing effects.
 import { test, expect } from 'vitest';
 import { initialState, type AppEvent } from '../../src/model/app-model.js';
 import { recordSent } from '../../src/model/chat.js';
@@ -40,9 +36,7 @@ const START: AppState = {
 
 type Check = (step: Step, before: AppState, after: AppState, effects: readonly Effect[], where: string) => void;
 
-/** Folds every sequence, calling `check` on each step `which` selects. Returns
- *  how many steps it checked, so a guard never met cannot pass by checking
- *  nothing. */
+/** The helper counts checked steps so an unmet guard cannot pass without assertions. */
 function everyOrdering(which: (step: Step) => boolean, check: Check): number {
   let checked = 0;
   for (const sequence of SEQUENCES) {
@@ -61,8 +55,8 @@ test('the event set gives 360 sequences of four', () => {
   expect(SEQUENCES).toHaveLength(360);
 });
 
-// C1: a deadline passing never asks for anything (nothing is resent) and never
-// says "not delivered": the line it may draw carries no reason.
+// Receipt expiry provides no delivery evidence, so it must not set a failure
+// reason or resend the message.
 test('C1: an overdue receipt emits nothing and never sets a reason', () => {
   const checked = everyOrdering((s) => s.event.kind === 'chat-receipt-overdue', (_step, before, after, effects, where) => {
     expect(effects, where).toEqual([]);
@@ -72,8 +66,8 @@ test('C1: an overdue receipt emits nothing and never sets a reason', () => {
   expect(checked).toBeGreaterThan(0);
 });
 
-// C2: the latest send's receipt is the last word on its line, whenever it
-// arrives, the deadline having passed or not.
+// The latest send's receipt determines its displayed outcome even after
+// the receipt deadline.
 test('C2: after a receipt for the latest send, the line is what that receipt says', () => {
   const checked = everyOrdering((s) => s.nonce === 'b' && s.ack !== undefined, (step, before, after, _e, where) => {
     const line = after.chat.chats.get(M);
@@ -88,8 +82,6 @@ test('C2: after a receipt for the latest send, the line is what that receipt say
   expect(checked).toBeGreaterThan(0);
 });
 
-// C3: anything about the older send, once the newer one is out, leaves the
-// screen alone.
 test('C3: a step for the older send leaves the line unchanged', () => {
   const checked = everyOrdering((s) => s.nonce === 'a', (_step, before, after, _e, where) => {
     expect(after.chat.chats, where).toEqual(before.chat.chats);

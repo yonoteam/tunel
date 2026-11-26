@@ -1,26 +1,20 @@
-// A resident's web app, opened as an app, in a real engine at iPhone metrics.
+// Check app rendering in WebKit at iPhone metrics against the walkthrough’s
+// real launch and relay stack. jsdom does not load frame content, so this
+// layer checks the page inside its frame and storage scoped to the app’s own
+// origin across Back and reopen.
+// The app frame’s sandbox must allow storage on that origin for this saved
+// state to remain available after reopening.
 //
-// The walkthrough proves the halves meet: a tapped page or manifest starts a
-// real process, the frame is pointed at the app's own origin, and `tunneld`'s
-// relay answers that origin with the app's bytes. What it cannot do is look inside the
-// frame: jsdom loads no frame content. This file answers what the operator
-// actually sees — the page painted inside the frame — and the claim the whole
-// sandbox choice rests on: an app's frame keeps its storage on its own origin,
-// so what it saved is still there after Back and a reopen.
+// Storage is tested within one live browser context. Each story uses a fresh
+// non-persistent context, so this does not test persistence after browser
+// restart. That requires a persistent-context or phone check.
 //
-// What it does **not** answer: whether that storage survives the browser
-// itself going away. `Screen` opens a fresh, non-persistent browser context
-// per story, so "survives" here means across a frame torn down and rebuilt in
-// one live context — the same reach as the probe that chose the sandbox.
-// Across an app restart, only the operator's phone can say.
+// Claim app ports from the top of the compiled range with `framableAppPorts`,
+// because the app origin check rejects other ports. See `reserveAppPortRange`
+// in `../walkthrough/server.ts` for the resulting contention risk.
 //
-// The app ports are taken from the top of the compiled range
-// (`framableAppPorts`), because the phone frames no other port; the trade is
-// written on `reserveAppPortRange` in `../walkthrough/server.ts`.
-//
-// `afterEach(teardownLiveDeviceStory)` is not optional: without it a story
-// that times out leaks a real `tunneld`, a real `tunel-cp`, a real resident —
-// and here a real app process too.
+// Keep `afterEach(teardownLiveDeviceStory)`: timeouts can otherwise leave
+// daemons, residents and app processes running.
 import { test, expect, afterEach } from 'vitest';
 import { cpSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -39,29 +33,28 @@ const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 const FRAME = 'iframe[data-app-frame]';
 const FIXTURES = path.join(__dirname, '..', 'walkthrough', 'fixtures', 'apps');
 
-/** Copies the walkthrough's app fixtures into a resident's working directory.
- *  Before the launch, as the walkthrough does; `startResident` adds its
- *  mandate beside them. */
+/** Seed before launch so `startResident` adds its mandate beside the
+ * walkthrough’s app fixtures. */
 function seedApps(stackDir: string, resident: string): void {
   const dir = path.join(stackDir, 'work', resident);
   mkdirSync(dir, { recursive: true });
   cpSync(FIXTURES, dir, { recursive: true });
 }
 
-/** Opens the explorer from the session header. Copied from
- *  `stories-preview.test.ts`: importing from a test file runs its stories. */
+/** Keep this helper outside the preview test file because importing that file
+ * would rerun its stories. */
 async function openFiles(screen: Screen): Promise<void> {
   await screen.waitForSelector('[data-open-files]');
   await screen.page.locator('[data-open-files]').first().tap();
   await screen.waitForSelector('[data-files-shell]');
 }
 
-/** Waits for one app open. Disk publication deliberately refuses rather than
- * block process admission; when this open lands inside that publication, the
- * story observes the exact refusal, waits on the fixture's real shared-lease
- * signal, then repeats the operator's Back-and-tap action. */
+/** Disk publication refuses process admission instead of blocking it. On that
+ * refusal, check the exact reason, wait for the fixture’s shared-lease signal,
+ * then go Back and `reopen` the app as an operator would. Every story whose
+ * tap opens an app can land inside a publication. */
 async function waitForAppFrame(
-  stack: Stack, screen: Screen, entry: string,
+  stack: Stack, screen: Screen, reopen: () => Promise<void>,
   releasePublication?: () => Promise<void>,
 ): Promise<void> {
   const refused = '[data-app-status][data-app-state="refused"]';
@@ -80,26 +73,32 @@ async function waitForAppFrame(
   await screen.waitFor(async () => stack.diskPublicationComplete(),
     'the disk observation publication lease to be released');
   await screen.page.locator('[data-app-back]').tap();
-  await screen.waitForSelector(`[data-entry="${entry}"]`);
-  await screen.tap(entry);
+  await reopen();
   await screen.waitForSelector(FRAME, 45_000);
 }
 
-/** A control measured where the operator meets it. */
+/** Reopen an app from its row in the explorer. */
+function tapEntry(screen: Screen, entry: string): () => Promise<void> {
+  return async () => {
+    await screen.waitForSelector(`[data-entry="${entry}"]`);
+    await screen.tap(entry);
+  };
+}
+
 async function expectTarget(screen: Screen, sel: string): Promise<void> {
   const b = await screen.box(sel);
   expect(b.height, `${sel} is ${b.height}px tall`).toBeGreaterThanOrEqual(44);
   expect(b.width, `${sel} is ${b.width}px wide`).toBeGreaterThanOrEqual(44);
 }
 
-/** The app processes running in `folder`, read off the processes themselves. */
+/** Read launched app processes by working directory rather than inferring
+ * process lifetime from the frame. */
 function appsIn(stack: Stack, folder: string): number {
   return stack.appProcesses().filter((p) => p.cwd === folder).length;
 }
 
-/** A screenshot of the page at 390px wide (the width of most current
- *  iPhones), the viewport put back afterwards so the story's own
- *  measurements stay at the device's metrics. */
+/** Restore the viewport after the 390px screenshot so subsequent measurements
+ * still use the story’s selected device metrics. */
 async function shotAt390(screen: Screen, name: string): Promise<string> {
   const was = screen.page.viewportSize()!;
   await screen.page.setViewportSize({ width: 390, height: 844 });
@@ -111,13 +110,11 @@ async function shotAt390(screen: Screen, name: string): Promise<string> {
   }
 }
 
-/** The port the app frame points at, once it points somewhere. */
 async function framedPort(screen: Screen): Promise<string> {
   const src = await screen.page.locator(FRAME).getAttribute('src');
   return new URL(src!).port;
 }
 
-/** Up one folder in the explorer, waiting for the folder above to be drawn. */
 async function upOneFolder(screen: Screen, expectRow: string): Promise<void> {
   await screen.page.locator('[data-files-up]').tap();
   await screen.waitForSelector(`[data-entry="${expectRow}"]`);
@@ -131,46 +128,44 @@ runIf('app-tap-opens-manifest: tapping tunel-app.toml opens the folder as an app
     await screen.tap('alpha');
     await openFiles(screen);
 
-    // The manifest's own row is the control: a tap opens the folder.
     await screen.waitForText('static-app');
     await screen.tap('static-app');
     await screen.waitForSelector('[data-entry="tunel-app.toml"]');
     await expectTarget(screen, '[data-entry="tunel-app.toml"] .rowhit');
     await screen.tap('tunel-app.toml');
 
-    // Painted: the heading is laid out inside the frame, on the app's own
-    // origin. The deadline is the phone's own wait for an answer.
-    await waitForAppFrame(stack, screen, 'tunel-app.toml');
+    // Wait for text inside the frame to establish rendering on the app’s origin,
+    // within the app-open response deadline.
+    await waitForAppFrame(stack, screen, tapEntry(screen, 'tunel-app.toml'));
     await screen.waitForFrameText(FRAME, 'STATIC-FIXTURE-HEADING', 45_000);
-    // The page's script ran (`allow-scripts`) and wrote to its own storage
-    // (`allow-same-origin`, which grants the app's origin — never tunel's).
+    // The visit count requires script execution and storage access on the app’s
+    // own origin through `allow-scripts` and `allow-same-origin`, without granting
+    // Tunel’s origin.
     await screen.waitForFrameText(FRAME, 'VISITS-1');
     const src = await screen.page.locator(FRAME).getAttribute('src');
     expect(new URL(src!).port).not.toBe(new URL(stack.httpsUrl).port);
-    // The manifest's name, not the file's.
     expect(await screen.page.locator('[data-app-title]').innerText()).toBe('Static fixture');
     await expectTarget(screen, '[data-app-back]');
     await expectTarget(screen, '[data-app-switch]');
     expect(await screen.page.locator('[data-app-switch]').isChecked()).toBe(true);
     await screen.assertNoOverflow();
-    // The frame fills what the bar leaves: an app squeezed to a strip would
-    // still pass every assertion above.
+    // Text and target assertions can pass with the frame compressed to a strip.
+    // Check its available viewport area separately.
     const frame = await screen.box(FRAME);
     const viewport = screen.page.viewportSize()!;
     expect(frame.width).toBeGreaterThanOrEqual(viewport.width - 1);
     expect(frame.height).toBeGreaterThan(viewport.height / 2);
     await screen.shot('app-tap-opens-manifest');
 
-    // Back stops the app; the folder it was opened from is under it.
     await screen.page.locator('[data-app-back]').tap();
     await screen.waitForSelector('[data-entry="tunel-app.toml"]');
     expect(await screen.count(FRAME)).toBe(0);
 
-    // Reopened: a new process on the same origin (the folder keeps its port),
-    // and the page reads back what it stored the first time.
+    // Reopening starts a new process on the folder’s retained port and origin. Its
+    // visit count must reflect storage written before Back.
     const releasePublication = await stack.holdDiskPublicationLease();
     await screen.tap('tunel-app.toml');
-    await waitForAppFrame(stack, screen, 'tunel-app.toml', releasePublication);
+    await waitForAppFrame(stack, screen, tapEntry(screen, 'tunel-app.toml'), releasePublication);
     expect(await screen.page.locator(FRAME).getAttribute('src')).toBe(src);
     await screen.waitForFrameText(FRAME, 'VISITS-2', 45_000);
     await screen.shot('app-tap-opens-manifest-reopened');
@@ -189,12 +184,11 @@ runIf('app-tap-opens-html: tapping a page with no manifest opens it as an app, p
     await screen.tap('pages');
     await screen.waitForSelector('[data-entry="page.html"]');
     await expectTarget(screen, '[data-entry="page.html"] .rowhit');
-    // The operator: "simply tapping the file opens the app view."
+    // Tapping an app-capable file must open the app view directly.
     await screen.tap('page.html');
 
     await screen.waitForSelector(FRAME, 45_000);
     await screen.waitForFrameText(FRAME, 'SINGLE-PAGE-HEADING', 45_000);
-    // The app screen, not the preview screen or the reader.
     expect(await screen.count('[data-preview-shell]')).toBe(0);
     expect(await screen.count('[data-reader]')).toBe(0);
     expect(await screen.page.locator('[data-app-title]').innerText()).toBe('page');
@@ -221,20 +215,19 @@ runIf('app-source-keeps-state: an answer typed in the app is still there after t
 
     await screen.waitForSelector(FRAME, 45_000);
     await screen.waitForFrameText(FRAME, 'EXERCISE-HEADING', 45_000);
-    // Typed key by key, as a finger does: the value lives only in the frame's
-    // document, so it survives only if that document does.
+    // The typed value exists only in the frame document, so preserving it across
+    // the source switch requires preserving that document.
     const answer = screen.page.frameLocator(FRAME).locator('#answer');
     await answer.tap();
     await answer.pressSequentially('forty-two');
     expect(await answer.inputValue()).toBe('forty-two');
-    // A mark on the frame element itself, read back after Back: the same node,
-    // not one rebuilt with the same `src`.
+    // Mark the iframe node to distinguish retaining it across switch changes from
+    // rebuilding another node with the same `src`.
     await screen.page.evaluate((sel) => {
       (document.querySelector(sel) as HTMLIFrameElement & { keptNode?: string }).keptNode = 'kept';
     }, FRAME);
     const src = await screen.page.locator(FRAME).getAttribute('src');
 
-    // The App switch, on at opening, at the right of the bar.
     const appSwitch = screen.page.locator('[data-app-switch]');
     await expectTarget(screen, '[data-app-switch]');
     expect(await appSwitch.isChecked()).toBe(true);
@@ -243,15 +236,13 @@ runIf('app-source-keeps-state: an answer typed in the app is still there after t
     await screen.shot('app-source-keeps-state-on');
     await shotAt390(screen, 'app-switch-on-390');
 
-    // Off: the page's own text, in the reader, over the app.
     await appSwitch.tap();
     await screen.waitFor(async () =>
       (await screen.page.locator('[data-app-source-pane]').innerText().catch(() => '')).includes('EXERCISE-SOURCE-MARK'),
     'the switch off to show the page\'s text');
-    // The frame is out of sight, and the app still runs.
+    // Source view must hide the frame while leaving the app process running.
     expect(await screen.page.locator(FRAME).isVisible()).toBe(false);
     expect(appsIn(stack, folder)).toBe(1);
-    // The one switch, off, and the one Back, both on screen above the reader.
     expect(await appSwitch.isChecked()).toBe(false);
     expect(await appSwitch.isVisible()).toBe(true);
     expect(await screen.page.locator('[data-app-back]').isVisible()).toBe(true);
@@ -262,7 +253,6 @@ runIf('app-source-keeps-state: an answer typed in the app is still there after t
     await screen.shot('app-source-keeps-state-source');
     await shotAt390(screen, 'app-switch-off-390');
 
-    // On again: the app, and the answer still typed.
     await appSwitch.tap();
     await screen.waitFor(async () => screen.page.locator(FRAME).isVisible(), 'the app to be shown again');
     expect(await appSwitch.isChecked()).toBe(true);
@@ -273,8 +263,7 @@ runIf('app-source-keeps-state: an answer typed in the app is still there after t
     expect(await answer.inputValue()).toBe('forty-two');
     await screen.shot('app-source-keeps-state-back');
 
-    // Off once more, and Back from the source: Back leaves the app whichever
-    // way the switch is.
+    // Back must stop the app even when source view is selected.
     await appSwitch.tap();
     await screen.waitForSelector('[data-app-source-pane]');
     expect(await appSwitch.isChecked()).toBe(false);
@@ -286,8 +275,8 @@ runIf('app-source-keeps-state: an answer typed in the app is still there after t
   }, { appPorts: 4, framableAppPorts: true });
 }, 180_000);
 
-/** A page that reports what its origin's storage held when it loaded, then
- *  leaves its own name there. `MARK-EMPTY` is an origin with nothing in it. */
+/** The generated page reports the previous `localStorage` mark and replaces it
+ * with this page’s name. The `MARK-EMPTY` value means the mark was absent on load. */
 function markPage(name: string): string {
   return `<!doctype html>
 <meta charset="utf-8">
@@ -305,15 +294,14 @@ function markPage(name: string): string {
 `;
 }
 
-// The header `Clear-Site-Data` alone does not pass this in WebKit: it is
-// honoured on a top-level navigation and ignored on a framed document's
-// response (measured in a WebKit simulator, 31 October 2026). What
-// passes is the static server's clearing page: the reclaimed origin's first
-// load empties storage from script inside the frame, then reloads to the entry.
+// Measured in a WebKit simulator on 31 October 2026: `Clear-Site-Data` was
+// honored on top-level navigation but ignored on framed responses. The static
+// server’s clearing page instead empties the reclaimed origin’s storage inside
+// the frame, then reloads the entry page.
 test('app-reclaimed-origin-is-empty: a full range gives the least recently opened page\'s port to a new page, which finds its storage empty', async () => {
   await deviceStory('app-reclaimed-origin-is-empty', async (stack, screen) => {
-    // Three lone pages, each in a folder of its own (a port belongs to a
-    // folder), and a range of two ports.
+    // Use three folders and two ports to force reuse: port ownership is per
+    // folder.
     const work = path.join(stack.dir, 'work', 'alpha');
     for (const name of ['one', 'two', 'three']) {
       mkdirSync(path.join(work, `reclaim-${name}`), { recursive: true });
@@ -325,8 +313,8 @@ test('app-reclaimed-origin-is-empty: a full range gives the least recently opene
     await screen.tap('alpha');
     await openFiles(screen);
 
-    /** Opens `reclaim-<name>/<name>.html` from the root, answers the port it
-     *  was framed on and what it found in storage, and comes back to the root. */
+    /** Return the page’s port and initial storage mark. The separate `back` helper
+     * restores the explorer root. */
     const visit = async (name: string): Promise<{ port: string; read: string }> => {
       await screen.waitForSelector(`[data-entry="reclaim-${name}"]`);
       await screen.tap(`reclaim-${name}`);
@@ -345,39 +333,37 @@ test('app-reclaimed-origin-is-empty: a full range gives the least recently opene
       await upOneFolder(screen, `reclaim-${name}`);
     };
 
-    // One: a fresh origin, which it marks.
     const one = await visit('one');
     expect(one.read).toBe('MARK-EMPTY');
     await back('one');
-    // Two: the range's other port, and the more recently opened of the two.
+    // Opening a second folder uses the other port and makes that folder more
+    // recent than the first.
     const two = await visit('two');
     expect(two.read).toBe('MARK-EMPTY');
     expect(two.port).not.toBe(one.port);
     await back('two');
-    // Three: no free port, so the least recently opened page's — one's.
+    // With no free port, reclaim the least recently opened folder’s port.
     const three = await visit('three');
     expect(three.port).toBe(one.port);
-    // On one's origin, and nothing of one's there.
+    // Port reuse must not expose the previous folder’s storage.
     expect(three.read).toBe('MARK-EMPTY');
   }, { appPorts: 2, framableAppPorts: true });
 }, 240_000);
 
-/** Opens the conversation and has the resident reply with two path links on
- *  neighbouring lines, then measures both. A path link's button is padded past
- *  its line with a negative margin, so its box lies over its neighbours; only
- *  its visible label takes pointer events (`.md .path-link` in `app.css`), so
- *  the padded box itself never decides a tap.
+/** Generate neighboring path links through a resident reply. Their negative
+ * margins expand button boxes over adjacent lines, but only the visible labels
+ * take pointer events (`.md .path-link` in `app.css`).
  *
- *  **`expectTarget` here measures the button's box, which takes no taps.**
- *  What a finger can actually hit is the visible label — the words — which is
- *  one line tall. Recorded rather than asserted, because asserting it fails: the
- *  44px target and the neighbour's tap are in tension in this layout. */
+ * The helper `expectTarget` measures the padded button box, which does not
+ * receive taps. The actual hit label is one line tall. Record its dimensions
+ * without claiming a 44px hit target: expanding the hit area would intercept
+ * neighboring links in this layout. */
 async function twoLinkedLines(
   stack: Parameters<Parameters<typeof deviceStory>[1]>[0], screen: Screen,
 ): Promise<{ upper: string; lower: string; a: Box; b: Box; words: Box; lowerWords: Box }> {
   seedApps(stack.dir, 'alpha');
-  // Two files that are not apps: a link to a page or a manifest opens the
-  // app rather than the explorer, and these stories read the explorer.
+  // Use non-app files because HTML and manifest links open apps rather than the
+  // explorer these stories test.
   writeFileSync(path.join(stack.dir, 'work', 'alpha', 'pages', 'notes.md'), '# NOTES-FIXTURE-MARK\n');
   const modelId = await stack.startResident('alpha');
   await screen.open();
@@ -388,15 +374,16 @@ async function twoLinkedLines(
     `[x](${path.join(stack.dir, 'work', 'alpha', 'serve-app', 'server.mjs')})\n\`pages/notes.md\``);
   const upper = '.tline.is-model [data-path-link="serve-app/server.mjs"]';
   const lower = '.tline.is-model [data-path-link="pages/notes.md"]';
-  // Both links are now evidence from the real resolver, never from spelling.
+  // Wait for the real path resolver’s results rather than treating a path-shaped
+  // spelling as a resolved link.
   await screen.waitForSelector(upper);
   await screen.waitForSelector(lower);
   await expectTarget(screen, upper);
   await expectTarget(screen, lower);
   const a = await screen.box(upper);
   const b = await screen.box(lower);
-  // Neighbours in fact: the boxes overlap, so the order they paint in is
-  // what decides a tap in the overlap.
+  // Require overlapping boxes to exercise the hit-testing conflict. If both
+  // boxes received pointer events, paint order would decide the overlapping tap.
   expect(b.y).toBeLessThan(a.y + a.height);
   return {
     upper,
@@ -410,28 +397,24 @@ async function twoLinkedLines(
 
 type Box = { x: number; y: number; width: number; height: number };
 
-/** Taps a point and answers the path the explorer opened on.
- *
- *  A path link opens the explorer at once, standing nowhere and loading, and
- *  the field is written with the file's path only when the server's answer to
- *  the read arrives (`openPathLink` in `model/navigation.ts`). Reading the
- *  field when the shell first appears therefore races that answer, and under
- *  load reads `''`. Every link these stories tap names a file, so the explorer
- *  having drawn a file is the signal that the field holds its answer. */
+/** The path field is populated only when the read response arrives through
+ * `openPathLink` in `model/navigation.ts`. The explorer shell appears earlier
+ * with no path and a loading state. Wait for reader mode so a full-gate run
+ * cannot read an intermediate empty field. */
 async function tapAndRead(screen: Screen, x: number, y: number): Promise<string> {
   await screen.page.touchscreen.tap(x, y);
-  await screen.waitForSelector('[data-files-shell][data-files-mode="reader"]');
-  return screen.page.locator('[data-files-path]').inputValue();
+  // A file opened from a reply is in the editor.
+  await screen.waitForSelector('[data-editor-screen]');
+  return screen.page.locator('[data-file-path]').inputValue();
 }
 
 runIf('path-links-neighbours: the lower of two neighbouring path links answers its own tap', async () => {
   await deviceStory('path-links-neighbours', async (stack, screen) => {
     const { a, b, lowerWords } = await twoLinkedLines(stack, screen);
     await screen.shot('path-links-neighbours');
-    // On the lower link's words, inside the band where the upper link's padded
-    // box overlaps the lower line. The upper box takes no pointer events, so
-    // the tap reaches the lower link; were it to take them and paint above,
-    // this would open the upper file.
+    // Tap the lower label inside the upper button’s padded box. The upper box must
+    // allow the event through. If it received events and painted above the lower
+    // label, this would open the wrong file.
     expect(await tapAndRead(
       screen,
       lowerWords.x + lowerWords.width / 2,
@@ -442,9 +425,9 @@ runIf('path-links-neighbours: the lower of two neighbouring path links answers i
   });
 }, 120_000);
 
-// A tap squarely on the upper link's own words opens the upper file. The
-// button's padded box overlaps its neighbours, so only its visible label takes
-// pointer events and the box itself never intercepts a tap.
+// Only a path link’s visible label receives pointer events. The upper link’s
+// padded box must not intercept neighboring taps, while its own words remain
+// tappable.
 runIf('path-links-neighbours-upper: a tap on the upper link\'s own words opens the upper file', async () => {
   await deviceStory('path-links-upper', async (stack, screen) => {
     const { words } = await twoLinkedLines(stack, screen);
@@ -453,9 +436,9 @@ runIf('path-links-neighbours-upper: a tap on the upper link\'s own words opens t
   });
 }, 120_000);
 
-// A path to a page in a reply opens the page as the app — painted in its frame,
-// the App switch on — and Back is the conversation. The operator: "the better
-// experience is to open the app first with the toggle on."
+// A reply’s page link must open the app with its switch on and return to the
+// conversation on Back.
+// App-capable links open the app before offering source through the switch.
 runIf('path-link-opens-app: a path link to a page opens it as the app, with the switch on', async () => {
   await deviceStory('path-link-opens-app', async (stack, screen) => {
     seedApps(stack.dir, 'alpha');
@@ -467,10 +450,13 @@ runIf('path-link-opens-app: a path link to a page opens it as the app, with the 
     await stack.waitForResidentSession(modelId);
     await stack.emitRecord(modelId, 'open `pages/page.html`');
     const link = '.tline.is-model [data-path-link="pages/page.html"]';
-    await screen.waitForSelector(link);
-    await screen.page.locator(`${link} code`).tap();
+    const tapLink = async (): Promise<void> => {
+      await screen.waitForSelector(link);
+      await screen.page.locator(`${link} code`).tap();
+    };
+    await tapLink();
 
-    await screen.waitForSelector(FRAME, 45_000);
+    await waitForAppFrame(stack, screen, tapLink);
     await screen.waitForFrameText(FRAME, 'SINGLE-PAGE-HEADING', 45_000);
     expect(await screen.count('[data-files-shell]')).toBe(0);
     expect(await screen.page.locator('[data-app-switch]').isChecked()).toBe(true);

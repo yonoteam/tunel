@@ -1,5 +1,4 @@
-//! Guards the reviewed boundary between harness permission approvals and the
-//! deferred resident-spawn design.
+//! Resident spawning must not use harness permission-approval routing or replay.
 
 const OBSOLETE_ROUTES: &[(&str, &[&str])] = &[
     (
@@ -37,8 +36,8 @@ fn obsolete_routes(sources: &[(&str, &str)]) -> Vec<String> {
     found
 }
 
-// These route excerpts are copied from an earlier set of additions. Keeping
-// this focused fixture here keeps the project's tests self-contained.
+// Keep the obsolete route excerpts inline so the guard's negative test needs
+// no external archive.
 const ARCHIVED_PARTIAL_FIXTURE: &[(&str, &str)] = &[
     (
         "pending.rs",

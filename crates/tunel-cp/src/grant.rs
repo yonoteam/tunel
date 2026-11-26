@@ -1,9 +1,9 @@
 //! Composed filesystem authority for an independent resident.
 //!
 //! The unit's systemd mount policy is the hard boundary. A harness may narrow
-//! that boundary (Codex's resolved sandbox does); it never widens it. The
-//! policy stored here is the exact path set compiled for a launch, while the
-//! resolved sandbox remains evidence reported by the authenticated shim.
+//! that boundary (Codex's resolved sandbox does), and never widens it. The
+//! policy stored here is the exact path set compiled for a launch. The
+//! resolved sandbox is reported separately by the authenticated shim.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,19 +14,21 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::lockfile::{self, FileLock};
 
-/// A replacement launch gets this long to produce its authenticated owner
-/// registration before its outcome is reported as unknown. The prototype
-/// allows slow harness startup/reconnects; the tradeoff is that an actually
-/// lost replacement may remain reported as awaiting for up to two minutes.
+/// How long a replacement launch has to produce its authenticated owner
+/// registration before its outcome is reported as unknown. The value allows
+/// for slow harness startup and reconnects. The cost is that a replacement
+/// that was lost may be reported as awaiting registration for up to two
+/// minutes.
 pub const GRANT_OUTCOME_DEADLINE_MS: u64 = 120_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ResolvedSandbox {
-    /// This harness launch has no additional path-root restriction. For Codex
-    /// this is the measured `dangerFullAccess` result; systemd remains binding.
+    /// The harness adds no path-root restriction. For Codex this is the
+    /// measured `dangerFullAccess` result. The systemd policy still applies.
     Unrestricted,
-    /// A resolved harness sandbox whose writable set is narrower than systemd.
+    /// A resolved harness sandbox whose writable set is narrower than the
+    /// systemd policy's.
     Restricted { writable_roots: Vec<PathBuf> },
     /// The shim has not reported what the harness resolved.
     #[serde(other)]
@@ -40,19 +42,20 @@ pub struct PolicyInput {
     pub writable_roots: Vec<PathBuf>,
     /// Nested systemd read-only overlays, including sensitive pins.
     pub readonly_pins: Vec<PathBuf>,
-    /// Roots which remain inaccessible after any future broad mount grant.
+    /// Roots that stay inaccessible even after a later grant of an ancestor.
     pub permanent_exclusions: Vec<PathBuf>,
-    /// `Unknown` is allowed in the launch candidate, but cannot establish an
-    /// effective authority until a current shim registration resolves it.
+    /// `Unknown` is allowed in the launch candidate. It grants no effective
+    /// authority until a current shim registration reports the resolved
+    /// sandbox.
     pub sandbox: ResolvedSandbox,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityPolicy {
-    /// Digest of the exact systemd roots, pins, and permanent exclusions.
-    /// Harness resolution is a separate runtime fact and is not part of this
-    /// launch revision.
+    /// Digest of the exact systemd roots, pins, and permanent exclusions. The
+    /// resolved harness sandbox is reported at runtime and is not part of the
+    /// digest.
     pub revision: String,
     pub writable_roots: Vec<PathBuf>,
     pub readonly_pins: Vec<PathBuf>,
@@ -62,8 +65,9 @@ pub struct AuthorityPolicy {
 }
 
 /// The exact workspace and mandatory harness-state roots for one child launch.
-/// Fields stay private so callers cannot relabel an arbitrary parent grant as
-/// a baseline; construct this from the child's launch specification.
+/// The fields are private so that a caller cannot present an arbitrary parent
+/// grant as a baseline. The only constructor reads the child's launch
+/// specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildAuthorityBaseline {
     workspace_root: PathBuf,
@@ -163,8 +167,9 @@ pub enum GrantResolution {
     ConfirmedStopped,
 }
 
-/// Durable state for the owner-resident terminal notice. Dispatch is replayed
-/// after reconnect under the same operation id, which the shim deduplicates.
+/// Durable delivery state of the notice that tells the owner resident a grant
+/// reached a terminal outcome. After a reconnect the dispatch is repeated
+/// under the same operation id, and the shim discards the duplicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantOutcomeNoticeDelivery {
@@ -186,14 +191,14 @@ pub struct GrantOperation {
     pub desired_policy: AuthorityPolicy,
     pub approved_readonly_pins: Vec<PathBuf>,
     pub owner_harness: proto::harness::Harness,
-    /// The exact resumable session. Operations recorded before this field existed omit
-    /// it; request_access operations always populate and revalidate it.
+    /// The exact resumable session. Older stored operations lack this field.
+    /// `request_access` operations always set it and check it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumable_session: Option<String>,
     pub replacement_generation: String,
     pub phase: GrantPhase,
-    /// Wall-clock origin for the owner-registration outcome deadline. Missing
-    /// only on records written before this field existed, whose elapsed age cannot be recovered.
+    /// Wall-clock start of the owner-registration outcome deadline. It is
+    /// absent only on older records, whose elapsed time cannot be recovered.
     #[serde(default)]
     pub awaiting_registration_since_ms: Option<u64>,
     pub resolution: Option<GrantResolution>,
@@ -205,12 +210,14 @@ pub struct GrantOperation {
     pub rollback_generation: Option<String>,
     #[serde(default)]
     pub replacement_stopped: bool,
-    /// Rollback launch has crossed its conservative may-have-started boundary.
+    /// Set by the `RollbackMayHaveStarted` evidence: the rollback launch has
+    /// reached the point where its unit may be running, so it is treated as
+    /// possibly started.
     #[serde(default)]
     pub rollback_may_have_started: bool,
-    /// `None` for nonterminal and pre-notice-schema operations. Terminal
-    /// outcomes become Owed and are sent only after an authenticated resumed
-    /// session registers.
+    /// `None` for non-terminal operations and for older records written
+    /// without notice delivery. A terminal outcome is set to `Owed` and is sent
+    /// only after an authenticated resumed session registers.
     #[serde(default)]
     pub outcome_notice_delivery: Option<GrantOutcomeNoticeDelivery>,
 }
@@ -367,8 +374,9 @@ pub enum GrantTransitionEffect {
 }
 
 impl GrantTransitionEffect {
-    /// The event that the registry may apply after this exact durable CAS has
-    /// succeeded. Intermediate changes intentionally owe no lifecycle move.
+    /// The lifecycle event the registry may apply after the durable
+    /// compare-and-set that produced this effect has succeeded. Intermediate
+    /// phase changes deliberately produce no lifecycle event.
     pub fn lifecycle_event(self) -> Option<crate::lifecycle::Event> {
         match self {
             Self::None => None,
@@ -453,7 +461,8 @@ struct GrantStoreFile {
     operations: BTreeMap<String, GrantOperation>,
 }
 
-/// Durable write-grant facts live beside, but independently from, trace files.
+/// The durable write-grant records. The file sits beside the trace files and
+/// is written independently of them.
 pub struct GrantStore {
     path: PathBuf,
     operations: BTreeMap<String, GrantOperation>,
@@ -649,8 +658,9 @@ impl GrantStore {
         Ok(GrantRequestResult::Created(id))
     }
 
-    /// Compare-and-set one legal durable phase edge. Registration evidence is
-    /// rechecked here before the desired policy can become effective.
+    /// Moves an operation along one legal phase transition if its phase is
+    /// still `expected`, and saves it. Registration evidence is checked again
+    /// here before the desired policy can become effective.
     pub fn compare_and_set(
         &mut self,
         id: &str,
@@ -860,9 +870,9 @@ impl GrantStore {
         Ok(effect)
     }
 
-    /// Desired policy is exposed for spawning only after registration moved
-    /// the operation to Effective. Every staged/rollback phase retains the old
-    /// policy as the sole delegation authority.
+    /// The desired policy is returned for spawning only after registration
+    /// moved the operation to `Effective`. Every staged or rollback phase
+    /// returns the old policy, which is then the only delegation authority.
     pub fn authorization_policy(&self, id: &str) -> Option<&AuthorityPolicy> {
         let operation = self.operations.get(id)?;
         match (&operation.phase, &operation.resolution) {
@@ -900,11 +910,12 @@ impl GrantStore {
     }
 }
 
-/// Find the one terminal authorization output not consumed by another stored
-/// operation. Matching the complete input tuple creates an explicit lineage
-/// edge, so BTreeMap iteration order cannot decide which revision is current.
-/// Multiple consumers or multiple unsuperseded outputs indicate ambiguous
-/// durable history and therefore cannot authorize a new grant.
+/// Finds the one terminal authorization output that no other stored operation
+/// took as its input. An operation is linked to its predecessor by matching
+/// the complete input tuple, so `BTreeMap` iteration order cannot decide which
+/// revision is current. Several consumers of one output, or several outputs
+/// that nothing superseded, make the stored history ambiguous, and no new
+/// grant is authorized from it.
 fn current_authority_head<'a>(
     owner_operations: &[&'a GrantOperation],
 ) -> anyhow::Result<Option<AuthorityHead<'a>>> {
@@ -1078,7 +1089,7 @@ impl AuthorityPolicy {
         })
     }
 
-    /// Add the harness's resolved, authenticated root set to this launch
+    /// Adds the harness's resolved, authenticated root set to this launch
     /// candidate without changing its systemd revision.
     pub fn with_resolved_sandbox(&self, sandbox: ResolvedSandbox) -> anyhow::Result<Self> {
         let mut policy = self.clone();
@@ -1087,15 +1098,16 @@ impl AuthorityPolicy {
     }
 
     /// A launch compiled for a known sandbox must report that exact sandbox.
-    /// Unknown launch configuration is the explicit measurement seam: any
-    /// non-Unknown report may fill it, but Unknown itself is never authority.
+    /// A launch compiled with `Unknown` accepts any report other than
+    /// `Unknown`, which is how the harness's sandbox is measured. A report of
+    /// `Unknown` is never accepted as authority.
     pub fn accepts_resolved_sandbox(&self, reported: &ResolvedSandbox) -> bool {
         !matches!(reported, ResolvedSandbox::Unknown)
             && (matches!(self.sandbox, ResolvedSandbox::Unknown) || self.sandbox == *reported)
     }
 
     /// Validates persisted policy values, including their canonical paths and
-    /// digest. Deserialization alone is not authority evidence.
+    /// digest. A value that deserialized is not yet valid authority.
     pub fn validate(&self) -> anyhow::Result<()> {
         let rebuilt = Self::compile(PolicyInput {
             writable_roots: self.writable_roots.clone(),
@@ -1112,9 +1124,9 @@ impl AuthorityPolicy {
         Ok(())
     }
 
-    /// The sole warning-producing classifier for a prospective grant. Every
-    /// matching condition contributes its warning, including nested pins and
-    /// permanent exclusions under an ancestor request.
+    /// The only function that produces warnings for a prospective grant. Every
+    /// matching condition adds its warning, including nested pins and
+    /// permanent exclusions under a requested ancestor.
     pub fn classify_grant_root(
         &self,
         requested: &Path,
@@ -1182,8 +1194,8 @@ impl AuthorityPolicy {
     }
 
     /// Produces the exact systemd policy the approved classification named.
-    /// Only enumerated current pins related to this root are removed; all
-    /// other pins and all permanent exclusions survive byte-for-byte.
+    /// Only the listed current pins related to this root are removed. All
+    /// other pins and all permanent exclusions are kept byte for byte.
     pub fn expand_root(
         &self,
         requested: &Path,
@@ -1221,9 +1233,10 @@ impl AuthorityPolicy {
     }
 
     /// Composes an expansion against this policy's currently resolved harness
-    /// mode. A constrained Codex sandbox always refuses a new grant until an
-    /// additive per-resident configuration path has been measured; it is not
-    /// enough for the existing roots to happen to cover the requested path.
+    /// sandbox. A restricted Codex sandbox always refuses a new grant, because
+    /// no way to add a root to one resident's Codex configuration has been
+    /// measured yet. Existing roots that happen to cover the requested path do
+    /// not change that.
     pub fn compose_expansion_for_harness(
         &self,
         requested: &Path,
@@ -1296,10 +1309,10 @@ impl AuthorityPolicy {
                 .all(|path| self.permanent_exclusions.contains(path))
     }
 
-    /// Whether this policy is a valid policy for one independently launched
-    /// child: its intended workspace root plus explicitly permitted baseline
-    /// roots, and no other parent grants. `is_subset_of` alone is insufficient
-    /// here because an unrelated parent root is still technically a subset.
+    /// Whether this policy is valid for one independently launched child: its
+    /// intended workspace root plus the explicitly permitted baseline roots,
+    /// and no other parent grants. `is_subset_of` alone is not enough, because
+    /// an unrelated parent root also passes a subset test.
     pub fn is_child_policy_subset_of(
         &self,
         parent: &Self,
@@ -1329,7 +1342,7 @@ impl AuthorityPolicy {
 
     /// Classifies a canonical root against the currently effective composed
     /// policy. Protected overlays are reported even when an ancestor is
-    /// already writable; an exclusion itself remains a hard refusal.
+    /// already writable. A path inside an exclusion is always refused.
     pub fn classify_root(&self, requested: &Path) -> anyhow::Result<PathClassification> {
         let requested = canonical_path(requested)?;
         if let Some(exclusion) = self
@@ -1358,7 +1371,7 @@ impl AuthorityPolicy {
     }
 
     /// The systemd roots intersected with the resolved harness sandbox roots.
-    /// `None` means the harness has not established its path policy yet.
+    /// `None` means the harness has not reported its resolved sandbox yet.
     pub fn effective_roots(&self) -> Option<Vec<PathBuf>> {
         match &self.sandbox {
             ResolvedSandbox::Unknown => None,
@@ -1418,10 +1431,10 @@ pub fn canonical_path(path: &Path) -> anyhow::Result<PathBuf> {
     if !path.is_absolute() {
         anyhow::bail!("authority path must be absolute: {}", path.display());
     }
-    // Inspect the input walk before lexical normalization. In particular,
-    // `/link/../target` must not erase the symlink component before we decide
-    // whether this path crossed one. `symlink_metadata` also sees dangling
-    // symlinks, unlike `exists`.
+    // The walk inspects the input before lexical normalization, so that
+    // `/link/../target` cannot remove the symlink component before the check
+    // for a crossed symlink. Unlike `exists`, `symlink_metadata` also reports
+    // dangling symlinks.
     let mut walked = PathBuf::from("/");
     for component in path.components() {
         match component {

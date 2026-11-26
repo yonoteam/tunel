@@ -1,17 +1,11 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url":"https://10.7.0.1:8443/"}
-//
-// The app screen: a page, or a folder's `tunel-app.toml`, tapped in the
-// explorer, opened as an app and framed on its own origin under a back bar,
-// with the App switch at the bar's right: on shows the app, off reads the
-// tapped file in the one reader.
-//
-// Four layers, each tested where it lives: the connection (signing, the
-// deadline, correlation, the boundary's refusal), the navigation model (which
-// answer belongs to which open), the views (the frame, its sandbox, the words),
-// and the app itself through `run()` with only the connection mocked (the way
-// in from the explorer, Back, and the automatic reopens). The page's own
-// address is set above so the frame's origin check sees what a phone sees.
+// Test each layer through its owner: connection signing, deadlines, correlation and
+// boundary refusals through real `Conn`, answer ownership through the navigation model,
+// and frame sandboxing and wording through the views. Test explorer entry, Back and
+// reopens through `run()` with only the connection mocked. Set the document URL to the
+// tunnel origin so frame-origin checks use the same origin relationship as a phone.
+import './helpers/jsdom-ranges.js';
 import { test, expect, vi, beforeEach, afterEach, describe } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -29,18 +23,20 @@ import {
 import { APP_REFUSAL_SENTENCE, type AppRefusal } from '../src/model/refusals.js';
 import {
   initialNavigation, openApp, reopenApp, appOpenSent, appReady, appRefused, appBoundaryRefused,
-  appUnanswered, closeApp, openFiles, openAppSource, closeAppSource, fileListing, fileWindow,
-  readWindow, readJump, readReleased, readerIdle, readUnanswered, filesError, openPath,
+  appUnanswered, closeApp, openFiles, showRendered, editorWindow, fileListing, fileWindow,
+  readWindow, readJump, readerIdle, readUnanswered, filesError,
 } from '../src/model/navigation.js';
+import { EDIT_MAX_BYTES } from '../src/model/editor-limits.js';
+import { mountEditor, langFor } from '../src/editor/editor.js';
+import { editorIn } from '../src/views/editor-screen.js';
 import type { AppScreenState, NavigationState, Transition } from '../src/model/types.js';
 
 const HERE = 'https://10.7.0.1:8443/';
 const ORIGIN = 'https://10.7.0.1:8600';
 const SCREEN = 'ab'.repeat(16);
 
-// ---------------------------------------------------------------------------
-// The connection is mocked for the app-level tests below; the connection's own
-// tests reach the real one through `importActual`.
+// App-level tests use the connection mock. Connection tests use `importActual` to
+// exercise the implementation.
 
 const mocks = vi.hoisted(() => ({
   onCb: undefined as ((e: ConnEvent) => void) | undefined,
@@ -49,6 +45,7 @@ const mocks = vi.hoisted(() => ({
   previews: [] as { modelId: string; path: string }[],
   reads: [] as { modelId: string; path: string; offset?: number }[],
   resolves: [] as { modelId: string; candidates: readonly string[]; nonce: string }[],
+  writes: [] as { modelId: string; path: string; uploadId: string; part: number; parts: number; baseSha256: string; text: string }[],
   resolveMode: 'sent' as 'sent' | 'false' | 'throw',
 }));
 
@@ -88,6 +85,11 @@ vi.mock('../src/conn.js', async () => {
       sendCloseApp(modelId: string, path: string, screen: string): void {
         mocks.closes.push({ modelId, path, screen });
       }
+      writeFits(): boolean { return true; }
+      sendWritePart(p: (typeof mocks.writes)[number]): string {
+        mocks.writes.push(p);
+        return `w${mocks.writes.length}`;
+      }
       hasPendingForget(): boolean { return false; }
       expandGap(): void {}
       dispose(): void {}
@@ -105,7 +107,7 @@ async function realConn(opts: { appOpenTimeoutMs?: number } = {}) {
   const conn = new Conn({
     keys: generateDeviceKeys(), cache: new TraceCache(16), connect: () => t, now: () => 1234, ...opts,
   });
-  // A session that encrypts nothing, so what goes out can be read back.
+  // Use identity encryption so sent frames can be inspected directly.
   const anyConn = conn as unknown as {
     session: unknown; transport: unknown; onTransport(b: Uint8Array): void;
   };
@@ -125,8 +127,6 @@ async function realConn(opts: { appOpenTimeoutMs?: number } = {}) {
   return { conn, events, frames, deliver };
 }
 
-// ---------------------------------------------------------------------------
-// Model helpers: an app screen opened from the explorer, its sends recorded.
 
 function opened(nonce = 'n1'): NavigationState {
   const files = openFiles(initialNavigation, 'm1', 'Programs/yearly').state;
@@ -146,8 +146,9 @@ const view = (over: Partial<AppScreenState> = {}): AppScreenState => ({
   generation: 1, returnTo: 'files', name: 'yearly', origin: ORIGIN, ...over,
 });
 
-/** Counts every assignment to a frame's `src`, whichever way it is written,
- *  and the order in which the sandbox and the source were set. */
+/** Observe both property and attribute writes to `src`, including their order relative
+ * to sandbox assignment.
+ */
 function watchFrames(): { srcSets: () => number; order: string[]; restore: () => void } {
   const order: string[] = [];
   let sets = 0;
@@ -178,8 +179,10 @@ function mount(): HTMLElement {
 }
 
 const noClose = {
-  onCloseApp: () => {}, onOpenAppSource: () => {}, onCloseAppSource: () => {},
+  onCloseApp: () => {},
   onReadWindow: () => {}, onReaderIdle: () => {}, onJumpTo: () => {},
+  onEditorBack: () => {}, onEditorSwitch: () => {}, onEditorDirty: () => {}, onEditorPath: () => {},
+  onEditorLink: () => {}, onEditorRetry: () => {}, onEditorConflict: () => {},
 };
 
 beforeEach(() => {
@@ -192,8 +195,6 @@ beforeEach(() => {
   mocks.resolveMode = 'sent';
 });
 
-// ---------------------------------------------------------------------------
-// The frame.
 
 describe('the frame', () => {
   test('the_frame_is_sandboxed_exactly_and_never_top_navigates', () => {
@@ -244,9 +245,9 @@ describe('the frame', () => {
     expect(isFramableAppOrigin(`https://10.7.0.1:${APP_PORT_HI}`, HERE)).toBe(true);
   });
 
-  // S8: the sandbox grants `allow-same-origin`, so tunel's own origin framed
-  // under it would hand an app the device's keys. Checked with tunel itself on
-  // a port inside the range, so the own-origin rule is what refuses it.
+  // The sandbox grants `allow-same-origin`, so framing tunel's own origin would expose
+  // device keys. Put tunel on a port inside the app range to isolate rejection by the
+  // own-origin check.
   test('tunel_s_own_origin_gets_no_frame', () => {
     const here = 'https://10.7.0.1:8600/';
     expect(isFramableAppOrigin('https://10.7.0.1:8600', here)).toBe(false);
@@ -281,14 +282,12 @@ describe('the frame', () => {
       const node = root.querySelector('iframe');
       expect(w.srcSets()).toBe(1);
 
-      // Already running: the frame keeps what it has.
       s = appOpenSent(reopenApp(s).state, SCREEN, 'n2');
       renderAppFrame(root, s.app!, noClose, HERE);
       s = ready(s, 'n2', false);
       renderAppFrame(root, s.app!, noClose, HERE);
       expect(w.srcSets()).toBe(1);
 
-      // Started afresh: the same node loads again.
       s = appOpenSent(reopenApp(s).state, SCREEN, 'n3');
       s = ready(s, 'n3', true);
       renderAppFrame(root, s.app!, noClose, HERE);
@@ -300,8 +299,6 @@ describe('the frame', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// The words.
 
 describe('the words', () => {
   test('each_refusal_reason_shows_its_sentence', () => {
@@ -319,7 +316,8 @@ describe('the words', () => {
       expect(line.getAttribute('data-app-state')).toBe('refused');
       expect(line.textContent).toBe(sentence.replace('{detail}', detail ?? ''));
       expect(root.querySelector('iframe')).toBeNull();
-      // Red, so it carries the 44px ×, and the × puts it away for good.
+      // Refusals require a 44px dismissal control whose dismissal persists across
+      // renders.
       const dismiss = line.querySelector('[data-dismiss]') as HTMLElement;
       expect(dismiss, reason).not.toBeNull();
       dismiss.click();
@@ -331,8 +329,8 @@ describe('the words', () => {
 
   test('start_failed_shows_its_detail_after_the_sentence_only_when_one_came', () => {
     const sandbox = 'The sandbox on the server is missing or out of date. Run the installer again at the desk.';
-    // Nonces of their own: the loop above dismissed its lines, and a
-    // dismissal lasts for the page's lifetime.
+    // Use distinct nonces because prior refusal dismissals persist for the page
+    // lifetime.
     let s = opened('n-sandbox');
     s = appRefused(s, {
       kind: 'app-refused', modelId: 'm1', path: 'Programs/yearly', nonce: 'n-sandbox',
@@ -342,7 +340,6 @@ describe('the words', () => {
     renderAppFrame(root, s.app!, noClose, HERE);
     expect(root.querySelector('[data-app-status]')?.textContent)
       .toBe(`The app's command could not be started. ${sandbox}`);
-    // Without a detail it reads exactly as it always has.
     const bare = mount();
     renderAppFrame(bare, view({ openNonce: 'n-bare', origin: undefined, refused: { reason: 'start-failed' } }), noClose, HERE);
     expect(bare.querySelector('[data-app-status]')?.textContent)
@@ -369,7 +366,7 @@ describe('the words', () => {
     expect(line.textContent).toBe('Starting yearly…');
     expect(line.classList.contains('is-pending')).toBe(true);
     expect(line.querySelector('[data-dismiss]')).toBeNull();
-    expect((root.querySelector('[data-app-back]') as HTMLElement).textContent).toBe('‹ Back');
+    expect((root.querySelector('[data-app-back]') as HTMLElement).textContent).toBe('Back');
     expect((root.querySelector('[data-app-title]') as HTMLElement).textContent).toBe('yearly');
   });
 
@@ -385,8 +382,8 @@ describe('the words', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// The connection and the model: which answer belongs to which open.
+// Verify which app-open answer belongs to the current request at both connection and
+// model boundaries.
 
 describe('answers', () => {
   afterEach(() => { vi.useRealTimers(); });
@@ -416,7 +413,7 @@ describe('answers', () => {
 
   test('a_boundary_refusal_ends_the_wait_with_its_sentence', async () => {
     vi.useFakeTimers();
-    // On `control`, where a refusal naming no session the registry holds lands.
+    // A refusal for a session absent from the registry arrives on `control`.
     const a = await realConn();
     const n1 = a.conn.sendOpenApp('m1', 'Programs/yearly', SCREEN);
     a.deliver({ type: 'refused', seq: 9, body: { command: 'open_app', because: 'stale' } });
@@ -427,7 +424,7 @@ describe('answers', () => {
     expect(a.events.some((e) => e.kind === 'app-unanswered')).toBe(false);
     a.conn.dispose();
 
-    // In the session's trace, where a refusal naming a real session lands.
+    // A refusal naming a registered session arrives in its trace channel.
     const b = await realConn();
     const n2 = b.conn.sendOpenApp('m1', 'Programs/yearly', SCREEN);
     b.deliver({
@@ -444,7 +441,6 @@ describe('answers', () => {
     });
     b.conn.dispose();
 
-    // On screen, in the landing's own words for the reason.
     const s = appBoundaryRefused(opened('n1'), {
       kind: 'app-refused-boundary', modelId: 'm1', path: 'Programs/yearly', nonce: 'n1', reason: 'stale',
     }).state;
@@ -457,7 +453,6 @@ describe('answers', () => {
   });
 
   test('an_answer_for_an_older_open_is_ignored', async () => {
-    // The model: an answer naming anything but the newest send changes nothing.
     const s = appOpenSent(reopenApp(opened('n1')).state, SCREEN, 'n2');
     expect(ready(s, 'n1', true)).toBe(s);
     expect(appRefused(s, {
@@ -468,7 +463,6 @@ describe('answers', () => {
     }).state).toBe(s);
     expect(ready(s, 'n2', true).app?.origin).toBe(ORIGIN);
 
-    // The connection: a superseded open's answer is swallowed.
     const { conn, events, deliver } = await realConn();
     const old = conn.sendOpenApp('m1', 'Programs/yearly', SCREEN);
     const now = conn.sendOpenApp('m1', 'Programs/yearly', SCREEN);
@@ -502,7 +496,6 @@ describe('answers', () => {
   });
 
   test('back_sends_close_app_with_the_screen_and_returns_where_it_came_from', async () => {
-    // The model: Back names the screen, and the explorer is still underneath.
     const s = opened('n1');
     const t = closeApp(s);
     expect(t.effects).toEqual([{ kind: 'send-close-app', modelId: 'm1', path: 'Programs/yearly', screen: SCREEN }]);
@@ -510,7 +503,6 @@ describe('answers', () => {
     expect(t.state.files?.modelId).toBe('m1');
     expect(s.app?.returnTo).toBe('files');
 
-    // The wire: unsigned, the three names and nothing else.
     const { conn, frames } = await realConn();
     conn.sendCloseApp('m1', 'Programs/yearly', SCREEN);
     const f = frames()[0]!;
@@ -535,13 +527,12 @@ describe('answers', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// The way in, from the explorer: tapping the row is the whole of it.
 
 describe('tapping opens the app', () => {
+  // Tapping an app-capable file must open the app view directly.
   const entry = (name: string, kind = 'file', size = 100) => ({ name, kind, size, modified: 0 });
   const handlers = () => ({
-    onListDir: vi.fn(), onReadFile: vi.fn(), onJumpTo: vi.fn(), onReadWindow: vi.fn(),
+    onListDir: vi.fn(), onOpenFile: vi.fn(), onReaderBack: vi.fn(), onJumpTo: vi.fn(), onReadWindow: vi.fn(),
     onReaderIdle: vi.fn(), onOpenPath: vi.fn(), onCloseFiles: vi.fn(), onPreview: vi.fn(),
     onOpenApp: vi.fn(),
   }) satisfies FilesHandlers;
@@ -551,7 +542,6 @@ describe('tapping opens the app', () => {
   const tapRow = (root: HTMLElement, name: string): void =>
     (root.querySelector(`[data-entry="${name}"] .rowhit`) as HTMLElement).click();
 
-  // The operator: "simply tapping the file opens the app view."
   test('tapping_an_html_row_opens_the_app', () => {
     const h = handlers();
     const root = mount();
@@ -563,7 +553,7 @@ describe('tapping opens the app', () => {
       ['m1', 'Programs/yearly/old.HTM'],
     ]);
     expect(h.onPreview).not.toHaveBeenCalled();
-    expect(h.onReadFile).not.toHaveBeenCalled();
+    expect(h.onOpenFile).not.toHaveBeenCalled();
   });
 
   test('tapping_tunel_app_toml_opens_the_app_with_the_row_path', () => {
@@ -572,8 +562,7 @@ describe('tapping opens the app', () => {
     renderFiles(root, filesView([entry('app', 'dir'), entry('tunel-app.toml', 'file', 214)]), h, 0);
     tapRow(root, 'tunel-app.toml');
     expect(h.onOpenApp.mock.calls).toEqual([['m1', 'Programs/yearly/tunel-app.toml']]);
-    expect(h.onReadFile).not.toHaveBeenCalled();
-    // A folder that happens to carry the name is still a folder.
+    expect(h.onOpenFile).not.toHaveBeenCalled();
     const g = handlers();
     const other = mount();
     renderFiles(other, filesView([entry('tunel-app.toml', 'dir')]), g, 0);
@@ -590,7 +579,6 @@ describe('tapping opens the app', () => {
     expect(root.querySelector('[data-open-app]')).toBeNull();
     expect(root.querySelector('[data-open-app-row]')).toBeNull();
     expect(root.textContent).not.toContain('Open as app');
-    // Every row is one stretched control and nothing else.
     for (const row of root.querySelectorAll('[data-entry]')) {
       expect(row.querySelectorAll('button'), row.getAttribute('data-entry') ?? '').toHaveLength(1);
     }
@@ -603,13 +591,11 @@ describe('tapping opens the app', () => {
     tapRow(root, 'paper.pdf');
     expect(h.onPreview).toHaveBeenCalledWith('m1', 'Programs/yearly/paper.pdf', 1_887_437);
     tapRow(root, 'notes.md');
-    expect(h.onReadFile).toHaveBeenCalledWith('m1', 'Programs/yearly/notes.md', 0);
+    expect(h.onOpenFile).toHaveBeenCalledWith('m1', 'Programs/yearly/notes.md');
     expect(h.onOpenApp).not.toHaveBeenCalled();
   });
 });
 
-// ---------------------------------------------------------------------------
-// The app itself, through `run()`.
 
 const ROW: ModelRow = {
   id: 'm1', state: 'running', last_activity: 1_700_000_000_000, dir: '/home/op/work',
@@ -626,9 +612,6 @@ const LISTING = [
   { name: 'tunel-app.toml', kind: 'file', size: 9, modified: 1 },
 ];
 
-/** A running app, the explorer open on a folder holding a manifest and a
- *  page, and the app opened by tapping one of their rows (`row`, the manifest
- *  by default). Returns the root and the screen the open named. */
 async function openAppFromFiles(row = 'tunel-app.toml'): Promise<{ root: HTMLElement; screen: string }> {
   document.body.innerHTML = '<div id="app"></div>';
   const { run, initialStartup } = await import('../src/app.js');
@@ -636,7 +619,10 @@ async function openAppFromFiles(row = 'tunel-app.toml'): Promise<{ root: HTMLEle
   const root = mount();
   const keys = generateDeviceKeys();
   const state = { serverPubHex: 'ab'.repeat(32), deviceId: keys.deviceId, wsUrl: 'wss://10.7.0.1/ws' };
-  running = await run(state, keys, new TraceCache(512), root);
+  // The editor module from source, as the walkthrough uses it.
+  running = await run(state, keys, new TraceCache(512), root, {
+    loadEditor: () => Promise.resolve({ mountEditor, langFor }),
+  });
   mocks.onCb!({ kind: 'status', state: 'live' });
   mocks.onCb!({ kind: 'frame', frame: modelsFrame([ROW]) });
   await vi.waitFor(() => expect(root.querySelector('[data-resident-open="m1"]')).not.toBeNull());
@@ -647,9 +633,8 @@ async function openAppFromFiles(row = 'tunel-app.toml'): Promise<{ root: HTMLEle
   (root.querySelector(`[data-entry="${row}"] .rowhit`) as HTMLElement).click();
   expect(root.querySelector('[data-app-shell]')).not.toBeNull();
   expect(mocks.opens).toHaveLength(1);
-  // The explorer's own reads are behind it; what is recorded from here on is
-  // the app screen's.
   mocks.reads = [];
+  mocks.writes = [];
   return { root, screen: mocks.opens[0]!.screen };
 }
 
@@ -689,15 +674,14 @@ describe('the app screen in the app', () => {
     document.dispatchEvent(new Event('visibilitychange'));
     expect(mocks.opens).toHaveLength(2);
     expect(mocks.opens[1]).toMatchObject({ modelId: 'm1', path: MANIFEST_ROW, screen });
-    // The frame stays while the reopen is out, and the answer to the reopen —
-    // not the first open's — is the one that counts.
+    // Keep the frame while reopening, but accept only the reopen's nonce. A stale
+    // first-open answer must not reload it.
     expect(root.querySelector('iframe[data-app-frame]')).toBe(frame);
     answer('o1', true);
     expect(frame.getAttribute('data-app-generation')).toBe('1');
     answer('o2', true);
     expect(root.querySelector('iframe[data-app-frame]')).toBe(frame);
     expect(frame.getAttribute('data-app-generation')).toBe('2');
-    // Back after the automatic reopen still closes this screen.
     (root.querySelector('[data-app-back]') as HTMLElement).click();
     expect(mocks.closes).toEqual([{ modelId: 'm1', path: MANIFEST_ROW, screen }]);
   });
@@ -710,17 +694,16 @@ describe('the app screen in the app', () => {
     mocks.onCb!({ kind: 'status', state: 'live' });
     expect(mocks.opens).toHaveLength(2);
     expect(mocks.opens[1]).toMatchObject({ modelId: 'm1', path: MANIFEST_ROW, screen });
-    // The reconnect's own answer is the one accepted: the frame reloads.
     answer('o2', true);
     expect(root.querySelector('iframe[data-app-frame]')?.getAttribute('data-app-generation')).toBe('2');
-    // Live again without a loss in between is not a reconnect.
+    // Repeated live status without an intervening loss must not trigger another reopen.
     mocks.onCb!({ kind: 'status', state: 'live' });
     expect(mocks.opens).toHaveLength(2);
   });
 
-  // A phone pocketed long enough for the socket to drop comes back to the page
-  // before the link does. The return must not send into a dead link; the
-  // reconnect is what reopens, once.
+  // Page visibility can return before a disconnected phone reconnects. Defer the reopen
+  // until the link returns so visibility does not send into a dead transport or
+  // duplicate the reconnect open.
   test('returning_to_the_page_while_the_link_is_down_waits_for_the_link', async () => {
     const { root, screen } = await openAppFromFiles();
     answer('o1', true);
@@ -761,17 +744,13 @@ describe('the app screen in the app', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// The App switch: the page's own text, read in the one reader, with the app
-// kept.
-//
-// The operator: "I think a toggle is better than a button. And I think the
-// better experience is to open the app first with the toggle on. And then if
-// you turn it off, then it shows the source. And of course, only for those
-// files that can actually be app." What only a phone can show — an answer
-// typed into the app still there after the switch goes off and on — rests on
-// the frame node and its `src` surviving, which is what these assert; the
-// WebKit story types into a real page.
+// Open app-capable files with the App switch on. Off reads source while retaining the
+// app frame. Keep both the frame node and `src` unchanged across toggles to preserve
+// typed app state. Unit tests inspect that prerequisite. The WebKit story types into a
+// real page to verify retained input.
+// Use a toggle for app-capable files: open the app with it on and show source when off.
+// Pages and app manifests
+// qualify through `opensAsApp`. Other files continue to use the reader or PDF handoff.
 
 const sourcePane = (root: HTMLElement): HTMLElement | null =>
   root.querySelector('[data-app-source-pane]');
@@ -779,20 +758,20 @@ const appShellOf = (root: HTMLElement): HTMLElement =>
   root.querySelector('[data-app-shell]') as HTMLElement;
 const tap = (root: HTMLElement, sel: string): void =>
   (root.querySelector(sel) as HTMLElement).click();
-/** The one App switch on screen. Exactly one, so a selector never picks a
- *  hidden twin. */
+/** The helper requires exactly one switch so queries cannot select a hidden duplicate.
+ */
 function appSwitch(root: HTMLElement): HTMLInputElement {
   const all = root.querySelectorAll('[data-app-switch]');
   expect(all).toHaveLength(1);
   return all[0] as HTMLInputElement;
 }
-/** Nothing between `node` and the document is `hidden`. */
+/** Check hidden ancestors as well as the node because a child can lack `hidden` inside a
+ * hidden pane.
+ */
 function shown(node: Element | null): boolean {
   for (let n = node as HTMLElement | null; n; n = n.parentElement) if (n.hidden) return false;
   return node !== null;
 }
-/** Turns the switch off (the source) or on (the app), from the other state,
- *  as a finger does: a click on the checkbox. */
 function appOff(root: HTMLElement): void {
   const s = appSwitch(root);
   expect(s.checked).toBe(true);
@@ -812,12 +791,17 @@ function giveGeometry(node: HTMLElement, m: Record<string, number>): void {
   for (const [k, v] of Object.entries(m)) Object.defineProperty(node, k, { value: v, configurable: true });
 }
 
+/** The editor holding the page, once the bundle has loaded and the page arrived. */
+async function sourceEditor(root: HTMLElement) {
+  await vi.waitFor(() => expect(editorIn(root, 'm1', PAGE)).not.toBeNull());
+  return editorIn(root, 'm1', PAGE)!;
+}
+
 describe('the App switch', () => {
   test('the_switch_is_on_at_opening_labelled_app_at_the_right_of_the_bar', async () => {
     const { root } = await openAppFromFiles('page.html');
     answer('o1', true);
     const sw = appSwitch(root);
-    // A real checkbox with the switch role, on: the app is what is shown.
     expect(sw.tagName).toBe('INPUT');
     expect(sw.type).toBe('checkbox');
     expect(sw.getAttribute('role')).toBe('switch');
@@ -825,12 +809,10 @@ describe('the App switch', () => {
     expect(shown(sw)).toBe(true);
     const label = sw.closest('label') as HTMLLabelElement;
     expect(label.textContent).toBe('App');
-    // The Scripts switch's own drawing: the track and its knob beside the word.
     expect(label.querySelector('.scripts-track .scripts-knob')).not.toBeNull();
     const bar = sw.closest('.filesnav') as HTMLElement;
     expect(bar.firstElementChild?.hasAttribute('data-app-back')).toBe(true);
     expect(bar.lastElementChild?.contains(sw)).toBe(true);
-    // No Source button, and no second Back.
     expect(root.querySelector('[data-app-source]')).toBeNull();
     expect(root.querySelector('[data-app-source-back]')).toBeNull();
     expect(bar.querySelector('.btn')).toBeNull();
@@ -838,7 +820,7 @@ describe('the App switch', () => {
     expect(root.querySelectorAll('[data-app-back]')).toHaveLength(1);
   });
 
-  test('turning_it_off_shows_the_source_on_the_same_frame_and_on_returns_to_the_app', async () => {
+  test('turning_it_off_shows_the_page_in_the_editor_on_the_same_frame_and_on_returns_to_the_app', async () => {
     const w = watchFrames();
     try {
       const { root } = await openAppFromFiles('page.html');
@@ -850,42 +832,60 @@ describe('the App switch', () => {
 
       appOff(root);
       expect(mocks.reads).toEqual([{ modelId: 'm1', path: PAGE, offset: 0 }]);
-      pageWindow(0, '<h1>Exercise</h1>\n<input id="answer">\n', 40);
+      // The editor loads the whole file: it asks for the next window itself.
+      pageWindow(0, '<h1>Exercise</h1>\n', 40);
+      expect(mocks.reads.at(-1)).toEqual({ modelId: 'm1', path: PAGE, offset: 18 });
+      pageWindow(18, '<input id="answer">\n', 38);
+      const editor = await sourceEditor(root);
+      expect(editor.text()).toBe('<h1>Exercise</h1>\n<input id="answer">\n');
       const pane = sourcePane(root)!;
-      expect(pane.querySelector(`[data-reader="${PAGE}"]`)?.textContent).toContain('<input id="answer">');
-      // Off now, and still the one switch, on screen above the reader.
+      expect(pane.querySelectorAll('[data-app-bar]')).toHaveLength(1);
       expect(appSwitch(root).checked).toBe(false);
       expect(shown(appSwitch(root))).toBe(true);
       expect(shown(root.querySelector('[data-app-back]'))).toBe(true);
-      expect(root.querySelector('[data-app-source-back]')).toBeNull();
-      // The app is hidden, never removed.
+      // Retain the connected frame while hidden so toggling back preserves app state.
       expect(appShellOf(root).hidden).toBe(true);
       expect(root.querySelector('iframe[data-app-frame]')).toBe(frame);
       expect(frame.isConnected).toBe(true);
-      // A redraw leaves the reader where it is.
       mocks.onCb!({ kind: 'frame', frame: modelsFrame([{ ...ROW, last_activity: ROW.last_activity + 1 }]) });
       expect(sourcePane(root)).toBe(pane);
-      expect(appSwitch(root).checked).toBe(false);
+      expect(editorIn(root, 'm1', PAGE)).toBe(editor);
 
+      // On, with nothing typed: no save, the app at once.
       appOn(root);
+      expect(mocks.writes).toEqual([]);
       expect(sourcePane(root)).toBeNull();
       expect(appShellOf(root).hidden).toBe(false);
       expect(appSwitch(root).checked).toBe(true);
-      expect(shown(appSwitch(root))).toBe(true);
       expect(root.querySelector('iframe[data-app-frame]')).toBe(frame);
       expect(frame.getAttribute('src')).toBe(src);
       expect(w.srcSets()).toBe(1);
       expect((root.querySelector('[data-app-title]') as HTMLElement).textContent).toBe('yearly');
-      expect(root.querySelector('[data-reader]')).toBeNull();
+      expect(root.querySelector('[data-editor-host]')).toBeNull();
       expect(root.querySelector('[data-files-shell]')).toBeNull();
-      // The app is still running: nothing was closed.
       expect(mocks.closes).toEqual([]);
-      // And off asks afresh the next time.
       appOff(root);
-      expect(mocks.reads).toHaveLength(2);
+      expect(mocks.reads.at(-1)).toEqual({ modelId: 'm1', path: PAGE, offset: 0 });
     } finally {
       w.restore();
     }
+  });
+
+  test('turning_it_on_after_an_edit_saves_the_page_first', async () => {
+    const { root } = await openAppFromFiles('page.html');
+    answer('o1', true);
+    appOff(root);
+    pageWindow(0, '<p>hello</p>\n', 13);
+    const editor = await sourceEditor(root);
+    editor.insertAtCursor('<!-- note -->');
+    appOn(root);
+    expect(mocks.writes).toHaveLength(1);
+    expect(mocks.writes[0]).toMatchObject({ modelId: 'm1', path: PAGE, part: 0, parts: 1, text: '<!-- note --><p>hello</p>\n' });
+    // The leave waits for the answer, on the source, read-only.
+    expect(sourcePane(root)).not.toBeNull();
+    mocks.onCb!({ kind: 'file-write', modelId: 'm1', path: PAGE, uploadId: mocks.writes[0]!.uploadId, part: 0, outcome: 'saved' });
+    expect(sourcePane(root)).toBeNull();
+    expect(appSwitch(root).checked).toBe(true);
   });
 
   test('back_leaves_the_app_with_the_switch_on', async () => {
@@ -904,56 +904,81 @@ describe('the App switch', () => {
       .toEqual(['page.html', 'tunel-app.toml']);
   });
 
-  // ‹ Back is the way out of the app in either state: with the source shown it
-  // does not step back to the app, it leaves.
-  test('back_leaves_the_app_with_the_switch_off', async () => {
+  // Back exits the app even while source is shown. It must not require an extra step
+  // through app mode, and it saves an edit first.
+  test('back_leaves_the_app_with_the_switch_off_and_saves_first', async () => {
     const { root, screen } = await openAppFromFiles('page.html');
     answer('o1', true);
     appOff(root);
     pageWindow(0, '<p>hello</p>\n', 13);
+    const editor = await sourceEditor(root);
     const back = root.querySelector('[data-app-back]') as HTMLElement;
     expect(shown(back)).toBe(true);
-    expect(back.textContent).toBe('‹ Back');
+    expect(back.textContent).toBe('Back');
+    editor.insertAtCursor('x');
     back.click();
+    expect(mocks.writes).toHaveLength(1);
+    expect(mocks.closes).toEqual([]);
+    mocks.onCb!({ kind: 'file-write', modelId: 'm1', path: PAGE, uploadId: mocks.writes[0]!.uploadId, part: 0, outcome: 'saved' });
     expect(mocks.closes).toEqual([{ modelId: 'm1', path: PAGE, screen }]);
     expect(root.querySelector('[data-app-shell]')).toBeNull();
     expect(sourcePane(root)).toBeNull();
     expect(root.querySelector('[data-app-switch]')).toBeNull();
     const files = root.querySelector('[data-files-shell]') as HTMLElement;
     expect(files.getAttribute('data-files-mode')).toBe('listing');
-    expect(root.querySelector('[data-reader]')).toBeNull();
+    expect(root.querySelector('[data-editor-host]')).toBeNull();
   });
 
-  // The knob is the navigation state's, never the finger's: a native checkbox
-  // moves the moment it is tapped, and left there it would draw a state the
-  // screen is not in.
+  test('back_with_the_switch_off_and_nothing_typed_leaves_at_once', async () => {
+    const { root, screen } = await openAppFromFiles('page.html');
+    answer('o1', true);
+    appOff(root);
+    pageWindow(0, '<p>hello</p>\n', 13);
+    await sourceEditor(root);
+    tap(root, '[data-app-back]');
+    expect(mocks.writes).toEqual([]);
+    expect(mocks.closes).toEqual([{ modelId: 'm1', path: PAGE, screen }]);
+    expect(root.querySelector('[data-files-shell]')?.getAttribute('data-files-mode')).toBe('listing');
+  });
+
+  // Reset native checkbox changes until navigation state updates. Otherwise the switch
+  // could display source mode while the app is still visible.
   test('the_switch_follows_the_state_not_the_tap', () => {
     const root = mount();
     const app = ready(opened('n1'), 'n1', true).app!;
-    const asked: string[] = [];
-    const h = {
-      ...noClose,
-      onOpenAppSource: () => { asked.push('source'); },
-      onCloseAppSource: () => { asked.push('app'); },
-    };
+    const asked: boolean[] = [];
+    const h = { ...noClose, onEditorSwitch: (on: boolean) => { asked.push(on); } };
     renderAppFrame(root, app, h, HERE);
     appSwitch(root).click();
-    // Asked, and nothing redrew: still on.
-    expect(asked).toEqual(['source']);
+    expect(asked).toEqual([false]);
     expect(appSwitch(root).checked).toBe(true);
     expect(sourcePane(root)).toBeNull();
-    // The state says the source: off, whatever was last tapped.
     renderAppFrame(root, { ...app, source: { loading: true } }, h, HERE);
     expect(appSwitch(root).checked).toBe(false);
     appSwitch(root).click();
-    expect(asked).toEqual(['source', 'app']);
+    expect(asked).toEqual([false, true]);
     expect(appSwitch(root).checked).toBe(false);
     expect(sourcePane(root)).not.toBeNull();
-    // And back to the app when the state says so.
     renderAppFrame(root, app, h, HERE);
     expect(appSwitch(root).checked).toBe(true);
     expect(sourcePane(root)).toBeNull();
     expect(appShellOf(root).hidden).toBe(false);
+  });
+
+  test('a_page_too_large_to_edit_is_read_in_the_reader_and_on_closes_it', async () => {
+    const { root } = await openAppFromFiles('page.html');
+    answer('o1', true);
+    appOff(root);
+    pageWindow(0, '<p>big</p>\n', EDIT_MAX_BYTES + 1);
+    const pane = sourcePane(root)!;
+    expect(pane.querySelector(`[data-reader="${PAGE}"]`)?.textContent).toContain('<p>big</p>');
+    expect(pane.querySelector('[data-too-large-to-edit]')?.textContent).toBe('This file is too large to edit on the phone.');
+    expect(root.querySelector('[data-editor-host]')).toBeNull();
+    expect(appSwitch(root).checked).toBe(false);
+    appOn(root);
+    expect(sourcePane(root)).toBeNull();
+    expect(appShellOf(root).hidden).toBe(false);
+    expect(appSwitch(root).checked).toBe(true);
   });
 
   test('a_refused_source_and_a_late_answer_leave_the_switch_consistent', async () => {
@@ -964,63 +989,18 @@ describe('the App switch', () => {
       kind: 'file-window', modelId: 'm1', path: PAGE, total: 5_000_000, offset: 0, length: 0, text: '',
       refused: 'too_large',
     });
-    // Refused: the source is still what is shown, so the switch stays off.
-    expect(sourcePane(root)).not.toBeNull();
+    expect(sourcePane(root)!.querySelector('[data-reader-refused="too_large"]')?.textContent)
+      .toBe('This file is too large for the reader to open.');
     expect(appSwitch(root).checked).toBe(false);
     appOn(root);
     appOff(root);
     appOn(root);
-    // A late answer for the source just put away lands nowhere: still on.
+    // Ignore a late source answer once source is closed so app mode stays selected.
     pageWindow(0, '<p>late</p>\n', 12);
     mocks.onCb!({ kind: 'read-unanswered', modelId: 'm1', path: PAGE });
     expect(sourcePane(root)).toBeNull();
     expect(appShellOf(root).hidden).toBe(false);
     expect(appSwitch(root).checked).toBe(true);
-  });
-
-  test('source_loads_further_windows_when_scrolled', async () => {
-    const { root } = await openAppFromFiles('page.html');
-    answer('o1', true);
-    appOff(root);
-    const first = `${'<p>first window</p>\n'.repeat(5)}`;
-    pageWindow(0, first, 300);
-    const sc = sourcePane(root)!.querySelector('[data-reader-scroll]') as HTMLElement;
-    giveGeometry(sc, { clientHeight: 600, scrollHeight: 2000, scrollTop: 1500 });
-    sc.dispatchEvent(new Event('scroll'));
-    expect(mocks.reads.at(-1)).toEqual({ modelId: 'm1', path: PAGE, offset: first.length });
-    // Asked for, and said so, at the end it was asked for.
-    expect(sc.querySelector('[data-reader-loading]')).not.toBeNull();
-    const second = '<p>second window</p>\n';
-    pageWindow(first.length, second, 300);
-    expect(sc.textContent).toContain('second window');
-    expect(sc.textContent).toContain('first window');
-    // Still near the bottom, so the reader goes on from where the span now ends.
-    expect(mocks.reads.at(-1)).toEqual({ modelId: 'm1', path: PAGE, offset: first.length + second.length });
-  });
-
-  test('source_shows_a_refusal_and_a_silence', async () => {
-    const { root } = await openAppFromFiles('page.html');
-    answer('o1', true);
-    appOff(root);
-    mocks.onCb!({
-      kind: 'file-window', modelId: 'm1', path: PAGE, total: 5_000_000, offset: 0, length: 0, text: '',
-      refused: 'too_large',
-    });
-    expect(sourcePane(root)!.querySelector('[data-reader-refused="too_large"]')?.textContent)
-      .toBe('This file is too large for the reader to open.');
-
-    appOn(root);
-    appOff(root);
-    mocks.onCb!({ kind: 'read-unanswered', modelId: 'm1', path: PAGE });
-    const pane = sourcePane(root)!;
-    const line = pane.querySelector('[data-app-source-error]') as HTMLElement;
-    expect(line.textContent).toContain('Nothing came back from that read. Ask for it again.');
-    // Nothing is in flight any more, so nothing says it is loading.
-    expect(pane.querySelector('[data-reader-loading]')).toBeNull();
-    // Red, so it carries the ×, and the × puts it away through redraws.
-    tap(line, '[data-dismiss]');
-    mocks.onCb!({ kind: 'frame', frame: modelsFrame([{ ...ROW, last_activity: ROW.last_activity + 2 }]) });
-    expect(pane.querySelector('[data-app-source-error]')).toBeNull();
   });
 
   test('a_late_source_answer_after_closing_is_ignored', async () => {
@@ -1033,34 +1013,29 @@ describe('the App switch', () => {
     expect(sourcePane(root)).toBeNull();
     expect(root.querySelector('[data-reader]')).toBeNull();
     expect(appShellOf(root).hidden).toBe(false);
-    // Nor did it land on the listing underneath.
     tap(root, '[data-app-back]');
     expect(root.querySelector('[data-files-shell]')?.getAttribute('data-files-mode')).toBe('listing');
     expect(root.querySelector('[data-files-error]')).toBeNull();
 
-    // The model, directly: the answer hands the same state back.
     const t = openApp(fileListing(openFiles(initialNavigation, 'm1', 'Programs/yearly').state, {
       kind: 'file-listing', modelId: 'm1', path: 'Programs/yearly', entries: LISTING,
     }).state, 'm1', PAGE, SCREEN).state;
-    const closed = closeAppSource(openAppSource(t).state).state;
-    expect(closed.app?.source).toBeUndefined();
+    const closed = showRendered(showRendered(t, false).state, true, { dirty: false, text: '', save: null }).state;
+    expect(closed.editor).toBeUndefined();
     expect(fileWindow(closed, {
       kind: 'file-window', modelId: 'm1', path: PAGE, total: 12, offset: 0, length: 12, text: '<p>late</p>\n',
     }).state).toBe(closed);
     expect(readUnanswered(closed, { kind: 'read-unanswered', modelId: 'm1', path: PAGE }).state).toBe(closed);
   });
 
-  // The read Source sent can still be out when the app screen it was for is
-  // gone: Source, Back, Back. Its answer, its silence or its queued follow-up
-  // must not reach the listing the operator is now standing on.
+  // A source read can finish after source and app screens close. Ignore its answer,
+  // timeout and queued follow-up so they cannot replace the explorer listing.
   test('a_late_source_answer_after_closing_the_app_is_ignored', async () => {
     const { root } = await openAppFromFiles('page.html');
     answer('o1', true);
     appOff(root);
     appOn(root);
     tap(root, '[data-app-back]');
-    // In the order the connection raises them: the first read's answer, which
-    // releases a follow-up queued behind it, then that follow-up's silence.
     pageWindow(0, '<p>late</p>\n', 12);
     mocks.onCb!({ kind: 'read-queue-released', modelId: 'm1', path: PAGE, offset: 12 });
     mocks.onCb!({ kind: 'read-unanswered', modelId: 'm1', path: PAGE });
@@ -1069,23 +1044,6 @@ describe('the App switch', () => {
     expect(root.querySelector('[data-reader]')).toBeNull();
     expect(root.querySelector('[data-files-error]')).toBeNull();
     expect(files.textContent).not.toContain('Loading');
-
-    // The model: nothing lands, and nothing is remembered as where the
-    // explorer was.
-    const listed = fileListing(openFiles(initialNavigation, 'm1', 'Programs/yearly').state, {
-      kind: 'file-listing', modelId: 'm1', path: 'Programs/yearly', entries: LISTING,
-    }).state;
-    const withApp = appOpenSent(openApp(listed, 'm1', PAGE, SCREEN).state, SCREEN, 'n1');
-    const gone = closeApp(closeAppSource(openAppSource(withApp).state).state).state;
-    const late = fileWindow(gone, {
-      kind: 'file-window', modelId: 'm1', path: PAGE, total: 12, offset: 0, length: 12, text: '<p>late</p>\n',
-    });
-    expect(late.state.files).toBe(listed.files);
-    expect(late.effects).toEqual([]);
-    expect(readUnanswered(gone, { kind: 'read-unanswered', modelId: 'm1', path: PAGE }).state.files)
-      .toBe(listed.files);
-    expect(readReleased(gone, { kind: 'read-queue-released', modelId: 'm1', path: PAGE }).state.files)
-      .toBe(listed.files);
   });
 
   test('an_unreadable_source_answer_after_closing_source_is_ignored', async () => {
@@ -1100,69 +1058,40 @@ describe('the App switch', () => {
       tap(root, '[data-app-back]');
       expect(root.querySelector('[data-files-shell]')?.getAttribute('data-files-mode')).toBe('listing');
       expect(root.querySelector('[data-files-error]')).toBeNull();
-
-      const listed = fileListing(openFiles(initialNavigation, 'm1', 'Programs/yearly').state, {
-        kind: 'file-listing', modelId: 'm1', path: 'Programs/yearly', entries: LISTING,
-      }).state;
-      const withApp = appOpenSent(openApp(listed, 'm1', PAGE, SCREEN).state, SCREEN, 'n1');
-      const closed = closeAppSource(openAppSource(withApp).state).state;
-      expect(filesError(closed).state.files).toBe(listed.files);
-      expect(closeApp(filesError(closed).state).state.files?.error).toBeUndefined();
       expect(diagnostic.mock.calls).toEqual([['a file window could not be read: bad']]);
     } finally {
       diagnostic.mockRestore();
     }
   });
 
-  // A new ask from the explorer supersedes the old read on the wire, so the
-  // explorer's own answers land again — including for the same page, read as
-  // text from a typed path.
-  test('an_explorer_ask_after_a_closed_source_takes_its_answers_again', () => {
-    const listed = fileListing(openFiles(initialNavigation, 'm1', 'Programs/yearly').state, {
-      kind: 'file-listing', modelId: 'm1', path: 'Programs/yearly', entries: LISTING,
-    }).state;
-    const withApp = appOpenSent(openApp(listed, 'm1', PAGE, SCREEN).state, SCREEN, 'n1');
-    const gone = closeApp(closeAppSource(openAppSource(withApp).state).state).state;
-    const asked = openPath(gone, 'm1', PAGE).state;
-    const landed = fileWindow(asked, {
-      kind: 'file-window', modelId: 'm1', path: PAGE, total: 12, offset: 0, length: 12, text: '<p>text</p>\n',
-    }).state;
-    expect(landed.files?.file?.path).toBe(PAGE);
-    // And an unreadable answer to that ask is the explorer's too.
-    expect(filesError(openPath(gone, 'm1', PAGE).state).state.files?.error).toBe('That answer could not be read.');
-  });
-
-  test('source_never_changes_the_listing_underneath', () => {
+  // The reader fallback over the app routes its windows to `app.source`,
+  // never to the listing Back must restore.
+  test('source_too_large_to_edit_never_changes_the_listing_underneath', () => {
     const listed = fileListing(openFiles(initialNavigation, 'm1', 'Programs/yearly').state, {
       kind: 'file-listing', modelId: 'm1', path: 'Programs/yearly', entries: LISTING,
     }).state;
     let s = appOpenSent(openApp(listed, 'm1', PAGE, SCREEN).state, SCREEN, 'n1');
     const listing = s.files;
-    expect(listing?.entries).toHaveLength(2);
-
-    const opened = openAppSource(s);
+    const opened = showRendered(s, false);
     expect(opened.effects).toEqual([{ kind: 'send-read', modelId: 'm1', path: PAGE, offset: 0 }]);
-    s = opened.state;
-    expect(s.app?.source).toEqual({ loading: true });
+    s = editorWindow(opened.state, {
+      kind: 'file-window', modelId: 'm1', path: PAGE, total: EDIT_MAX_BYTES + 300, offset: 0, length: 100, text: 'a'.repeat(100),
+    }).state;
+    expect(s.editor).toBeUndefined();
+    expect(s.app?.source?.file?.tooLargeToEdit).toBe(true);
     expect(s.files).toBe(listing);
-
     const win = (offset: number, ch: string, refused?: string) => (x: NavigationState) => fileWindow(x, {
-      kind: 'file-window', modelId: 'm1', path: PAGE, total: 300, offset,
+      kind: 'file-window', modelId: 'm1', path: PAGE, total: EDIT_MAX_BYTES + 300, offset,
       length: refused ? 0 : 100, text: refused ? '' : ch.repeat(100), ...(refused ? { refused } : {}),
     });
     const steps: [string, (x: NavigationState) => Transition<NavigationState>][] = [
-      ['the first window', win(0, 'a')],
       ['a refill asked for', (x) => readWindow(x, { modelId: 'm1', path: PAGE, offset: 100 })],
-      ['a queued window released', (x) => readReleased(x, {
-        kind: 'read-queue-released', modelId: 'm1', path: PAGE, offset: 100,
-      })],
       ['the next window', win(100, 'b')],
       ['the reader at rest', (x) => readerIdle(x, {
         modelId: 'm1', path: PAGE, keepNear: 'top', heights: [{ offset: 0, height: 40 }],
       })],
       ['a jump', (x) => readJump(x, { modelId: 'm1', path: PAGE, offset: 200 })],
       ['the jump answered', win(200, 'c')],
-      ['an edge refused', win(300, '', 'unreadable')],
       ['a silence', (x) => readUnanswered(x, { kind: 'read-unanswered', modelId: 'm1', path: PAGE })],
       ['an unreadable answer', (x) => filesError(x)],
     ];
@@ -1172,30 +1101,17 @@ describe('the App switch', () => {
       s = t.state;
       expect(s.files, what).toBe(listing);
       expect(s.app?.source, what).not.toBe(before);
-      for (const eff of t.effects) {
-        expect(eff.kind, what).not.toBe('save-explorer-location');
-      }
+      for (const eff of t.effects) expect(eff.kind, what).not.toBe('save-explorer-location');
     }
-    const src = s.app!.source!;
-    expect(src.file?.windows.map((w) => w.offset)).toEqual([200]);
-    expect(src.error).toBe('That answer could not be read.');
-    expect(readWindow(opened.state, { modelId: 'm1', path: PAGE, offset: 100 }).effects).toEqual([
-      { kind: 'send-read-window', modelId: 'm1', path: PAGE, offset: 100 },
-    ]);
-    // Back from Source, then from the app: the listing is the one it was.
-    s = closeAppSource(s).state;
+    s = showRendered(s, true).state;
     expect(s.app?.source).toBeUndefined();
     expect(closeApp(s).state.files).toBe(listing);
   });
 });
 
-// ---------------------------------------------------------------------------
-// Path links: a path in a reply. A page or an app manifest opens as the app,
-// by the rule a row tap uses (`opensAsApp`), with the switch on; anything else
-// opens the explorer on the path, as before.
+// Use `opensAsApp` for path links as for row taps: pages and app manifests open with
+// the App switch on, and other paths open in the explorer.
 
-/** The app, open on resident m1's conversation, with one reply from it that
- *  names `paths` as code spans. Returns the root once every link is drawn. */
 async function conversationWithLinks(paths: readonly string[], retry?: 'false' | 'throw' | 'busy' | 'timeout'): Promise<HTMLElement> {
   document.body.innerHTML = '<div id="app"></div>';
   const { run, initialStartup } = await import('../src/app.js');
@@ -1221,8 +1137,8 @@ async function conversationWithLinks(paths: readonly string[], retry?: 'false' |
   if (retry === 'false' || retry === 'throw') mocks.resolveMode = retry;
   mocks.onCb!({ kind: 'frame', frame: reply });
   if (retry === 'false' || retry === 'throw') {
-    // Draw synchronously: polling could span other legitimate later draws
-    // while the mock is still refusing sends, obscuring an immediate retry.
+    // Draw synchronously while sends are refused. Polling could include another
+    // legitimate redraw and obscure an immediate retry.
     mocks.onCb!({ kind: 'status', state: 'live' });
     expect(mocks.resolves).toHaveLength(before + 1);
   } else await vi.waitFor(() => expect(mocks.resolves.length).toBeGreaterThan(before));
@@ -1239,7 +1155,8 @@ async function conversationWithLinks(paths: readonly string[], retry?: 'false' |
     await vi.waitFor(() => expect(mocks.resolves.length).toBe(attempts + 1));
   }
   if (paths.length > 32) {
-    // Drain queued batches even after the operator has left the conversation.
+    // Continue draining successful resolution batches after navigation leaves the
+    // conversation.
     tap(root, '[data-open-files]');
     await vi.waitFor(() => expect(root.querySelector('[data-files-shell]')).not.toBeNull());
   }
@@ -1280,11 +1197,10 @@ describe('path links', () => {
       expect(mocks.opens[0]!.screen).toMatch(/^[0-9a-f]{32}$/);
       expect(root.querySelector('[data-app-shell]')).not.toBeNull();
       expect(root.querySelector('[data-files-shell]')).toBeNull();
-      // No read was asked for: the explorer was never opened on it.
       expect(mocks.reads).toEqual([]);
       expect(appSwitch(root).checked).toBe(true);
-      // Back from an app opened from the conversation is the conversation, and
-      // the app is stopped.
+      // Back returns to the conversation when it opened the app, and sends the screen's
+      // close request.
       answer('o1', true);
       tap(root, '[data-app-back]');
       expect(mocks.closes).toEqual([{ modelId: 'm1', path: p, screen: mocks.opens[0]!.screen }]);
@@ -1297,79 +1213,233 @@ describe('path links', () => {
     ['notes.md', 'notes.md'],
     ['a file without an extension', 'static-app/assets'],
     ['a name that only contains the manifest name', 'apps/not-tunel-app.toml'],
-  ])('a link to %s still opens the explorer on it', async (_what, p) => {
+  ])('a link to %s opens it in the editor, and Back returns to the chat', async (_what, p) => {
     const root = await conversationWithLinks([p]);
     tap(root, `[data-path-link="${p}"]`);
     expect(mocks.opens).toEqual([]);
     expect(root.querySelector('[data-app-shell]')).toBeNull();
-    expect(root.querySelector('[data-files-shell]')).not.toBeNull();
-    expect(mocks.reads).toEqual([{ modelId: 'm1', path: p }]);
+    expect(root.querySelector('[data-files-shell]')).toBeNull();
+    expect(root.querySelector(`[data-editor-screen][data-editor-path="${p}"]`)).not.toBeNull();
+    expect(mocks.reads).toEqual([{ modelId: 'm1', path: p, offset: 0 }]);
+    const back = root.querySelector('[data-file-back]') as HTMLElement;
+    expect(back.textContent).toBe('Chat');
+    back.click();
+    expect(root.querySelector('[data-editor-screen]')).toBeNull();
+    expect(root.querySelector(`[data-path-link="${p}"]`)).not.toBeNull();
   });
 });
 
-// ---------------------------------------------------------------------------
-// Constants held against the Rust that defines them.
 
-// The repository root. A path, not a URL off `import.meta.url`: this file
-// runs with the page's address set to tunel's, and that URL is not a file.
+// Resolve a filesystem path because this test's document URL points at the tunnel.
+// Resolving relative to `import.meta.url` would not produce a file URL.
 const REPO = path.resolve(__dirname, '../..');
 
-function rustSource(file: string): string {
-  return readFileSync(path.join(REPO, file), 'utf8');
-}
-
-function rustSecs(file: string, name: string): number {
-  const m = new RegExp(`pub const ${name}: Duration = Duration::from_(secs|millis)\\((\\d+)\\)`).exec(rustSource(file));
-  if (!m) throw new Error(`${name} not found in ${file}`);
-  return m[1] === 'secs' ? Number(m[2]) * 1000 : Number(m[2]);
-}
-
-function rustCount(file: string, name: string): number {
-  const m = new RegExp(`pub const ${name}: usize = (\\d+);`).exec(rustSource(file));
-  if (!m) throw new Error(`${name} not found in ${file}`);
-  return Number(m[1]);
-}
+const constants = JSON.parse(readFileSync(path.join(REPO, 'crates/tunel-cp/tests/constants.json'), 'utf8'));
+const proto = JSON.parse(readFileSync(path.join(REPO, 'crates/proto/tests/constants.json'), 'utf8'));
 
 describe('constants', () => {
   test('the_open_deadline_exceeds_the_worst_case_open', async () => {
     const { appOpenTimeoutMs } = await vi.importActual<typeof import('../src/conn.js')>('../src/conn.js');
-    const LAUNCH = 'crates/tunel-cp/src/app/launch.rs';
-    const PROBE = 'crates/tunel-cp/src/app/probe.rs';
-    const grace = rustSecs(LAUNCH, 'APP_STOP_GRACE');
-    const stopMargin = rustSecs(LAUNCH, 'STOP_MARGIN');
-    const query = rustSecs(LAUNCH, 'QUERY_DEADLINE');
-    const start = rustSecs(LAUNCH, 'START_DEADLINE');
-    const interfaceCheck = rustSecs(LAUNCH, 'INTERFACE_DEADLINE');
-    const privateTmpCheck = rustSecs('crates/tunel-cp/src/sandbox_policy.rs', 'PRIVATE_TMP_QUERY_DEADLINE');
-    const ready = rustSecs('crates/tunel-cp/src/app/supervisor.rs', 'APP_READY_DEADLINE');
-    const probe = rustSecs(PROBE, 'APP_PROBE_TIMEOUT');
-    const poll = rustSecs(PROBE, 'READY_POLL');
-    const redirects = rustCount(PROBE, 'MAX_REDIRECTS');
+    const grace = constants.app_stop_grace_ms;
+    const stopMargin = constants.app_stop_margin_ms;
+    const query = constants.app_query_deadline_ms;
+    const start = constants.app_start_deadline_ms;
+    const interfaceCheck = constants.app_interface_deadline_ms;
+    const privateTmpCheck = constants.private_tmp_query_deadline_ms;
+    const ready = constants.app_ready_deadline_ms;
+    const probe = constants.app_probe_timeout_ms;
+    const poll = constants.app_ready_poll_ms;
+    const redirects = constants.app_max_redirects;
 
-    // One systemd stop: `systemctl stop` bounded by the grace plus its
-    // margin, then a state query when that stop reports failure.
+    // Budget stop grace plus command margin, then a state query if the stop reports
+    // failure.
     const stop = grace + stopMargin + query;
-    // Everything one open can run, in order, before it answers.
     const worst =
-      stop                        // an earlier Back's stop holding the open lock
-      + query                     // is the running app still running (reuse)
-      + stop                      // the previous app stopped
-      + query                     // is anything left on this app's unit
-      + stop                      // a unit left there stopped
-      + interfaceCheck + privateTmpCheck // sequential launch prerequisites
-      + start                     // systemd-run reports the unit started
-      + ready + poll + probe + query // the ready loop, and its last pass's overshoot
-      + probe                     // every address beyond loopback, at once
-      + (redirects + 1) * probe   // the entry and each redirect it follows
-      + stop;                     // a failed check stops the app before answering
+      stop                        // An earlier Back may still hold the open lock while
+                                  // stopping.
+      + query                     // Query whether the current app can be reused.
+      + stop                      // Stop the previous app.
+      + query                     // Query for a remaining unit.
+      + stop                      // Stop any remaining unit.
+      + interfaceCheck + privateTmpCheck // Launch prerequisites run sequentially.
+      + start                     // Wait for systemd-run to report start.
+      + ready + poll + probe + query // Include ready-loop work and the last poll's
+                                     // overshoot.
+      + probe                     // Probe non-loopback addresses concurrently.
+      + (redirects + 1) * probe   // Probe the entry and every redirect.
+      + stop;                     // Stop after failed verification before replying.
     expect(appOpenTimeoutMs).toBeGreaterThan(worst);
     expect(appOpenTimeoutMs).toBe(150000);
   });
 
   test('the app port range matches proto', () => {
-    const src = readFileSync(path.join(REPO, 'crates/proto/src/app.rs'), 'utf8');
-    const m = /pub const APP_PORTS: RangeInclusive<u16> = (\d+)\.\.=(\d+);/.exec(src);
-    expect(m).not.toBeNull();
-    expect([APP_PORT_LO, APP_PORT_HI]).toEqual([Number(m![1]), Number(m![2])]);
+    expect([APP_PORT_LO, APP_PORT_HI]).toEqual([proto.app_ports.lo, proto.app_ports.hi]);
+  });
+});
+
+// A `.tex` file opens on its PDF only when its sibling is confirmed. A lookup
+// that gets no usable answer must not leave the operator on Loading with no
+// way to edit: the editor shows at once, and a later confirming answer
+// offers the App switch, off, without changing the view.
+describe('a .tex file whose PDF lookup fails', () => {
+  test('a busy answer shows the editor, and a later answer offers the switch, off', async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    const { run, initialStartup } = await import('../src/app.js');
+    await initialStartup;
+    const root = mount();
+    const keys = generateDeviceKeys();
+    const state = { serverPubHex: 'ab'.repeat(32), deviceId: keys.deviceId, wsUrl: 'wss://10.7.0.1/ws' };
+    running = await run(state, keys, new TraceCache(512), root, {
+      loadEditor: () => Promise.resolve({ mountEditor, langFor }),
+    });
+    mocks.onCb!({ kind: 'status', state: 'live' });
+    mocks.onCb!({ kind: 'frame', frame: modelsFrame([ROW]) });
+    await vi.waitFor(() => expect(root.querySelector('[data-resident-open="m1"]')).not.toBeNull());
+    (root.querySelector('[data-resident-open="m1"]') as HTMLElement).click();
+    (root.querySelector('[data-open-files="m1"]') as HTMLElement).click();
+    await vi.waitFor(() => expect(root.querySelector('[data-files-shell]')).not.toBeNull());
+    mocks.onCb!({
+      kind: 'file-listing', modelId: 'm1', path: 'paper',
+      entries: [{ name: 'intro.tex', kind: 'file', size: 22, modified: 1 }],
+    });
+    const before = mocks.resolves.length;
+    (root.querySelector('[data-entry="intro.tex"] .rowhit') as HTMLElement).click();
+    const text = '\\section{Introduction}\n';
+    mocks.onCb!({ kind: 'file-window', modelId: 'm1', path: 'paper/intro.tex', total: text.length, offset: 0, length: text.length, text });
+    await vi.waitFor(() => expect(mocks.resolves.length).toBeGreaterThan(before));
+    const ask = mocks.resolves.at(-1)!;
+    expect(ask.candidates).toEqual(['paper/intro.pdf']);
+    // Opened on App, waiting for the PDF.
+    expect(root.querySelector('[data-file-body]')?.getAttribute('data-file-view')).toBe('rendered');
+
+    mocks.onCb!({ kind: 'resolve-paths', modelId: 'm1', nonce: ask.nonce, answer: { nonce: ask.nonce, busy: true } });
+    await vi.waitFor(() => expect(root.querySelector('[data-editor-host] .cm-content')).not.toBeNull());
+    expect(root.querySelector('[data-file-body]')?.getAttribute('data-file-view')).toBe('editor');
+    expect(editorIn(root, 'm1', 'paper/intro.tex')?.text()).toBe(text);
+    expect(root.querySelector('[data-file-switch]')?.closest('label')?.isConnected ?? false, 'no switch yet').toBe(false);
+
+    // Asked again; this time the sibling is there.
+    mocks.onCb!({ kind: 'status', state: 'live' });
+    await vi.waitFor(() => expect(mocks.resolves.at(-1)!.nonce).not.toBe(ask.nonce));
+    const again = mocks.resolves.at(-1)!;
+    expect(again.candidates).toEqual(['paper/intro.pdf']);
+    mocks.onCb!({ kind: 'resolve-paths', modelId: 'm1', nonce: again.nonce, answer: { nonce: again.nonce, results: [{ path: 'paper/intro.pdf' }] } });
+    const sw = root.querySelector('[data-file-switch]') as HTMLInputElement;
+    expect(sw.closest('label')!.isConnected, 'the switch is offered').toBe(true);
+    expect(sw.checked, 'off').toBe(false);
+    expect(root.querySelector('[data-file-body]')?.getAttribute('data-file-view')).toBe('editor');
+    expect(mocks.previews.filter((p) => p.path === 'paper/intro.pdf'), 'no PDF asked for until App is on').toEqual([]);
+  });
+});
+
+// Edits are held only in memory. Hiding the app (it may be evicted) and a
+// deploy reload are leaves that save in place: the save starts, and the
+// file stays open in the editor.
+describe('saving in place when the app is hidden or reloaded', () => {
+  const TEXT = 'first line\n';
+  let reloads = 0;
+
+  async function editing(opened = TEXT): Promise<HTMLElement> {
+    document.body.innerHTML = '<div id="app"></div>';
+    sessionStorage.removeItem('tunel-reloaded-for-build');
+    reloads = 0;
+    const { run, initialStartup } = await import('../src/app.js');
+    await initialStartup;
+    const root = mount();
+    const keys = generateDeviceKeys();
+    const state = { serverPubHex: 'ab'.repeat(32), deviceId: keys.deviceId, wsUrl: 'wss://10.7.0.1/ws' };
+    running = await run(state, keys, new TraceCache(512), root, {
+      loadEditor: () => Promise.resolve({ mountEditor, langFor }),
+      reload: () => { reloads += 1; },
+    });
+    mocks.onCb!({ kind: 'status', state: 'live' });
+    mocks.onCb!({ kind: 'frame', frame: modelsFrame([ROW]) });
+    await vi.waitFor(() => expect(root.querySelector('[data-resident-open="m1"]')).not.toBeNull());
+    (root.querySelector('[data-resident-open="m1"]') as HTMLElement).click();
+    (root.querySelector('[data-open-files="m1"]') as HTMLElement).click();
+    await vi.waitFor(() => expect(root.querySelector('[data-files-shell]')).not.toBeNull());
+    mocks.onCb!({
+      kind: 'file-listing', modelId: 'm1', path: 'notes',
+      entries: [{ name: 'todo.txt', kind: 'file', size: opened.length, modified: 1 }],
+    });
+    (root.querySelector('[data-entry="todo.txt"] .rowhit') as HTMLElement).click();
+    mocks.onCb!({ kind: 'file-window', modelId: 'm1', path: 'notes/todo.txt', total: opened.length, offset: 0, length: opened.length, text: opened });
+    await vi.waitFor(() => expect(editorIn(root, 'm1', 'notes/todo.txt')?.text()).toBe(opened));
+    mocks.writes = [];
+    editorIn(root, 'm1', 'notes/todo.txt')!.insertAtCursor('typed ');
+    return root;
+  }
+
+  function hide(): void {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    try { document.dispatchEvent(new Event('visibilitychange')); } finally {
+      Reflect.deleteProperty(document, 'visibilityState');
+    }
+  }
+
+  function saved(): void {
+    const w = mocks.writes.at(-1)!;
+    mocks.onCb!({
+      kind: 'file-write', modelId: 'm1', path: 'notes/todo.txt', uploadId: w.uploadId, part: w.part, outcome: 'saved',
+    });
+  }
+
+  test('hiding the app with a changed file sends the save, and the file stays open and clean', async () => {
+    const root = await editing();
+    hide();
+    expect(mocks.writes).toHaveLength(1);
+    expect(mocks.writes[0]).toMatchObject({ path: 'notes/todo.txt', text: `typed ${TEXT}`, part: 0, parts: 1 });
+    expect(root.querySelector('[data-editor-screen]')).not.toBeNull();
+    saved();
+    const handle = editorIn(root, 'm1', 'notes/todo.txt')!;
+    expect(handle.text()).toBe(`typed ${TEXT}`);
+    expect(handle.isDirty()).toBe(false);
+    expect(root.querySelector('[data-editor-screen]')).not.toBeNull();
+    // Hidden again with no new change: nothing is written.
+    hide();
+    expect(mocks.writes).toHaveLength(1);
+    // A new change saves on top of the saved text.
+    handle.insertAtCursor('more ');
+    hide();
+    expect(mocks.writes).toHaveLength(2);
+    expect(mocks.writes[1]!.text).toBe(`typed more ${TEXT}`);
+  });
+
+  // The fresh read for the version on disk starts from an empty document. A
+  // file that was empty when opened must still get a fresh editor, or the
+  // disk text is appended to the operator's.
+  test('an empty file saved on hide, then Use the version on disk, shows exactly the disk text', async () => {
+    const root = await editing('');
+    hide();
+    expect(mocks.writes).toHaveLength(1);
+    const w = mocks.writes[0]!;
+    mocks.onCb!({
+      kind: 'file-write', modelId: 'm1', path: 'notes/todo.txt', uploadId: w.uploadId, part: 0, outcome: 'changed', sha256: 'f'.repeat(64),
+    });
+    await vi.waitFor(() => expect(root.querySelector('[data-file-disk]')).not.toBeNull());
+    mocks.reads = [];
+    (root.querySelector('[data-file-disk]') as HTMLElement).click();
+    expect(mocks.reads).toEqual([{ modelId: 'm1', path: 'notes/todo.txt', offset: 0 }]);
+    const disk = 'written by the resident\n';
+    mocks.onCb!({ kind: 'file-window', modelId: 'm1', path: 'notes/todo.txt', total: disk.length, offset: 0, length: disk.length, text: disk });
+    await vi.waitFor(() => expect(editorIn(root, 'm1', 'notes/todo.txt')?.text()).toBe(disk));
+    expect(editorIn(root, 'm1', 'notes/todo.txt')!.isDirty()).toBe(false);
+  });
+
+  test('a deploy reload with a changed file sends the save, and reloads only once it is answered', async () => {
+    const root = await editing();
+    mocks.onCb!({
+      kind: 'frame', frame: {
+        v: 1, channel: 'update', seq: 1, ts: 1, type: 'deploy_result', content_type: 'application/json',
+        body: { request_id: 'req-1', serial: 3, outcome: 'awaiting_commit', message: '', candidate_build: 'tunel-shell-bbbbbbbbbbbb' },
+      },
+    });
+    await vi.waitFor(() => expect(mocks.writes).toHaveLength(1));
+    expect(mocks.writes[0]).toMatchObject({ path: 'notes/todo.txt', text: `typed ${TEXT}` });
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    expect(reloads).toBe(0);
+    saved();
+    await vi.waitFor(() => expect(reloads).toBe(1));
+    expect(editorIn(root, 'm1', 'notes/todo.txt')!.isDirty()).toBe(false);
   });
 });

@@ -1,7 +1,8 @@
-//! Bounded, durable independent-resident launches requested over the private
-//! shim MCP relay. These operations never enter the phone approval broker.
+//! Durable, bounded launches of independent residents, requested by a
+//! resident over the shim's private MCP relay. These operations never go
+//! through the phone approval broker.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,6 +11,8 @@ use proto::harness::Harness;
 use proto::payload::{ExecutionKind, ResidentCapabilities, ResidentOrigin};
 
 use super::shims::ShimWrite;
+use super::spawns::{SpawnAdmissionGuard, Spawns};
+use super::DaemonParts;
 use crate::adapter::{CpToShim, McpRequest, McpResponse};
 use crate::grant::{AuthorityPolicy, ChildAuthorityBaseline};
 use crate::launcher::{LaunchSpec, Liveness};
@@ -19,40 +22,37 @@ use crate::registry::{
 };
 use crate::spawn::{
     BoundKind, BoundRefusalEvent, BoundRefusalKey, LaunchPhase, LifecycleGeneration, SpawnRequest,
-    SpawnResult, SpawnState, SpawnStore,
+    SpawnResult, SpawnState,
 };
 
-/// Maximum simultaneously live independent resident records, including
-/// children whose operation has reserved the registry row but not launched,
-/// at which an MCP spawn is refused. Native rows are not counted, and an
-/// operator launch is never refused by it.
+/// The number of live independent resident records at which an MCP spawn is
+/// refused. Children whose operation has reserved a registry row but not yet
+/// launched are counted. Native rows are not counted, and this limit never
+/// refuses an operator launch.
 pub const MAX_GLOBAL_RUNNING_RESIDENTS: usize = 16;
-/// Maximum active independent records in one operator-launched delegation tree.
+/// The maximum number of active independent records in one delegation tree
+/// rooted at an operator launch.
 pub const MAX_INDEPENDENT_DELEGATION_TREE_RESIDENTS: usize = 8;
-/// Sum of configured `MemoryMax` ceilings across an independent tree.
+/// The maximum sum of configured `MemoryMax` ceilings across one independent
+/// delegation tree.
 pub const INDEPENDENT_DELEGATION_TREE_MEMORY_BUDGET: u64 = 32 * 1024 * 1024 * 1024;
-/// Maximum durable MCP spawn requests waiting to enter one of the workers.
+/// The maximum number of durable MCP spawn requests waiting for a worker.
 pub const MAX_QUEUED_SPAWNS: usize = 32;
-/// Top-level residents have depth zero.
+/// The maximum delegation depth. Top-level residents have depth zero.
 pub const MAX_INDEPENDENT_DELEGATION_DEPTH: usize = 4;
-/// Global bounded worker count; per-parent scheduling permits one active job.
+/// The number of spawn workers across the daemon. Scheduling also allows at
+/// most one running worker per parent.
 pub const MAX_SPAWN_WORKERS: usize = 4;
 
-#[derive(Default)]
-pub(super) struct SpawnRuntime {
-    queue: VecDeque<(String, String)>,
-    scheduled: HashSet<String>,
-    active_parents: HashSet<String>,
-    active_workers: usize,
-    paused: bool,
-    #[cfg(feature = "testing")]
-    after_reservation_gate: Option<Arc<ReservationGate>>,
-}
-
-#[cfg(feature = "testing")]
-struct ReservationGate {
-    entered: std::sync::mpsc::SyncSender<()>,
-    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+/// A child reserved under spawn admission, ready to launch once admission is
+/// released.
+struct ReservedSpawn {
+    operation: SpawnRequest,
+    child_id: String,
+    directory: PathBuf,
+    parent: ParentSnapshot,
+    candidate: LaunchSpec,
+    memory_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -77,9 +77,15 @@ pub(super) fn handle_mcp_request(
             harness,
             dir,
             prompt,
-        } if launch_resident_enabled_for(cp, model_id) => {
-            cp.request_spawn(model_id, &name, harness, &dir, &prompt)
-        }
+        } if launch_resident_enabled_for(cp, model_id) => match cp.spawn_store() {
+            Ok(spawns) => {
+                let admission = spawns.admit();
+                cp.request_spawn(&admission, model_id, &name, harness, &dir, &prompt)
+            }
+            Err(error) => McpResponse::Unsupported {
+                detail: error.to_string(),
+            },
+        },
         McpRequest::LaunchResident { .. } => McpResponse::Unsupported {
             detail: "resident launch delegation is disabled until model-selected zero-card compatibility is established".into(),
         },
@@ -111,8 +117,10 @@ pub(super) fn handle_mcp_request(
 }
 
 pub(super) fn launch_resident_enabled_for(cp: &super::Cp, model_id: &str) -> bool {
-    // Transport/tool discovery is not evidence of a model-selected, zero-card
-    // launch. Both harnesses remain subject to the separate delegation gate.
+    // A reachable MCP transport or a discovered tool does not mean a model may
+    // launch a resident without an approval card, so the launch setting is
+    // checked explicitly. Both harnesses are also subject to the separate
+    // delegation gate.
     if !cp.mcp_launch_resident_enabled() {
         return false;
     }
@@ -123,18 +131,27 @@ pub(super) fn launch_resident_enabled_for(cp: &super::Cp, model_id: &str) -> boo
         .flatten();
     match harness {
         Some(Harness::Codex) => cp.mcp_launch_resident_enabled(),
-        Some(Harness::ClaudeCode) => *cp
-            .claude_mcp_compatible
-            .get_or_init(|| crate::mcp::claude_mcp_supported(cp.harness_bin(Harness::ClaudeCode))),
+        Some(Harness::ClaudeCode) => {
+            let probe = || crate::mcp::claude_mcp_supported(cp.harness_bin(Harness::ClaudeCode));
+            // A one-shot command has no daemon state to cache the probe result
+            // in, so it runs the probe each time.
+            match cp.daemon() {
+                Ok(daemon) => daemon.spawns().claude_mcp_compatible(probe),
+                Err(_) => probe(),
+            }
+        }
         None => false,
     }
 }
 
 impl super::Cp {
-    fn spawn_store(&self) -> anyhow::Result<&std::sync::Mutex<SpawnStore>> {
-        self.spawn_store.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("resident MCP operations require the running control-plane daemon")
-        })
+    fn spawn_store(&self) -> anyhow::Result<&Spawns> {
+        Ok(self
+            .daemon()
+            .map_err(|not| {
+                not.saying("resident MCP operations require the running control-plane daemon")
+            })?
+            .spawns())
     }
 
     fn spawn_operation_status(&self, owner_id: &str, operation_id: &str) -> McpResponse {
@@ -158,8 +175,9 @@ impl super::Cp {
             };
         }
         let grant = self
-            .grant_store
-            .as_ref()
+            .daemon()
+            .ok()
+            .map(DaemonParts::grants)
             .and_then(|store| store.lock().ok()?.get(operation_id).cloned());
         if let Some(operation) = grant.filter(|operation| operation.owner_id == owner_id) {
             let detail = if operation.phase == crate::grant::GrantPhase::AwaitingRegistration {
@@ -392,13 +410,14 @@ impl super::Cp {
 
     fn request_spawn(
         self: &Arc<Self>,
+        admission: &SpawnAdmissionGuard<'_>,
         parent_id: &str,
         name: &str,
         harness: Harness,
         requested_dir: &str,
         prompt: &str,
     ) -> McpResponse {
-        let _admission = self.spawn_admission.lock().expect("spawn admission");
+        let spawns = admission.spawns();
         let result = (|| -> anyhow::Result<SpawnRequest> {
             self.ensure_resident_launch_allowed()?;
             let parent = self
@@ -420,7 +439,7 @@ impl super::Cp {
                 child_dir.clone(),
                 prompt,
             )?;
-            let store = self.spawn_store()?.lock().expect("spawn store");
+            let store = spawns.lock().expect("spawn store");
             if let Some(existing) = store.get(&operation.operation_id) {
                 return Ok(existing);
             }
@@ -493,7 +512,7 @@ impl super::Cp {
                 anyhow::bail!("{}", bound_detail(kind));
             }
 
-            let mut store = self.spawn_store()?.lock().expect("spawn store");
+            let mut store = spawns.lock().expect("spawn store");
             store.insert_or_get(operation)
         })();
 
@@ -504,7 +523,7 @@ impl super::Cp {
                     operation.state,
                     SpawnState::Queued | SpawnState::Executing { .. }
                 ) {
-                    self.schedule_spawn(operation);
+                    self.schedule_spawn(spawns, operation);
                 } else {
                     self.project_terminal_operation(&operation);
                 }
@@ -588,8 +607,9 @@ impl super::Cp {
                 prompt,
                 resume: None,
                 harness_model: None,
-                // A child starts on the harness's own backend, whoever
-                // serves its parent: nothing on a spawn names a provider.
+                // A child starts on the harness's default backend, whatever
+                // backend serves its parent, because a spawn request names no
+                // provider.
                 provider: None,
                 authority_generation: Some(generation),
                 authority_policy: Some(policy),
@@ -864,9 +884,10 @@ impl super::Cp {
             },
         };
         match self.shims.send(&operation.parent_id, &message) {
-            // Delivery is not complete until the shim's sink accepted it and
-            // sent the typed SpawnOutcomeAck. Dispatching remains durable so
-            // reconnect can replay the stable operation id safely.
+            // Delivery is complete only when the shim's sink has accepted the
+            // notice and sent the typed SpawnOutcomeAck. The durable state
+            // stays `Dispatching`, so a reconnect can resend the same
+            // operation id safely.
             ShimWrite::Sent => {}
             ShimWrite::NotConnected => {
                 if let Err(error) = self.spawn_store().and_then(|store| {
@@ -880,8 +901,9 @@ impl super::Cp {
                 }
             }
             ShimWrite::Failed(error) => {
-                // A failed write may have delivered a prefix. Keep Dispatching
-                // so reconnect retries the same id, which the resident dedupes.
+                // A failed write may have delivered part of the message. The
+                // state stays `Dispatching`, so a reconnect resends the same id,
+                // and the resident discards the duplicate.
                 tracing::warn!(operation_id = %operation.operation_id, error = %error, "spawn outcome delivery is ambiguous; it remains owed until shim ack");
             }
         }
@@ -922,37 +944,14 @@ impl super::Cp {
         }
     }
 
-    fn schedule_spawn(self: &Arc<Self>, operation: SpawnRequest) {
-        let mut runtime = self.spawn_runtime.lock().expect("spawn runtime");
-        if runtime.scheduled.insert(operation.operation_id.clone()) {
-            runtime
-                .queue
-                .push_back((operation.operation_id, operation.parent_id));
-        }
-        drop(runtime);
-        self.pump_spawn_workers();
+    fn schedule_spawn(self: &Arc<Self>, spawns: &Spawns, operation: SpawnRequest) {
+        spawns.enqueue(operation.operation_id, operation.parent_id);
+        self.pump_spawn_workers(spawns);
     }
 
-    fn pump_spawn_workers(self: &Arc<Self>) {
+    fn pump_spawn_workers(self: &Arc<Self>, spawns: &Spawns) {
         loop {
-            let next = {
-                let mut runtime = self.spawn_runtime.lock().expect("spawn runtime");
-                if runtime.paused || spawn_worker_limit_reached(runtime.active_workers) {
-                    None
-                } else if let Some(index) = runtime
-                    .queue
-                    .iter()
-                    .position(|(_, parent)| !runtime.active_parents.contains(parent))
-                {
-                    let (operation_id, parent_id) = runtime.queue.remove(index).unwrap();
-                    runtime.active_workers += 1;
-                    runtime.active_parents.insert(parent_id.clone());
-                    Some((operation_id, parent_id))
-                } else {
-                    None
-                }
-            };
-            let Some((operation_id, parent_id)) = next else {
+            let Some((operation_id, parent_id)) = spawns.start_next() else {
                 return;
             };
             let cp = Arc::clone(self);
@@ -962,33 +961,32 @@ impl super::Cp {
                 .name("tunel-spawn-operation".into())
                 .spawn(move || {
                     cp.execute_spawn_operation(&worker_operation_id);
-                    let mut runtime = cp.spawn_runtime.lock().expect("spawn runtime");
-                    runtime.active_workers = runtime.active_workers.saturating_sub(1);
-                    runtime.active_parents.remove(&worker_parent_id);
-                    runtime.scheduled.remove(&worker_operation_id);
-                    drop(runtime);
-                    cp.pump_spawn_workers();
+                    // The worker was started from the daemon's spawn store, so
+                    // that store still exists.
+                    let spawns = cp.spawn_store().expect("spawn workers run in the daemon");
+                    spawns.worker_finished(&worker_operation_id, &worker_parent_id);
+                    cp.pump_spawn_workers(spawns);
                 });
             if let Err(error) = spawn {
                 tracing::error!(operation_id, error = %error, "could not start a bounded spawn worker");
-                let mut runtime = self.spawn_runtime.lock().expect("spawn runtime");
-                runtime.active_workers = runtime.active_workers.saturating_sub(1);
-                runtime.active_parents.remove(&parent_id);
-                runtime.queue.push_front((operation_id, parent_id));
+                spawns.worker_not_started(operation_id, parent_id);
                 return;
             }
         }
     }
 
+    /// Spawn scheduling exists only in the daemon. In a one-shot command this
+    /// does nothing, because no scheduler or worker exists there.
     #[cfg(feature = "testing")]
     pub(crate) fn set_spawn_workers_paused(&self, paused: bool) {
-        self.spawn_runtime.lock().expect("spawn runtime").paused = paused;
+        if let Ok(spawns) = self.spawn_store() {
+            spawns.set_paused(paused);
+        }
     }
 
     #[cfg(feature = "testing")]
     pub(crate) fn spawn_workers_idle_for_test(&self) -> bool {
-        let runtime = self.spawn_runtime.lock().expect("spawn runtime");
-        runtime.active_workers == 0 && runtime.queue.is_empty()
+        self.spawn_store().map_or(true, Spawns::idle)
     }
 
     #[cfg(feature = "testing")]
@@ -998,29 +996,15 @@ impl super::Cp {
         std::sync::mpsc::Receiver<()>,
         std::sync::mpsc::SyncSender<()>,
     ) {
-        let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-        self.spawn_runtime
-            .lock()
-            .expect("spawn runtime")
-            .after_reservation_gate = Some(Arc::new(ReservationGate {
-            entered,
-            release: std::sync::Mutex::new(release_rx),
-        }));
-        (entered_rx, release_tx)
+        self.spawn_store()
+            .expect("a spawn reservation gate needs the running control-plane daemon")
+            .gate_next_after_reservation()
     }
 
     #[cfg(feature = "testing")]
     fn wait_after_reservation_for_test(&self) {
-        let gate = self
-            .spawn_runtime
-            .lock()
-            .expect("spawn runtime")
-            .after_reservation_gate
-            .take();
-        if let Some(gate) = gate {
-            let _ = gate.entered.send(());
-            let _ = gate.release.lock().expect("reservation gate").recv();
+        if let Ok(spawns) = self.spawn_store() {
+            spawns.wait_after_reservation();
         }
     }
 
@@ -1294,45 +1278,47 @@ impl super::Cp {
     }
 
     pub(crate) fn recover_spawn_operations(self: &Arc<Self>) {
-        let operations = self
-            .spawn_store()
+        let Ok(spawns) = self.spawn_store() else {
+            return;
+        };
+        let operations = spawns
+            .lock()
             .ok()
-            .and_then(|store| store.lock().ok().map(|store| store.all()))
+            .map(|store| store.all())
             .unwrap_or_default();
         for operation in operations {
             match operation.state {
-                SpawnState::Queued | SpawnState::Executing { .. } => self.schedule_spawn(operation),
+                SpawnState::Queued | SpawnState::Executing { .. } => {
+                    self.schedule_spawn(spawns, operation)
+                }
                 SpawnState::Terminal { .. } => {
                     self.cleanup_terminal_child(&operation);
                     self.project_terminal_operation(&operation);
                 }
             }
         }
-        if let Ok(store) = self.spawn_store() {
-            let events = store
-                .lock()
-                .map(|store| store.pending_bound_refusal_events())
-                .unwrap_or_default();
-            for event in events {
-                self.project_bound_refusal(&event);
-            }
+        let events = spawns
+            .lock()
+            .map(|store| store.pending_bound_refusal_events())
+            .unwrap_or_default();
+        for event in events {
+            self.project_bound_refusal(&event);
         }
     }
 
     fn execute_spawn_operation(self: &Arc<Self>, operation_id: &str) {
-        let operation = match self
-            .spawn_store()
-            .map(|store| store.lock().expect("spawn store").get(operation_id))
-        {
-            Ok(Some(operation)) => operation,
-            _ => return,
+        let Ok(spawns) = self.spawn_store() else {
+            return;
+        };
+        let Some(operation) = spawns.lock().expect("spawn store").get(operation_id) else {
+            return;
         };
         match operation.state.clone() {
-            SpawnState::Queued => self.reserve_and_launch_spawn(operation),
+            SpawnState::Queued => self.reserve_and_launch_spawn(spawns, operation),
             SpawnState::Executing {
                 child_id,
                 launch_phase: LaunchPhase::Reserved,
-            } => self.recover_reserved_spawn(operation, &child_id),
+            } => self.recover_reserved_spawn(spawns, operation, &child_id),
             SpawnState::Executing {
                 child_id,
                 launch_phase: LaunchPhase::MayHaveStarted,
@@ -1341,8 +1327,27 @@ impl super::Cp {
         }
     }
 
-    fn reserve_and_launch_spawn(self: &Arc<Self>, operation: SpawnRequest) {
-        let _admission = self.spawn_admission.lock().expect("spawn admission");
+    fn reserve_and_launch_spawn(self: &Arc<Self>, spawns: &Spawns, operation: SpawnRequest) {
+        let admission = spawns.admit();
+        let Some(reserved) = self.reserve_queued_spawn(&admission, operation) else {
+            return;
+        };
+        // The admission gate serialises the durable operation and the registry
+        // reservation, not the external launcher call. Holding it during the
+        // launch would silently reduce `MAX_SPAWN_WORKERS` workers to one
+        // launch at a time.
+        drop(admission);
+        self.launch_reserved_spawn(reserved);
+    }
+
+    /// Reserves a queued operation's child by writing the durable `Reserved`
+    /// phase and the registry row. Returns `None` when the operation reached
+    /// a terminal state instead.
+    fn reserve_queued_spawn(
+        &self,
+        _admission: &SpawnAdmissionGuard<'_>,
+        operation: SpawnRequest,
+    ) -> Option<ReservedSpawn> {
         let child_id = child_id_for(&operation);
         let parent = match self.current_parent(&operation.parent_id) {
             Ok(parent)
@@ -1358,7 +1363,7 @@ impl super::Cp {
                         result: SpawnResult::Cancelled,
                     },
                 );
-                return;
+                return None;
             }
         };
         if self.require_live_parent(&parent).is_err() {
@@ -1368,7 +1373,7 @@ impl super::Cp {
                     result: SpawnResult::Cancelled,
                 },
             );
-            return;
+            return None;
         }
         let directory = match canonical_child_directory(
             &parent.record.dir,
@@ -1384,7 +1389,7 @@ impl super::Cp {
                         },
                     },
                 );
-                return;
+                return None;
             }
         };
         let memory_bytes = match self.memory_limit_bytes() {
@@ -1399,7 +1404,7 @@ impl super::Cp {
                         },
                     },
                 );
-                return;
+                return None;
             }
         };
         let candidate = match self.child_launch_spec(
@@ -1420,7 +1425,7 @@ impl super::Cp {
                         },
                     },
                 );
-                return;
+                return None;
             }
         };
         let reserved = SpawnState::Executing {
@@ -1428,7 +1433,7 @@ impl super::Cp {
             launch_phase: LaunchPhase::Reserved,
         };
         if !self.compare_spawn_state(&operation, SpawnState::Queued, reserved.clone()) {
-            return;
+            return None;
         }
         let mut reserved_operation = operation.clone();
         reserved_operation.state = reserved;
@@ -1504,7 +1509,7 @@ impl super::Cp {
                     },
                     true,
                 );
-                return;
+                return None;
             }
             Ok(Some(kind)) => {
                 self.note_bound_refusal(&parent, kind);
@@ -1516,27 +1521,43 @@ impl super::Cp {
                     },
                     true,
                 );
-                return;
+                return None;
             }
             Ok(None) => {}
         }
-        // The cross-file admission gate protects the durable operation and
-        // registry reservation, not an external launcher call. Keeping it
-        // held there would silently reduce the configured four workers to
-        // one global launch at a time.
-        drop(_admission);
-        self.launch_spawn_after_reservation(
-            reserved_operation,
+        Some(ReservedSpawn {
+            operation: reserved_operation,
             child_id,
             directory,
             parent,
             candidate,
             memory_bytes,
-        );
+        })
     }
 
-    fn recover_reserved_spawn(self: &Arc<Self>, operation: SpawnRequest, child_id: &str) {
-        let _admission = self.spawn_admission.lock().expect("spawn admission");
+    fn recover_reserved_spawn(
+        self: &Arc<Self>,
+        spawns: &Spawns,
+        operation: SpawnRequest,
+        child_id: &str,
+    ) {
+        let admission = spawns.admit();
+        let Some(reserved) = self.recover_reservation(&admission, operation, child_id) else {
+            return;
+        };
+        drop(admission);
+        self.launch_reserved_spawn(reserved);
+    }
+
+    /// Validates again an operation that a crash left `Reserved`, and
+    /// recreates its registry row idempotently. Returns `None` when the
+    /// operation reached a terminal state instead.
+    fn recover_reservation(
+        &self,
+        _admission: &SpawnAdmissionGuard<'_>,
+        operation: SpawnRequest,
+        child_id: &str,
+    ) -> Option<ReservedSpawn> {
         let parent = match self.current_parent(&operation.parent_id) {
             Ok(parent)
                 if lifecycle_generation(&parent.record) == operation.lifecycle_generation
@@ -1546,12 +1567,12 @@ impl super::Cp {
             }
             _ => {
                 self.finish_reserved(&operation, child_id, SpawnResult::Cancelled, true);
-                return;
+                return None;
             }
         };
         if self.require_live_parent(&parent).is_err() {
             self.finish_reserved(&operation, child_id, SpawnResult::Cancelled, true);
-            return;
+            return None;
         }
         let directory = match canonical_child_directory(
             &parent.record.dir,
@@ -1567,7 +1588,7 @@ impl super::Cp {
                     },
                     true,
                 );
-                return;
+                return None;
             }
         };
         let memory_bytes = self.memory_limit_bytes();
@@ -1580,7 +1601,7 @@ impl super::Cp {
                 },
                 true,
             );
-            return;
+            return None;
         };
         let candidate = match self.child_launch_spec(
             child_id,
@@ -1600,13 +1621,13 @@ impl super::Cp {
                     },
                     true,
                 );
-                return;
+                return None;
             }
         };
-        // A crash may have persisted `Reserved` immediately before the child
-        // registry insert. Recreate that exact id idempotently before the
-        // second pre-launch validation; never infer that the row exists from
-        // the operation record alone.
+        // A crash may have persisted `Reserved` just before the child's
+        // registry insert. The row with that exact id is recreated
+        // idempotently before the second pre-launch validation. The operation
+        // record alone never proves that the row exists.
         let reservation = self.registry.with(|registry| {
             let current = registry
                 .get(&operation.parent_id)
@@ -1678,12 +1699,30 @@ impl super::Cp {
                 },
                 true,
             );
-            return;
+            return None;
         }
-        drop(_admission);
+        Some(ReservedSpawn {
+            operation,
+            child_id: child_id.to_owned(),
+            directory,
+            parent,
+            candidate,
+            memory_bytes,
+        })
+    }
+
+    fn launch_reserved_spawn(self: &Arc<Self>, reserved: ReservedSpawn) {
+        let ReservedSpawn {
+            operation,
+            child_id,
+            directory,
+            parent,
+            candidate,
+            memory_bytes,
+        } = reserved;
         self.launch_spawn_after_reservation(
             operation,
-            child_id.to_owned(),
+            child_id,
             directory,
             parent,
             candidate,
@@ -1717,9 +1756,9 @@ impl super::Cp {
         #[cfg(feature = "testing")]
         self.wait_after_reservation_for_test();
 
-        // Re-resolve the path and re-read the parent immediately before the
-        // may-have-started write. No registry lock is held across filesystem
-        // work or the external launcher call.
+        // The path is resolved and the parent read again just before the
+        // write that records the child may have started. No registry lock is
+        // held across filesystem work or the external launcher call.
         let latest_dir = canonical_child_directory(
             &parent.record.dir,
             &operation.canonical_directory.display().to_string(),
@@ -1823,8 +1862,9 @@ impl super::Cp {
                 prompt: Some(operation.prompt.clone()),
                 resume: None,
                 harness_model: None,
-                // A child starts on the harness's own backend, whoever
-                // serves its parent: nothing on a spawn names a provider.
+                // A child starts on the harness's default backend, whatever
+                // backend serves its parent, because a spawn request names no
+                // provider.
                 provider: None,
                 authority_generation: candidate.authority_generation.clone(),
                 authority_policy: candidate.authority_policy.clone(),
@@ -1879,8 +1919,9 @@ impl super::Cp {
                 );
             }
             Liveness::Unknown(_) => {
-                // Preserve the registry stop target and executing operation;
-                // absence of a positive death result is not terminal.
+                // The registry stop target and the executing operation are
+                // kept. Without a positive result that the unit is gone, the
+                // operation is not terminal.
             }
         }
     }
@@ -1988,7 +2029,7 @@ fn queued_spawn_limit_reached(queued: usize) -> bool {
     queued >= MAX_QUEUED_SPAWNS
 }
 
-fn spawn_worker_limit_reached(active_workers: usize) -> bool {
+pub(super) fn spawn_worker_limit_reached(active_workers: usize) -> bool {
     active_workers >= MAX_SPAWN_WORKERS
 }
 
@@ -2102,8 +2143,9 @@ fn quota_violation(
                 ResidentState::Stopped | ResidentState::HandedOff
             )
     };
-    // A native row keeps the outer `Running` for its whole life and runs
-    // inside its owner's unit; it is bounded by the harness, never here.
+    // Only independent rows are counted. A native row keeps the outer
+    // `Running` state for its whole life and runs inside its owner's unit,
+    // so the harness limits native children, never this check.
     let global = records.iter().filter(|record| active(record)).count();
     if global + usize::from(adding) > MAX_GLOBAL_RUNNING_RESIDENTS {
         return Some(BoundKind::GlobalRunningResidents);
@@ -2197,8 +2239,8 @@ pub(super) fn bound_detail(kind: BoundKind) -> &'static str {
     }
 }
 
-/// Parses the bounded systemd MemoryMax forms used by `ResidentLimits`.
-/// Unknown spellings, `infinity`, and values that overflow are refused.
+/// Parses the finite systemd `MemoryMax` forms that `ResidentLimits` uses.
+/// It refuses unknown spellings, `infinity`, and values that overflow.
 pub fn parse_memory_max(value: &str) -> anyhow::Result<u64> {
     let value = value.trim();
     let digits = value.bytes().take_while(u8::is_ascii_digit).count();

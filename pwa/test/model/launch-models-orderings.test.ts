@@ -1,11 +1,6 @@
-// Every ordering of a bounded set of launch-model asks and outcomes, folded
-// through `apply` from the launch browser open with nothing asked yet. The
-// rule under test is the one the wheel depends on: only the newest ask's
-// answer, silence or refusal is the list on screen, so an outcome for an
-// older ask never overwrites a newer one.
-//
-// What is inspected: the state either side of each step. Effects are never
-// executed and no event is supplied in answer to one.
+// Enumerate launch-model requests and outcomes from an open browser with no
+// pending request. Only the newest request may update the wheel. Inspect
+// state without executing effects or generating response events.
 import { test, expect } from 'vitest';
 import { initialState, type AppEvent } from '../../src/model/app-model.js';
 import { openBrowser } from '../../src/model/navigation.js';
@@ -34,9 +29,7 @@ const OUTCOMES: readonly EventNo[] = [3, 4, 5, 6, 7];
 const ASKS: readonly EventNo[] = [1, 2];
 const SEQUENCES = orderings(NUMBERS, 4);
 
-/** Folds every sequence, calling `check` only across steps whose event is one
- *  of `across`. Returns how many steps it checked, so a test whose guard is
- *  never met cannot pass by checking nothing. */
+/** The helper counts checked steps so an unmet event guard cannot pass without assertions. */
 function everyOrdering(
   across: readonly EventNo[],
   check: (before: AppState, after: AppState, where: string, event: AppEvent) => void,
@@ -65,7 +58,7 @@ test('L1: an outcome for any ask but the newest leaves the list alone', () => {
     const nonce = (event as { nonce: string }).nonce;
     if (nonce === before.launchModels?.nonce) return;
     guarded += 1;
-    // The case the rule is for: an older ask answering after a newer one.
+    // Require a stale answer after a newer request, not only absent requests.
     if (before.launchModels !== null && before.launchModels.nonce !== null) superseded += 1;
     expect(after.launchModels, where).toEqual(before.launchModels);
   });
@@ -89,7 +82,6 @@ test('L2: an ask made with no link reads as a silence at once', () => {
   let replaced = 0;
   const offline: AppEvent = { kind: 'launch-models-asked', row: { harness: 'codex' }, nonce: null };
   const checked = everyOrdering(NUMBERS, (_before, after, where) => {
-    // From every state the fold reaches, an offline ask replaces what is there.
     const next = foldChecked(after, [offline], () => {});
     if (after.launchModels !== null) replaced += 1;
     expect(next.launchModels, where).toEqual({ nonce: null, view: { row: { harness: 'codex' }, state: 'unreachable' } });

@@ -1,26 +1,25 @@
 #!/usr/bin/env bash
-# smoke-root.sh — exercise the paths the hermetic test suite cannot reach.
+# Test paths that the hermetic suite cannot execute without root.
 #
-# `cargo test` covers wg-enroll's allocation logic and its --dry-run output, and
-# asserts the firewall ruleset structurally. None of it can touch the things
-# that exist only with root:
+# Rust tests check enrollment allocation, dry-run output and firewall rule
+# structure. These smoke cases require root to check:
 #
-#   * the non-dry-run wg-enroll path — the wg0.conf append, the `wg set` that
-#     programs the interface, and the rollback that must undo the append when
-#     `wg set` fails or cannot be spawned at all;
-#   * the firewall ruleset actually loading — `nft --check` needs a netlink
-#     socket, so an unprivileged run cannot even parse-check it;
-#   * whether tunel-wg-helper's shipped CapabilityBoundingSet is enough to
-#     create its socket in a directory another account owns at 0710. A
-#     bounding set is only applied by a manager, and scripts/check-units.mjs
-#     can assert that the line still reads the way its comment claims but
-#     never that the kernel agrees the set is sufficient.
+#   * Enrollment appending to `wg0.conf`, programming the interface with
+#     `wg set`, and undoing the append when `wg set` fails.
+#   * Firewall rule loading. Even `nft --check` requires a netlink socket
+#     unavailable to an unprivileged test.
+#   * The helper's `CapabilityBoundingSet` permitting file creation and group
+#     changes in another account's mode-0710 directory. The manager must apply
+#     the set to test kernel enforcement. The static check in
+#     `scripts/check-units.mjs` checks only the unit file's declarations.
 #
-# Cases 1-6 run inside a throwaway network namespace, so the host's interfaces,
-# routes and nftables ruleset are never touched. The namespace is deleted on
-# exit, including on failure. Case 7 needs no namespace and touches no
-# interface: it works in the same scratch directory, under an id no account on
-# the box holds, and rides in this script only because it needs root.
+# Enrollment must also undo its append if `wg` cannot spawn. These cases
+# exercise a failing `wg set`, not a spawn failure.
+#
+# Cases 1-6 use a disposable network namespace to leave host interfaces,
+# routes and nftables rules unchanged. Cleanup deletes the namespace on exit,
+# including failure. Case 7 needs root but no network namespace or interface.
+# It uses the same scratch directory with an unallocated owner UID and GID.
 #
 # Usage (from the repo root, after an unprivileged build):
 #
@@ -42,14 +41,14 @@ CHECKS=0
 
 pass() { CHECKS=$((CHECKS + 1)); echo "  ok   $1"; }
 fail() { CHECKS=$((CHECKS + 1)); FAILURES=$((FAILURES + 1)); echo "  FAIL $1"; }
-check() { # check <description> <haystack> <needle>
+check() { # Arguments: description, text, literal to find.
     if printf '%s' "$2" | grep -qF -- "$3"; then pass "$1"; else
         fail "$1"
         echo "       expected to find: $3"
         echo "       in: $2" | head -20
     fi
 }
-refute() { # refute <description> <haystack> <needle>
+refute() { # Arguments: description, text, literal to exclude.
     if printf '%s' "$2" | grep -qF -- "$3"; then
         fail "$1"
         echo "       did not expect: $3"
@@ -61,8 +60,8 @@ refute() { # refute <description> <haystack> <needle>
 : "${CONFIG:?set CONFIG to a rendered tunneld.toml}"
 [ -x "$TUNNELD_BIN" ] || { echo "error: $TUNNELD_BIN is not executable" >&2; exit 1; }
 [ -r "$CONFIG" ] || { echo "error: $CONFIG is not readable" >&2; exit 1; }
-# systemd-run and getent are case 7's: it applies a capability bounding set the
-# way the unit does, and it needs an id no account on this box holds.
+# Case 7 needs `systemd-run` to apply the unit's capability bounding set and
+# `getent` to find an unallocated UID and GID.
 for t in ip wg nft systemd-run getent; do
     command -v "$t" >/dev/null 2>&1 || { echo "error: $t is required" >&2; exit 1; }
 done
@@ -95,7 +94,7 @@ ListenPort = 51820
 EOF
 chmod 600 "$WG_CONF"
 
-enroll() { # enroll <conf> <label> -> writes $SCRATCH/out, $SCRATCH/err, returns exit code
+enroll() { # Arguments: configuration path, device label.
     set +e
     ip netns exec "$NS" "$TUNNELD_BIN" wg-enroll \
         --config "$CONFIG" --wg-conf "$1" --label "$2" \
@@ -127,8 +126,8 @@ check "both peers on the interface" "$(ip netns exec "$NS" wg show wg0)" "10.7.0
 
 echo
 echo "== 3. a failing \`wg set\` rolls the append back"
-# The interface name comes from the conf's file stem, so a conf named after an
-# interface that does not exist makes the real `wg set` fail.
+# Enrollment derives the interface name from the configuration file's stem.
+# Name the file after an absent interface to make the real `wg set` fail.
 ABSENT="$SCRATCH/wgabsent.conf"
 cp "$WG_CONF" "$ABSENT"
 BEFORE="$(sha256sum < "$ABSENT")"
@@ -179,7 +178,7 @@ check "input hook registered" "$RULESET" "type filter hook input"
 check "accepts on wg0" "$RULESET" "iifname \"wg0\""
 check "drops the control ports elsewhere" "$RULESET" "drop"
 refute "the wg port itself is untouched" "$RULESET" "51820"
-# The accept must precede the drop, or the ports are blocked on wg0 too.
+# The wg0 accept must precede the drop or the firewall blocks wg0 traffic too.
 if [ "$(printf '%s' "$RULESET" | grep -n 'iifname "wg0"' | head -1 | cut -d: -f1)" \
    -lt "$(printf '%s' "$RULESET" | grep -n 'drop' | head -1 | cut -d: -f1)" ]; then
     pass "the wg0 accept precedes the drop"
@@ -200,21 +199,17 @@ fi
 
 echo
 echo "== 7. the helper's capability set is enough to bind its socket, and no less"
-# The helper's socket is created inside /etc/tunel/state, a directory owned by
-# `tunneld` at mode 0710 - root is neither its owner nor in its group, and the
-# other bits are empty, so every access there is a capability question that the
-# ordinary permission bits do not answer. That is how this unit came to ship
-# with `CAP_DAC_READ_SEARCH` and fail on every start of its first real install:
-# read and traverse, never write.
+# The helper creates its socket in `/etc/tunel/state`, owned by `tunneld` at
+# mode 0710. Root is neither owner nor a member of its group. The other
+# permission bits grant no access, so root needs capabilities to access it.
+# The first installed unit failed to start with `CAP_DAC_READ_SEARCH`: it
+# grants read and traverse access but not write.
 #
-# The directory here is owned by a throwaway uid AND gid rather than by
-# `tunneld`, which a box that has never run install.sh does not have. No
-# account is created for it: chown takes numeric ids whether or not a passwd
-# entry exists, which is the point.
+# Use an unallocated UID and GID as owner so the test needs no `tunneld`
+# account. Numeric ownership requires no passwd or group entry.
 #
-# The set is READ OUT OF THE UNIT FILE, never copied. A copy would go on
-# passing against exactly the set that shipped broken, which is the whole
-# failure this case exists to catch.
+# Read the set from the shipped unit. A hard-coded set could pass while the
+# unit's set still prevents the helper from starting.
 HELPER_UNIT="$SCRIPT_DIR/deploy/tunel-wg-helper.service"
 UNIT_CAPS="$(sed -n 's/^CapabilityBoundingSet=[[:space:]]*//p' "$HELPER_UNIT" 2>/dev/null || true)"
 THROWAWAY=""
@@ -243,13 +238,13 @@ if [ -n "$THROWAWAY" ]; then
     PROBE_SOCK="$CAPDIR/wg-helper.sock"
     ls -ld "$CAPDIR"
 
-    # `systemd-run` is what applies a bounding set the same way the unit does.
-    # --pipe so the child's own error text is what gets read rather than a
-    # summary; only the bounding set is set, because for a process already
-    # running as uid 0 that set is the whole of the restriction.
+    # Use the manager to apply the bounding set as it does for the helper.
+    # Pass `--pipe` to capture the child's error text rather than a summary.
+    # Running as UID 0 with only the bounding set isolates its effect from
+    # other unit restrictions.
     RUN_OUT=""
     RUN_RC=0
-    run_under() { # run_under <caps> <cmd...>
+    run_under() { # Arguments: capability set, command and its arguments.
         local caps="$1"
         shift
         set +e
@@ -277,9 +272,8 @@ if [ -n "$THROWAWAY" ]; then
         echo "       $RUN_OUT"
     fi
 
-    # The negative control. Without it a full-cap root passes everything above
-    # while proving nothing about the line: every check so far would pass just
-    # as well on a machine where the bounding set was never applied at all.
+    # Require failure with insufficient capabilities. Unrestricted root would
+    # pass the positive checks even if the manager never applied the set.
     echo "-- the same two syscalls under the set that shipped broken"
     rm -f "$PROBE_SOCK"
     run_under "CAP_NET_ADMIN CAP_DAC_READ_SEARCH" touch "$PROBE_SOCK"
@@ -288,14 +282,13 @@ if [ -n "$THROWAWAY" ]; then
     else
         pass "creating the socket file is refused under CAP_DAC_READ_SEARCH"
     fi
-    # The kernel's own word, not merely a non-zero exit: a refusal for some
-    # other reason - a systemd-run that would not start, a path typo - is a
-    # pass this control must not give.
+    # Require the permission error so a manager startup failure or a path typo
+    # cannot pass the negative control.
     check "and refused with EACCES" "$RUN_OUT" "Permission denied"
     refute "nothing was created" "$(ls -A "$CAPDIR")" "wg-helper.sock"
 
-    # The chgrp needs a file to act on, so it is placed by the outer full-cap
-    # root: what is under test is the capability, not the file's absence.
+    # Create the file as unrestricted root so the group-change check tests
+    # capabilities rather than failing because the file is absent.
     touch "$PROBE_SOCK"
     run_under "CAP_NET_ADMIN CAP_DAC_READ_SEARCH" chgrp "$THROWAWAY" "$PROBE_SOCK"
     if [ "$RUN_RC" -eq 0 ]; then

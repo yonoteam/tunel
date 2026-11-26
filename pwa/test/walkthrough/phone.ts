@@ -1,12 +1,8 @@
-// The phone half of the walkthrough: the real app, mounted in a document, with
-// a real Noise session to a real server.
-//
-// `run()` is the app's own entry point — the same function `main()` calls once
-// pairing is done — so a story exercises the routing, the connection, the
-// caching and the views together, in the order a person meets them. The unit
-// tests call the view functions directly with hand-made arguments; that is what
-// let four separate controls ship present, wired, and inert.
+// Mount the real app with a Noise session to the real server. Calling `run()`
+// exercises routing, connection, cache and views together. Direct view tests
+// allowed four controls to pass tests while their actions did nothing.
 import 'fake-indexeddb/auto';
+import '../helpers/jsdom-ranges.js';
 import { Agent, setGlobalDispatcher } from 'undici';
 import { Conn, type ConnEvent } from '../../src/conn.js';
 import { generateDeviceKeys, type DeviceKeys } from '../../src/identity.js';
@@ -17,25 +13,17 @@ import { stateWord } from '../../src/views/parts.js';
 import { RESIDENT_START_WAIT_MS, until, type Stack } from './server.js';
 import { testWindow } from '../helpers/test-window.js';
 
-// The app builds its own transport from the document's `WebSocket`, and that
-// is the one to leave in place. Substituting Node's — the obvious move, since
-// the pairing helper next door uses it — silently breaks the app's transport:
-// it accepts a message only `if (ev.data instanceof ArrayBuffer)`, and a Node
-// socket hands back a Node ArrayBuffer, which is a different intrinsic from the
-// document's. Nothing throws. Every frame is simply dropped, and the connection
-// hangs at the handshake with no error anywhere.
+// Keep the document's `WebSocket`. The app accepts frames only when
+// `ev.data instanceof ArrayBuffer`, and Node's ArrayBuffer is a different
+// intrinsic. Substituting Node's socket silently drops every frame and leaves
+// the handshake pending.
 //
-// `dropLink()` needs a handle on that same socket, and `run()` never hands its
-// `Conn` back to the caller — it is built and owned entirely inside the
-// function under test. So the document's own `WebSocket` constructor is
-// wrapped to remember every socket it creates, which is the only seam the app
-// exposes. This is not a fake transport; every socket the wrapper hands back
-// is a real one, still doing real jsdom-over-loopback I/O — the wrapper only
-// keeps a reference to the side.
+// Wrap the document's constructor to retain socket references for `dropLink()`.
+// The app creates its `Conn` internally and does not return it. These remain
+// real jsdom sockets over loopback, with no transport substitution.
 const RealWebSocket = globalThis.WebSocket;
-// Each Phone owns its browser storage. Select that map on open/reload even
-// when jsdom supplies localStorage; using jsdom's single store would merge two
-// phones into one device. Only one phone at a time is active in these stories.
+// Select each phone's storage on open or reload. A shared jsdom store would
+// merge separate devices. These stories activate one phone at a time.
 let activeStorage = new Map<string, string>();
 Object.defineProperty(globalThis, 'localStorage', {
   configurable: true,
@@ -45,25 +33,18 @@ Object.defineProperty(globalThis, 'localStorage', {
     removeItem: (k: string) => { activeStorage.delete(k); },
   },
 });
-// Every fetch the app makes in a story goes over HTTP/1.1, never HTTP/2.
+// Force HTTP/1.1 for every fetch in this test worker. On 10 November 2026, under CPU
+// contention, Node's HTTP/2 client entered a native allocation loop when
+// `DictationTransport` aborted unfinished chunk uploads on a shared session.
+// About one run in twenty allocated ~140 MB/s, beyond test timeouts and
+// teardown. One worker reached 23 GB and stopped the gate's own session.
+// With HTTP/1.1 there were no failures in 80 runs.
 //
-// The app runs here on Node's own fetch, which offers `h2` and gets it from the
-// stack's `tunneld`. When dictation settles, `DictationTransport` aborts the
-// chunk uploads still in flight; over HTTP/2 those are streams on one shared
-// session, and about one run in twenty under CPU contention left the worker's
-// main thread in a native loop allocating ~140 MB/s, unreachable by any test
-// timeout or teardown. One such worker reached 23 GB and took the session
-// running the gate down with it. Forced to HTTP/1.1: none in 80 runs.
-//
-// The app is unchanged: on a phone those requests go through the browser's
-// fetch, a different implementation, and the device layer covers that path in
-// real WebKit. This is the test process's client only. Node does not export
-// its bundled `Agent`, hence `undici` as a devDependency at the major Node
-// bundles (the newest release of it, since earlier ones carry advisories
-// `npm audit` refuses); `setGlobalDispatcher` writes the global Node's own
-// fetch reads.
-// Process-wide, which is the point: no fetch in a walkthrough worker may take
-// the HTTP/2 path. `fetch-protocol.test.ts` pins the negotiated protocol.
+// Only the test client changes. Browser fetch is exercised in WebKit by the
+// device suite. Node does not export its bundled `Agent`, so use the matching
+// undici major's latest release to satisfy `npm audit`. The global dispatcher
+// also controls Node's bundled fetch. The test `fetch-protocol.test.ts` checks
+// the negotiated protocol.
 setGlobalDispatcher(new Agent({ allowH2: false }));
 
 let fetchBase: PropertyDescriptor | null = null;
@@ -93,11 +74,8 @@ function installBrowserFetch(origin: string): () => void {
   };
 }
 
-/** Every `Phone` this process has constructed, so `story()` (in
- *  `story.ts`) can dispose all of them without assuming one phone per
- *  story — at least one story opens two, each with its own identity, and
- *  both need to go. `story()` drains this list in its `finally` rather than
- *  holding a single phone reference. */
+/** Register all phones for `story.ts` teardown. Some stories open two devices,
+ * so `story()` drains this list in `finally` rather than disposing one phone. */
 export const openPhones: Phone[] = [];
 
 export class Phone {
@@ -106,76 +84,47 @@ export class Phone {
   private cache = new TraceCache(512);
   private sockets: WebSocket[] = [];
   private disposed = false;
-  // The handle `run()` returns, captured so `dispose()` can close the `Conn`
-  // it owns and never otherwise hands back.
+  // Retain the stop handle so teardown closes the app's internally created `Conn`.
   private app: { stop(): void } | null = null;
-  // The `Conn` instance `run()` builds internally and never hands back —
-  // captured the same way `dropLink()` gets at the socket, by wrapping the
-  // one seam the app exposes. `deliverRawFrame` below needs it to drive a
-  // frame through the real dispatch pipeline (decrypt, gap detection, cache,
-  // emit) rather than by calling `app.ts`'s internals directly, which would
-  // prove nothing about the connection this app actually runs on.
+  // Capture the internal connection so `deliverRawFrame` exercises dispatch, gap
+  // detection, caching and events instead of calling app internals directly.
   private conn: Conn | null = null;
   private readonly connEvents: ConnEvent[] = [];
-  // Read by the WebSocket wrapper installed in `open()`. An object rather than
-  // a boolean field because that wrapper is a class expression that captures
-  // by value at construction time; a captured `false` would never see the flag
-  // turn true.
+  // The constructor wrapper captures this object. Capturing a boolean value
+  // would not reflect subsequent changes to the outage flag.
   private readonly held = { down: false };
-  // Set by `withholdChatReceipt`: the one receipt being kept from the app, and
-  // how to hand it over once it has arrived.
   private chatReceiptHold: { taken: (() => void) | null } | null = null;
-  // Every `document.addEventListener` the app makes while starting up. jsdom
-  // exposes no way to ask a node what is listening on it, so the registrations
-  // are recorded as they happen.
+  // Record registrations during startup because jsdom cannot list node listeners.
   private readonly documentListeners: { type: string; options: unknown }[] = [];
 
-  /** Every in-view navigation the app asked this document to make, in order,
-   *  **and by which call**.
+  /** The navigation records contain each URL and method because jsdom raises "Not implemented:
+   * navigation". The story can inspect the app's remaining screen, while the
+   * device suite checks actual navigation and the return to the folder.
    *
-   *  jsdom implements none — it raises "Not implemented: navigation" — so
-   *  without this the app's PDF hand-off is exercised by nothing at all here.
-   *
-   *  A stand-in for the engine, and deliberately a thin one: it records where
-   *  the app tried to send this view and stops there, so the story can go on
-   *  inspecting the screen the app left behind. What a real engine does with
-   *  that navigation, and whether the way back lands on the folder again, is
-   *  the device layer's question and is asked there against real WebKit.
-   *
-   *  **`assign` and `replace` are recorded apart, and that is the point.** They
-   *  differ in exactly one way — whether the entry the app is sitting on
-   *  survives — and that entry is the whole of the way back. A stand-in that
-   *  answered both the same would let the one mutation that destroys the
-   *  feature pass every story in this file. */
+   * Keep `assign` and `replace` distinct: only `assign` preserves the current
+   * history entry needed to return. Treating both identically would let a
+   * mutation that removes the return route pass. */
   readonly navigations: { via: 'assign' | 'replace'; url: string }[] = [];
-
-  /** Makes the stand-in refuse, the way an engine that will not navigate does.
-   *  That is the branch the preview screen's one-control fallback exists for. */
-  refuseNavigation = false;
 
   private restoreAssign: (() => void) | null = null;
   private restoreFetch: (() => void) | null = null;
 
-  /** How long the app keeps a green "Update installed" line up. Set before
-   *  `open()`; absent means the app's own constant. */
+  /** Override the green "Update installed" duration before `open()`.
+   * An absent override uses the app's constant. */
   installedVisibleMs: number | undefined = undefined;
 
-  /** This device's `localStorage`. Assign another phone's map before `open()`
-   *  to model the same device reloading. */
+  /** Assign another phone's storage map before `open()` to reproduce a device reload. */
   storage = new Map<string, string>();
 
-  /** How many frames of this type the connection has delivered on `channel`
-   *  whose body names `requestId`. */
   received(channel: string, type: string, requestId: string): number {
     return this.connEvents.filter((e) => e.kind === 'frame' && e.frame.channel === channel && e.frame.type === type
       && (e.frame.body as { request_id?: string } | null)?.request_id === requestId).length;
   }
 
   constructor(private readonly stack: Stack) {
-    // `app.ts` runs `main()` on import, and `main()` reaches for `#app`.
-    // Giving it one keeps that unrelated code path from throwing into the
-    // story; the phone's own screen is a separate element, so nothing the
-    // pairing intake renders is ever mistaken for what the app is showing.
+    // Importing `app.ts` calls `main()`, which requires `#app`. Provide it
+    // separately from the phone root so pairing startup cannot throw or be
+    // mistaken for the phone's rendered screen.
     if (!document.getElementById('app')) {
       const appEl = document.createElement('div');
       appEl.id = 'app';
@@ -187,12 +136,10 @@ export class Phone {
     openPhones.push(this);
   }
 
-  /** Pairs and opens the app, which is what the operator's phone does the
-   *  first time. Returns once the app has rendered its first screen. */
+  /** Return after pairing and the app's first render. */
   async open(): Promise<void> {
-    // jsdom supplies Node's fetch, whose URL parser rejects browser-relative
-    // paths. Resolve them exactly as a page at this stack's HTTPS origin
-    // would, while retaining the real fetch and real capability route.
+    // Node fetch rejects relative URLs. Resolve against the stack's HTTPS
+    // origin while retaining real fetch and capability routes.
     activeStorage = this.storage;
     this.restoreFetch = installBrowserFetch(this.stack.httpsUrl);
     this.keys = generateDeviceKeys();
@@ -213,31 +160,24 @@ export class Phone {
     }
   }
 
-  /** Every code request the pairing screen has made, in order: when it went
-   *  to the server (`sentAt`, null until then) and whether it has settled. */
+  /** Each pairing-code request record holds its send time and settlement.
+   * A null `sentAt` means the request has not been sent. */
   private readonly pairRequests: { sentAt: number | null; settled: boolean }[] = [];
 
-  /** Whether a code request that went to the server at or after `since` is
-   *  still waiting for an answer, which is what the computer's approval
-   *  needs to find. The phone sends nothing more once it has asked, so this
-   *  is read on the phone's side. */
-  /** How many times the pairing screen asked for `/server-key`, and how many
-   *  code requests it made. A Safari tab makes neither. */
+  /** The counter tracks server-key fetches separately from code requests. A Safari tab makes neither. */
   serverKeyAsks = 0;
   pairRequestsMade(): number { return this.pairRequests.length; }
 
+  // Report an unanswered request sent at or after `since` so a desk approval
+  // can synchronize with the phone after its only outbound request.
   pairRequestWaitingSince(since: number): boolean {
     return this.pairRequests.some((r) => r.sentAt !== null && r.sentAt >= since && !r.settled);
   }
 
-  /** Opens the app on a device that has never paired, the way it is opened
-   *  from the Home Screen the first time: the pairing screen, drawn by the
-   *  app's own `renderPairing` with the dependencies `app.ts`'s startup gives
-   *  it. The code request goes to the stack's real `/server-key` and `/ws` at
-   *  its HTTPS origin, as `wsUrlHere()` does on a phone, and a pairing enters
-   *  the app through `run()`. Returns once the pairing screen is up.
-   *
-   *  `standalone: false` opens it as a Safari tab instead, which draws P0. */
+  /** Open the real pairing screen with the app startup dependencies. Code pairing
+   * uses `/server-key` and `/ws` at the stack HTTPS origin and enters through
+   * `run()`. Return after the pairing screen renders. With `standalone: false`,
+   * render Safari's P0 screen instead. */
   async openUnpaired(opts: { standalone?: boolean } = {}): Promise<void> {
     activeStorage = this.storage;
     this.restoreFetch = installBrowserFetch(this.stack.httpsUrl);
@@ -251,9 +191,8 @@ export class Phone {
     let lastConn: Conn | null = null;
     const requests = this.pairRequests;
     this.pairing = renderPairing(this.root, {
-      // The seam that makes this document count as the app opened from the
-      // Home Screen. A tab gets P0 and sends nothing, which no story here is
-      // about; `stories-setup` checks that screen on its own.
+      // Default to Home Screen mode. Safari P0 sends no requests and is tested
+      // separately in `stories-setup.test.ts`.
       standalone: () => opts.standalone ?? true,
       fetchServerKey: async () => {
         this.serverKeyAsks++;
@@ -297,11 +236,9 @@ export class Phone {
       onPaired: async (paired) => {
         await savePairedState(paired);
         (lastConn as Conn | null)?.dispose();
-        // The app's own socket is the document's `WebSocket`, and over the
-        // stack's `wss://` origin it never came up in this document (the
-        // pairing itself, on Node's socket, did). So the app is entered on
-        // the plain listener every other story's phone uses. The pairing that
-        // produced `paired` is untouched; only where the app dials next is.
+        // Pairing succeeds through Node's TLS socket, but the document's socket
+        // did not connect to the stack's `wss://` listener. Start the app on the
+        // plain listener used by other stories, retaining the paired identity.
         try {
           await run({ ...paired, wsUrl: this.stack.wsUrl });
         } finally {
@@ -315,62 +252,36 @@ export class Phone {
   private pairing: { stop(): void } | null = null;
   private restoreOn: (() => void) | null = null;
 
-  /** Everything `run()` needs around it in this document: the socket
-   *  wrapper, the captured `Conn`, the stand-in `location`, the recorded
-   *  document listeners, and the app module itself. Answers with the call
-   *  that starts the app for a pairing. `restoreOn` undoes the `Conn` capture
-   *  and the listener recording once the app has started, or at `dispose()`
-   *  when it never did. */
+  /** Install connection and socket capture, navigation recording and listener
+   * recording before starting the app. Return the paired startup callback.
+   * The `restoreOn` callback reverses connection and listener interception after
+   * startup, or at disposal if startup never completes. */
   private async prepare(): Promise<(state: Awaited<ReturnType<Conn['pair']>>) => Promise<void>> {
-    // Installed once per phone, right before `run()` is the one thing that
-    // calls `new WebSocket(...)` on the document's global — after this point,
-    // every socket the app opens for *this* phone's own stack (the resume
-    // connection, and every reconnect after a drop) lands in `this.sockets`.
-    //
-    // No longer filtered by URL. The filter existed because a story could
-    // finish while its `Conn` was still retrying its own dead server on an
-    // exponential backoff, and that stray reconnect's `new WebSocket()` could
-    // land in a later phone's array — `dropLink()` would then close a socket
-    // nobody was using while the real one stayed up. `dispose()` below closes
-    // every phone's `Conn` deterministically at the end of its story (see
-    // `story()` in `story.ts`), so no reconnect from a finished story
-    // survives to be mistaken for a live one, and the filter has nothing left
-    // to guard against. Capturing unconditionally is only safe within a
-    // two-phone story because both phones dial the same stack: whichever
-    // phone's wrapper is currently installed as `globalThis.WebSocket`
-    // captures every socket opened through it regardless of which phone's
-    // `Conn` triggered it, but either way it is a real socket belonging to
-    // this story's stack.
+    // Capture sockets opened during startup and reconnects. Disposal closes
+    // each finished story's `Conn`, preventing a delayed reconnect from being
+    // captured by a later phone. Within a two-phone story both phones must use
+    // the same stack: the currently installed wrapper captures either phone's
+    // sockets without filtering the URL.
     const sockets = this.sockets;
     const held = this.held;
     (globalThis as { WebSocket: typeof WebSocket }).WebSocket = class extends RealWebSocket {
       constructor(url: string | URL, protocols?: string | string[]) {
         super(url, protocols);
         sockets.push(this as unknown as WebSocket);
-        // An outage that lasts, rather than the single drop `dropLink` gives.
-        // The app reconnects in half a second, so a story that only closes the
-        // socket once has no window a resident could speak into; closing each
-        // replacement as it opens is what a cellular dead spot does, and it is
-        // the condition the loss under test needs.
+        // Close each replacement socket to sustain the outage. A single close
+        // allows the app to reconnect after half a second, leaving no interval
+        // for the resident output whose loss the story tests.
         if (held.down) this.addEventListener('open', () => this.close());
-        // A socket whose `error` event has no listener is an *uncaught
-        // exception* in Node, not a rejected promise — so a connection reset
-        // while a stack is being torn down takes the whole run down with it,
-        // reported against whichever file happened to be running. That is
-        // exactly what teardown looks like from the client side: the server
-        // goes away mid-upgrade and the pending HTTP request is reset.
-        //
-        // Swallowed rather than logged, and only here: the app's own `Conn`
-        // already treats a dropped socket as a reconnect, and every story that
-        // is *about* losing the link asserts on what the app did, never on
-        // this event. Nothing reads it, so nothing is hidden by absorbing it.
+        // An unhandled Node socket error is an uncaught exception. Teardown can
+        // reset a pending upgrade and fail an unrelated story. Absorb the event
+        // here because `Conn` already reconnects, and link-loss stories assert
+        // on app behavior rather than this event.
         this.addEventListener('error', () => {});
       }
     } as unknown as typeof WebSocket;
-    // `run()` builds its own `Conn` and hands back only a `stop()` handle, not
-    // the instance itself, so `deliverRawFrame` needs it captured a different
-    // way: wrapping `on`, which `run()` calls exactly once, right after
-    // construction, to install its own dispatcher.
+    // Capture `Conn` by wrapping `on`, which `run()` calls once after
+    // construction. The returned stop handle does not expose the instance
+    // needed by `deliverRawFrame`.
     const originalOn = Conn.prototype.on;
     const phone = this;
     Conn.prototype.on = function (this: Conn, cb: Parameters<Conn['on']>[0]): void {
@@ -386,17 +297,13 @@ export class Phone {
         cb(event);
       });
     };
-    // Installed before `run()`, because the app captures nothing here — it
-    // navigates the document's own view when the answer arrives.
+    // Install before `run()` so responses navigate through this recorder.
     const navsHere = this.navigations;
     const phoneRef = this;
-    // The whole `location` is replaced on the window, and with a **plain
-    // object** rather than a proxy over the real one. jsdom declares
-    // `Location.assign` non-configurable and non-writable, which defeats both
-    // redefining it in place and proxying it: a proxy is required to hand back
-    // the real value of such a property, so the interception is thrown out as
-    // an invariant violation. Copying the fields anything here reads and
-    // supplying our own `assign` sidesteps that entirely.
+    // Replace the whole location with a plain object. In jsdom,
+    // `Location.assign` is non-configurable and non-writable. Redefinition
+    // fails, and a proxy returning a replacement violates its invariant.
+    // Copy the fields the app reads and supply recording methods.
     const realLocation = window.location;
     const stand = {
       href: realLocation.href,
@@ -412,7 +319,6 @@ export class Phone {
       replace: (u: string) => { navsHere.push({ via: 'replace', url: u }); },
       reload: () => {},
       assign: (u: string) => {
-        if (phoneRef.refuseNavigation) throw new Error('this engine will not navigate');
         navsHere.push({ via: 'assign', url: u });
       },
     };
@@ -432,15 +338,13 @@ export class Phone {
       document.addEventListener = originalAdd as typeof document.addEventListener;
       this.restoreOn = null;
     };
-    // Importing app.ts runs its own startup, which finds no pairing in this
-    // document's storage and draws the pairing screen into `#app`. jsdom has
-    // no `display-mode`, so that screen is P0 and asks nothing; were it ever
-    // to count as standalone it would ask for `/server-key` and, given one,
-    // dial `/ws` to pair by code, retrying for as long as the page lives. Its key request is left
-    // unanswered, so that screen never dials. A precaution: one stories file
-    // run without it showed no stray request in the server's log, most
-    // likely because Node's fetch refuses the stack's private certificate,
-    // which leaves the screen retrying in the background instead.
+    // Importing `app.ts` starts pairing in `#app`. In jsdom, absent
+    // `display-mode` yields P0 with no request. If startup detects standalone
+    // mode, it can fetch `/server-key` and repeatedly dial `/ws`. Leave that
+    // startup fetch unanswered to prevent background pairing. A run without
+    // this guard logged no stray request, possibly because Node rejected the
+    // private certificate and left the pairing screen retrying in the
+    // background. That observation does not guarantee isolation.
     let app: typeof import('../../src/app.js');
     try {
       const quiet = globalThis.fetch;
@@ -459,24 +363,25 @@ export class Phone {
     const { run } = app;
     const keys = this.keys!;
     return async (state) => {
+      // The editor module from source: the built `/editor.js` is not served
+      // to this document.
+      const loadEditor = () => import('../../src/editor/editor.js');
       this.app = await run(state, keys, this.cache, this.root,
-        this.installedVisibleMs === undefined ? {} : { installedVisibleMs: this.installedVisibleMs });
+        this.installedVisibleMs === undefined ? { loadEditor } : { installedVisibleMs: this.installedVisibleMs, loadEditor });
     };
   }
 
-  /** What the app registered on `document` while starting up. */
   listenersOnDocument(): { type: string; options: unknown }[] {
     return this.documentListeners;
   }
 
-  /** Every socket this phone's document has opened, so a story can prove it
-   *  left none behind. The walkthrough's own sockets are the only ones on
-   *  this document. */
+  /** The helper counts sockets that are not closed, including connecting and closing ones,
+   * so teardown checks detect active sockets. Only walkthrough sockets use
+   * this document. */
   openSocketCount(): number {
     return this.sockets.filter((s) => s.readyState !== WebSocket.CLOSED).length;
   }
 
-  /** The real app returned the stop handle that dispose() owns. */
   appStarted(): boolean { return this.app !== null; }
 
   connectionState(): 'connecting' | 'live' | 'reconnecting' | 'unpaired' | undefined {
@@ -488,9 +393,8 @@ export class Phone {
     return this.connEvents.filter((event) => event.kind === 'status' && event.state === state).length;
   }
 
-  /** Machine-readable dictation failures seen by the real connection. Stories
-   * use this to distinguish a retryable admission race from an ASR/product
-   * failure; the visible sentence deliberately does not expose protocol words. */
+  /** Distinguish a transient admission refusal from an ASR or product failure.
+   * The visible sentence deliberately omits protocol terms. */
   dictationFailures(): Extract<ConnEvent, { kind: 'dictation-failed' }>[] {
     return this.connEvents.filter(
       (event): event is Extract<ConnEvent, { kind: 'dictation-failed' }> =>
@@ -498,12 +402,9 @@ export class Phone {
     );
   }
 
-  /** Closes the app's connection and every socket this phone opened.
-   *
-   *  Tearing down the server is not enough: the app reconnects on a backoff
-   *  for the life of the test process, which is one intermittent failure
-   *  already. Idempotent, because `story()`'s `finally` and an explicit call
-   *  in a story can both reach it. */
+  /** Stop the connection as well as sockets. Stopping only the server leaves
+   * backoff reconnects active for the test process's lifetime. Disposal is
+   * idempotent because a story and `story()`'s `finally` can both call it. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -511,26 +412,20 @@ export class Phone {
     this.restoreOn?.();
     this.app?.stop();
     for (const s of this.sockets) s.close();
-    // Restored, or a later phone in the same document inherits this one's
-    // stand-in and records its navigations into an array nobody is reading.
+    // Restore navigation recording so a later phone cannot append to this
+    // phone's navigation array.
     this.restoreAssign?.();
     this.restoreAssign = null;
     this.restoreFetch?.();
     this.restoreFetch = null;
+    // Remove the screen so later document-wide queries cannot match it.
+    this.root.remove();
   }
 
-  /** Feeds a message to the app's real `Conn` as though the server had sent
-   *  it — through the same decrypt-then-dispatch path a live frame takes
-   *  (gap detection, the cache, the `frame` event `app.ts` reacts to) —
-   *  without the test needing the session's own encryption key, which lives
-   *  only inside the `Conn` instance and is never exposed.
-   *
-   *  Only the decrypt step is stood in for; everything downstream of it,
-   *  including the shape validation this exists to exercise, is the real
-   *  `Conn` and the real `app.ts`. This is how a version skew across a
-   *  deploy is reproduced in a story: the real server's own types make a
-   *  malformed frame impossible to send, so the only way to prove the app
-   *  survives one is to hand it one directly. */
+  /** Replace decryption while retaining real dispatch, gap detection, caching
+   * and the `frame` event. Session keys remain internal to `Conn`. This lets
+   * stories inject malformed frames to reproduce version skew: the server
+   * otherwise cannot send shapes excluded by its own types. */
   deliverRawFrame(msg: unknown): void {
     if (!this.conn) throw new Error('no connection open yet');
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -545,34 +440,22 @@ export class Phone {
     }
   }
 
-  /** Does something on the app's own connection — the same Noise session, the
-   *  same enrolled device, the same socket the screen above is drawn from.
+  /** Send a frame through this device's real enrolled connection when the app
+   * will not compose it. For example, alert state is keyed by the sending
+   * device and cannot be tested through a second enrolment. This reproduces
+   * a malformed frame from an older app build without changing the running app.
    *
-   *  The seam exists for one thing a story cannot otherwise reach: a frame
-   *  **this device** sends that the app itself will never compose. A second
-   *  enrolled device covers most of that ground and is the ordinary way to do
-   *  it, but not all of it — anything the server keys on the *sending* device,
-   *  and the alerts a bell draws from are exactly that, cannot be provoked from
-   *  somebody else's session. A build one deploy behind sending a malformed
-   *  frame is the real state being reproduced, and this is the honest stand-in
-   *  for it: nothing here doctors the app, and the frame that reaches the
-   *  server is a real one from a real enrolment.
-   *
-   *  Not a way to drive the app. A story that reaches through this to do what
-   *  a control on the screen already does has stopped testing the screen. */
+   * Use visible controls for actions they support. Calling the connection for
+   * those actions would bypass the screen the story is meant to test. */
   asThisDevice(f: (conn: Conn) => void): void {
     if (!this.conn) throw new Error('no connection open yet');
     f(this.conn);
   }
 
-  /** Loses the next chat receipt, the way an outage loses one, and nothing
-   *  else. The next `chat_ack` frame on `control` really is sent by the
-   *  server and really arrives on the link; it is only never handed to the
-   *  app, which is all a receipt lost on the way back looks like from inside
-   *  it. No restart and no race, and the app's deadline is its real one.
-   *
-   *  `release()` hands that same receipt to the app, as one that arrived
-   *  late. Released before the receipt has arrived, the hold just ends. */
+  /** Withhold the next `chat_ack` on `control` from app dispatch after the real
+   * connection receives it. Other events and the app's real deadline remain
+   * active. The `release()` callback delivers that receipt late, or ends the
+   * hold if the receipt has not arrived. */
   withholdChatReceipt(): { release(): void } {
     if (this.chatReceiptHold) throw new Error('a chat receipt is already being withheld');
     const hold: { taken: (() => void) | null } = { taken: null };
@@ -586,24 +469,17 @@ export class Phone {
     };
   }
 
-  /** The seq that follows what this phone's cache has already seen on
-   *  `channel` — what a real next frame on it would carry. `deliverRawFrame`
-   *  callers use this so an injected frame lands as the channel's next
-   *  frame rather than as a jump that leaves a phantom gap recorded in the
-   *  `Conn`'s own gap-tracking state, which happens purely from `seq` and
-   *  is not aware the frame it is about was rejected. */
+  /** The helper returns the next cached sequence for injected frames. A jump would add a gap
+   * to `Conn`'s tracking state even if app validation rejects the frame. */
   nextSeq(channel: string): number {
     return this.cache.lastSeq(channel) + 1;
   }
 
-  /** Takes the link away, the way a dropped cellular connection eventually
-   *  does from the app's point of view: the socket ends and `Conn` hears a
-   *  close with no warning. `Conn` cannot tell a clean close from a dead
-   *  link either way — both reach it only as `onClose` — so closing the
-   *  socket here exercises the same path a real drop does. Only the app's
-   *  own reconnect logic (`Conn.scheduleReconnect`) can bring it back; this
-   *  only takes it, so a story can watch what the app does with a
-   *  confirmation sheet that was open when the link went. */
+  /** Close the socket to exercise the transport's `onClose` callback. It passes
+   * no close reason to `Conn`, so a clean close and a detected cellular drop
+   * follow the same reconnect path. Only `Conn.scheduleReconnect` restores
+   * the connection.
+   * Stories can then test a confirmation sheet open at link loss. */
   dropLink(): void {
     const ws = this.sockets.at(-1);
     if (!ws) throw new Error('no socket has been opened yet');
@@ -617,10 +493,8 @@ export class Phone {
 
   restoreLink(): void { this.held.down = false; }
 
-  /** Keeps the link away for a stretch, closing each reconnect as it opens,
-   *  then lets the app back on. Returns once the outage is over — not once the
-   *  app is back, which is on its own backoff and is the app's business to
-   *  get right. */
+  /** Close reconnects throughout the requested outage. Return when the outage
+   * ends, without waiting for the app's reconnect backoff. */
   async holdLinkDown(ms: number): Promise<void> {
     this.takeLinkDown();
     try {
@@ -630,37 +504,32 @@ export class Phone {
     }
   }
 
-  /** What is on the screen, as text. */
   screen(): string {
     return this.root.textContent ?? '';
   }
 
-  /** The actual frames received by the app's own cache. Stories use this only
-   *  to pin a server outcome when the corresponding UI intentionally uses a
-   *  conservative summary, never as a substitute for observing the screen. */
+  /** The helper exposes cached frames for checking server outcomes that the UI deliberately
+   * summarizes conservatively. Screen assertions remain separate. */
   frames(channel: string) {
     return this.cache.frames(channel);
   }
 
-  /** Monotonic request count from the real Conn, including across a cache
-   * reset on reconnect. This distinguishes a fresh finished-row ask from a
-   * cached row that merely remains drawable. */
+  /** The helper counts requests across reconnect cache resets to distinguish a fresh
+   * finished-row request from a cached row that remains renderable. */
   finishedRequestCount(kind: 'list' | 'ids'): number {
     return this.connEvents.filter((event) => event.kind === 'finished-children-started'
       && event.request.kind === kind).length;
   }
 
-  /** The latest authoritative activity state seen for this resident. Kept
-   *  beside the rendered shell assertion so a live interaction mode cannot
-   *  stand in for the server's distinct Starting/Running words. */
+  /** Compare authoritative activity with the rendered shell. A live interaction
+   * mode does not distinguish server states `Starting` and `Running`. */
   activityState(modelId: string): string | undefined {
     const state = this.activityRow(modelId)?.state;
     return typeof state === 'string' ? state : undefined;
   }
 
-  /** Sequence of the latest models snapshot in the phone's actual cache.
-   *  Stories use this to distinguish a future authoritative projection from
-   *  one that happened before the control event they are checking. */
+  /** Compare snapshot sequences to establish that publication follows the
+   * control event under test. */
   latestModelsSequence(): number {
     return this.cache.frames('control')
       .filter((frame) => frame.type === 'models')
@@ -701,15 +570,10 @@ export class Phone {
     return this.elementById('[data-workspace]', 'data-workspace', workspaceId);
   }
 
-  /** The resident's own entry on the landing, which lists every top-level
-   *  resident. It intentionally does not manufacture a flat-list row for old
-   *  stories. */
   private revealResident(modelId: string): HTMLElement | null {
     return this.residentButton(modelId);
   }
 
-  /** Opens a resident through whichever real route the workspace card offers:
-   *  direct or inline. */
   openResident(modelId: string): void {
     const button = this.revealResident(modelId);
     if (!button) throw new Error(`no visible resident entry for ${modelId}; the screen reads: ${this.screen().slice(0, 400)}`);
@@ -718,9 +582,8 @@ export class Phone {
   }
 
   private legacyResidentQuery(selector: string): { handled: false } | { handled: true; value: HTMLElement | null } {
-    // The walkthroughs historically addressed a resident through the flat
-    // list's `[data-model]` row. Resolve that test vocabulary to actual new
-    // workspace nodes, without adding compatibility markup to the app.
+    // Resolve the tests' flat-list `[data-model]` selectors to workspace
+    // elements without adding compatibility markup to the app.
     const match = selector.match(/^\[data-model="([^"]+)"\](.*)$/);
     if (!match) return { handled: false };
     const [, modelId, rawSuffix] = match;
@@ -738,9 +601,8 @@ export class Phone {
 
     const stateMatch = suffix.match(/^\[data-state="([^"]+)"\]$/);
     if (stateMatch) {
-      // The meta line prints the state as the app's word for it ("Handed
-      // off"), not the wire word ("handed-off"), so the wire word is turned
-      // into the app's before it is looked for.
+      // Translate wire states such as "handed-off" to displayed text such
+      // as "Handed off" before matching metadata.
       const metadata = entry?.querySelector('.resident-meta') as HTMLElement | null;
       const word = stateWord(stateMatch[1]!).toLowerCase();
       return {
@@ -774,9 +636,8 @@ export class Phone {
     return Array.from(this.root.querySelectorAll(selector));
   }
 
-  /** Taps a control, the way a thumb does. Refuses to tap what is not there or
-   *  what is disabled: a story that "tapped" a missing button and carried on
-   *  would report the failure several steps later, as something else. */
+  /** Fail at the attempted action when a control is absent or disabled.
+   * Continuing would misreport the failure at a later story step. */
   tap(selector: string): void {
     const legacy = selector.match(/^\[data-model="([^"]+)"\](.*)$/);
     if (legacy) {
@@ -795,10 +656,8 @@ export class Phone {
     el.click();
   }
 
-  /** Slides a slide-to-confirm the whole way and lets go, which is the only
-   *  way Send and Stop can be fired now. Separate from `tap` on purpose: a tap
-   *  on one of these must do nothing at all, and a story that could reach the
-   *  action either way would not be able to tell the difference. */
+  /** Keep sliding separate from clicking: a tap must not trigger Send or Stop.
+   * Combining the helpers would prevent stories from detecting that failure. */
   slide(selector: string): void {
     const el = this.$(selector);
     if (!el) throw new Error(`nothing to slide at ${selector}; the screen reads: ${this.screen().slice(0, 400)}`);
@@ -806,18 +665,16 @@ export class Phone {
     slideTrack(el);
   }
 
-  /** Presses a slide-to-confirm's knob and lets go without going anywhere —
-   *  the mis-touch the control exists to refuse, and the thing a `tap` (a bare
-   *  `click`) cannot express, since a brushed screen produces a real pointer
-   *  press and release. */
+  /** Send a pointer press and release without movement to reproduce an
+   * accidental touch. A bare click does not exercise that gesture. */
   brush(selector: string): void {
     const el = this.$(selector);
     if (!el) throw new Error(`nothing to brush at ${selector}; the screen reads: ${this.screen().slice(0, 400)}`);
     brushTrack(el);
   }
 
-  /** Types into a field, including the `input` event a keystroke produces —
-   *  which is what several controls listen to in order to enable themselves. */
+  /** Dispatch `input` as well as setting the value because controls use that
+   * event to update their enabled state. */
   typeInto(selector: string, text: string): void {
     const el = this.$(selector) as HTMLInputElement | null;
     if (!el) throw new Error(`no field at ${selector}`);
@@ -825,19 +682,12 @@ export class Phone {
     el.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
-  /** Waits until the control plane has stopped re-publishing the activity
-   *  map — no new `models` frame on `control` for `quietMs`.
-   *
-   *  A launch is not one map frame but a short burst: the row appears, and
-   *  then it is published again each time the resident's first output moves
-   *  `last_activity` (measured at 71 ms and 134 ms after the row, in this
-   *  suite's own trace store). A story that injects something right after
-   *  "the row is listed" is therefore racing that burst, and any *valid* map
-   *  frame clears the visible frame-error flag by design — so a banner that
-   *  depends on the flag surviving until the next coalesced redraw is lost
-   *  whenever the redraw is slower than the burst, which is exactly what a
-   *  loaded machine produces. The count is kept in the closure rather than
-   *  re-derived from the ring, so eviction can only ever leave it unchanged. */
+  /** Wait for no new `models` frame on `control` for `quietMs`. Resident startup
+   * can publish several maps as `last_activity` changes, measured at 71 ms and
+   * 134 ms after the initial row in this suite's trace store. Each valid map
+   * clears the frame-error flag. Injecting an error before this burst ends can
+   * therefore hide its banner before a coalesced redraw under CPU load.
+   * Track the highest sequence across polls so cache eviction cannot reduce it. */
   async activityMapSettled(quietMs = 600, timeoutMs = 10000): Promise<void> {
     let seenUpTo = 0;
     let changedAt = Date.now();
@@ -850,19 +700,12 @@ export class Phone {
     }, timeoutMs);
   }
 
-  /** Waits until a freshly started resident can take a message: until this
-   *  phone's activity map reads it `running`. Call it before a story's first
-   *  send to a resident it has just started.
-   *
-   *  `stack.startResident` returns when `tunel-cp start` prints the id, which
-   *  is when the unit starts, before the shim has connected. The control plane
-   *  refuses a chat to a resident with no shim connection ("session not
-   *  connected") and neither queues nor retries it, so a story that sends at
-   *  once races the resident's start-up and loses whenever the machine is
-   *  slow. `running` is written only after the harness has spoken on a
-   *  connection registered after the launch, so it implies the shim is
-   *  connected. Read from the activity map rather than the row, so it holds on
-   *  whichever screen the phone is showing. */
+  /** Wait for `running` in the activity map before the first chat to a fresh
+   * resident. The helper `stack.startResident` returns the launch ID before
+   * shim registration. Chat without a shim is refused as "session not
+   * connected", with no queue or retry. The state becomes `running` after
+   * harness output on a post-launch registered connection, establishing shim
+   * readiness independently of which screen is open. */
   async untilTakesMessages(modelId: string): Promise<void> {
     await this.until(
       `${modelId} is running and can take a message`,
@@ -871,9 +714,8 @@ export class Phone {
     );
   }
 
-  /** Waits for the screen to say something. The failure carries what the
-   *  screen ended up showing — read *after* the wait, since what it showed
-   *  before it is not the evidence anybody needs. */
+  /** Append the screen text read after a failed wait so diagnostics describe
+   * the final rendered state. */
   async until(what: string, f: () => unknown, timeoutMs?: number): Promise<void> {
     try {
       await until(what, () => Boolean(f()), timeoutMs);

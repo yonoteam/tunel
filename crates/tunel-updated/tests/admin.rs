@@ -1,7 +1,7 @@
-//! Integration tests for `admin.sock` — `crates/tunel-updated/src/admin.rs`
-//! — driven against a real `serve_admin` bound to a real Unix socket,
-//! backed by a real `Store`. Each test's doc comment states the property it
-//! holds and the mutation that would break it.
+//! Integration tests for `admin.sock` (`crates/tunel-updated/src/admin.rs`)
+//! against a real `serve_admin` bound to a Unix socket and backed by a real
+//! `Store`. Each test's doc comment states the property it checks and the
+//! mutation that makes it fail.
 
 use proto::testing::WAIT;
 
@@ -22,27 +22,23 @@ async fn spawn_server_with_gate(
     let dir = tempfile::tempdir().unwrap();
     let path = Box::leak(Box::new(dir)).path().join("admin.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
-    // Bound before the server task runs, so a connect queues rather than
-    // racing it.
+    // The listener is bound before the server task starts, so a connect
+    // queues in the backlog instead of racing the bind.
     tokio::spawn(admin::serve_admin(store, listener, gate));
     path
 }
 
-/// Property: a connection that never sends a newline is refused promptly
-/// (never left open indefinitely, and never allowed to grow this process's
-/// memory without bound) — the fix for a measured real defect: before this
-/// bound existed, one such connection took this daemon from 8.8 MB to
-/// 10.4 GB RSS in six seconds, since `read_line` into a plain `String` has
-/// no ceiling of its own.
+/// Property: a connection that never sends a newline is refused promptly,
+/// without the request buffer growing without bound. Before the byte cap
+/// existed, one such connection was measured taking this daemon from 8.8 MB
+/// to 10.4 GB RSS in six seconds, because `read_line` into a `String` has no
+/// limit of its own.
 ///
-/// Mutation (performed and reverted; see the task report): in
-/// `admin::handle_connection`, replace `(&mut reader).take(MAX_REQUEST_BYTES
-/// + 1)` with `&mut reader` (an unbounded read). Run: with the byte cap
-/// gone, nothing makes `read_until` return until the whole-connection
-/// deadline backstop (15s) eventually fires — this test's own `WAIT` bound
-/// (deliberately tight: the byte cap alone should refuse the request near-
-/// instantly, with no timeout involved) times out first, and the
-/// `assert!(read.is_ok(), ..)` fails.
+/// Mutation (performed and reverted): in `admin::handle_connection`, replace
+/// `(&mut reader).take(MAX_REQUEST_BYTES + 1)` with `&mut reader`. Run: without
+/// the byte cap, only `CONNECTION_DEADLINE` (15 s) could make `read_until`
+/// return. This test's `WAIT` bound timed out first, and
+/// `assert!(read.is_ok(), ..)` failed.
 #[tokio::test]
 async fn an_oversized_request_is_refused_promptly_not_read_without_bound() {
     let dir = tempfile::tempdir().unwrap();
@@ -53,18 +49,15 @@ async fn an_oversized_request_is_refused_promptly_not_read_without_bound() {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    // Far more than MAX_REQUEST_BYTES (8 KiB), no newline anywhere in it.
+    // Far more than `MAX_REQUEST_BYTES` (8 KiB), with no newline.
     let junk = vec![b'a'; 200 * 1024];
-    // Best-effort: the server may already have closed its read side by the
-    // time this finishes writing, which is fine -- either outcome is
-    // consistent with "refused promptly."
+    // The server may close its read side before the write finishes. Either
+    // write result is consistent with a prompt refusal.
     let _ = write_half.write_all(&junk).await;
 
-    // Deliberately tight: with the byte cap in place, `read_until` hits its
-    // limit and returns immediately -- no timeout involved at all. Without
-    // it (the mutation this test is built to catch), the only thing that
-    // would ever produce a response is the much longer whole-connection
-    // deadline backstop, which this bound is comfortably under.
+    // With the byte cap, `read_until` stops at the limit and the server
+    // answers at once. Without it, only the connection deadline produces a
+    // response, and that deadline is longer than this bound.
     let mut line = String::new();
     let read = tokio::time::timeout(WAIT, reader.read_line(&mut line)).await;
     assert!(
@@ -72,8 +65,7 @@ async fn an_oversized_request_is_refused_promptly_not_read_without_bound() {
         "the server must refuse an oversized request promptly (well under the connection          deadline backstop), not merely eventually"
     );
 
-    // The server must still be usable afterward -- this connection being
-    // refused must not have wedged the whole listener.
+    // Refusing one connection must leave the listener accepting new ones.
     let second = UnixStream::connect(&socket).await.unwrap();
     let (second_read, mut second_write) = second.into_split();
     let mut second_reader = BufReader::new(second_read);
@@ -92,18 +84,17 @@ async fn an_oversized_request_is_refused_promptly_not_read_without_bound() {
     );
 }
 
-/// Property: a valid `List` request against a fresh, empty store succeeds
-/// and reports an empty audit — a basic protocol sanity check the OOM fix
-/// above needs a passing baseline for.
+/// Property: a valid `List` request against an empty store succeeds. This is
+/// the passing baseline for the oversized-request test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_well_formed_list_request_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
     let socket = spawn_server(store).await;
 
-    // `try_request` is blocking, synchronous code -- run on the blocking
-    // pool, not directly inline, or a single-worker-thread runtime would
-    // deadlock the client against the server it is also driving.
+    // `try_request` blocks, so it runs on the blocking pool. Inline on a
+    // single worker thread it would deadlock against the server task on the
+    // same runtime.
     let outcome =
         tokio::task::spawn_blocking(move || admin::try_request(&socket, &AdminRequest::List))
             .await
@@ -118,21 +109,19 @@ async fn a_well_formed_list_request_succeeds() {
     }
 }
 
-/// Property: at least [`admin::serve_admin`]'s own concurrency cap worth of
-/// simultaneous, well-behaved connections are served without any of them
-/// being refused outright — the cap queues excess connections rather than
-/// dropping them.
+/// Property: more simultaneous well-formed connections than
+/// [`admin::serve_admin`]'s concurrency cap are all served. The cap queues the
+/// excess connections instead of dropping them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_well_formed_requests_are_all_served() {
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
     let socket = spawn_server(store).await;
 
-    // `try_request` is a genuinely blocking, synchronous call (`main.rs`'s
-    // own `trust`/`list` subcommands run no async executor at all) -- run
-    // each on the blocking pool, never directly inside an async task, or a
-    // single-worker-thread runtime would deadlock against the server it is
-    // also driving.
+    // `try_request` blocks (the `trust` and `list` subcommands in `main.rs`
+    // run no async executor), so each call runs on the blocking pool. Inside
+    // an async task on a single worker thread it would deadlock against the
+    // server task on the same runtime.
     let mut handles = Vec::new();
     for _ in 0..8 {
         let socket = socket.clone();
@@ -148,32 +137,27 @@ async fn concurrent_well_formed_requests_are_all_served() {
     }
 }
 
-/// Property: a peer whose uid does not match what the caller expects is
-/// refused, not silently trusted — the actual call site
-/// (`try_request_with_expected_uid`), not merely the pure decision function
-/// it delegates to. An earlier version had three good unit tests for
-/// `check_peer_is_this_caller` (the pure decision) and none at all for the
-/// place that actually calls it against a real connection — a mutation that
-/// made the real call site ignore that decision's result entirely would
-/// have left the whole suite green.
+/// Property: `try_request_with_expected_uid` refuses a peer whose uid differs
+/// from the expected one. This tests the call site against a real
+/// connection. Unit tests of `check_peer_is_this_caller` alone stay green when
+/// the call site discards that function's result.
 ///
-/// Mutation (performed and reverted; see the task report): in
-/// `try_request_with_expected_uid`, change `if let Err(msg) =
-/// check_peer_is_this_caller(..) { return ...; }` to `let _ =
-/// check_peer_is_this_caller(..);` (compute the decision, discard it,
-/// proceed regardless). Run: this test's deliberately wrong `expected_uid`
-/// (this process's own uid plus one, which cannot match the real peer) no
-/// longer produces a refusal — the `AdminOutcome::Response` arm panics
-/// instead of the expected `ConnectedButFailed`.
+/// Mutation (performed and reverted): in `try_request_with_expected_uid`,
+/// change
+/// `if let Err(msg) = check_peer_is_this_caller(..) { return ...; }` to
+/// `let _ = check_peer_is_this_caller(..);`. Run: the deliberately wrong
+/// `expected_uid` (this process's uid plus one) no longer produced a refusal.
+/// The `AdminOutcome::Response` arm panicked instead of the expected
+/// `ConnectedButFailed`.
 #[tokio::test]
 async fn try_request_refuses_a_peer_running_as_the_wrong_uid() {
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
     let socket = spawn_server(store).await;
 
-    // A uid that cannot be the real peer's own (this test process's uid),
-    // simulating what an attacker's spoofed listener would look like from
-    // this client's perspective without needing real privilege separation.
+    // The server runs as this process's uid, so expecting a different uid
+    // reproduces, from the client's side, a listener run by another account,
+    // without needing a second account.
     let wrong_uid = admin::current_uid().wrapping_add(1);
 
     let outcome = tokio::task::spawn_blocking(move || {
@@ -193,17 +177,14 @@ async fn try_request_refuses_a_peer_running_as_the_wrong_uid() {
     }
 }
 
-/// Property: `try_request` itself (not the `_with_expected_uid` variant) —
-/// the function `main.rs` actually calls in production — succeeds against a
-/// real, same-uid peer. Pins `try_request`'s own one-line delegation
-/// (`try_request_with_expected_uid(admin_socket, req, current_uid())`), not
-/// just the decision the sibling test above pins directly.
+/// Property: `try_request`, the function `main.rs` calls, succeeds against a
+/// peer running as the same uid. This checks its delegation
+/// `try_request_with_expected_uid(admin_socket, req, current_uid())`.
 ///
 /// Mutation: change `try_request`'s delegation to pass a fixed `0` instead
-/// of `current_uid()`. Run: in this (unprivileged) test environment, the
-/// real peer's uid is never `0`, so this test's own connection — a
-/// perfectly legitimate same-uid peer — is refused, and the
-/// `AdminOutcome::Response` match arm no longer matches.
+/// of `current_uid()`. Run: in the unprivileged test environment, the real
+/// peer's uid was not `0`, the same-uid connection was refused, and the
+/// `AdminOutcome::Response` match arm no longer matched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn try_request_accepts_a_peer_running_as_the_same_uid() {
     let dir = tempfile::tempdir().unwrap();
@@ -224,8 +205,8 @@ async fn try_request_accepts_a_peer_running_as_the_same_uid() {
 /// full fingerprint, and refuses a prefix of it without removing anything.
 ///
 /// Mutation: make the `Untrust` arm of `admin::run_request` answer `ok`
-/// without calling `untrust_signer`. Run: the key is still pinned and the
-/// final assertion fails.
+/// without calling `untrust_signer`. Run: the key was still pinned and the
+/// final assertion failed.
 #[tokio::test]
 async fn untrust_over_admin_sock_removes_only_a_fully_named_key() {
     let dir = tempfile::tempdir().unwrap();
@@ -255,17 +236,17 @@ async fn untrust_over_admin_sock_removes_only_a_fully_named_key() {
     assert!(store.pinned_signers().is_empty());
 }
 
-/// Property: `untrust` removes the key under the cross-socket gate, so it
-/// serialises with a root approval's transition (which re-checks the signer
-/// under that gate) and with a deploy's verification. While something holds
-/// the gate the key stays pinned and the request does not return; once the
-/// gate is released the removal lands. The approval side, refused once the
-/// key is gone, is `tests/root.rs`'s
-/// `an_untrust_before_the_transition_refuses_the_approval`.
+/// Property: `untrust` removes the key while holding the cross-socket gate,
+/// so it is serialised with a root approval's transition (which re-checks the
+/// signer under that gate) and with a deploy's verification. While another
+/// thread holds the gate, the key stays pinned and the request does not
+/// return. After the gate is released, the key is removed. The approval side,
+/// refused after the key is removed, is
+/// `an_untrust_before_the_transition_refuses_the_approval` in `tests/root.rs`.
 ///
 /// Mutation: in `admin::run_request`, remove the gate from the `Untrust`
-/// arm. Run: the key is gone while the gate is still held and the first
-/// assertion fails.
+/// arm. Run: the key was gone while the gate was still held and the first
+/// assertion failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn untrust_waits_for_the_cross_socket_gate() {
     let dir = tempfile::tempdir().unwrap();

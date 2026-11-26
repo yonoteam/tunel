@@ -31,9 +31,8 @@ test('the root alone is a single crumb', () => {
 });
 
 test('does not treat a sibling with a shared character prefix as living under the root', () => {
-  // `/home/opatt` is not inside `/home/op`. A string prefix says it is, and
-  // the trail it then builds is tappable and points at directories that do
-  // not exist.
+  // A character-prefix check would treat `/home/opatt` as inside `/home/op`
+  // and construct breadcrumbs to nonexistent directories.
   expect(crumbsFor('/home/opatt/x', '/home/op')).toEqual([
     { label: '/home/opatt/x', path: '/home/opatt/x' },
   ]);
@@ -65,7 +64,7 @@ test('tapping a crumb browses straight to it, not one level at a time', () => {
 test('browser Back names its workspace landing destination', () => {
   const root = document.createElement('div');
   renderBrowser(root, view as never, h, NOW);
-  expect(root.querySelector('[data-close-browser]')?.textContent).toBe('‹ Workspaces');
+  expect(root.querySelector('[data-close-browser]')?.textContent).toBe('Workspaces');
 });
 
 test('tapping a middle crumb jumps straight to it, not through the ones between', () => {
@@ -76,7 +75,7 @@ test('tapping a middle crumb jumps straight to it, not through the ones between'
   } as never, h);
   const crumbs = Array.from(root.querySelectorAll('[data-crumb]')) as HTMLElement[];
   expect(crumbs).toHaveLength(3);
-  crumbs[1]!.click(); // 'Programs' — the one crumb that is neither the root nor here
+  crumbs[1]!.click();
   expect(h.onBrowse).toHaveBeenCalledWith('/home/op/Programs');
 });
 
@@ -108,8 +107,8 @@ function fillResidentName(root: HTMLElement, name = 'Resident'): HTMLInputElemen
 function chooseHarness(root: HTMLElement, harness: 'claude-code' | 'codex' = 'claude-code'): void {
   const input = root.querySelector(`[data-harness="${harness}"]`) as HTMLInputElement;
   input.click();
-  // jsdom toggles the radio but does not always emit the browser's change
-  // event for detached fixture roots; model the native event the device emits.
+  // Detached jsdom roots do not always emit `change` when a radio toggles.
+  // Dispatch the event a browser emits.
   input.dispatchEvent(new Event('change'));
 }
 
@@ -126,9 +125,9 @@ test('a folder row says when it changed and who is in it', () => {
 
 test('a directory the server could not stat says nothing about when it changed', () => {
   const root = document.createElement('div');
-  // The server sends modified:0 when a stat fails (an unstattable symlink, a
-  // permission problem) — a real Unix timestamp of 0 would print as roughly
-  // 1970, a plainly false claim, so the row omits the phrase entirely.
+  // The server uses `modified: 0` when stat fails, including inaccessible
+  // paths and symlinks. Rendering it as an epoch would falsely date the folder
+  // to 1970, so omit the timestamp.
   renderBrowser(root, { ...view, entries: [{ name: 'unstattable', sessions: 0, modified: 0 }] } as never, h, NOW);
   const row = root.querySelector('[data-dir="unstattable"]') as HTMLElement;
   expect(row.textContent).not.toContain('ago');
@@ -164,9 +163,7 @@ test('an occupied workspace says so once and still allows a launch', () => {
   expect(root.querySelector('[data-launch-here]')).not.toBeNull();
 });
 
-// A refused control replaced by nothing at all is its own defect. Stopping the
-// resident and handing it off both live on the session's own screen, so that
-// screen is what the banner has to offer.
+// Opening the occupant's session gives access to its Stop and handoff actions.
 test('an occupied folder offers the session that holds it', () => {
   const root = document.createElement('div');
   const opened: string[] = [];
@@ -174,9 +171,9 @@ test('an occupied folder offers the session that holds it', () => {
     here_sessions: 1, occupant: 'tunel-2f3a', entries: [] } as never,
   { ...h, onOpenModel: (id: string) => opened.push(id) }, NOW);
   const open = root.querySelector('[data-open-occupant]') as HTMLElement;
-  // A banner's action, not a full-width button. `btn--wide` is width:100%, and
-  // as a flex sibling of the text it claimed the whole row and wrapped the
-  // sentence into a 536px-tall column that pushed the listing off the screen.
+  // The `btn--wide` width of 100% consumed the banner's flex row and wrapped
+  // its text into a 536px column, pushing the listing off screen.
+  // Use the banner action class to avoid repeating that layout failure.
   expect(open.classList.contains('b-act')).toBe(true);
   expect(open.classList.contains('btn--wide')).toBe(false);
   expect(APP_CSS).toMatch(/\.banner \.b-act\s*\{/);
@@ -184,10 +181,9 @@ test('an occupied folder offers the session that holds it', () => {
   expect(opened).toEqual(['tunel-2f3a']);
 });
 
-// The occupant is matched by directory against the session list, so a path the
-// server and the rows spell differently leaves it unknown. The folder is still
-// occupied and the launch would still be refused: what goes is the button, not
-// the explanation — a control that opens nothing is worse than a sentence.
+// Directory spellings may differ between the server and session rows,
+// preventing an occupant match. Preserve the occupancy notice and launch
+// action, but omit a session button without a known target.
 test('an occupied folder whose resident cannot be named still says so', () => {
   const root = document.createElement('div');
   renderBrowser(root, { ...view, path: '/home/op/Programs/my_projects/tunel',
@@ -269,12 +265,11 @@ test('the create button is dead until the name is usable, and says why', () => {
 
   input.value = 'new_project';
   input.dispatchEvent(new Event('input'));
-  expect(btn.disabled).toBe(true); // the required harness has not been chosen yet
+  expect(btn.disabled).toBe(true);
   expect(hint.textContent).toBe('');
   chooseHarness(root);
   expect(btn.disabled).toBe(false);
 
-  // The final action uses the choices already visible in the form.
   btn.click();
   expect(h.onLaunch).toHaveBeenCalledWith('/home/op/Programs/my_projects/new_project', true, 'claude-code', 'Resident', false);
 });
@@ -286,7 +281,6 @@ test('the new-folder hint is colour-coded, not just worded', () => {
   const input = root.querySelector('[data-new-dir]') as HTMLInputElement;
   const hint = root.querySelector('[data-new-dir-hint]') as HTMLElement;
 
-  // Nothing typed: neither colour, since nothing has been judged yet.
   expect(hint.classList.contains('is-halt')).toBe(false);
   expect(hint.classList.contains('is-live')).toBe(false);
 
@@ -323,11 +317,8 @@ test('typing a name does not lose it when a listing arrives', () => {
   expect(after).toBe(input);
   expect(after.value).toBe('half_typed');
   expect(document.activeElement).toBe(after);
-  // and the validation state survived with it
   expect((root.querySelector('[data-create-launch]') as HTMLButtonElement).disabled).toBe(false);
 });
-
-// ---------- the ordered launch composition ----------
 
 test('the final launch action stays disabled until name and harness are selected', () => {
   const root = document.createElement('div');
@@ -389,9 +380,8 @@ test('the launch composition is present without a modal chooser', () => {
 });
 
 test('selected launch choices survive the re-render a heartbeat causes', () => {
-  // This view re-renders on every frame the control plane sends. A sheet that
-  // is view-local state and not model state is exactly the kind that vanishes
-  // under the operator's thumb between deciding and tapping.
+  // Incoming activity and trace frames cause redraws while the operator
+  // prepares a launch. Preserve choices and focus. Heartbeat frames are filtered out.
   const root = document.createElement('div');
   document.body.appendChild(root);
   renderBrowser(root, { ...view, here_sessions: 0 } as never, h, NOW);
@@ -660,9 +650,8 @@ test('optional launch help opens accessibly without hiding name validation or th
   expect(launch.disabled).toBe(true);
 });
 
-// The name is optional. An empty field is a launch the server names after its
-// folder, and the placeholder and the hint say in advance what that name will
-// be, predicted by the same rule the server allocates by.
+// An empty name delegates allocation to the server. The placeholder and
+// hint predict its folder-based rule without reserving the name.
 const here = { ...view, path: '/home/op/Programs/my_projects/tunel', here_sessions: 0, entries: [] };
 test.each([
   ['free', [] as string[], 'tunel'],
@@ -681,9 +670,8 @@ test.each([
   expect(hint.classList.contains('is-halt')).toBe(false);
 });
 
-// A found Claude Code is a process seen running, never a registered resident,
-// so its name takes nothing from a launch: the server's allocator never sees
-// it. Quantities: the placeholder, and whether the typed name is refused.
+// Found processes are not registered residents, so the server allocator
+// does not reserve their names. Check both prediction and typed-name validation.
 test('a found row does not take its name from a launch in the folder of the same name', () => {
   const root = document.createElement('div');
   const rows = [
@@ -698,7 +686,7 @@ test('a found row does not take its name from a launch in the folder of the same
   const hint = root.querySelector('[data-resident-name-hint]') as HTMLElement;
   expect(hint.classList.contains('is-halt')).toBe(false);
   expect(hint.textContent).not.toContain('already used');
-  // A registered row of that name still takes it.
+  // A registered resident still reserves the name.
   const held = [...rows, { id: 'r2', name: 'run-17', state: 'stopped' }] as unknown as ActivityRow[];
   renderBrowser(root, { ...here, path: '/home/op/run-17', resident_names: registeredNames(held) } as never, h, NOW);
   expect(input.placeholder).toBe('run-17 2');
@@ -721,7 +709,7 @@ test('with the name field empty, a harness is enough to launch, and no name is s
   chooseHarness(root, 'codex');
   expect(launch.disabled).toBe(false);
   launch.click();
-  // The prediction is a hint, never the name: the server decides.
+  // Send no name: allocation belongs to the server, not the prediction.
   expect(h.onLaunch).toHaveBeenCalledExactlyOnceWith(
     '/home/op/Programs/my_projects/tunel', false, 'codex', '', false,
   );
@@ -767,9 +755,8 @@ test('the coordinator help is one short sentence', () => {
     .toBe('A coordinator can message other residents.');
 });
 
-// The radio and the checkbox are drawn small, but each keeps a real, focusable
-// 44px input over the drawing: transparent, never removed from the tab order,
-// so a tap anywhere on the label and the keyboard both still reach it.
+// Transparent 44px inputs over the smaller drawings keep label taps
+// and keyboard focus available. Do not remove the inputs from the tab order.
 test('the harness radios and the coordinator checkbox are real inputs over a small drawn control', () => {
   const root = document.createElement('div');
   renderBrowser(root, here as never, h, NOW);
@@ -798,8 +785,7 @@ test('the harness radios and the coordinator checkbox are real inputs over a sma
   expect(rule('.launch-radio')).toMatch(/width:44px;height:44px/);
   expect(rule('.launch-radio i')).toMatch(/width:20px;height:20px/);
   expect(rule('.launch-radio input:checked + i')).toMatch(/border:6px solid var\(--accent\)/);
-  // Keyboard focus lands on the transparent input, so the ring is drawn on
-  // what the operator can see.
+  // Draw the focus ring on the visible sibling of the transparent input.
   expect(rule('.launch-radio input:focus-visible + i')).toMatch(/outline:2px solid var\(--accent\)/);
   expect(rule('.bulk-row-select input:focus-visible + .bulk-row-box')).toMatch(/outline:2px solid/);
 });
@@ -824,8 +810,8 @@ test('a tap on a choice\'s drawing or its words toggles it, and so does the key 
   words.click();
   expect(coordinator.checked).toBe(false);
 
-  // jsdom runs no key handling of its own; Space on a focused checkbox or
-  // radio is the browser activating the input, which is a click on it.
+  // jsdom has no native Space-key activation. Simulate it with a click
+  // on the focused checkbox or radio.
   coordinator.focus();
   expect(document.activeElement).toBe(coordinator);
   coordinator.click();
@@ -839,9 +825,8 @@ test('a tap on a choice\'s drawing or its words toggles it, and so does the key 
   root.remove();
 });
 
-// Create & launch names its resident after the folder it creates, so with the
-// name empty the prediction follows the new-folder field while it has text,
-// and returns to the folder being shown when it is cleared.
+// For an unnamed Create & launch, predict from the new folder while its
+// field is nonblank and from the current folder when it is cleared.
 test('the predicted name follows the new-folder field while it has text', () => {
   const root = document.createElement('div');
   renderBrowser(root, { ...here, resident_names: ['tunel', 'scratch'] } as never, h, NOW);
@@ -872,15 +857,8 @@ test('a re-render keeps predicting from the folder name already typed', () => {
   expect((root.querySelector('[data-resident-name]') as HTMLInputElement).placeholder).toBe('scratch 2');
 });
 
-/* ---------------------------------------------------------------------------
- * The model wheel under every harness row.
- *
- * The operator's words, verbatim:
- *   "when launching Ollama, the “Codex through Ollama” could be simplified to
- *    “Ollama”"
- *   "this model picker could be generalised to both Claude Code and Codex, so
- *    that users can choose from launch"
- * ------------------------------------------------------------------------- */
+// Offer a model wheel for every harness, with the local-provider row
+// labeled Ollama.
 
 const ROW_PX = 44;
 const asking = { ...h, onAskLaunchModels: vi.fn() };
@@ -893,8 +871,8 @@ const dataHarness = (r: Row) => (r.provider ? `${r.harness}-${r.provider}` : r.h
 
 function mountBrowser(): HTMLElement {
   const root = document.createElement('div');
-  // In the document, as the app's root is: the wheel is centred by
-  // `scrollTop`, which an engine applies only to a node it has laid out.
+  // Mount in the document because browser engines apply layout-dependent
+  // `scrollTop` positioning only to laid-out nodes.
   document.body.append(root);
   renderBrowser(root, wheelHere as never, asking, NOW);
   return root;
@@ -942,7 +920,7 @@ test('while the list is asked for, Claude Code and Codex launch with no model', 
     launch(root);
     expect(h.onLaunch).toHaveBeenLastCalledWith('/p', false, r.harness, '', false);
   }
-  // The Ollama row has no harness default to fall back on, so it waits.
+  // Ollama has no harness default, so launch requires a model selection.
   choose(root, OLLAMA);
   expect((root.querySelector('[data-launch-here]') as HTMLButtonElement).disabled).toBe(true);
 });
@@ -969,13 +947,13 @@ test('launch straight after tapping a row sends the row the band shows at that i
   const root = mountBrowser();
   choose(root, CODEX);
   answer(root, models(CODEX, ['a', 'b', 'c', 'd', 'e'], { default: 'a' }));
-  // A real engine's smooth scroll has only just started when the tap lands:
-  // the scroller has not moved yet, so the band still shows `a`.
+  // Simulate smooth scrolling before its first movement: the band still
+  // shows `a` even though `d` was tapped.
   scroller(root).scrollTo = (() => {}) as never;
   (root.querySelector('[data-wheel-row="d"]') as HTMLElement).click();
   launch(root);
   expect(lastLaunchOn()).toEqual([{ harnessModel: 'a' }]);
-  // One frame later the scroll has passed `b`.
+  // Simulate a later frame after the band passes `b`.
   scroller(root).scrollTop = 1.2 * ROW_PX;
   launch(root);
   expect(lastLaunchOn()).toEqual([{ harnessModel: 'b' }]);
@@ -998,7 +976,7 @@ test('a render with the same answer keeps the wheel node and its scroll position
   const node = scroller(root);
   const row = root.querySelector('[data-wheel-row="c"]');
   node.scrollTop = 2 * ROW_PX;
-  // A heartbeat, another resident starting: the same answer again.
+  // Simulate an unrelated redraw with the same model list.
   answer(root, list);
   answer(root, { ...list, models: [...list.models] });
   expect(scroller(root)).toBe(node);
@@ -1027,7 +1005,7 @@ test('a refused ask ends the wait with the reason’s existing words', () => {
   expect(line?.textContent).toBe(sentence);
   expect(line?.className).toBe('hint');
   expect(root.querySelector('[data-launch-models-slot]')?.textContent).toBe(sentence);
-  // Claude Code and Codex still launch, on the harness's own default.
+  // Claude Code and Codex can launch with their harness default after refusal.
   launch(root);
   expect(h.onLaunch).toHaveBeenLastCalledWith('/p', false, 'codex', '', false);
 });
@@ -1065,7 +1043,6 @@ test('the wheel opens on the newest recent model, else the harness default', () 
   choose(root, CODEX);
   answer(root, models(CODEX, ['a', 'b', 'c', 'd'], { recent: ['c', 'a'], default: 'd' }));
   expect(root.querySelector('[data-centred]')?.getAttribute('data-wheel-row')).toBe('c');
-  // Recent first, newest first, then the rest by name.
   expect([...root.querySelectorAll('[data-wheel-row]')].map((r) => r.getAttribute('data-wheel-row')))
     .toEqual(['c', 'a', 'b', 'd']);
   root = mountBrowser();

@@ -1,5 +1,6 @@
 import type { ConnEvent } from '../conn.js';
-import type { AppState, Effect, Transition } from './types.js';
+import type { AppState, Effect, LeaveTarget, NavigationState, OpenedFrom, Transition } from './types.js';
+import type { PreparedSave } from './editor-save.js';
 import { launchOutcome, type LaunchEvent } from './launch-outcome.js';
 import { initialLink, status as linkStatus, heartbeatLost, heartbeatOk } from './link.js';
 import { initialErrors, raise as raiseError, clear as clearError } from './errors.js';
@@ -8,7 +9,10 @@ import {
   initialNavigation, openSession, back as navBack, openBrowser, listing, browseError, browseNotice,
   openSpawnedPane, openSpawnedChild, showConversationPane, reconcileSpawnedNavigation, openFound,
   fileListing, fileWindow, readUnanswered, filesError, readWindow, readJump, readReleased,
-  previewReady, previewUnanswered,
+  previewReady, previewUnanswered, pdfFailed,
+  editorOwnsRead, editorListing, editorWindow, askedPath, editorReadUnanswered, editorLoading, editorRetry, editorHashed, editorDirty,
+  editorResolved, editorResolveFailed, leaveEditor, resolveConflict, forward, showRendered, fileWrite, openFileInEditor,
+  type EditedReport,
   reopenApp, appReady, appRefused, appBoundaryRefused, appUnanswered, appOpenSent,
   openSettings, closeSettings,
 } from './navigation.js';
@@ -51,20 +55,20 @@ import {
   topLevelGone, topLevelId, type FinishedAsk,
 } from './finished.js';
 import { launchModelsAsked, launchModelsSettled } from './launch-models.js';
-import { initialPathLinks, pathRequested, pathAnswered, pathUnsent } from './path-links.js';
+import {
+  initialPathLinks, pathRequested, pathAnswered, pathUnsent, isFileRequest, fileResolved, fileUnsent,
+  fileResolveWanted, fileResolveAsked, fileResolveForget, fileResolveClosed,
+} from './path-links.js';
+import type { FilePathRequest } from './path-links.js';
 import {
   foundAskOpened, foundAsked, foundHistoryWanted, foundReset, foundAnswered, foundUnanswered,
 } from './found-follow.js';
 import type { FoundCursorKind } from '../conn.js';
 import type { LaunchRow } from '../views/types.js';
 
-/** The handler-originated events, the ones that fan out across slices.
- *  `ConnEvent` alone cannot carry the fan-out table: four of the fan-outs
- *  start in the view, not on the wire. A handler that touches one slice only
- *  (`onBrowse`, `onStop`, `onApproval`, …) still calls its owner directly —
- *  what earns an event here is spanning two slices, so that "every fan-out
- *  is implemented in this module and nowhere else" is true as written rather
- *  than true of the ones somebody remembered to list. */
+/** Route UI events spanning several state slices through this module
+ * so all cross-slice rules have one owner. Single-slice handlers call their
+ * owner directly. Wire events alone cannot express UI-originated changes. */
 export type UiEvent =
   | { kind: 'ui-open-session'; modelId: string }
   | { kind: 'ui-open-spawned-pane'; ownerId: string }
@@ -73,90 +77,122 @@ export type UiEvent =
   | { kind: 'ui-open-found'; ownerId: string; foundId: string }
   | { kind: 'ui-show-conversation-pane'; ownerId: string }
   | { kind: 'ui-open-browser' }
-  | { kind: 'ui-back' }
-  // The removal sheet opened for a resident, or closed with `null`.
+  // With a file shown in the editor, Back carries the editor's report.
+  | { kind: 'ui-back'; edited?: EditedReport }
+  // The editor. Every way out of a shown editor carries the editor's
+  // report, read synchronously at the moment of leaving.
+  | { kind: 'ui-open-file'; modelId: string; path: string; from: OpenedFrom; rendered?: boolean }
+  | { kind: 'ui-editor-dirty'; dirty: boolean }
+  | { kind: 'ui-leave-editor'; to: LeaveTarget; edited?: EditedReport }
+  | { kind: 'ui-resolve-conflict'; choice: 'mine' | 'disk' | 'compare'; resend?: PreparedSave }
+  | { kind: 'ui-forward'; modelId: string; rendered?: boolean }
+  | { kind: 'ui-show-rendered'; on: boolean; edited?: EditedReport }
+  | { kind: 'ui-editor-retry' }
+  // The in-app PDF viewer could not fetch or draw the document behind this
+  // preview token.
+  | { kind: 'ui-pdf-failed'; token: string }
+  // Link candidates of the open file, asked through the chat's scheduler.
+  | { kind: 'ui-file-resolve-wanted'; modelId: string; path: string; candidates: readonly string[] }
+
+  // A resident id opens the removal sheet. A null payload closes it.
   | { kind: 'ui-confirm-forget'; modelId: string | null }
-  // Remove tapped on the sheet. `forgetPending` is the connection's answer to
-  // whether a single forget for this resident is still out: that request is
-  // not recorded in the model, so the shell asks and passes the answer along.
+  // The connection tracks single-forget requests outside the model.
+  // The shell passes `forgetPending` to prevent signing another request.
   | { kind: 'ui-forget'; modelId: string; forgetPending: boolean }
-  // `name` is what the launch goes by — typed, or predicted for an empty
-  // field — so its refusal can name the resident; `null` where neither is
-  // known.
+  // Use the typed or predicted name in launch refusals. Null means
+  // neither is available.
   | { kind: 'ui-launch'; nonce: string; name: string | null }
-  // The reader's two asks. Both touch `navigation` alone, so neither is here
-  // for the fan-out rule above: they are here as a pair because what separates
-  // them is invisible at a call site that has only one of them. A
-  // `read-window` continues the span and its answer must abut it; a
-  // `read-jump` goes somewhere else in the file and empties the span first, or
-  // the answer is discarded as a piece of no span and the rail moves nothing.
-  // Written side by side, in one place, that difference is the first thing an
-  // implementer reads.
+  // Keep the reader operations together despite both touching only
+  // `navigation`. A `read-window` answer must abut the current span. A
+  // `read-jump` clears the span first or its non-adjacent answer would be
+  // discarded and the rail would not move.
   | { kind: 'read-window'; modelId: string; path: string; offset: number }
   | { kind: 'read-jump'; modelId: string; path: string; offset: number }
-  // The found conversation's reader reached the top, or the bottom. The
-  // screen sends these only past its own checks (its pages, its timer);
-  // what the model decides is whether an ask is out.
+  // The found screen checks pages and refresh timing before sending
+  // these events. The model checks whether a request is pending.
   | { kind: 'ui-found-earlier'; foundId: string }
   | { kind: 'ui-found-latest'; foundId: string }
-  // Settings opened: the listing and the weekly limits are asked for on the
-  // way in, every time, because neither answer is kept anywhere. Closing it
-  // forgets whatever the link still owed it.
+  // Request devices and limits on every Settings open because neither
+  // answer is persisted. Closing clears requests deferred while disconnected.
   | { kind: 'ui-open-settings' }
   | { kind: 'ui-close-settings' }
-  // "Check again" on the Weekly limits group.
+
   | { kind: 'ui-check-limits' }
-  // The enrolment ceremony's two starts: a chosen PIN submitted, and the
-  // stored key sent again. Each is a new attempt, and each is refused while
-  // an attempt is already in flight.
+  // PIN submission and stored-key resend each start an attempt.
+  // Reject either while another attempt is in flight.
   | { kind: 'ui-deploy-enroll' }
   | { kind: 'ui-deploy-resend' };
-/** What the shell reports about a request it performed: the outcome of an
- *  effect that the connection itself does not track, such as a deadline the
- *  app keeps on its own. */
+/** These events report shell effect outcomes that the connection does not track,
+ * including app-owned deadlines. */
 export type RequestEvent =
-  // No `chat_ack` arrived for this send within `CHAT_RECEIPT_TIMEOUT_MS`.
+
   | { kind: 'chat-receipt-overdue'; nonce: string }
-  // A harness row was chosen on the launch screen and its model list asked
-  // for; `nonce` is `null` when there was no link to ask on.
+  // A null nonce means the launch-model request could not be sent
+  // without a live link.
   | { kind: 'launch-models-asked'; row: LaunchRow; nonce: string | null }
-  // A path-link request is about to be sent: the batch the drawn-message
-  // cache offered, under a nonce the shell minted.
+  // Record the drawn-message cache’s batch before sending under
+  // the shell-generated nonce.
   | { kind: 'path-request'; modelId: string; nonce: string; candidates: readonly string[];
       messages: ReadonlyMap<number, readonly string[]> }
-  // That request never left: no link, or the connection refused it.
+
+  // The request was not sent because the link was down or the send failed.
   | { kind: 'path-request-unsent'; nonce: string }
-  // A found conversation's screen was made, or made afresh for a row that came
-  // back: its ask state starts over, so no answer to an earlier open lands.
+  // The shell sends the resident's oldest queued file batch under `nonce`.
+  | { kind: 'file-path-request'; modelId: string; nonce: string }
+  // The shell hashed the editor's loaded text once it was complete.
+  | { kind: 'editor-hashed'; modelId: string; path: string; sha256: string }
+  // Reset request state on open or reopen so earlier answers cannot apply.
   | { kind: 'found-opened'; foundId: string }
-  // The found conversation's screen was closed.
+
   | { kind: 'found-closed' }
-  // The found screen sent an ask; `nonce` is `null` when nothing went out.
+  // A null nonce means no found-transcript request was sent.
   | { kind: 'found-asked'; foundId: string; cursorKind: FoundCursorKind; nonce: string | null }
-  // The enrolment ceremony's steps, each naming the attempt it belongs to.
-  // Only the current attempt's, while it is in flight, change anything.
-  // The wrap advanced:
+  // Apply enrolment outcomes only to their current, in-flight attempt.
   | { kind: 'enroll-progress'; attempt: number; fraction: number }
-  // The new key is wrapped and saved; it is sent next.
+  // Send only after the wrapped key has been saved.
   | { kind: 'enroll-key-saved'; attempt: number; publicHex: string; fingerprint: string }
-  // Generating, wrapping or saving the key failed.
+
+  // Key generation, PIN wrapping or saving failed before sending.
   | { kind: 'enroll-key-failed'; attempt: number }
-  // `deploy_enroll` went out under `nonce`.
+
   | { kind: 'enroll-sent'; attempt: number; nonce: string }
-  // It could not go out: the link is down.
+
+  // Sending the enrolment failed, including when the link was down.
   | { kind: 'enroll-unsent'; attempt: number }
-  // Nothing echoed it within `ENROLL_FINGERPRINT_TIMEOUT_MS`.
+
+  // No fingerprint echo arrived within `ENROLL_FINGERPRINT_TIMEOUT_MS`.
   | { kind: 'enroll-expired'; attempt: number }
-  // Whether Settings' listing ask, or its limits check, went out.
+
   | { kind: 'devices-ask-sent'; sent: boolean }
   | { kind: 'limits-ask-sent'; sent: boolean }
-  // A revoke slide's signed frame went out under `nonce`. Recorded in the
-  // same tick as the send, so the row is waiting before it can be slid again.
+  // Record revoke sends synchronously so the row is pending before
+  // another slide is possible.
   | { kind: 'revoke-sent'; deviceId: string; nonce: string }
-  // An app open went out under `nonce` for the app screen `screen`; its
-  // answer is matched against the newest send's nonce alone.
+  // Match app answers only to the screen’s newest sent nonce.
   | { kind: 'app-open-sent'; screen: string; nonce: string };
 export type AppEvent = ConnEvent | UiEvent | RequestEvent;
+
+/** Apply an editor transition. A leave that lands in another session
+ * clears what opening a session clears. A file opened afresh asks its link
+ * candidates afresh. */
+function editorStep(s: AppState, t: Transition<NavigationState>): Transition<AppState> {
+  if (t.state === s.navigation) return { state: s, effects: t.effects };
+  const before = s.navigation.editor;
+  const after = t.state.editor;
+  const fresh = after !== undefined && after !== before && after.bytes === 0 && !after.complete
+    && after.resolved === undefined;
+  const pathLinks = fresh ? fileResolveForget(s.pathLinks, after.modelId, after.path) : s.pathLinks;
+  const switched = t.state.openModel !== s.navigation.openModel;
+  return {
+    state: {
+      ...s, navigation: t.state, pathLinks,
+      ...(switched ? {
+        trace: clearGap(s.trace), removal: retireFeedback(s.removal), bulkRemoval: leaveBulkSelection(s.bulkRemoval),
+      } : {}),
+    },
+    effects: t.effects,
+  };
+}
 
 function projectionOwnerIds(trace: AppState['trace']): ReadonlySet<string> {
   return trace.unidentifiedOwners;
@@ -187,11 +223,9 @@ export const initialState: AppState = {
   foundAsk: null,
 };
 
-/** Whether a signed tree or bulk removal naming `modelId` is still out. The
- *  model records the ids of each such request from its `pending` event until
- *  its answer or deadline, whichever screen is open, so this is what keeps a
- *  reopened sheet or a second tap from signing a second removal for a
- *  resident the first one is very likely removing. */
+/** The model retains pending tree and bulk-removal ids until answer or deadline,
+ * across screen changes. A reopened sheet or second tap must not sign
+ * a duplicate removal for a resident already being removed. */
 export function removalPending(s: AppState, modelId: string): boolean {
   for (const ids of s.pendingHeaderRemovalIds.values()) if (ids.includes(modelId)) return true;
   for (const ids of s.pendingBulkRemovalIds.values()) if (ids.includes(modelId)) return true;
@@ -217,9 +251,8 @@ function idsAsk(
   return needed.length === 0 ? [] : [{ kind: 'send-finished-ids', topId, ids: needed }];
 }
 
-/** The header sheet after its tree changed. Ending a tree closes only the
- * sheet that tree belongs to; a sheet open for any other resident, or one
- * with no tree at all, is left where it is. */
+/** Close only the sheet whose tree ended. Preserve sheets for other
+ * residents and sheets that had no tree. */
 function sheetAfterTree(
   before: AppState['removal']['tree'], after: AppState['removal']['tree'], confirming: string | null,
 ): string | null {
@@ -233,18 +266,17 @@ function knownRemovalTops(s: AppState, ids: readonly string[]): string[] {
     .filter((id): id is string => id !== undefined))];
 }
 
-/** Retains only the open route rows missing from the authoritative map, then
- * asks for them by id. This is the one exception to discarding fetched rows:
- * the retained copies say unknown and exist only to keep Back ancestry. */
+/** The function retains open-route rows missing from the activity map as `unknown`,
+ * then requests them by id. This exception to discarding fetched rows
+ * preserves Back ancestry without asserting their lifecycle state. */
 function retainOpenRoute(
   s: AppState, finished: AppState['finished'], sourceRows: readonly import('./types.js').ActivityRow[],
 ): { finished: AppState['finished']; effects: Effect[] } {
   const open = s.navigation.openModel;
   if (open === null) return { finished, effects: [] };
   const mapIds = new Set(s.activity.models.map((row) => row.id));
-  // An authoritative forget answer is stronger than the open route's stale
-  // copy. The following map snapshot is the expected confirmation of that
-  // removal, not uncertainty that should put the row back and refetch it.
+  // An acknowledged `forgotten` result overrides stale route rows.
+  // The following map confirms removal and must not trigger retention or refetch.
   const forgotten = s.removal.forget?.state === 'acknowledged'
     && s.removal.forget.result === 'forgotten' ? s.removal.forget.modelId : undefined;
   const wanted = [...s.navigation.spawnedStack, open]
@@ -265,11 +297,9 @@ function retainOpenRoute(
   };
 }
 
-/** The widest fan-out in the app: one launch event reaches `activity` (the
- *  notice), `navigation` and `trace` (the screen it opens and the gap that
- *  belongs to the route being left), and `lifecycle` (the nonce it settles).
- *  Shared by the pending event a send raises synchronously and by every
- *  terminal event that arrives later. */
+/** The launch handler updates `activity`, `navigation`, `trace` and
+ * `lifecycle`: it updates feedback, opens the route, clears its old gap and settles
+ * the nonce. Use this path for synchronous pending and terminal events. */
 function applyLaunch(s: AppState, e: LaunchEvent): Transition<AppState> {
   const action = launchOutcome({
     browsing: s.navigation.browsing !== null,
@@ -279,8 +309,8 @@ function applyLaunch(s: AppState, e: LaunchEvent): Transition<AppState> {
   const effects: Effect[] = [];
   let n = s;
   if (action.clearsNotice) n = { ...n, activity: clearNotice(n.activity).state };
-  // Over the browse screen the progress word replaces the last attempt's line;
-  // a success navigates away from that screen, so it needs no clearing.
+  // Replace the previous attempt’s browse feedback with progress.
+  // Success navigates away, so no separate clearing is needed.
   if (action.progress !== undefined) {
     n = { ...n, navigation: browseNotice(n.navigation, action.progress).state };
   }
@@ -288,28 +318,24 @@ function applyLaunch(s: AppState, e: LaunchEvent): Transition<AppState> {
     n = { ...n, activity: setNotice(n.activity, { text: action.notice, key: e.nonce }).state };
   }
   if (action.openModel) {
-    // The resident can emit trace frames before its launch acknowledgement
-    // reaches this subscriber, so `openSession`'s effect includes the stream
-    // from its beginning.
+    // Trace frames can precede the launch acknowledgement. Subscribe
+    // from the beginning when `openSession` opens the new resident.
     const t = openSession(n.navigation, action.openModel);
     n = { ...n, navigation: t.state, trace: clearGap(n.trace) };
     effects.push(...t.effects);
   } else if (action.notice !== undefined) {
-    // Says the same sentence over the browse screen the launch was asked for
-    // from, if it is still open; `browseNotice` is a no-op when it is not.
+    // Show launch feedback on the browser too if it remains open.
+    // The `browseNotice` transition ignores a closed browser.
     n = { ...n, navigation: browseNotice(n.navigation, action.notice).state };
   }
-  // A terminal event clears only the current nonce it actually settles.
+
   if (action.terminal) n = { ...n, lifecycle: launchSettled(n.lifecycle) };
   return { state: n, effects };
 }
 
-/** The other rule no single owner can hold: an invalid activity snapshot, an
- *  invalid notify snapshot *or* an unreadable refusal raises the visible
- *  frame-error flag, and a valid one of any of them clears it. The reader has
- *  already parsed the body and knows why it was rejected, so its ready-made
- *  message is recovered from its effects rather than reconstructed — or
- *  re-parsed for — here. */
+/** Activity, notification and refusal parsing share the visible error
+ * flag. Any invalid body raises it and any valid body clears it. Reuse the
+ * parser’s `report-error` message rather than reparse or reconstruct it. */
 function snapshotError(
   s: AppState, snap: { ok: boolean; effects: Effect[] }, fallback: string,
 ): Transition<AppState> {
@@ -319,20 +345,25 @@ function snapshotError(
   return { state: { ...s, errors: t.state }, effects: t.effects };
 }
 
-/**
- * Routes an event to its owner, and is the only place a cross-slice fan-out
- * lives. Everything else in the model touches one slice; if a rule spans two,
- * it is written here or it is not written at all.
- */
+/** Keep cross-slice event routing and rules in this module.
+ * Other model modules change only their own slice. */
 export function apply(s: AppState, e: AppEvent): Transition<AppState> {
+  const t = applyEvent(s, e);
+  // Whatever closed the open file, its queued link batches go with it.
+  const before = s.navigation.editor;
+  const after = t.state.navigation.editor;
+  if (!before || (after && after.modelId === before.modelId && after.path === before.path)) return t;
+  const pathLinks = fileResolveClosed(t.state.pathLinks, before.modelId, before.path);
+  return pathLinks === t.state.pathLinks ? t : { state: { ...t.state, pathLinks }, effects: t.effects };
+}
+
+function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
   switch (e.kind) {
     case 'chat-receipt-overdue':
       return { state: { ...s, chat: receiptOverdue(s.chat, e.nonce) }, effects: [] };
     case 'status': {
-      // A lost live link disarms irreversible controls so reconnecting cannot
-      // restore a confirmation without a new user action. `heartbeat-lost`
-      // below is the same rule's second trigger — losing either of the two
-      // leaves the protection half-applied.
+      // Disarm irreversible confirmations on either connection loss or
+      // `heartbeat-lost`. Reconnect must require a new user action.
       const link = linkStatus(s.link, e.state);
       const lost = s.link.connState === 'live' && e.state !== 'live' ? onLinkLost(s.removal) : null;
       const connectionLost = s.link.connState === 'live' && e.state !== 'live';
@@ -340,14 +371,14 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
       let finished = connectionLost ? finishedLinkLost(s.finished) : s.finished;
       const retained = connectionLost ? retainOpenRoute(s, finished, beforeRows) : null;
       if (retained) finished = retained.finished;
-      // The link coming back reopens an app on screen, keeping its screen:
-      // the app may have been stopped while the link was down, and the answer
-      // says whether the frame must reload.
+      // Reopen the visible app after reconnect because it may have stopped
+      // during the outage. Keep the screen identity and use the answer to
+      // decide whether the frame reloads.
       const back = s.link.connState !== 'live' && e.state === 'live' && s.navigation.app
         ? reopenApp(s.navigation) : null;
       const reconnectAsks: Effect[] = [];
-      // What Settings could not ask while the link was down, asked now if
-      // Settings is still open, and forgotten if it is not.
+      // Retry requests deferred by a lost link only while Settings is open.
+      // Clear deferred flags when Settings has closed.
       let devices = s.devices;
       let limits = s.limits;
       if (e.state === 'live') {
@@ -400,8 +431,8 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
     }
     case 'frame': {
       const f = e.frame;
-      // Live and replayed `chat_ack` frames share one owner, and the harness
-      // model is captured on the way past whichever path it arrives on.
+      // Apply live and replayed chat acknowledgements through one owner.
+      // Capture harness-model reports on either path.
       const projection = foldProjection(s.trace, {
         channel: f.channel, revision: f.seq, type: f.type, body: f.body,
       });
@@ -480,37 +511,29 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
             bulkRemoval: landingTree,
           };
         }
-        // Removal feedback bridges the acknowledgement-to-map delay and
-        // retires when the authoritative row disappears.
+        // Keep removal feedback through the delay between acknowledgement
+        // and activity-map removal. Clear it when the authoritative row disappears.
         if (snap.ok) n = { ...n, removal: retireIfGone(n.removal, allRows(n)) };
         const flag = snapshotError(n, snap, 'the session list could not be read');
         n = flag.state; effects.push(...flag.effects);
       }
-      // Applied only from this live path: `notify_state` has no usable
-      // sequence, so a replayed copy cannot be the latest authoritative set.
+      // Apply notification snapshots only live: their sequence cannot
+      // establish whether a replayed copy is current.
       if (f.channel === 'control' && f.type === 'notify_state') {
         const snap = applyNotifyState(n.alerts, f.body);
         n = { ...n, alerts: snap.state };
         const flag = snapshotError(n, snap, "this device's alerts could not be read");
         n = flag.state; effects.push(...flag.effects);
       }
-      // A command the server turned away that had no conversation to appear
-      // in: a malformed `launch` names no session, and a refusal will not mint
-      // a trace channel out of an id a sender chose, so neither has a trace to
-      // ride. They travel on `control` and collect at the top of the session
-      // list. A refusal that *did* name a session is a record in that
-      // session's trace and never reaches here — `isRefusalFrame` matches the
-      // channel as well as the kind, so one refusal cannot be shown twice.
+      // Commands without a session trace publish refusals on `control`.
+      // Malformed launches name no session, and refusing a sender-chosen id must
+      // not create a trace. The channel check in `isRefusalFrame` prevents
+      // drawing trace-channel refusals again on the landing.
       //
-      // Live path only, like `notify_state` above and for a related reason:
-      // this is a running collection rather than a snapshot, so replaying a
-      // stored copy on every reconnect would show the same refusal again as
-      // though it had just happened.
-      // A refused root answer while a root card is waiting is drawn on that
-      // card, as "The root command was not sent." on the device that sent it,
-      // and nowhere else: the landing's generic line would be a second message
-      // about the same tap. With no card held it is an ordinary homeless
-      // refusal.
+      // Collect only live refusals so reconnect replay cannot report the same
+      // refusal as new. A refused `root_response` with a pending root card is
+      // reported on that card to the sending device. Suppress the duplicate
+      // landing message while the card is held.
       const rootCardWaiting = n.root.card !== null && n.root.result === null;
       if (isRefusalFrame(f) && !(rootCardWaiting
         && (f.body as { command?: unknown } | null)?.command === 'root_response')) {
@@ -518,8 +541,7 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
         n = { ...n, refusals: noted.state };
         const flag = snapshotError(n, noted, 'a refused command could not be read');
         n = flag.state; effects.push(...flag.effects);
-        // A refused usage check also ends the Weekly limits group's wait, in
-        // the same words the landing uses for the reason.
+        // End the limits wait on refusal using the landing’s reason sentence.
         const { command, because } = (f.body ?? {}) as { command?: unknown; because?: unknown };
         const sentence = typeof because === 'string' ? refusalReason(because) : undefined;
         if (noted.ok && command === 'usage_limits' && sentence !== undefined) {
@@ -527,12 +549,9 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
           n = { ...n, limits: t.state }; effects.push(...t.effects);
         }
       }
-      // The deploy overlay's own two published kinds, on `update` rather than
-      // `control`. Applied regardless of which screen navigation is showing —
-      // the overlay is drawn only over the session list, but the record of a
-      // staged build must not be lost because the operator happened to have a
-      // conversation open when it arrived; the state is there, waiting, the
-      // next time the list is on screen.
+      // Apply deploy frames from `update` regardless of the open screen.
+      // The overlay appears on the landing, so retain a build received while a
+      // conversation is open for the next landing visit.
       if (f.channel === 'update' && f.type === 'deploy_card') {
         const snap = cardReceived(n.deploy, f.body);
         n = { ...n, deploy: snap.state };
@@ -543,8 +562,7 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
         n = { ...n, deploy: snap.state };
         effects.push(...snap.effects);
       }
-      // The root card's two kinds, on the same channel and under the same
-      // rule: held whatever screen is showing, drawn on the landing.
+      // Retain root frames on every screen, then display them on the landing.
       if (f.channel === 'update' && f.type === 'root_card') {
         const snap = rootCardReceived(n.root, f.body);
         n = { ...n, root: snap.state };
@@ -613,10 +631,9 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
     case 'root-unanswered':
       return { state: { ...s, root: rootUnanswered(s.root, e.requestId) }, effects: [] };
     case 'history': {
-      // History is paginated, so `gap-closed` owns the marker. Apply
-      // replay-safe chat acknowledgements here, but keep snapshots on the
-      // live path only. The frames themselves go to the trace cache, which
-      // stays outside the model — `app.ts` appends them.
+      // Let `gap-closed` clear paginated-history markers. Apply replay-safe
+      // chat acknowledgements here while snapshots remain live-only. The shell
+      // appends history frames to the trace cache outside the model.
       let chat = s.chat;
       let trace = s.trace;
       for (const f of e.frames) {
@@ -640,13 +657,10 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
     case 'compact':
       return { state: { ...s, lifecycle: compactEvent(s.lifecycle, e) }, effects: [] };
     case 'harness-model': {
-      // Spans two slices, which is what earns an arm here rather than a call
-      // from the handler: the outcome belongs to `lifecycle`, but what the
-      // resident was reported to be running at the moment of the tap has to be
-      // read from the activity row and the trace capture — and read *now*,
-      // synchronously with the send, because the arrow's whole rule is that it
-      // clears when that value changes. A later read would be reading a value
-      // that may already have moved.
+      // Capture the reported harness model from activity and trace at the
+      // synchronous send event. Lifecycle uses this baseline to clear the arrow
+      // on a later value change. Reading it at acknowledgement could capture
+      // the already-changed model instead.
       const row = allRows(s).find((m) => m.id === e.modelId);
       const reported = reportedHarnessModel(row, s.trace.harnessModels, e.modelId);
       return {
@@ -665,16 +679,13 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
     case 'approval':
       return { state: { ...s, approvals: approvalDecided(s.approvals, e) }, effects: [] };
     case 'forget': {
-      // A session that is gone leaves nothing behind naming it. This spans two
-      // owners — the removal slice's outcome and the explorer's remembered
-      // location — which is why it is here and not in `removal.ts`, and it
-      // waits for the *acknowledged* removal rather than acting on the ask: a
-      // forget refused because the resident is still running has removed
-      // nothing, and dropping the location on it would send the operator back
-      // to a session's root for no reason.
+      // Clear the explorer location only after `acknowledged`/`forgotten`,
+      // not on the request. A refusal removes nothing and must not reset the
+      // operator’s location. Compose removal and explorer changes here because
+      // they have separate owners.
       const gone = e.state === 'acknowledged' && e.result === 'forgotten';
-      // The ask's nonce rides its outcome: a dismissed red line is remembered
-      // per ask, so the next refusal for the same session is still shown.
+      // Key removal dismissals by nonce so a later refusal for the same
+      // resident remains visible.
       const removal = forgetEvent(s.removal, e);
       const finished = gone
         ? finishedRemoved(s.finished, [e.modelId], knownRemovalTops(s, [e.modelId]))
@@ -702,8 +713,8 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
       const bulkRemoval = e.state === 'pending'
         ? (landingPending ? beginBulkRequest(s.bulkRemoval, e.nonce) : s.bulkRemoval)
         : settleBulkRequest(s.bulkRemoval, e.nonce, e.state, e.results ?? []);
-      // The walk is gone once the link drops, but the request it signed keeps
-      // its root, so the answer that settles it still reaches the sheet.
+      // A lost link discards the walk but retains the signed request’s roots
+      // so its eventual outcome can still update the header sheet.
       const headerRoot = headerTree.tree?.roots[0] ?? headerOutstanding?.roots?.[0];
       const headerResult = e.state === 'acknowledged' && headerOutstanding?.nonce === e.nonce
         && headerRoot !== undefined
@@ -717,9 +728,8 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
         ? { kind: 'forget' as const, modelId: headerRoot, nonce: e.nonce, state: e.state,
             ...(headerResult !== undefined ? { result: headerResult } : {}) }
         : undefined;
-      // The request stays correlated whichever sheet is open, but its outcome
-      // is shown, and may close a sheet, only while no other resident's
-      // confirmation is up.
+      // Keep correlation across sheet changes. Show the outcome or close
+      // a sheet only when no other resident’s confirmation is open.
       const otherSheet = s.removal.confirming !== null && s.removal.confirming !== headerRoot;
       const removal = headerEvent === undefined || otherSheet ? { ...s.removal, tree: headerTree }
         : forgetEvent({ ...s.removal, tree: headerTree }, headerEvent);
@@ -763,22 +773,23 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
           : finishedRemoved(s.finished, forgotten, knownRemovalTops(s, forgotten)) }, effects };
     }
     case 'file-listing': {
-      // Late answers hand the same navigation back by reference — the explorer
-      // has been closed, or is open on a different session — and this hands
-      // back the whole state the same way, so the shell can tell that nothing
-      // changed without a deep comparison. The same shape `listing` uses, and
-      // for the same reason.
-      const t = fileListing(s.navigation, e);
+      // Ignore late file listings after closing the explorer or changing
+      // resident. Preserve the whole state by reference, as navigation does,
+      // so the shell detects no change without deep comparison.
+      const t = editorOwnsRead(s.navigation, e.modelId, e.path)
+        ? editorListing(s.navigation, e) : fileListing(s.navigation, e);
       if (t.state === s.navigation) return { state: s, effects: t.effects };
       return { state: { ...s, navigation: t.state }, effects: t.effects };
     }
     case 'file-window': {
-      const t = fileWindow(s.navigation, e);
+      const t = editorOwnsRead(s.navigation, e.modelId, askedPath(e))
+        ? editorWindow(s.navigation, e) : fileWindow(s.navigation, e);
       if (t.state === s.navigation) return { state: s, effects: t.effects };
       return { state: { ...s, navigation: t.state }, effects: t.effects };
     }
     case 'read-unanswered': {
-      const t = readUnanswered(s.navigation, e);
+      const t = editorOwnsRead(s.navigation, e.modelId, e.path)
+        ? editorReadUnanswered(s.navigation, e.modelId, e.path) : readUnanswered(s.navigation, e);
       if (t.state === s.navigation) return { state: s, effects: t.effects };
       return { state: { ...s, navigation: t.state }, effects: t.effects };
     }
@@ -792,40 +803,34 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
       if (t.state === s.navigation) return { state: s, effects: t.effects };
       return { state: { ...s, navigation: t.state }, effects: t.effects };
     }
-    // A window that had queued behind another read for the same file is on the
-    // wire now. It went out without an effect of its own, and the answer that
-    // released it has just cleared the reader's `loading`, so this is what
-    // puts the waiting back — otherwise the span is being extended with
-    // nothing on screen saying so.
+    // A queued read is sent without a separate effect after the preceding
+    // answer clears `loading`. Re-arm it here so extending the span still
+    // shows a pending read.
     case 'read-queue-released': {
+      // The editor reads one window at a time and shows no spinner per window.
+      if (editorOwnsRead(s.navigation, e.modelId, e.path)) return { state: s, effects: [] };
       const t = readReleased(s.navigation, e);
       if (t.state === s.navigation) return { state: s, effects: t.effects };
       return { state: { ...s, navigation: t.state }, effects: t.effects };
     }
-    // Where the document this device asked for can be fetched. An answer for a
-    // preview that is no longer open hands the same navigation back by
-    // reference — `file-listing`'s reason, and this hands the whole state back
-    // the same way so the shell can tell nothing changed without a deep
-    // comparison.
+    // Preserve whole-state identity when navigation rejects a late preview
+    // answer so the shell detects no change without deep comparison.
     case 'preview-ready': {
       const t = previewReady(s.navigation, e);
       if (t.state === s.navigation) return { state: s, effects: t.effects };
       return { state: { ...s, navigation: t.state }, effects: t.effects };
     }
-    // Nothing came back. There is no `preview_refused` on the wire, so this one
-    // event is the whole of what four distinct server-side failures produce —
-    // no preview socket configured, no free worker on the control plane, a path
-    // the opener will not serve, a descriptor handoff that failed. It reaches
-    // the screen as an outcome and not as a silent return to what was showing
-    // before, because a screen with no arm for it waits forever.
+    // No `preview_refused` exists. An unavailable handoff socket, a full
+    // worker pool, an unservable path or a failed descriptor handoff all produce
+    // `preview-unanswered`, either through `request_refused` or the deadline.
+    // Apply it visibly so the preview screen cannot wait indefinitely.
     case 'preview-unanswered': {
       const t = previewUnanswered(s.navigation, e);
       if (t.state === s.navigation) return { state: s, effects: t.effects };
       return { state: { ...s, navigation: t.state }, effects: t.effects };
     }
-    // The four ends of an app open. Each is matched against the screen's
-    // newest send, so an answer for an open it has moved past hands the same
-    // state back by reference.
+    // Match app-open outcomes against the screen’s newest send. Preserve
+    // state identity for answers to superseded opens.
     case 'app-ready':
     case 'app-refused':
     case 'app-refused-boundary':
@@ -838,23 +843,23 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
       return { state: { ...s, navigation: t.state }, effects: t.effects };
     }
     case 'listing': {
-      // A late listing cannot reopen a browser the user has closed; `listing`
-      // hands the same navigation back by reference in that case, and this
-      // hands the whole state back the same way, so the shell can tell that
-      // nothing changed without a deep comparison.
+      // A late listing must not reopen a closed browser. Preserve whole-state
+      // identity when navigation rejects it so the shell detects no change.
       const t = listing(s.navigation, e);
       if (t.state === s.navigation) return { state: s, effects: t.effects };
       return { state: { ...s, navigation: t.state }, effects: t.effects };
     }
     case 'error': {
-      // Connection errors share the visible frame-error channel. A
-      // listing-specific one also annotates the open browser and a file
-      // answer's annotates the open explorer; other transport errors stay
-      // list-level so they are not attributed to a directory.
+      // Share the visible frame-error flag for connection errors. Annotate
+      // listing and file errors on their open screens. Keep other errors on the
+      // landing so they are not misattributed to a directory.
       const t = raiseError(s.errors, e.message);
+      const ed = s.navigation.editor;
       const nav = e.about === 'listing' ? browseError(s.navigation)
-        : e.about === 'files' ? filesError(s.navigation)
-          : null;
+        : e.about === 'files' && ed && editorLoading(s.navigation)
+          ? editorReadUnanswered(s.navigation, ed.modelId, ed.path)
+          : e.about === 'files' ? filesError(s.navigation)
+            : null;
       return {
         state: { ...s, errors: t.state, navigation: nav ? nav.state : s.navigation },
         effects: [...t.effects, ...(nav?.effects ?? [])],
@@ -863,15 +868,14 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
     case 'launch':
       return applyLaunch(s, e);
     case 'ui-launch':
-      // The nonce is recorded before the pending event it raises is applied,
-      // so the launch this device just asked for is the one that matches.
+      // Record the nonce before applying the synchronous pending launch
+      // event so it matches the current request.
       return applyLaunch({ ...s, lifecycle: launchRequested(s.lifecycle, e.nonce, e.name) },
         { kind: 'launch', nonce: e.nonce, state: 'pending' });
     case 'ui-open-session': {
       const t = openSession(s.navigation, e.modelId);
       return {
-        // The gap belongs to the trace route being left, and removal feedback
-        // to the list visit that displayed it.
+        // Clear feedback tied to the previous trace route and list visit.
         state: { ...s, navigation: t.state, trace: clearGap(s.trace), removal: retireFeedback(s.removal),
           bulkRemoval: leaveBulkSelection(s.bulkRemoval) },
         effects: t.effects,
@@ -888,8 +892,8 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
         && !projectionOwnerIds(s.trace).has(e.ownerId) && !corroboratedIndependent)) {
         return { state: s, effects: [] };
       }
-      // Same resident tree, so its gaps stay: the conversation's tail is still
-      // short when the operator returns to it.
+      // Keep gaps within the resident tree so returning to its conversation
+      // still offers the missing earlier history.
       const t = openSpawnedPane(s.navigation, e.ownerId);
       return { state: { ...s, navigation: t.state,
         bulkRemoval: leaveBulkSelection(s.bulkRemoval) }, effects: t.effects };
@@ -898,8 +902,7 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
       const unidentified = unidentifiedOwnerOf(e.childId) === e.parentId
         && s.trace.unidentifiedOwners.has(e.parentId);
       const rows = allRows(s);
-      // A found row is never a child conversation: it opens through
-      // `ui-open-found`, onto a screen of its own.
+      // Open found rows through `ui-open-found` on their own read-only screen.
       if (!unidentified && !directChildren(rows, e.parentId)
         .some((row) => row.id === e.childId && row.origin !== 'found')) {
         return { state: s, effects: [] };
@@ -907,8 +910,8 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
       const t = openSpawnedChild(s.navigation, e.parentId, e.childId);
       if (t.state === s.navigation) return { state: s, effects: [] };
       return {
-        // Gaps are per channel, so the child's own marker sits beside the
-        // parent's, which Back returns to.
+        // Keep the parent’s and child’s gap markers separately so Back
+        // restores the parent’s missing-history control.
         state: { ...s, navigation: t.state, removal: retireFeedback(s.removal),
           bulkRemoval: leaveBulkSelection(s.bulkRemoval) },
         effects: t.effects,
@@ -931,7 +934,7 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
         topId: e.topId, ...(e.after !== undefined ? { after: e.after } : {}) }] };
     }
     case 'ui-open-found': {
-      // Only a row the activity map still lists, under the owner on screen.
+
       const listed = directChildren(allRows(s), e.ownerId)
         .some((row) => row.id === e.foundId && row.origin === 'found');
       if (!listed) return { state: s, effects: [] };
@@ -940,9 +943,8 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
       return { state: { ...s, navigation: t.state, bulkRemoval: leaveBulkSelection(s.bulkRemoval) },
         effects: t.effects };
     }
-    // The found conversation's ask state. Its pages belong to the screen that
-    // asked for them, which `app.ts` holds: an accepted answer is handed to it
-    // as an effect, and one for any other ask changes nothing at all.
+    // Keep request correlation in the model and pages in the shell’s
+    // found screen. Deliver accepted answers as effects and ignore other answers.
     case 'found-opened':
       return { state: { ...s, foundAsk: foundAskOpened(e.foundId) }, effects: [] };
     case 'found-closed':
@@ -979,27 +981,54 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
       if (settled.historyWanted) effects.push({ kind: 'found-history-wanted', foundId: e.foundId });
       return { state: { ...s, foundAsk: settled.state }, effects };
     }
-    // A newer ask always replaces the one before it.
+
     case 'launch-models-asked':
       return { state: { ...s, launchModels: launchModelsAsked(e.row, e.nonce) }, effects: [] };
-    // Only the newest ask's answer, silence or refusal is the list on screen:
-    // one for an older ask never overwrites a newer one. A refusal's landing
-    // line comes from its `refused` frame, not from here.
+    // Only the newest launch-model request may update the list. Its
+    // refusal’s landing message comes from the `refused` frame.
     case 'launch-models':
     case 'launch-models-unanswered':
     case 'launch-models-refused': {
       const launchModels = launchModelsSettled(s.launchModels, e);
       return { state: launchModels === s.launchModels ? s : { ...s, launchModels }, effects: [] };
     }
-    // The requests are recorded here; what a drawn message has learned is the
-    // shell's cache, written by the effects these arms return.
+    // Keep path request state here. Effects update the shell’s drawn-message
+    // cache with resolved paths.
     case 'path-request': {
       const pathLinks = pathRequested(s.pathLinks, e.modelId, e.nonce, e.candidates, e.messages);
       return { state: pathLinks === s.pathLinks ? s : { ...s, pathLinks }, effects: [] };
     }
+    case 'file-path-request': {
+      const pathLinks = fileResolveAsked(s.pathLinks, e.modelId, e.nonce);
+      return { state: pathLinks === s.pathLinks ? s : { ...s, pathLinks }, effects: [] };
+    }
+    case 'ui-file-resolve-wanted': {
+      const ed = s.navigation.editor;
+      if (!ed || ed.modelId !== e.modelId || ed.path !== e.path) return { state: s, effects: [] };
+      const pathLinks = fileResolveWanted(s.pathLinks, e.modelId, e.path, e.candidates);
+      return { state: pathLinks === s.pathLinks ? s : { ...s, pathLinks }, effects: [] };
+    }
+    // An answer to a file batch goes to the open file, never to the chat.
     case 'resolve-paths':
     case 'resolve-paths-unanswered':
     case 'path-request-unsent': {
+      if (isFileRequest(s.pathLinks, e.nonce)) {
+        // A file request is pending under this nonce, so it has a path.
+        const asked = s.pathLinks.pending.get(e.nonce) as FilePathRequest;
+        if (e.kind !== 'resolve-paths') {
+          const failed = editorResolveFailed(s.navigation, asked.modelId, asked.path);
+          return {
+            state: { ...s, pathLinks: fileUnsent(s.pathLinks, e.nonce), navigation: failed.state },
+            effects: failed.effects,
+          };
+        }
+        const r = fileResolved(s.pathLinks, e.nonce, e.answer);
+        const t = r.answered
+          ? editorResolved(s.navigation, r.answered.modelId, r.answered.path, r.answered.results)
+          : r.state !== s.pathLinks ? editorResolveFailed(s.navigation, asked.modelId, asked.path)
+            : { state: s.navigation, effects: [] };
+        return { state: { ...s, pathLinks: r.state, navigation: t.state }, effects: t.effects };
+      }
       const t = e.kind === 'resolve-paths' ? pathAnswered(s.pathLinks, e.nonce, e.answer)
         : pathUnsent(s.pathLinks, e.nonce);
       return { state: t.state === s.pathLinks ? s : { ...s, pathLinks: t.state }, effects: t.effects };
@@ -1082,12 +1111,11 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
         bulkRemoval: leaveBulkSelection(s.bulkRemoval) }, effects: t.effects };
     }
     case 'ui-back': {
-      // Gaps are kept per channel and belong to the open resident tree: a
-      // step within it (child to parent, Spawned to Conversation) keeps them,
-      // so "Load earlier" is still offered on return. Gaps are cleared when a
-      // session is opened (`ui-open-session`, or a launch that opens one) or
-      // back reaches the lists (`ui-back` with no session left open), so
-      // a marker is never offered over a trace it is not about.
+      // Retain per-channel gaps while navigating within the resident tree
+      // (child to parent or Spawned to Conversation), preserving "Load earlier".
+      // Clear gaps on opening a session or returning to lists so a marker cannot
+      // refer to another trace.
+      if (s.navigation.editor) return editorStep(s, navBack(s.navigation, e.edited));
       const t = navBack(s.navigation);
       return { state: { ...s, navigation: t.state,
         trace: t.state.openModel === null ? clearGap(s.trace) : s.trace,
@@ -1102,8 +1130,8 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
       if (!rows.some((row) => row.id === modelId) || !needsTreeRemoval(rows, modelId)) {
         return { state: { ...s, removal: confirmForget(s.removal, modelId).state }, effects: [] };
       }
-      // A fresh walk would replace the request still out for this root, so
-      // the reopened sheet shows that request as pending instead.
+      // Keep the existing pending request when reopening its sheet.
+      // Starting a new walk would replace that request.
       if (removalPending(s, modelId)) {
         return { state: { ...s, removal: { ...confirmForget(s.removal, modelId).state,
           forget: { modelId, state: 'pending' } } }, effects: [] };
@@ -1126,9 +1154,8 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
         return { state, effects: prepared.modelIds.length > 0
           ? [{ kind: 'send-forget-many', modelIds: prepared.modelIds }] : [] };
       }
-      // The sheet can close while a request is still out. Reopening it then
-      // shows that request as pending instead of signing a duplicate, which
-      // the daemon would answer `not-found` for a resident being removed.
+      // Reopened sheets must retain pending requests to avoid duplicates.
+      // The daemon could answer a duplicate `not-found` while removal is running.
       const alreadyPending = e.forgetPending || removalPending(s, e.modelId);
       const t = requestForget(s.removal, e.modelId, { alreadyPending });
       return { state: { ...s, removal: t.state }, effects: t.effects };
@@ -1143,8 +1170,7 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
         effects: t.effects,
       };
     }
-    // Settings, and the two asks it makes on the way in. Opening it twice
-    // asks twice: the second visit's answer is the one about now.
+    // Request fresh device and limits readings on every Settings visit.
     case 'ui-open-settings':
       return {
         state: { ...s, navigation: openSettings(s.navigation).state },
@@ -1175,8 +1201,7 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
     }
     case 'app-open-sent':
       return { state: { ...s, navigation: appOpenSent(s.navigation, e.screen, e.nonce) }, effects: [] };
-    // The devices events from the wire: the listing that says which phones
-    // exist, and the two outcomes of a revoke.
+
     case 'devices-listed': {
       const t = devicesListed(s.devices, e.devices);
       return { state: { ...s, devices: t.state }, effects: t.effects };
@@ -1185,11 +1210,9 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
       const t = renameRefused(s.devices, e.reason);
       return { state: { ...s, devices: t.state }, effects: t.effects };
     }
-    // A revoke that worked has changed which devices exist, and nothing
-    // republishes that listing: it is answered to the one connection that
-    // asks and is stored nowhere. Asked for after the pending row is retired,
-    // so the answer cannot be mistaken for the outcome of a revoke still in
-    // flight.
+    // Request a fresh listing after a successful revoke because listings
+    // are direct, unstored answers. Retire the pending revoke before requesting
+    // the listing so it cannot be mistaken for the revoke outcome.
     case 'revoke-acked': {
       const t = revokeAcked(s.devices, e);
       return {
@@ -1201,7 +1224,7 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
       const t = revokeUnanswered(s.devices, e.nonce);
       return { state: { ...s, devices: t.state }, effects: t.effects };
     }
-    // The Weekly limits answer, and the silence in its place.
+
     case 'usage-limits': {
       const t = limitsAnswered(s.limits, e.limits);
       return { state: { ...s, limits: t.state }, effects: t.effects };
@@ -1210,18 +1233,40 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
       const t = limitsUnanswered(s.limits);
       return { state: { ...s, limits: t.state }, effects: t.effects };
     }
-    // The strictly-correlated transport events exist already; the composer
-    // does not give them semantics yet, so they intentionally cannot
-    // alter any screen or fall through the exhaustive check.
+    // The shell’s `DictationController` consumes these correlated events.
+    // They do not change the application model.
     case 'dictation-ready':
     case 'dictation-partial':
     case 'dictation-final':
     case 'dictation-failed':
       return { state: s, effects: [] };
+    case 'file-write':
+    case 'write-unanswered':
+      return editorStep(s, fileWrite(s.navigation, e));
+    case 'editor-hashed':
+      return editorStep(s, editorHashed(s.navigation, e.modelId, e.path, e.sha256));
+    case 'ui-open-file':
+      return editorStep(s, openFileInEditor(s.navigation, e.modelId, e.path, e.from,
+        e.rendered !== undefined ? { rendered: e.rendered } : {}));
+    case 'ui-editor-dirty':
+      return editorStep(s, editorDirty(s.navigation, e.dirty));
+    case 'ui-leave-editor':
+      return editorStep(s, leaveEditor(s.navigation, e.to, e.edited));
+    case 'ui-resolve-conflict':
+      return editorStep(s, resolveConflict(s.navigation, e.choice, e.resend));
+    case 'ui-forward':
+      return editorStep(s, forward(s.navigation, e.modelId, e.rendered !== undefined ? { rendered: e.rendered } : {}));
+    case 'ui-show-rendered':
+      return editorStep(s, showRendered(s.navigation, e.on, e.edited));
+    case 'ui-editor-retry':
+      return editorStep(s, editorRetry(s.navigation));
+    case 'ui-pdf-failed': {
+      const t = pdfFailed(s.navigation, e.token);
+      return { state: t.state === s.navigation ? s : { ...s, navigation: t.state }, effects: t.effects };
+    }
     default: {
-      // An event with no arm is a compile error, the same way `perform`'s
-      // `never` binding makes an effect with no arm one. Unreachable at
-      // runtime, so it changes nothing rather than throwing.
+      // The `never` binding makes missing event cases a compile error.
+      // If reached at runtime, preserve state instead of throwing.
       const _exhaustive: never = e;
       return { state: s, effects: [] };
     }

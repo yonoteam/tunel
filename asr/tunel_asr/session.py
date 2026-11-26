@@ -156,8 +156,8 @@ class ProgressiveSession:
                     return
                 if self._cancel.is_set(): return
                 self._revision += 1
-                # The final whole-clip pass is authoritative; prefix stability
-                # only protects replaceable provisional tails.
+                # Use the final whole-clip result without preserving the provisional
+                # prefix. Prefix stabilization applies only to partial results.
                 if final:
                     text = result.text
                 else:

@@ -1,12 +1,8 @@
-// The message box, measured in real WebKit at iPhone metrics.
-//
-// Operator, verbatim: "the text box to chat with the agents only shows two
-// lines, we have to expand it to 4" and, choosing between options: "Grows to
-// 4, then scrolls" ("One line when empty, grows as you type (wrapped lines
-// count), scrolls inside after 4"). The quantity is visible text lines,
-// (clientHeight - vertical padding) / line height. jsdom measures no layout,
-// so wrapped lines are proven only here.
-//
+// The chat composer showed only two lines. It must start at one line when empty,
+// grow as text is typed to four lines including wrapped lines, then scroll internally.
+// The composer must start at one line, grow to four visible lines including
+// wrapped lines, then scroll internally. Measure visible lines as client height
+// minus vertical padding, divided by line height. jsdom cannot measure wrapping.
 // A pass is `confirmed in simulator (WebKit, iPhone metrics)`, not
 // `confirmed on device`.
 import { test, expect, afterEach } from 'vitest';
@@ -20,7 +16,7 @@ afterEach(async () => {
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
-// One long paragraph with no newline, wrapping to several lines at 390px.
+// This paragraph has no newline but wraps to several lines at 390px.
 const LONG_DRAFT = 'Please check whether the reader still evicts the oldest window when the operator scrolls back up past the third page, and tell me what the rail does in that case.';
 const SEVEN_LINES = Array.from({ length: 7 }, (_, i) => `line ${i + 1}`).join('\n');
 const FIELD = '[data-chat]';
@@ -31,7 +27,6 @@ async function openSession(screen: Screen, modelId: string): Promise<void> {
   await screen.waitForSelector(FIELD);
 }
 
-/** Visible text lines in the box, plus whether it scrolls inside. */
 async function visibleLines(screen: Screen): Promise<{ lines: number; scrolls: boolean }> {
   return screen.page.evaluate((sel) => {
     const f = document.querySelector(sel) as HTMLTextAreaElement;
@@ -45,7 +40,7 @@ async function visibleLines(screen: Screen): Promise<{ lines: number; scrolls: b
 }
 
 async function type(screen: Screen, text: string): Promise<void> {
-  // fill() fires the field's own input event, as typing does.
+  // The `fill()` operation fires an input event, as typing does.
   await screen.page.locator(FIELD).fill(text);
 }
 
@@ -132,8 +127,8 @@ runIf('Send and the 52px dictation button share the composer action row', async 
     expect(geometry.statusHeight).toBe(0);
     expect(geometry.statusDisplay).not.toBe('none');
     expect(geometry.statusVisibility).not.toBe('hidden');
-    expect(geometry.name).toBe('Hold to dictate');
-    expect(geometry.title).toBe('Hold to dictate');
+    expect(geometry.name).toBe('Dictate');
+    expect(geometry.title).toBe('Dictate');
 
     await screen.page.locator(FIELD).fill('Keep this draft sendable.');
     const warning = await screen.page.evaluate(() => {

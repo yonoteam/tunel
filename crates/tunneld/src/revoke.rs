@@ -1,112 +1,79 @@
-//! Taking one device's access away, completely, in the order that makes a
-//! half-finished revoke recoverable instead of a lie.
+//! Remove access in the order peer, identity, connections. Removing the
+//! identity first could report a revoked device while a failed peer removal
+//! leaves its tunnel active. Removing the peer first leaves the device
+//! disconnected if a later step fails, and a retry can finish removal.
+//! No pre-check can guarantee that WireGuard removal succeeds, so perform
+//! that step before deleting the identity.
 //!
-//! **Peer, then identity, then socket.** No pre-check can guarantee that
-//! removing a WireGuard peer succeeds, so the step that can fail without a
-//! remedy goes first. Identity-first with a failed peer step leaves a row
-//! reading *revoked* over a device that still holds a tunnel, which is exactly
-//! the partial removal the operator ruled out. Peer-first with a failed later
-//! step leaves the device unable to reach the server at all, and a second tap
-//! finishes the job.
+//! The requester comes from the Noise session and the target from the signed
+//! payload. Refuse equal ids to prevent a phone revoking itself. This is a
+//! revocation policy check rather than a frame-shape check.
 //!
-//! **Two devices, and they are never the same one.** The requester is the
-//! phone in the operator's hand, named by the Noise session it is speaking on.
-//! The target is read from *inside* the signed payload. `run` refuses when
-//! they are equal — a phone must not be able to cut itself off — but that is a
-//! decision about what a revoke means, not a property of the frame, which is
-//! why it is made here and not at the boundary.
-//!
-//! **Nothing here trusts this process's own word.** The signed bytes and the
-//! signature travel to the root helper verbatim, and the helper re-verifies
-//! them against its own copy of the registry, which root can read and no
-//! sender can write. That is the same posture the updater takes with a deploy,
-//! and for the same reason: this daemon is the thing an attacker would want to
-//! be.
+//! Forward signed bytes unchanged to the root helper. It independently
+//! verifies the signature against the registry, which the sender cannot
+//! write, rather than trusting the network-facing daemon.
 
 use crate::app::App;
 use crate::registry::Registry;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-/// The fixed words a refusal is reported under. Closed, and mirrored by hand
-/// on the phone, so a word invented here reaches an operator as a refusal the
-/// app has no sentence for. Adding one is a change to what a phone can
-/// display.
-///
-/// The helper has words of its own, and they travel verbatim in
-/// [`RevokeOutcome::HelperSaid`] rather than being translated into these — its
-/// refusals are about the tunnel and these are about this server, and
-/// collapsing the two would tell an operator to do the wrong thing.
+/// The phone mirrors this closed refusal vocabulary. New words require
+/// matching display support. Preserve helper refusal words separately in
+/// [`RevokeOutcome::HelperSaid`]: they describe tunnel failures rather
+/// than this daemon's admission failures and require different remedies.
 pub const REFUSED_SELF: &str = "self";
 /// No enrolled record carries the target id.
 pub const REFUSED_UNKNOWN_DEVICE: &str = "unknown-device";
-/// The registry could not supply something this revoke needs before anything
-/// was touched: it would not open, or it holds no tunnel address for the
-/// target, or it no longer holds the requester's own record.
-///
-/// One word for the three because they are one fact — *this server cannot say
-/// which peer to remove* — and because the operator's next step is the same
-/// for all three: the desk. A record with no address is the common one, and it
-/// is the state the phone already draws as a desk instruction with no slider,
-/// so this refusal is only reachable at all by a device that ignored that.
+/// The registry could not open, the target has no tunnel address, or the
+/// requester is no longer enrolled. All prevent identifying a peer safely
+/// and require desk intervention. The phone offers no slider for a record
+/// without an address, but the server must enforce that restriction too.
 pub const REFUSED_REGISTRY: &str = "registry";
 /// Another live enrolment's record names the same tunnel address. One phone
 /// can carry several app identities on one tunnel, and removing "its" peer
 /// would cut off whichever of them was not being revoked.
 pub const REFUSED_PEER_SHARED: &str = "peer-shared";
-/// The root helper could not be reached, or did not answer. It is a desk
-/// install and deliberately outside the deploy bundle's allowlist, so on a
-/// server where nobody has installed it this is the answer every revoke gets.
+/// The helper could not be reached or did not answer. It requires a
+/// separate desk install and is outside the deploy bundle allowlist.
 pub const REFUSED_HELPER_UNAVAILABLE: &str = "helper-unavailable";
-/// The word [`RevokeOutcome::IdentityNotRemoved`] is reported under. Declared
-/// beside the others because it belongs to the same closed set the phone
-/// mirrors, even though it is reached after acting rather than before.
+/// The post-action failure belongs to the closed vocabulary mirrored by the
+/// phone, even though other refusals occur before acting.
 pub const REFUSED_IDENTITY_NOT_REMOVED: &str = "identity-not-removed";
 
-/// How long the helper has to answer.
-///
-/// Bounded because the caller is a WebSocket connection handler: a helper that
-/// accepts and then says nothing would otherwise hold that connection for as
-/// long as the process lives, and the operator would be looking at a spinner
-/// with no end. A revoke is one `wg show`, one `wg set` and one file rewrite,
-/// so a helper that has not answered inside this is not slow, it is stuck —
-/// and an unanswered revoke is re-askable, which is what makes stopping safe.
+/// The helper response deadline bounds the wait because revocation runs in a
+/// WebSocket handler. A helper that accepts without replying must not block the
+/// connection indefinitely. A normal request runs `wg show`, `wg set` and a
+/// config rewrite. An unanswered request can be retried.
 pub const HELPER_DEADLINE: Duration = Duration::from_secs(10);
 
-/// What a revoke did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RevokeOutcome {
-    /// Every step ran. `peer_pub` is the key the helper removed, or `None`
-    /// when the tunnel peer this revoke would have removed was **already
-    /// gone** — which is a job done, not a job refused. See the
-    /// `unknown-address` handling in [`run`].
+    /// All steps completed. A missing `peer_pub` means the helper reported
+    /// `unknown-address`: the peer was already absent, so no key was removed
+    /// by this attempt.
     Ok { peer_pub: Option<String> },
-    /// Refused before anything was touched, under one of the words above.
+    /// Refused by this daemon before acting.
     Refused(&'static str),
-    /// The helper refused, in its own words, carried verbatim. Nothing was
-    /// touched: every one of its refusals is decided before it acts.
+    /// The outcome preserves the helper's reason. Some failures, such as
+    /// `conf-failed`, can occur after the live peer was removed.
     HelperSaid(String),
-    /// **The failure that must never be reported as success.** The peer step
-    /// finished — the device is off the tunnel — and taking the identity out
-    /// of the registry did not. The record still carries a `last_ip` the live
-    /// interface no longer holds.
+    /// The peer is absent but registry removal failed. Never report this
+    /// as success. The record retains a `last_ip` with no live peer.
     ///
-    /// That state heals from the phone: the next revoke of the same row gets
-    /// `unknown-address` from the helper, which continues, and the row goes.
-    /// The operator is told this time so they know the tap did not finish.
+    /// A retry can finish: the helper returns `unknown-address`, allowing
+    /// identity removal to continue. Report this attempt's failure so the
+    /// operator can distinguish partial removal from completion.
     IdentityNotRemoved {
         peer_pub: Option<String>,
         error: String,
     },
 }
 
-/// The helper's answer, read leniently.
-///
-/// Deliberately not the helper's own `Reply`: that type is `Serialize` only,
-/// being the writing half, and an untagged enum read back here would report a
-/// malformed answer as "matched no variant" with nothing naming the field. The
-/// contract is held by a test that serializes the helper's real `Reply` values
-/// and reads them with this, so the two cannot drift silently.
+/// The helper's `Reply` is serialize-only. Deserialize fields here to
+/// report malformed replies more precisely than an untagged-enum error.
+/// A test serializes real helper replies and reads them with this type
+/// to detect protocol drift.
 #[derive(serde::Deserialize)]
 struct HelperReply {
     ok: bool,
@@ -116,11 +83,8 @@ struct HelperReply {
     reason: Option<String>,
 }
 
-/// Takes `target`'s access away on `requester`'s signed instruction.
-///
-/// `payload` and `sig` are the exact bytes the device signed and the signature
-/// over them, forwarded untouched: the helper verifies them itself, and a
-/// re-encoded copy of the same value is different bytes and a bad signature.
+/// Forward the device's exact signed `payload` and `sig`. Re-encoding the
+/// payload would change the signed bytes and invalidate the signature.
 pub async fn run(
     app: &App,
     requester: &str,
@@ -128,18 +92,15 @@ pub async fn run(
     payload: &str,
     sig: &str,
 ) -> RevokeOutcome {
-    // The phone in the operator's hand is the one row that never gets a revoke
-    // control, and this is the server-side half of that: a device cannot cut
-    // itself off. Checked here rather than at the frame boundary because it is
-    // a statement about what a revoke means, not about a well-formed frame.
+    // Enforce the phone's self-revocation restriction on the server. This
+    // is revocation policy rather than a frame-shape constraint.
     if requester == target {
         return RevokeOutcome::Refused(REFUSED_SELF);
     }
 
-    // One read, in a block of its own, with no `.await` inside it. A
-    // `Registry` holds a cross-process file lock for its whole life, so two
-    // live ones for one path deadlock and one carried across an await holds
-    // that lock for as long as the wait.
+    // Keep the registry in a block with no await after construction. Its
+    // file lock lasts until drop: two live registries for one path deadlock,
+    // and holding one across an await blocks other writers during the wait.
     let request = {
         let _guard = app.registry_lock.lock().await;
         let registry = match Registry::load_or_create(&app.registry_path) {
@@ -152,26 +113,20 @@ pub async fn run(
         let Some(victim) = registry.device(target) else {
             return RevokeOutcome::Refused(REFUSED_UNKNOWN_DEVICE);
         };
-        // A record that has never been seen since the address field existed
-        // names no peer, and nothing has ever positively removed one for it.
-        // Refusing here is what keeps "the slider means full removal" true:
-        // the alternative is an identity-only removal that reads as a revoke
-        // and leaves a tunnel up.
+        // An absent address does not establish that a peer was removed. Refuse
+        // rather than deleting only the identity and leaving its tunnel active.
         let Some(ip) = victim.last_ip.clone() else {
             return RevokeOutcome::Refused(REFUSED_REGISTRY);
         };
         let last_seen_at = victim.last_seen_at;
-        // The guard against removing a stranger's peer. One tunnel address can
-        // be named by two enrolments — one phone carrying two app identities
-        // is exactly that — and a revoke that picked one would disconnect
-        // whichever it guessed.
+        // Several app identities can share one phone's tunnel. Refuse shared
+        // addresses so revocation cannot disconnect another enrolled identity.
         if !registry.sharing_ip(&ip, target).is_empty() {
             return RevokeOutcome::Refused(REFUSED_PEER_SHARED);
         }
-        // The **requester's** signing key, not the target's. It is the key
-        // that signed the payload, and the helper's own check is that it
-        // belongs to somebody enrolled — a question only the registry on disk
-        // can answer, and the half of the request a sender cannot write.
+        // Use the requester's key, which signed the payload. The helper
+        // independently checks enrolment against the on-disk registry, which
+        // the sender cannot modify.
         let Some(sign_pub) = registry.device(requester).map(|d| d.sign_pub.clone()) else {
             tracing::warn!(%requester, "the requesting device is no longer enrolled");
             return RevokeOutcome::Refused(REFUSED_REGISTRY);
@@ -191,15 +146,11 @@ pub async fn run(
         Ok(reply) if reply.ok => reply.peer_pub,
         Ok(reply) => {
             let said = reply.reason.unwrap_or_default();
-            // **The one refusal that is not one.** `unknown-address` means the
-            // live interface holds no peer for this record's address — the
-            // helper has already removed it, or a desk `wg-revoke` did. The
-            // peer step this revoke exists to perform is therefore positively
-            // done, and stopping here would leave a row no phone could ever
-            // clear, which is the partial removal the operator ruled out. So
-            // the run continues to the identity removal and the socket close,
-            // and answers with no peer key because none was removed by this
-            // attempt. Every other word the helper says stops the run.
+            // The helper's `unknown-address` means no live peer holds this address,
+            // possibly after an earlier phone or desk revoke. Continue with identity
+            // removal and connection closure so retries can clear the device row.
+            // Return no peer key because this attempt removed none. Every other
+            // helper reason stops removal.
             if said == tunel_wg_helper::REASON_UNKNOWN_ADDRESS {
                 tracing::info!(
                     %target,
@@ -220,8 +171,8 @@ pub async fn run(
         }
     };
 
-    // The identity. From here the device is already off the tunnel, so a
-    // failure is reported as itself and never rounded up to success.
+    // The device is already disconnected. Report identity-removal failure
+    // as partial removal rather than success.
     {
         let _guard = app.registry_lock.lock().await;
         match Registry::load_or_create(&app.registry_path).and_then(|mut r| r.remove(target)) {
@@ -240,18 +191,15 @@ pub async fn run(
         }
     }
 
-    // The sockets, last. Every connection watches this for itself, rather than
-    // the daemon looking the device up in a map that holds one entry per
-    // device and would leave a second open connection alive. A send with no
-    // receivers is a server nobody is connected to, which is not a failure:
-    // the identity is out of the registry, so the next handshake fails
-    // whether or not anything heard this.
+    // Broadcast after identity removal so every open connection closes,
+    // including multiple connections for one device. With no receivers,
+    // there is no connection to close. The next handshake fails because
+    // the identity has been removed.
     let _ = app.revoked.send(target.to_string());
 
     RevokeOutcome::Ok { peer_pub }
 }
 
-/// One request, one reply, one connection — the shape the helper serves.
 async fn ask_helper(
     socket: &std::path::Path,
     request: &serde_json::Value,

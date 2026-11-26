@@ -1,8 +1,7 @@
 use super::*;
 
-/// One turn as `thread/resume` gives it back. Both times are passed as
-/// `Value` because the whole point of several of these tests is that either
-/// can arrive as `null`.
+/// Builds one turn in the shape `thread/resume` returns. Both times are
+/// `Value` because several tests send either of them as `null`.
 fn resumed_turn(id: Value, started_at: Value, completed_at: Value, items: Value) -> Value {
     json!({
         "id": id,
@@ -16,14 +15,14 @@ fn resumed_turn(id: Value, started_at: Value, completed_at: Value, items: Value)
     })
 }
 
-/// A resume reply carrying `turns`, with the rest of the thread elided:
-/// nothing on this path reads any other field.
+/// Builds a resume reply carrying `turns` and no other thread field, because
+/// the history path reads no other field.
 fn a_resumed_thread(turns: Value) -> Value {
     json!({ "thread": { "id": "t-1", "turns": turns } })
 }
 
-/// Every held item, as `(turn id, item id, at)` in the order it was
-/// forwarded.
+/// Returns every `Held` item as `(turn id, item id, at)`, in the order it
+/// was forwarded.
 fn held(messages: &[ShimToCp]) -> Vec<(String, String, u64)> {
     messages
         .iter()
@@ -40,7 +39,6 @@ fn held(messages: &[ShimToCp]) -> Vec<(String, String, u64)> {
         .collect()
 }
 
-/// One expected forwarding, in the shape `held` reports them.
 fn was_held(turn_id: &str, item_id: &str, at: u64) -> (String, String, u64) {
     (turn_id.to_string(), item_id.to_string(), at)
 }
@@ -54,10 +52,10 @@ fn ends_of_periods(messages: &[ShimToCp]) -> usize {
 
 #[test]
 fn a_resumed_thread_hands_over_every_item_of_every_turn_in_order() {
-    // The account of what was done at the keyboard is exactly this
-    // sequence. An item left out of it is a thing the operator did that
-    // their session will never mention, and nothing downstream can notice
-    // the absence: the control plane imports what it is given.
+    // This sequence is the whole record of the work done at the keyboard.
+    // An item missing from it never appears in the session's trace, and the
+    // control plane cannot detect the gap because it imports only what the
+    // shim sends.
     let s = a_session();
     s.on_reply_to_thread_resume(a_resumed_thread(json!([
         resumed_turn(
@@ -86,16 +84,17 @@ fn a_resumed_thread_hands_over_every_item_of_every_turn_in_order() {
         ],
         "{messages:?}"
     );
-    // One end, and after everything: it is what tells the control plane it
-    // has the whole period, and a second would offer to import it twice.
+    // Exactly one `HeldDone`, after every item. It tells the control plane
+    // the period is complete, and a second one would import the period
+    // twice.
     assert_eq!(ends_of_periods(&messages), 1, "{messages:?}");
     assert!(
         matches!(messages.last(), Some(ShimToCp::HeldDone { .. })),
         "the period ended before its own items: {messages:?}"
     );
-    // The thread is still announced, and before the period: a connection is
-    // bound to a model by its first message, and the session id is what a
-    // later pick-up resumes by.
+    // The message `SessionStarted` still comes first: the control plane binds a
+    // connection to a resident by its first message, and a later pick-up
+    // resumes by the session id it carries.
     assert!(
         matches!(messages.first(), Some(ShimToCp::SessionStarted { session_id, .. })
             if session_id == "t-1"),
@@ -184,8 +183,9 @@ fn history_reader_retries_and_times_out_while_the_session_mutex_is_held() {
         let locked = s.inner.lock().unwrap();
         let event = lines.recv_timeout(child_group::HISTORY_DRAIN_DEADLINE + WAIT);
         drop(locked);
-        // Always clean up before assertions, including the deliberately
-        // failing implementation whose matching prefix was hidden.
+        // Terminate the child before asserting, so a failing assertion (for
+        // example when the matching prefix was not recognised) leaves no
+        // process behind.
         lines.terminate(&mut child);
         match mode {
             "snapshot-retry" => {
@@ -288,9 +288,9 @@ fn a_full_stdin_pipe_does_not_hold_the_session_or_hide_later_stdout_overflow() {
 
 #[test]
 fn paginated_history_is_anchored_then_forwarded_chronologically() {
-    // The server pages backwards from the resume-time boundary. The shim
-    // must preserve that boundary while presenting the control plane with
-    // the same oldest-to-newest period the legacy reply provided.
+    // The server pages backwards from the cursor returned at resume time.
+    // The shim must keep that anchor and still send the control plane the
+    // oldest-to-newest period that the non-paginated reply produced.
     let s = a_session();
     s.on_reply_to_thread_resume(json!({
         "thread": {"id": "t-1", "historyMode": "paginated", "turns": []},
@@ -322,8 +322,8 @@ fn paginated_history_is_anchored_then_forwarded_chronologically() {
     assert_eq!(params["sortDirection"], "desc");
     assert_eq!(params["limit"], 4);
 
-    // Items are independently paged newest first. Nothing is released
-    // while only a prefix exists.
+    // Items are paged newest first, separately from turns. No item is
+    // forwarded until every page has arrived.
     s.on_reply_to_last(json!({
         "data": [
             {"turnId":"turn-2", "item":{"id":"item-3"}, "startedAtMs":20_000, "completedAtMs":21_000},
@@ -411,11 +411,11 @@ fn a_history_page_timeout_releases_the_pick_up_period() {
 
 #[test]
 fn a_turns_time_is_carried_in_the_unit_the_control_plane_counts_in() {
-    // Measured: this harness times turns in seconds and the control plane
-    // files records in milliseconds. Nothing else between the two converts,
-    // so without this every imported item lands in January 1970 — at the
-    // very top of the operator's transcript, above the whole conversation
-    // it is supposed to precede by minutes.
+    // Measured: Codex times turns in seconds and the control plane orders
+    // records in milliseconds. No other component converts, so without this
+    // conversion every imported item is dated January 1970 and sorts at the
+    // top of the operator's transcript, above the conversation it precedes
+    // by minutes.
     let s = a_session();
     s.on_reply_to_thread_resume(a_resumed_thread(json!([resumed_turn(
         json!("turn-1"),
@@ -432,10 +432,10 @@ fn a_turns_time_is_carried_in_the_unit_the_control_plane_counts_in() {
 
 #[test]
 fn a_turn_that_never_recorded_its_end_is_timed_by_its_beginning() {
-    // `completedAt` is null on a turn whose harness never got to write its
-    // ending, which is the shape the tunnel's own stop leaves behind: a
-    // stop is a SIGKILL. Reading it as zero would file the interrupted
-    // turn — the one the operator most wants the prompt of — in 1970.
+    // The field `completedAt` is null on a turn the harness never finished writing,
+    // which is what the tunnel's stop leaves, because a stop is a SIGKILL.
+    // Reading null as zero would date the interrupted turn, whose prompt the
+    // operator most needs, in 1970.
     let s = a_session();
     s.on_reply_to_thread_resume(a_resumed_thread(json!([resumed_turn(
         json!("turn-1"),
@@ -448,9 +448,9 @@ fn a_turn_that_never_recorded_its_end_is_timed_by_its_beginning() {
 
 #[test]
 fn a_turn_with_no_time_at_all_takes_the_time_of_the_one_before_it() {
-    // Turns come back in order, so the turn before is the latest moment
-    // this one is known not to precede. It keeps an item with no time of
-    // its own from sorting above the conversation it belongs after.
+    // Turns arrive in order, so this turn is no earlier than the turn before
+    // it. Using that time keeps an item with no time of its own from sorting
+    // above the conversation it follows.
     let s = a_session();
     s.on_reply_to_thread_resume(a_resumed_thread(json!([
         resumed_turn(
@@ -473,12 +473,13 @@ fn a_turn_with_no_time_at_all_takes_the_time_of_the_one_before_it() {
 
 #[test]
 fn a_resume_answered_without_any_turns_says_so_and_still_ends_the_period() {
-    // Two halves of one promise. The note, because a pick-up that silently
-    // carried nothing is indistinguishable from a session nobody touched;
-    // and the end, because a pick-up records a debt that this message alone
-    // discharges — without it the debt stands, the mark announcing the
-    // pick-up is held behind a period that never ends, and the session's
-    // own trace says nothing at all.
+    // Both the note and the `HeldDone` are required. Without the
+    // `harness_history_unreadable` note, a pick-up that imported nothing is
+    // indistinguishable from a session nobody used. The control plane
+    // records a pending import at pick-up and only `HeldDone` clears it.
+    // Without `HeldDone` the record announcing the pick-up stays withheld
+    // behind a period that never ends, and the session's trace shows
+    // nothing.
     let s = a_session();
     s.on_reply_to_thread_resume(json!({ "thread": { "id": "t-1" } }));
     let messages = s.drain_messages();
@@ -490,10 +491,9 @@ fn a_resume_answered_without_any_turns_says_so_and_still_ends_the_period() {
 
 #[test]
 fn a_thread_with_nothing_in_it_ends_the_period_without_a_note() {
-    // The distinction the note lives or dies by. An empty `turns` is a
-    // session nobody carried on at a keyboard, which is the ordinary case,
-    // and a note there would put "we could not read it" on every quiet
-    // pick-up — noise standing where an absence of news belongs.
+    // An empty `turns` is a session nobody continued at a keyboard, which is
+    // the ordinary case. The unreadable-history note must not appear here,
+    // or every pick-up with nothing to import would report a failure.
     let s = a_session();
     s.on_reply_to_thread_resume(a_resumed_thread(json!([])));
     let messages = s.drain_messages();
@@ -508,9 +508,10 @@ fn a_thread_with_nothing_in_it_ends_the_period_without_a_note() {
 
 #[test]
 fn a_fresh_thread_hands_over_no_period_at_all() {
-    // Only a resume carries history, and only a pick-up owes an end. A
-    // launch that announced a period would discharge a debt nobody
-    // recorded and drain the marks of a session that was never picked up.
+    // Only a resume carries history, and only a pick-up records a pending
+    // import for `HeldDone` to clear. A `HeldDone` after a launch would
+    // clear an import that was never recorded and release the withheld
+    // records of a session that was never picked up.
     let s = a_session();
     s.on_reply_to_thread_start(json!({ "thread": { "id": "t-1", "turns": [] } }));
     let messages = s.drain_messages();
@@ -520,11 +521,11 @@ fn a_fresh_thread_hands_over_no_period_at_all() {
 
 #[test]
 fn a_turn_with_no_id_of_its_own_is_stood_in_for_by_its_position() {
-    // Its items are the operator's words either way, and dropping them
-    // would be the silent loss this whole path is arranged against. A
-    // position is a weaker identity than a minted id — it holds only while
-    // the thread's history does not change under it — and it is what the
-    // control plane already falls back to for an item with no id.
+    // The turn's items are the operator's words with or without an id, and
+    // dropping them would lose them without any record. A position such as
+    // `#1` identifies the turn only while the thread's history is unchanged,
+    // which is weaker than an id. The control plane uses the same position
+    // fallback for an item with no id.
     let s = a_session();
     s.on_reply_to_thread_resume(a_resumed_thread(json!([
         resumed_turn(
@@ -547,10 +548,10 @@ fn a_turn_with_no_id_of_its_own_is_stood_in_for_by_its_position() {
 
 #[test]
 fn a_turn_that_gave_back_no_items_leaves_the_rest_of_the_period_alone() {
-    // A turn whose items were not loaded is this harness saying it has none
-    // to give, not a reply this side failed to read. Treating it as a
-    // failure would put a note on a pick-up that worked; letting it end the
-    // walk would drop every turn after it.
+    // A turn with `itemsView: "notLoaded"` is Codex reporting no items for
+    // it, not a reply the shim failed to parse. Treating it as a failure
+    // would add the unreadable note to a pick-up that worked, and stopping
+    // at it would drop every later turn.
     let s = a_session();
     s.on_reply_to_thread_resume(a_resumed_thread(json!([
         json!({"id": "turn-1", "itemsView": "notLoaded", "startedAt": 1_787_768_945}),
@@ -572,10 +573,10 @@ fn a_turn_that_gave_back_no_items_leaves_the_rest_of_the_period_alone() {
 
 #[test]
 fn the_shim_never_mints_the_word_for_what_the_tunnel_did_not_witness() {
-    // "Imported" is the control plane's word, written in one place, and it
-    // means this tunnel did not see it happen. A shim that wrote it could
-    // claim it for something the tunnel watched live — and the record would
-    // be indistinguishable from a true one.
+    // The control plane writes "imported" in one place, and it marks a
+    // record the tunnel did not observe live. If the shim wrote it, a record
+    // the tunnel did observe live could carry the word and would be
+    // indistinguishable from a genuine import.
     let s = a_session();
     s.on_reply_to_thread_resume(a_resumed_thread(json!([resumed_turn(
         json!("turn-1"),
@@ -589,9 +590,9 @@ fn the_shim_never_mints_the_word_for_what_the_tunnel_did_not_witness() {
 
 #[test]
 fn a_turn_ending_is_reported_so_the_next_pick_up_knows_where_to_start() {
-    // The bound the first pick-up measures from. Without it the account of
-    // what was done at the keyboard opens with the whole conversation the
-    // tunnel already delivered live, a second time.
+    // The reported turn id is the bound a later pick-up imports after.
+    // Without it, the pick-up imports again the whole conversation the
+    // tunnel already delivered live.
     let s = a_session_with_no_running_turn("t-1");
     s.on_notification(
         "turn/completed",
@@ -607,11 +608,10 @@ fn a_turn_ending_is_reported_so_the_next_pick_up_knows_where_to_start() {
 
 #[test]
 fn an_interrupted_turn_ends_like_any_other_as_far_as_the_bound_goes() {
-    // Measured: this harness announces an interrupt as an ordinary
-    // `turn/completed` carrying `status: "interrupted"` inside, and the
-    // turn it carries has no items. So the id is all there is to take, and
-    // reading the status to decide whether to report it would drop the
-    // bound for exactly the session the operator stopped.
+    // Measured: Codex reports an interrupt as an ordinary `turn/completed`
+    // with `status: "interrupted"` and no items, so the id is the only field
+    // to report. Skipping non-`completed` statuses would lose the bound for
+    // the session the operator stopped.
     let s = a_session_with_no_running_turn("t-1");
     s.on_notification(
         "turn/completed",
@@ -635,9 +635,9 @@ fn an_interrupted_turn_ends_like_any_other_as_far_as_the_bound_goes() {
 
 #[test]
 fn a_turn_completing_with_no_id_reports_nothing_rather_than_a_nameless_bound() {
-    // A bound is a name to compare against. An empty one would match no
-    // turn on the next resume, which is the same as none — but it would
-    // also overwrite a real bound that was already recorded.
+    // An empty turn id would match no turn on the next resume, which is
+    // equivalent to having no bound, and it would also overwrite a bound
+    // already recorded.
     let s = a_session();
     s.on_notification("turn/completed", json!({"threadId": "t-1", "turn": {}}));
     let messages = s.drain_messages();
@@ -651,8 +651,8 @@ fn a_turn_completing_with_no_id_reports_nothing_rather_than_a_nameless_bound() {
 
 #[test]
 fn resuming_names_the_thread_being_picked_up() {
-    // A resume that opened a new thread would leave the operator's work
-    // behind while looking exactly like a pick-up.
+    // A resume that opened a new thread would look like a pick-up while
+    // leaving the operator's existing thread unused.
     let (method, params) = thread_params(std::path::Path::new("/srv/p"), Some("t-7"), None);
     assert_eq!(method, "thread/resume");
     assert_eq!(params["threadId"], "t-7");

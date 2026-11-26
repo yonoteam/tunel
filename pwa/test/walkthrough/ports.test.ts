@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import net from 'node:net';
 import path from 'node:path';
 import {
+  APP_LOOPBACK_OFFSET,
   BROWSER_FIXTURE_PORT_FLOOR,
   binariesBuilt,
   claimPort,
@@ -11,6 +12,7 @@ import {
   holdingTunnelPorts,
   releaseTunnelPorts,
   replaceTunnelPorts,
+  reserveAppPortRange,
   startStack,
   TUNNEL_PORT_CLAIMS,
   unclaimPort,
@@ -22,8 +24,8 @@ describe('walkthrough listener ports', () => {
     const ports = [first, second];
     try {
       expect(new Set(ports).size).toBe(2);
-      // Below the kernel's ephemeral range, where no outgoing connection can be
-      // handed the port between this reservation and tunneld's bind.
+      // Ports below the ephemeral range cannot be assigned to an outgoing
+      // connection between reservation and `tunneld`'s bind.
       const floor = Number(readFileSync('/proc/sys/net/ipv4/ip_local_port_range', 'utf8').trim().split(/\s+/)[0]);
       for (const port of ports) {
         expect(port).toBeGreaterThanOrEqual(BROWSER_FIXTURE_PORT_FLOOR);
@@ -35,10 +37,9 @@ describe('walkthrough listener ports', () => {
   });
 });
 
-// Another stack picks from the same band at random, between this stack's pick
-// and tunneld's bind; seen in a device gate as tunneld exiting with "Address
-// already in use" on a port a neighbouring worker's tunneld had just bound.
-// Each case hands the first start a port something already holds.
+// Another stack can bind a randomly selected port between this stack's probe
+// and `tunneld`'s bind. A device gate failed with "Address already in use"
+// under that ordering. Each case occupies a port before the first start.
 describe.skipIf(!binariesBuilt)('a tunneld start that meets a taken port', () => {
   for (const which of ['https', 'ws'] as const) {
     it(`moves to fresh ports when its ${which} port is already held`, async () => {
@@ -52,33 +53,30 @@ describe.skipIf(!binariesBuilt)('a tunneld start that meets a taken port', () =>
           const ws = Number(new URL(stack.wsUrl).port);
           const https = Number(new URL(stack.httpsUrl).port);
           expect([ws, https]).not.toContain(held);
-          // What the stack reports is what tunneld was configured with and
-          // says it is listening on, not only a number that moved.
+          // Check that the reported replacement ports match the config and listener
+          // log, rather than merely differing from the occupied port.
           const toml = readFileSync(path.join(stack.dir, 'tunneld.toml'), 'utf8');
           expect(toml).toContain(`https_listen = "127.0.0.1:${https}"`);
           expect(toml).toContain(`listen = "127.0.0.1:${ws}"`);
           const log = readFileSync(path.join(stack.dir, 'server.log'), 'utf8').replace(/\x1b\[[0-9;]*m/g, '');
           expect(log).toContain(`tunneld listening addr=127.0.0.1:${ws}`);
-          // And the first start really did meet the held port.
           expect(log).toContain('Address already in use');
         } finally {
           stack.stop();
         }
       } finally {
         await new Promise<void>((resolve) => holder.close(() => resolve()));
-        // The stack releases what it ends on; the pair it was handed is this
-        // test's own claim, released here whatever the stack did with it.
+        // The test owns the initial pair's claims. The stack releases only its
+        // final pair, which may be a replacement.
         releaseTunnelPorts([held, other]);
       }
     }, 60_000);
   }
 });
 
-// Two stacks booting at once each picked a port, released its probe, and
-// wrote the port into `tunneld.toml`; the second pick saw the first's port as
-// free because nothing bound it yet, and one `tunneld` exited "Address already
-// in use". A pick now claims each port before probing it and holds the claim
-// until the stack stops. Explicit candidates make every case deterministic.
+// Two concurrent stacks could probe the same unbound port, write it into
+// `tunneld.toml`, and then collide at bind. A claim precedes each probe and
+// remains until stack teardown. Explicit candidates make these cases repeatable.
 describe('tunnel port claims', () => {
   const claimDir = path.resolve(__dirname, '../../../tmp', `tunnel-claim-test-${process.pid}`);
   const claimed = (port: number) => existsSync(path.join(claimDir, String(port)));
@@ -88,9 +86,7 @@ describe('tunnel port claims', () => {
   });
   afterEach(() => { rmSync(claimDir, { recursive: true, force: true }); });
 
-  /** One ordinary pick, still claimed. */
   const pickOne = async (): Promise<number> => (await freeDistinctPorts(1, { claimDir }))[0]!;
-  /** A port nobody holds: an ordinary pick, released. */
   const spare = async (): Promise<number> => {
     const port = await pickOne();
     releaseTunnelPorts([port], claimDir);
@@ -128,9 +124,7 @@ describe('tunnel port claims', () => {
 
   it('a failed allocation releases what it took', async () => {
     const e = await spare();
-    // The message names the floor, how many candidates were tried and where
-    // the claims are, so a full or stale claim directory reads differently
-    // from a busy port range.
+    // Diagnostics distinguish exhausted or stale claims from occupied ports.
     const floor = Number(readFileSync('/proc/sys/net/ipv4/ip_local_port_range', 'utf8').trim().split(/\s+/)[0]);
     await expect(freeDistinctPorts(3, { claimDir, candidates: [e] })).rejects.toThrow(
       `no free, unclaimed tunnel port below the ephemeral floor ${floor} after 1 candidates tried; claims in ${claimDir}`,
@@ -140,7 +134,6 @@ describe('tunnel port claims', () => {
 
   it("a dead holder's tunnel claim is taken over by a pick", async () => {
     const f = await spare();
-    // A pid that exited: a child that ran to completion and was reaped.
     const dead = spawnSync(process.execPath, ['-e', '']).pid!;
     writeFileSync(path.join(claimDir, String(f)), String(dead));
     const got = await freeDistinctPorts(1, { claimDir, candidates: [f] });
@@ -170,7 +163,7 @@ describe('tunnel port claims', () => {
     const fresh = await replaceTunnelPorts(old, { claimDir });
     try {
       expect(fresh).toHaveLength(2);
-      // Picked while the old pair was still claimed, so never one of them.
+      // The replacement is selected while the old pair is still claimed.
       for (const port of fresh) expect(old).not.toContain(port);
       expect(old.map(claimed)).toEqual([false, false]);
       expect(fresh.map(claimed)).toEqual([true, true]);
@@ -191,13 +184,70 @@ describe('tunnel port claims', () => {
   });
 });
 
+// App loopback partners (public port + APP_LOOPBACK_OFFSET) fall inside the
+// tunnel band, and a claimed app range is not bound until an app opens, so a
+// bind probe alone cannot see it. A tunnel port drawn onto a claimed partner
+// refused a story's first app open with `port-unavailable`. Each picker claims
+// its own port first and then reads the other's claims.
+describe('tunnel and app port claims do not overlap', () => {
+  const root = path.resolve(__dirname, '../../../tmp', `cross-claim-test-${process.pid}`);
+  const tunnelDir = path.join(root, 'tunnel');
+  const appDir = path.join(root, 'app');
+  beforeEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(tunnelDir, { recursive: true });
+    mkdirSync(appDir, { recursive: true });
+  });
+  afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+
+  const spare = async (): Promise<number> => {
+    const [port] = await freeDistinctPorts(1, { claimDir: tunnelDir, appClaimDir: appDir });
+    releaseTunnelPorts([port!], tunnelDir);
+    return port!;
+  };
+  const twoSpare = async (): Promise<[number, number]> => {
+    const a = await spare();
+    let b = await spare();
+    while (b === a) b = await spare();
+    return [a, b];
+  };
+
+  it("a tunnel pick skips a port that is a claimed app port's loopback partner", async () => {
+    const [partner, other] = await twoSpare();
+    expect(claimPort(partner - APP_LOOPBACK_OFFSET, appDir)).toBe(true);
+    const got = await freeDistinctPorts(1, { claimDir: tunnelDir, appClaimDir: appDir, candidates: [partner, other] });
+    releaseTunnelPorts(got, tunnelDir);
+    expect(got).toEqual([other]);
+    expect(existsSync(path.join(tunnelDir, String(partner)))).toBe(false);
+  });
+
+  it('a tunnel pick skips a port claimed as an app port', async () => {
+    const [taken, other] = await twoSpare();
+    expect(claimPort(taken, appDir)).toBe(true);
+    const got = await freeDistinctPorts(1, { claimDir: tunnelDir, appClaimDir: appDir, candidates: [taken, other] });
+    releaseTunnelPorts(got, tunnelDir);
+    expect(got).toEqual([other]);
+  });
+
+  it("an app range is refused where a tunnel port holds its ports or partners", async () => {
+    // Claims in the isolated tunnel directory cover every framable port and
+    // partner, so the scan refuses each range before probing any port. The
+    // app claims are the shared ones: an isolated app directory would let
+    // this test probe-bind a port a running story has claimed.
+    for (let p = 8600; p <= 8799; p++) {
+      expect(claimPort(p + APP_LOOPBACK_OFFSET, tunnelDir)).toBe(true);
+    }
+    await expect(reserveAppPortRange(1, { framable: true, tunnelClaimDir: tunnelDir }))
+      .rejects.toThrow('no 1 contiguous free ports in the compiled app range');
+  });
+});
+
 describe.skipIf(!binariesBuilt)('a stack and its tunnel port claims', () => {
   it('stopping a stack releases its ports', async () => {
     const stack = await startStack('port-claims-released');
     const ports = [Number(new URL(stack.wsUrl).port), Number(new URL(stack.httpsUrl).port)];
     const files = ports.map((port) => path.join(TUNNEL_PORT_CLAIMS, String(port)));
     try {
-      // Held while the stack runs, by this process.
       for (const file of files) expect(readFileSync(file, 'utf8')).toBe(String(process.pid));
     } finally {
       stack.stop();
@@ -207,7 +257,7 @@ describe.skipIf(!binariesBuilt)('a stack and its tunnel port claims', () => {
 });
 
 describe('app port claims', () => {
-  // Under the repository's own ignored `tmp/`, never a system temp path.
+  // Keep claims in project scratch rather than a system temporary directory.
   const dir = path.resolve(__dirname, '../../../tmp', `claim-test-${process.pid}`);
   const port = 4242;
   const file = path.join(dir, String(port));
@@ -221,19 +271,17 @@ describe('app port claims', () => {
     expect(claimPort(port, dir)).toBe(true);
     expect(readFileSync(file, 'utf8')).toBe(String(process.pid));
     expect(claimPort(port, dir)).toBe(false);
-    // No temporary file is left behind either way.
     expect(readdirSync(dir)).toEqual([String(port)]);
   });
 
   it('an empty claim is held, not taken over', () => {
-    // What a racing reader saw between `wx`'s create and its write.
+    // An empty file reproduces a read between exclusive creation and the PID write.
     writeFileSync(file, '');
     expect(claimPort(port, dir)).toBe(false);
     expect(readFileSync(file, 'utf8')).toBe('');
   });
 
   it("a dead process's claim is taken over, and a live one's is not", () => {
-    // A pid that exited: a child that ran to completion and was reaped.
     const dead = spawnSync(process.execPath, ['-e', '']).pid!;
     writeFileSync(file, String(dead));
     expect(claimPort(port, dir)).toBe(true);

@@ -57,7 +57,8 @@ jobs:
           node-version: '26.12.0'
           cache: npm
           cache-dependency-path: pwa/package-lock.json
-      # This Node release bundles npm 11.20.0, used to validate the lockfile.
+      # Pin npm separately from Node to match the version used to validate the lockfile.
+      - run: npm install -g npm@12.2.3
       - name: Toolchain versions
         run: |
           node --version

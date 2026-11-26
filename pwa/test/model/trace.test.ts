@@ -4,14 +4,9 @@ import {
   coordinatorOrigin, foldProjection,
 } from '../../src/model/trace.js';
 
-// The defect, in the shape four captured traces showed it: the operator is
-// reading a session whose trace is missing 504 records, a heartbeat arrives on
-// `control` with a jumped sequence, and the marker offering those 504 records
-// disappears. `Conn` still knows they are missing; only this state forgot.
-//
-// The rule is not new — `gapClosed` below already carries it in its own doc
-// comment ("clears only if it is for the channel the event names"). It was
-// simply never applied to the other half.
+// Four captured traces showed a control heartbeat sequence jump hiding the
+// marker for 504 missing session records while `Conn` still tracked the gap.
+// Preserve gaps per channel on insertion as well as closure.
 test('a gap on another channel does not displace the one being read', () => {
   const reading = gapSeen(initialTrace, { channel: 'trace/m1', from: 1, to: 504, count: 504 }).state;
   const heartbeatJumped = gapSeen(reading, { channel: 'control', from: 11, to: 13, count: 3 }).state;
@@ -230,7 +225,7 @@ test('anything on an owner\'s unidentified channel marks that owner, and only th
     channel: 'native-unattributed/owner-2', revision: 1, type: 'trace',
     body: { type: 'assistant', agent_id: 'ghost' },
   });
-  // A record an older server wrote there counts too, whatever its shape.
+  // Accept older stored records on this channel regardless of body shape.
   state = foldProjection(state, {
     channel: 'native-unattributed/owner-3', revision: 4, type: 'native_unattributed', body: 'not an object',
   });
@@ -240,11 +235,12 @@ test('anything on an owner\'s unidentified channel marks that owner, and only th
   }).unidentifiedOwners.has('owner/2')).toBe(false);
 });
 
-// Petunio, 2026-11-01: its unidentified channel held only two heartbeats for
-// its own Bash calls, stored before heartbeats went to their caller, and the
-// row opened empty. Operator: "It should be an item of the trace, not in
-// Spawned" — and on the trace, a heartbeat draws nothing (2026-10-27). So a
-// heartbeat is the owner's record and puts up no row; anything else still does.
+// Shell-task activity belongs in the conversation trace, not the Spawned list.
+// An unidentified channel contained only two stored
+// Bash heartbeats emitted before routing them to their caller. This created
+// an empty Spawned row because trace rendering hides heartbeats. Treat those
+// heartbeats as owner records without a row. Other unidentified records
+// must still create one.
 test('a heartbeat on an unidentified channel is the owner\'s, and puts up no row', () => {
   const heartbeat = { type: 'tool_progress', heartbeat: true, tool_name: 'Bash', elapsed_time_seconds: 30,
     parent_tool_use_id: 'toolu_x', tool_use_id: 'toolu_x-heartbeat-0' };

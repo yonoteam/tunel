@@ -1,20 +1,13 @@
 import type { DeviceRow } from '../wire.js';
 import type { Transition } from './types.js';
 
-/**
- * Every phone enrolled on this server, and what a slide on one of them is
- * currently doing.
+/** The module preserves server-supplied rows unchanged: `this_one`, `revocable` and
+ * `note` depend on connection identity, recorded tunnel addresses and server
+ * capabilities that this app cannot derive. Render each row as supplied or
+ * omit it.
  *
- * The rows are the server's own answer, kept verbatim. Nothing here recomputes
- * `this_one`, `revocable` or `note`: each is a statement about what *that*
- * server can do — which device the connection belongs to, whether a tunnel
- * address is on record, what to type at the desk instead — and this side has
- * no way to work any of them out. A row is drawn as it arrived or not at all.
- *
- * The bodies are validated here rather than in `frame-body.ts` because this
- * slice is their only reader: the listing feeds these rows and nothing else,
- * and the ack resolves a revoke this device sent and nothing else.
- */
+ * Validate bodies here because this state slice is their sole consumer.
+ * The listing populates rows and the acknowledgement resolves local revokes. */
 
 export type Parsed<T> = { ok: true; value: T } | { ok: false; reason: string };
 
@@ -25,21 +18,13 @@ const isStr = (v: unknown): v is string => typeof v === 'string';
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const isBool = (v: unknown): v is boolean => typeof v === 'boolean';
 
-/** A `device_list` body.
+/** The parser requires display and control fields. A missing name would draw an
+ * empty line. Guessing `revocable` could either offer an unusable slider or
+ * hide a working one. Skip invalid rows but keep the remaining listing.
+ * An invalid body leaves the previous listing intact.
  *
- *  Strict about the four fields a row is *drawn* from and about the two that
- *  decide whether it carries a control, because there is no forgiving default
- *  for either kind. A missing `name` renders an empty line, and a missing
- *  `revocable` would have to be guessed — and both possible guesses are wrong
- *  in a way the operator pays for: `true` offers a slide that cannot work,
- *  `false` withholds one that would. A row that does not parse is dropped and
- *  the rest of the listing is still shown; a *body* that does not parse leaves
- *  the previous listing alone.
- *
- *  `note` is the one field allowed to be absent as well as `null`. The server
- *  always sends it, `null` included, so that the shape does not change between
- *  rows; tolerating its absence costs nothing and is what an older server
- *  would look like. */
+ * The server sends `note`, including null. Also accept absence for older
+ * servers without changing its meaning. */
 export function parseDeviceList(body: unknown): Parsed<DeviceRow[]> {
   if (!isObj(body)) return bad('a device list body must be an object');
   if (!Array.isArray(body.devices)) return bad('a device list needs a devices array');
@@ -67,13 +52,9 @@ export function parseDeviceList(body: unknown): Parsed<DeviceRow[]> {
   return { ok: true, value: rows };
 }
 
-/** A `revoke_ack` body.
- *
- *  `ok` is required and is not defaulted in either direction: this is the one
- *  answer that says whether a device still has access, and an ack whose
- *  outcome cannot be read must resolve nothing rather than resolve it
- *  optimistically. `nonce` is the correlation, so an ack without one matches
- *  no request. */
+/** The parser requires an explicit boolean outcome because this acknowledgement
+ * reports whether access was removed. Do not resolve an unreadable result
+ * optimistically. Require a nonce to match the request. */
 export function parseRevokeAck(
   body: unknown,
 ): Parsed<{ nonce: string; device_id: string; ok: boolean; reason: string | null }> {
@@ -95,19 +76,10 @@ export function parseRevokeAck(
   };
 }
 
-/** The sentences the server's closed set of refusal words are shown as.
- *
- *  Mirrored by hand from the words `tunneld` reports, and each says what to do
- *  next rather than restating what failed — the two that send the operator to
- *  the desk say so, and the one that means "nothing was taken away, ask again"
- *  says that instead.
- *
- *  The root helper's words are deliberately *not* in here. Its refusals are
- *  about the tunnel and the server's are about itself, so they travel verbatim
- *  and fall through to the default below, which shows the word rather than
- *  inventing a sentence for it. That default is also what a newer server's new
- *  word gets: a refusal this app has no sentence for still reaches the operator
- *  as a refusal, with the only account of it there is. */
+/** Translate known server refusal reasons into next steps. Keep root
+ * helper reasons as raw words via the fallback, because they describe
+ * WireGuard failures separately from server identity failures. The fallback
+ * also keeps newer-server reasons visible without inventing explanations. */
 const REFUSAL_SENTENCES: Record<string, string> = {
   self: 'A phone cannot revoke itself.',
   'unknown-device': 'Phone not found — it may already be gone.',
@@ -117,7 +89,6 @@ const REFUSAL_SENTENCES: Record<string, string> = {
   'identity-not-removed': 'Off the tunnel, but still paired. Finish this at the desk.',
 };
 
-/** What the operator reads when a revoke is refused. */
 export function revokeRefusalSentence(reason: string | null): string {
   if (reason === null || reason === '') return 'Revoke refused.';
   return REFUSAL_SENTENCES[reason] ?? `Revoke refused (${reason}).`;
@@ -125,26 +96,22 @@ export function revokeRefusalSentence(reason: string | null): string {
 
 export interface DevicesState {
   readonly rows: readonly DeviceRow[];
-  /** The device a revoke is in flight for, by id — never more than one. A
-   *  slide is an unretractable act and the row it was made on is the only
-   *  place a spinner belongs. */
+  /** At most one revoke is pending. Keep its id to display progress
+   * on the row whose irreversible slide was committed. */
   readonly pending: string | null;
-  /** The nonce that revoke was signed under. Held apart from `pending` so an
-   *  ack can be checked against the request it claims to answer rather than
-   *  against whichever row happens to be waiting. */
+  /** Check the signed request’s nonce independently of its pending
+   * row id so a stale acknowledgement cannot settle another revoke. */
   readonly pendingNonce: string | null;
   readonly lastError: string | null;
-  /** The nonce of the revoke `lastError` is about, so putting the line away
-   *  hides that answer and the next revoke's answer shows again. */
+  /** Key error dismissal by request nonce so the next revoke’s
+   * answer is still visible. */
   readonly lastErrorKey: string | null;
-  /** The sentence the server's refusal of this device's last rename is
-   *  drawn as, or `null`. */
+
   readonly renameError: string | null;
-  /** Counts refusals, so the screen can tell a second refusal from the first
-   *  still standing and open the name field again for it. */
+  /** Distinguish repeated refusals so each can reopen the name field. */
   readonly renameRefusals: number;
-  /** A listing Settings wanted and the link could not carry. Asked on the
-   *  next `live` while Settings is still open, and forgotten when it closes. */
+  /** Retry a listing deferred while disconnected on the next `live`
+   * event if Settings remains open. Clear the flag on close. */
   readonly owed: boolean;
 }
 
@@ -153,24 +120,21 @@ export const initialDevices: DevicesState = {
   renameError: null, renameRefusals: 0, owed: false,
 };
 
-/** Whether the listing ask went out; one that did not is owed. */
 export function devicesAskSent(s: DevicesState, sent: boolean): DevicesState {
   return s.owed === !sent ? s : { ...s, owed: !sent };
 }
 
-/** The two things a name can be refused for, said the same way whether the
- *  phone caught it before sending or the server refused it. */
+/** Local validation and server refusals use the same rename sentences. */
 export const RENAME_SENTENCE = {
   blank: 'Enter a name.',
   too_long: 'Use at most 32 characters.',
 } as const;
 
-/** A rename went out. Clears the last refusal, which was about another name. */
+/** The transition clears the previous name’s refusal when a new rename starts. */
 export function renameAsked(s: DevicesState): Transition<DevicesState> {
   return { state: { ...s, renameError: null }, effects: [] };
 }
 
-/** The server refused this device's rename. */
 export function renameRefused(s: DevicesState, reason: 'blank' | 'too_long'): Transition<DevicesState> {
   return {
     state: { ...s, renameError: RENAME_SENTENCE[reason], renameRefusals: s.renameRefusals + 1 },
@@ -178,30 +142,21 @@ export function renameRefused(s: DevicesState, reason: 'blank' | 'too_long'): Tr
   };
 }
 
-/** A listing landed. It replaces the rows outright — the server sends the
- *  whole set every time and a merge would keep a device the server has just
- *  stopped listing.
- *
- *  A revoke in flight survives it: the refresh that follows a successful
- *  revoke is asked for *after* the ack has already cleared the pending row, so
- *  a listing that arrives while one is outstanding belongs to some other ask
- *  and says nothing about it. */
+/** Replace the complete device set rather than merge, which could
+ * retain a device removed elsewhere. Preserve a pending revoke: its own
+ * refresh is requested after its acknowledgement clears the pending row.
+ * A listing during the revoke belongs to another request. */
 export function devicesListed(s: DevicesState, rows: readonly DeviceRow[]): Transition<DevicesState> {
   return { state: { ...s, rows: [...rows] }, effects: [] };
 }
 
-/** A slide happened and a signed frame has gone out. */
 export function revokeAsked(s: DevicesState, deviceId: string, nonce: string): Transition<DevicesState> {
   return { state: { ...s, pending: deviceId, pendingNonce: nonce, lastError: null, lastErrorKey: null }, effects: [] };
 }
 
-/** The server answered.
- *
- *  An ack for a nonce this slice is not waiting on changes nothing, which is
- *  the same correlation rule the connection applies one layer down: two checks
- *  of one property, because the state that draws the spinner and the state
- *  that holds the deadline are different objects and either one clearing
- *  alone leaves the screen lying. */
+/** Check the model’s pending nonce as well as the connection’s
+ * correlation. The model controls the spinner and the connection controls
+ * the deadline. Settling only one could leave inconsistent progress. */
 export function revokeAcked(
   s: DevicesState, ack: { nonce: string; ok: boolean; reason: string | null },
 ): Transition<DevicesState> {
@@ -218,12 +173,9 @@ export function revokeAcked(
   };
 }
 
-/** Nothing came back inside this device's own deadline.
- *
- *  Said as silence rather than as a refusal, because they are different facts
- *  and have different next steps: a refusal means the server decided, and this
- *  means nobody knows — the revoke may have run. The listing the operator can
- *  ask for again is what settles it. */
+/** A missing answer does not mean refusal: the revoke may have run.
+ * Report uncertainty and request a fresh listing to establish whether
+ * the device remains enrolled. */
 export function revokeUnanswered(s: DevicesState, nonce: string): Transition<DevicesState> {
   if (s.pendingNonce !== nonce) return { state: s, effects: [] };
   return {

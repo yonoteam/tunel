@@ -53,7 +53,7 @@ test('a failed audio gate ends the press and is thrown by the story that pressed
   await until('the press ends as a worklet failure', () => seen.includes('error'), 2_000);
   expect(seen).toEqual(['ready', 'pcm', 'error']);
   expect(() => microphone.restore()).toThrow('the speech service never answered');
-  // Thrown once: the story's own restore is where it surfaces.
+  // The pressing story reports the failure during restore, once.
   expect(() => cleanupDeterministicMicrophonesForTest()).not.toThrow();
 });
 

@@ -68,7 +68,8 @@ describe('workspace projection', () => {
       }),
       row('operator-child', { parent_id: 'root', origin: 'operator' }),
       row('unknown-child', { parent_id: 'root', origin: 'future-origin' }),
-      // Legacy parser fallback is `operator`; parent_id alone does not make it spawned.
+      // Legacy parsing defaults origin to `operator`; ancestry alone must not
+      // classify the row as spawned.
       row('fallback-child', { parent_id: 'root', origin: 'operator' }),
     ];
 
@@ -79,10 +80,9 @@ describe('workspace projection', () => {
     expect(groupWorkspaces(models)[0]!.counts).toEqual({ residents: 1, spawned: 3, stopped: 0 });
   });
 
-  // Operator, after finished sub-agents left the map: "Was the intention to
-  // remove the 'Spawned' count in the landing page? I think that should be
-  // fixed". Finished children are hidden from the map but still counted by
-  // the server on their parent row, so the landing still counts them.
+  // The Spawned count disappeared from the landing and must remain visible.
+  // Finished children are absent from the map, but parents retain server
+  // counts. Include those counts or the landing underreports spawned agents.
   it('counts finished sub-agents hidden from the map on the resident and on a visible child', () => {
     const models = [
       row('root', { finished_children: 5, failed_children: 1 }),
@@ -211,10 +211,10 @@ describe('native control policy', () => {
   });
 });
 
-// Operator, verbatim: "I couldn't figure out which of the spawned sub-agents
-// was the one you launched. The spawned agents should be ordered by recency
-// because to identify them quickly." The quantity is the row's own measured
-// `last_activity`, never display text or the order the map happened to arrive in.
+// A newly launched sub-agent was difficult to identify in the Spawned list.
+// List recent children first so new launches are quick to find.
+// Order spawned rows by measured `last_activity` so recent launches are easy
+// to identify. Names and snapshot arrival order do not establish recency.
 describe('spawned children by recency', () => {
   it('orders immediate children newest first by last_activity with a deterministic tie-break', () => {
     const rows = [
@@ -227,25 +227,22 @@ describe('spawned children by recency', () => {
     ];
     expect(spawnedChildrenByRecency(rows, 'owner').map((child) => child.id))
       .toEqual(['newest', 'tie-a', 'tie-b', 'older']);
-    // The input order is not consulted: the same rows reversed sort the same.
     expect(spawnedChildrenByRecency([...rows].reverse(), 'owner').map((child) => child.id))
       .toEqual(['newest', 'tie-a', 'tie-b', 'older']);
   });
 });
 
-// Operator, verbatim: "Can we add an indicator to the spawned sub-agents?
-// (Small green or red circle to the left) to indicate which spawned agents
-// are active?" Three answers, because the third is a different fact from the
-// other two: green is measured active, red is measured over, and grey is
-// "Tunel does not know" — never drawn red to look decided.
+// Place a small status circle to the left of each spawned child to identify active
+// agents, using green for active and red for inactive.
+// Green indicates active, red terminal or detached, and grey unknown.
+// Unknown state must not appear terminal merely to choose a colour.
 describe('spawned status', () => {
   const native = (state: string) => row('n', { origin: 'native', execution_kind: 'native', native_state: state, state: 'running' });
   it('reads a native child from its native state', () => {
     for (const state of ['discovered', 'running', 'cancelling']) expect(spawnedStatus(native(state))).toBe('active');
     for (const state of ['completed', 'cancelled', 'failed', 'detached']) expect(spawnedStatus(native(state))).toBe('inactive');
     for (const state of ['unknown', 'never-heard-of']) expect(spawnedStatus(native(state))).toBe('unknown');
-    // The outer row state is `running` for a native row's whole life and
-    // says nothing on its own.
+    // A native row's outer `running` state does not establish native activity.
     expect(spawnedStatus(row('n', { origin: 'native', execution_kind: 'native', state: 'running' }))).toBe('unknown');
   });
   it('reads an independent child from its lifecycle state', () => {

@@ -1,46 +1,41 @@
-//! Conformance vectors for the phone-approved-deploy wire types in
-//! `crates/proto/src/update.rs`.
+//! Conformance vectors for the phone-approved deploy and root-command wire
+//! types in `crates/proto/src/update.rs`.
 //!
 //! This is a smaller version of the drift-checked generator in
-//! `crates/proto/tests/vectors.rs`: it fixes an exemplar Rust value per shape,
-//! serializes it, and checks the bytes against a file on disk, so a change to
-//! a struct's shape shows up as a diff in a file review actually sees rather
-//! than as a hand-maintained document that can silently stop matching the
-//! types. It does not reproduce that file's mechanical per-field mutation
-//! derivation — see `crates/proto/tests/vectors/README.md` for what that
-//! buys — because this round's job is the types themselves and a handful of
-//! hand-picked reject cases that prove [`ServerPayload::check`] actually
-//! runs; the wider derivation is for whichever task builds the TypeScript
-//! side to grow into once it exists.
+//! `crates/proto/tests/vectors.rs`. It fixes an exemplar Rust value per shape,
+//! serializes it, and compares the bytes with a file on disk, so a change to a
+//! struct's shape appears as a diff in review instead of leaving a
+//! hand-maintained document out of date. It does not reproduce that file's
+//! per-field mutation derivation (see `crates/proto/tests/vectors/README.md`).
+//! Instead each suite carries hand-picked reject cases that show
+//! [`ServerPayload::check`] runs.
 //!
-//! Six suites: `deploy_card.json`, `deploy_result.json` and
-//! `deploy_fingerprint.json` for the three `ServerPayload` bodies the phone
-//! reads off the `update` channel, `deploy_link.json` and
-//! `deploy_response_envelope.json` for the card.sock internal-link shapes,
-//! and `deploy_inner.json` — `subject: "text"`, `signed: true` — for
-//! [`deploy_inner_string`]'s canonical form, on the same footing
-//! `proto/signed-action.json` gives the outer signed actions: a signature
-//! covers bytes, not a parsed value, so the vector carries the bytes
-//! themselves rather than something a reader might re-serialize differently.
+//! The suites, one file each:
 //!
-//! Every file here is shaped exactly the way `crates/proto/tests/vectors.rs`
-//! shapes its own — `signed`, `asymmetries` and `input: {json: …}` /
-//! `input: {text: …}` included, even where `asymmetries` is empty and `sides`
-//! names `"rust"` alone — because `tests/vectors/README.md` and
-//! `pwa/test/vectors.test.ts` both read every field of that shape
-//! unconditionally once a suite declares the `ts` side, and a file that is
-//! only accidentally correct today because nothing reads it yet is exactly
-//! the kind of drift this format exists to catch instead of cause.
-//! `deploy_card.json`, `deploy_result.json`, `deploy_fingerprint.json` and
-//! `deploy_inner.json` now declare `"ts"` too, once `pwa/src/frame-body.ts`
-//! grew readers for them; `deploy_link.json` and `deploy_response_envelope.json`
-//! stay `rust`-only — neither is a shape the phone ever reads off the wire.
+//! * `deploy_card.json`, `deploy_result.json`, `deploy_fingerprint.json`,
+//!   `root_card.json` and `root_result.json`: the bodies the phone reads from
+//!   the `update` channel.
+//! * `deploy_link.json` and `deploy_response_envelope.json`: the card.sock
+//!   internal-link shapes. They declare only the `rust` side, because the
+//!   phone never reads them.
+//! * `deploy_inner.json` and `root_inner.json`, with `subject: "text"` and
+//!   `signed: true`: the canonical strings [`deploy_inner_string`] and
+//!   [`root_inner_string`] produce. As in `proto/signed-action.json`, a
+//!   signature covers bytes, not a parsed value, so the vector carries the
+//!   bytes rather than a value a reader might re-serialize differently.
+//!
+//! Every file has the shape `vectors.rs` writes, including `signed`,
+//! `asymmetries` and `input: {json: …}` / `input: {text: …}`, even where
+//! `asymmetries` is empty or `sides` names only `"rust"`.
+//! `tests/vectors/README.md` and `pwa/test/vectors.test.ts` read every field of
+//! that shape once a suite declares the `ts` side, so each file must be
+//! complete before a reader depends on it.
 //!
 //! Regenerate with:
 //! ```text
 //! TUNEL_UPDATE_VECTORS=1 cargo test -p proto --test update_vectors
 //! ```
-//! Then read the diff — a change to it is a change to this part of the
+//! Then read the diff: a change to it is a change to this part of the
 //! protocol.
 
 use std::collections::BTreeMap;
@@ -62,15 +57,14 @@ const FORMAT: &str = "tunel-vectors/1";
 const GENERATOR: &str = "crates/proto/tests/update_vectors.rs";
 
 /// The subdirectory this generator owns under `tests/vectors/`, following the
-/// one-directory-per-generator rule in `tests/vectors/README.md`. Named
-/// `proto-update` rather than reusing `proto` — `crates/proto/tests/vectors.rs`
-/// already owns that one, and two generators writing the same directory would
-/// each report files the other one wrote as drift.
+/// one-directory-per-generator rule in `tests/vectors/README.md`.
+/// `crates/proto/tests/vectors.rs` owns `proto`, and two generators writing one
+/// directory would each report the other's files as drift.
 const OWNED_DIR: &str = "proto-update";
 
 /// The word `crates/proto/src/payload.rs::ServerPayload::from_body` reports
-/// for a required field `serde` refused to find at all — the fault every
-/// remove-op case in this file declares.
+/// when `serde` finds a required field missing. Every remove-op case in this
+/// file declares this fault.
 const MALFORMED_FAULT: &str = "malformed";
 
 #[derive(Serialize)]
@@ -79,37 +73,30 @@ struct Suite {
     suite: &'static str,
     generator: &'static str,
     surface: &'static str,
-    /// What a parser is handed: `json` — `input.json`, which a reader may
-    /// re-serialize; `text` — `input.text`, verbatim, because
-    /// `deploy_inner.json`'s subject is bytes a signature covers and a
-    /// re-serialized value is not guaranteed to be the same bytes.
+    /// What a parser receives: `json` means `input.json`, which a reader may
+    /// re-serialize. `text` means `input.text`, passed verbatim, because the
+    /// `*_inner.json` subjects are bytes a signature covers and re-serializing
+    /// a value does not guarantee the same bytes.
     subject: &'static str,
-    /// Whether an unknown field is refused. `deploy_card.json`,
-    /// `deploy_result.json` and `deploy_link.json` are read the way
-    /// `crate::payload` bodies and `crate::link`'s internal-link enums
-    /// already are: tolerant, so the protocol can grow without a version
-    /// bump. `deploy_inner.json` is `"rejected"`, on `proto/signed-action.json`'s
-    /// footing: a field this crate's signature does not cover changes the
-    /// meaning of what gets signed, the same reasoning that closes the outer
-    /// signed actions.
+    /// Whether an unknown field is refused. The frame bodies and link shapes
+    /// are `"tolerated"`, like `crate::payload` bodies and `crate::link`'s
+    /// internal-link enums, so the protocol can add fields without a version
+    /// bump. The `*_inner.json` suites are `"rejected"`, as
+    /// `proto/signed-action.json` is: a field the signature does not cover
+    /// changes the meaning of what is signed.
     unknown_fields: &'static str,
-    /// Whether this suite's cases are read from a signature's own bytes.
-    /// `true` only for `deploy_inner.json` — see its doc comment.
+    /// Whether this suite's cases are a signature's own bytes. `true` only
+    /// for the `*_inner.json` suites.
     signed: bool,
-    /// `deploy_card.json`, `deploy_result.json`, `deploy_fingerprint.json`
-    /// and `deploy_inner.json` name `"ts"` now that `pwa/src/frame-body.ts`
-    /// reads those shapes; `deploy_link.json` and
-    /// `deploy_response_envelope.json` stay `"rust"`-only — see
-    /// `tests/vectors/README.md`'s note that a suite declaring no side is one
-    /// a reader skips rather than fails on.
+    /// Every suite the phone reads declares `"ts"`. `deploy_link.json` and
+    /// `deploy_response_envelope.json` declare only `"rust"`, and
+    /// `tests/vectors/README.md` says a reader skips a suite that does not
+    /// declare its side rather than failing on it.
     sides: Vec<&'static str>,
-    /// Always empty in this file: nothing here has a second side yet to
-    /// disagree with. Present, rather than omitted, because
-    /// `pwa/test/vectors.test.ts` iterates `suite.asymmetries` unconditionally
-    /// once a suite's `sides` includes `"ts"` — an absent key would be
-    /// `undefined` there rather than an empty list, which is a crash the day
-    /// this file grows a `ts` side and not before, which is exactly the kind
-    /// of failure that must not wait for that day to be caught.
+    /// Written even when empty, because `pwa/test/vectors.test.ts` iterates
+    /// `suite.asymmetries` without checking for it once a suite's `sides`
+    /// includes `"ts"`. An absent key would be `undefined` there and crash the
+    /// reader.
     asymmetries: Vec<Asymmetry>,
     shapes: BTreeMap<&'static str, ShapeInfo>,
     cases: Vec<Case>,
@@ -141,21 +128,19 @@ struct Case {
     verdict: BTreeMap<&'static str, Verdict>,
 }
 
-/// The JSON-pointer an asymmetry declaration targets, on
-/// `crates/proto/tests/vectors.rs`'s own `Mutation` shape (`op`, `path`).
-/// This generator otherwise carries no per-field mechanical mutation walk —
-/// see the module doc comment — so `None` on every case but the one
-/// hand-written exemplar that needs a narrower asymmetry than "the whole
-/// shape disagrees."
+/// The JSON pointer an asymmetry declaration targets, in the `Mutation`
+/// shape (`op`, `path`) of `crates/proto/tests/vectors.rs`. This generator
+/// has no per-field mutation walk, so a case carries one only when its
+/// asymmetry covers one field rather than the whole shape.
 #[derive(Serialize)]
 struct Mutation {
     op: &'static str,
     path: &'static str,
 }
 
-/// A case's artefact: exactly one of `json` (a value a reader may
-/// re-serialize) or `text` (bytes a reader must feed a parser verbatim). Same
-/// shape and reasoning as `crates/proto/tests/vectors.rs`'s own `Input`.
+/// A case's input: exactly one of `json` (a value a reader may re-serialize)
+/// or `text` (bytes a reader must pass to a parser verbatim), as in `Input`
+/// in `crates/proto/tests/vectors.rs`.
 #[derive(Serialize, Clone, PartialEq, Debug)]
 struct Input {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -231,22 +216,20 @@ fn reject(
     }
 }
 
-/// Names the JSON pointer an asymmetry declaration should target for this
-/// case, rather than the whole-shape `"*"` a case with no `mutation` reads as
-/// in `pwa/test/vectors.test.ts`'s `pathOf`. Used exactly once today — see
-/// `deploy_result.unknown_outcome` — for a disagreement that really is about
-/// one field, not the whole shape, and would otherwise force a broader `"*"`
-/// declaration than the argument actually is.
+/// Sets the JSON pointer an asymmetry declaration targets for this case, in
+/// place of the whole-shape `"*"` that `pathOf` in `pwa/test/vectors.test.ts`
+/// assigns to a case with no `mutation`. It is for a disagreement about one
+/// field, such as `deploy_result.unknown_outcome`, which a `"*"` declaration
+/// would describe too broadly.
 fn with_mutation(mut case: Case, op: &'static str, path: &'static str) -> Case {
     case.mutation = Some(Mutation { op, path });
     case
 }
 
-/// Adds a `"ts"` verdict to a case already carrying a `"rust"` one — the same
-/// pattern `deploy_inner_suite` below uses, factored out now that two more
-/// suites need it. `fault` is never carried: `pwa/test/vectors.test.ts`'s
-/// `Verdict` reads a TS parser's own sentence past rather than through this
-/// side's closed vocabulary, exactly as the format's `README.md` documents.
+/// Adds a `"ts"` verdict to a case that already has a `"rust"` one. `fault`
+/// is never set: the `Verdict` in `pwa/test/vectors.test.ts` does not map a TS
+/// parser's error message onto this side's closed vocabulary, as the format's
+/// `README.md` documents.
 fn with_ts(mut case: Case, outcome: &'static str) -> Case {
     case.verdict.insert(
         "ts",
@@ -269,10 +252,9 @@ fn payload_fault(err: &PayloadError) -> &'static str {
     }
 }
 
-/// Removes one member from a JSON value at a `/`-separated pointer, the way
-/// `crates/proto/tests/vectors.rs`'s own `without` does — reimplemented
-/// locally rather than shared, since it is a few lines and pulling in that
-/// file's whole derivation machinery for one helper would be the wrong trade.
+/// Removes one member from a JSON value at a `/`-separated pointer, like
+/// `without` in `crates/proto/tests/vectors.rs`. It is a few lines, so it is
+/// reimplemented here rather than sharing that file's derivation code.
 fn without(root: &Value, pointer: &str) -> Value {
     let mut out = root.clone();
     let cut = pointer.rfind('/').expect("a member pointer has a parent");
@@ -324,10 +306,9 @@ fn card_with_claims() -> DeployCard {
     }
 }
 
-/// A card whose staging process offered no git information at all — the
-/// common case for a build that did not run from a checkout, and the reason
-/// `claimed_commit`/`claimed_summary` are `Option` rather than defaulted to
-/// an empty string.
+/// A card whose staging process offered no git information, the common case
+/// for a build not run from a checkout. This case is why `claimed_commit` and
+/// `claimed_summary` are `Option` rather than defaulted to an empty string.
 fn card_without_claims() -> DeployCard {
     DeployCard {
         request_id: "dr-d4e5f6".into(),
@@ -402,8 +383,8 @@ fn deploy_card_suite() -> Suite {
     let mut missing_hash = with_claims.clone();
     missing_hash.bundle_sha256 = String::new();
     let mut short_hash = with_claims.clone();
-    // 63 characters: one short of a SHA-256 digest's hex encoding. The exact
-    // slip this suite once pinned by accident — see `DeployCard::check`'s `is_lowercase_sha256_hex`.
+    // 63 characters, one short of a SHA-256 digest's hex encoding, which
+    // `is_lowercase_sha256_hex` in `DeployCard::check` refuses.
     short_hash.bundle_sha256 =
         "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a".into();
 
@@ -476,11 +457,11 @@ fn deploy_card_suite() -> Suite {
                     want: "64 lowercase hex characters",
                 }),
             ),
-            // The TS reader checks this exact shape too — 64 lowercase hex
-            // characters — on `is_lowercase_sha256_hex`'s own reasoning:
-            // `bundle_sha256` is the fact the whole card's account rests on,
-            // so a malformed one is refused rather than rendered and trusted.
-            // No asymmetry here; both sides refuse it.
+            // The TS reader also requires 64 lowercase hex characters, for
+            // the reason `is_lowercase_sha256_hex` gives: the whole card
+            // rests on `bundle_sha256`, so a malformed one is refused rather
+            // than shown and trusted. Both sides refuse it, so there is no
+            // asymmetry.
             "reject",
         ),
         with_ts(
@@ -537,9 +518,7 @@ fn deploy_card_suite() -> Suite {
         subject: "json",
         unknown_fields: "tolerated",
         signed: false,
-        // A later task growing a TypeScript validator for this shape added
-        // `ts` here and regenerated — see `pwa/src/frame-body.ts`'s
-        // `parseDeployCard`.
+        // The `ts` side is `parseDeployCard` in `pwa/src/frame-body.ts`.
         sides: vec!["rust", "ts"],
         asymmetries: vec![],
         shapes,
@@ -563,9 +542,9 @@ fn deploy_result_suite() -> Suite {
     let mut missing_request_id = installed.clone();
     missing_request_id.request_id = String::new();
 
-    // Not built from a typed `DeployResult`: `DeployOutcome` has no fourth
-    // variant to construct, which is the whole point of this case — the word
-    // exists only as bytes on the wire, never as a Rust value.
+    // Built as raw JSON rather than from a typed `DeployResult`, because the
+    // case needs an outcome word that no `DeployOutcome` variant produces. Such
+    // a word can exist only as bytes on the wire.
     let mut unknown_outcome = installed.to_body();
     unknown_outcome["outcome"] = json!("pending");
 
@@ -689,9 +668,7 @@ fn deploy_result_suite() -> Suite {
         subject: "json",
         unknown_fields: "tolerated",
         signed: false,
-        // A later task growing a TypeScript validator for this shape added
-        // `ts` here and regenerated — see `pwa/src/frame-body.ts`'s
-        // `parseDeployResult`.
+        // The `ts` side is `parseDeployResult` in `pwa/src/frame-body.ts`.
         sides: vec!["rust", "ts"],
         asymmetries: vec![Asymmetry {
             shape: "deploy_result",
@@ -874,10 +851,9 @@ fn deploy_inner_suite() -> Suite {
                 note,
                 Input::text(text),
             );
-            // Every exemplar here is a well-formed, correctly canonicalized
-            // triple, so `ts` accepts it too -- the `pwa/test/vectors.test.ts`
-            // reader added alongside declaring this side is measured against
-            // exactly this claim, not merely asserted to agree with it.
+            // Every exemplar here is a well-formed canonical triple, so `ts`
+            // accepts it too. The `deploy_inner` reader in
+            // `pwa/test/vectors.test.ts` is checked against this verdict.
             case.verdict.insert(
                 "ts",
                 Verdict {
@@ -889,14 +865,12 @@ fn deploy_inner_suite() -> Suite {
         })
         .collect();
 
-    // A reject case: `unknown_fields: "rejected"` is declared metadata but
-    // was never exercised by any case here — every exemplar above is
-    // well-formed. A fifth field, beyond the four the signature actually
-    // covers, must be refused on both sides: `deploy_inner_reconstructs`
-    // rebuilds the canonical string from only the three real inputs, which
-    // can never equal five-field text; `pwa/test/vectors.test.ts`'s reader
-    // refuses anything but exactly four keys for the same reason stated
-    // there.
+    // The one reject case, which exercises `unknown_fields: "rejected"`. A
+    // fifth field beyond the four the signature covers must be refused on
+    // both sides. `deploy_inner_reconstructs` rebuilds the canonical string
+    // from the three real inputs, which never equals text with five fields,
+    // and the reader in `pwa/test/vectors.test.ts` refuses anything but
+    // exactly four keys.
     let surplus_text = json!({
         "action": DEPLOY_INNER_ACTION,
         "bundle_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
@@ -928,15 +902,14 @@ fn deploy_inner_suite() -> Suite {
         generator: GENERATOR,
         surface: "the canonical byte string an inner deploy signature covers",
         subject: "text",
-        // A field neither side's construction emits is not part of what gets
-        // signed, on `proto/signed-action.json`'s footing.
+        // A field neither side's construction emits is not part of what is
+        // signed, as in `proto/signed-action.json`.
         unknown_fields: "rejected",
         signed: true,
-        // Declared on both sides now — a phone that must
-        // build this exact string to sign it is exactly what needed
-        // measuring and was not. `pwa/test/vectors.test.ts` grew a
-        // `deploy_inner` reader (its own reimplementation of this function,
-        // necessarily — the two sides cannot share code) to be held to it.
+        // The phone must build this exact string to sign it, so both sides
+        // are declared. `pwa/test/vectors.test.ts` has its own `deploy_inner`
+        // reader, a reimplementation of this function, because the two sides
+        // cannot share code.
         sides: vec!["rust", "ts"],
         asymmetries: vec![],
         shapes,
@@ -946,9 +919,8 @@ fn deploy_inner_suite() -> Suite {
 
 // ------------------------------------------- deploy_response_envelope
 
-/// A base `DeployResponseInner`-shaped JSON object with every field present
-/// and well-formed, for the reject cases below to remove or retype one field
-/// of at a time from.
+/// A `DeployResponseInner`-shaped JSON object with every field present and
+/// well-formed. Each reject case below removes or retypes one of its fields.
 fn deploy_response_envelope_ordinary() -> Value {
     json!({
         "action": "deploy",
@@ -977,16 +949,13 @@ fn deploy_response_envelope_suite() -> Suite {
     let mut wrong_type_serial = ordinary.clone();
     wrong_type_serial["serial"] = json!("3");
 
-    // `unknown_fields: "tolerated"` is stated as metadata (see the struct's
-    // own doc comment: a field neither side's construction emits today costs
-    // nothing to accept and ignore) but is not exercised by its own
-    // accept-with-a-surplus-field case here: `DeployResponseInner` has no
-    // `deny_unknown_fields`, so it *would* accept one, but re-serializing a
-    // parsed value silently drops what it never captured — which would fail
-    // `every_accepted_exemplar_round_trips`'s byte-for-byte check for a
-    // reason that has nothing to do with this suite's own claim. `deploy_
-    // card`/`deploy_result`/`deploy_link` do not carry such a case either,
-    // for the same underlying reason.
+    // `unknown_fields: "tolerated"` is declared (see the doc comment on
+    // `DeployResponseInner`), but no case here accepts a surplus field.
+    // `DeployResponseInner` has no `deny_unknown_fields`, so it would accept
+    // one, but re-serializing the parsed value drops the field, and
+    // `every_accepted_exemplar_round_trips` would fail its byte-for-byte
+    // check for a reason unrelated to this suite. `deploy_card`,
+    // `deploy_result` and `deploy_link` have no such case for the same reason.
     let cases = vec![
         accept(
             "deploy_response_envelope.ordinary",
@@ -1051,7 +1020,8 @@ fn deploy_response_envelope_suite() -> Suite {
                   action word, and JSON types only, not the verification a real Store \
                   applies",
         subject: "json",
-        // Not itself what a signature covers -- see DeployResponseInner's own doc comment.
+        // A signature does not cover this envelope. See the doc comment on
+        // `DeployResponseInner`.
         unknown_fields: "tolerated",
         signed: false,
         sides: vec!["rust"],
@@ -1141,13 +1111,11 @@ fn deploy_fingerprint_suite() -> Suite {
         subject: "json",
         unknown_fields: "tolerated",
         signed: false,
-        // Grown a `ts` side alongside `pwa/src/frame-body.ts`'s
-        // `parseDeployFingerprint` — this
-        // shape used to be a bare `serde_json::json!` at its one construction
-        // site (`crates/tunneld/src/cardlink.rs`'s `fingerprint_frame`),
-        // with nothing but a person reading both files to catch drift. It is
-        // the exact string the operator compares by eye at the desk during
-        // the key ceremony.
+        // The `ts` side is `parseDeployFingerprint` in
+        // `pwa/src/frame-body.ts`, and the one construction site is
+        // `fingerprint_frame` in `crates/tunneld/src/cardlink.rs`. The
+        // fingerprint is the exact string the operator compares by eye at the
+        // desk while trusting a deploy key.
         sides: vec!["rust", "ts"],
         asymmetries: vec![],
         shapes,
@@ -1513,9 +1481,9 @@ fn rendered(suite: &Suite) -> String {
     text
 }
 
-/// The drift gate: the checked-in files are exactly what the types generate
-/// today, so a shape change shows up as a diff review actually sees rather
-/// than silently stops matching a hand-maintained document.
+/// The drift check: the checked-in files must equal what the types generate,
+/// so a shape change appears as a diff in review instead of leaving a
+/// hand-maintained document out of date.
 #[test]
 fn the_checked_in_update_vectors_are_what_the_types_generate() {
     let dir = vectors_dir();
@@ -1562,9 +1530,9 @@ fn the_checked_in_update_vectors_are_what_the_types_generate() {
 }
 
 /// Whether `text` is exactly what `deploy_inner_string` produces for the
-/// `(request_id, bundle_sha256, serial)` triple encoded inside it — the
-/// measurement a `deploy_inner` case's verdict makes, mirroring the way every
-/// other shape here is measured by its own real parser rather than believed.
+/// `(request_id, bundle_sha256, serial)` triple encoded in it. This computes a
+/// `deploy_inner` case's verdict, as every other shape's verdict is computed
+/// by its real parser rather than taken from the file.
 fn deploy_inner_reconstructs(text: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return false;
@@ -1580,10 +1548,9 @@ fn deploy_inner_reconstructs(text: &str) -> bool {
     action == DEPLOY_INNER_ACTION && deploy_inner_string(request_id, bundle_sha256, serial) == text
 }
 
-/// Every case's declared verdict is what the real parser actually does with
-/// the bytes — measured, not just asserted into the file. Without this, a
-/// file could claim a shape is refused while the type happily accepts it, and
-/// nothing would ever notice.
+/// Each case's declared verdict must match what the real parser does with the
+/// bytes. Without this test, a file could claim a shape is refused while the
+/// type accepts it, and no test would fail.
 #[test]
 fn every_case_verdict_matches_what_the_real_parser_does() {
     for (name, suite) in suites() {
@@ -1718,12 +1685,11 @@ fn every_case_verdict_matches_what_the_real_parser_does() {
     }
 }
 
-/// A value round-trips without changing: what parses out of an exemplar's
-/// bytes and gets re-serialized is identical to what went in, not merely
-/// readable. For the `text`-subject `deploy_inner` cases, "round trip" is
-/// parse-as-JSON-then-reserialize, which checks the checked-in bytes are
-/// already minimal canonical JSON with nothing `serde_json::Value` would
-/// write differently.
+/// Parsing an accepted exemplar's bytes and re-serializing the value gives
+/// back identical bytes, not merely a readable value. For the `text`-subject
+/// `deploy_inner` and `root_inner` cases, the round trip parses the text as
+/// JSON and re-serializes it, which checks that the checked-in bytes are
+/// already the minimal JSON `serde_json::Value` writes.
 #[test]
 fn every_accepted_exemplar_round_trips() {
     for (name, suite) in suites() {
@@ -1815,8 +1781,9 @@ fn every_accepted_exemplar_round_trips() {
     }
 }
 
-/// Every shape this file declares carries at least one case that is refused,
-/// so the set is not a document that only ever says yes.
+/// Each of the three deploy frame bodies (`deploy_card`, `deploy_result`,
+/// `deploy_fingerprint`) has at least one refused case, so its vectors do not
+/// only test acceptance.
 #[test]
 fn every_payload_shape_carries_a_reject_case() {
     for (name, suite) in suites() {
@@ -1825,11 +1792,10 @@ fn every_payload_shape_carries_a_reject_case() {
                 *shape,
                 "deploy_card" | "deploy_result" | "deploy_fingerprint"
             ) {
-                // The card.sock link shapes have no ServerPayload::check of
-                // their own to exercise here, and deploy_inner has no
-                // malformed exemplar in this file — see the module doc
-                // comment on why the mechanical mutation walk vectors.rs
-                // performs is not reproduced in this file.
+                // The card.sock link shapes have no `ServerPayload::check` to
+                // exercise. The `*_inner`, `root_card` and `root_result`
+                // suites carry their own reject cases, which this test does
+                // not check.
                 continue;
             }
             let has_reject = suite
@@ -1859,9 +1825,9 @@ fn deploy_inner_string_is_a_fixed_canonical_form() {
     );
 }
 
-/// A different `(request_id, bundle_sha256, serial)` triple is a different
-/// canonical string, so the function actually reads its arguments rather than
-/// returning a constant.
+/// Changing any element of the `(request_id, bundle_sha256, serial)` triple
+/// changes the canonical string, so the function reads all its arguments
+/// rather than returning a constant.
 #[test]
 fn deploy_inner_string_changes_when_its_inputs_do() {
     let a = deploy_inner_string("dr-a1b2c3", "aaaa", 1);
@@ -1875,10 +1841,9 @@ fn deploy_inner_string_changes_when_its_inputs_do() {
 
 // --------------------------------------------------------- frame-kind words
 
-/// The channel, the six frame-kind constants, and the inner signature's
-/// namespaced action word are exactly the wire words a later task's handlers
-/// and the phone's own parser have to agree on; pinned here so a rename
-/// anywhere is a failing test rather than a silent drift.
+/// The channel, the deploy frame-kind constants and the inner signature's
+/// namespaced action word are wire words that the handlers and the phone's
+/// parser must agree on. Pinning them here makes a rename fail this test.
 #[test]
 fn the_channel_and_frame_kind_words_are_pinned() {
     assert_eq!(UPDATE, "update");
@@ -1891,9 +1856,9 @@ fn the_channel_and_frame_kind_words_are_pinned() {
     assert_eq!(DEPLOY_INNER_ACTION, "tunel.deploy.inner/1");
 }
 
-/// The closed set of outcome words, pinned both ways: a match with no
-/// catch-all arm fails to compile when a variant is added, and the wire
-/// words are the snake_case names the phone reads.
+/// The closed set of outcome words, pinned in two ways: a match with no
+/// catch-all arm fails to compile when a variant is added, and each wire word
+/// is the snake_case name the phone reads.
 #[test]
 fn outcome_words_are_closed_and_snake_case() {
     for (o, word) in [
@@ -1920,7 +1885,8 @@ fn outcome_words_are_closed_and_snake_case() {
     }
 }
 
-/// Older shapes parse, and a default is omitted so existing bytes do not move.
+/// Older shapes parse, and a default value is omitted so existing bytes do
+/// not change.
 #[test]
 fn new_optional_fields_default_and_are_omitted() {
     let card = card_without_claims().to_body();

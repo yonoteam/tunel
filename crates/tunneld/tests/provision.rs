@@ -18,10 +18,8 @@ fn ca_has_critical_name_constraints_and_signs_server_cert() {
         "nameConstraints MUST be critical (iOS requirement)"
     );
 
-    // The extension doesn't just exist and claim criticality — it must actually
-    // restrict the permitted subtree to this host as an IP /32, with nothing
-    // excluded (a regression that broadened the subtree or swapped
-    // permitted/excluded would still pass a critical-only check).
+    // Check the permitted host IP and absence of excluded subtrees. Checking criticality
+    // alone would miss a broadened constraint or swapped permitted and excluded lists.
     let ParsedExtension::NameConstraints(nc) = ext.parsed_extension() else {
         panic!("expected NameConstraints parsed extension");
     };
@@ -44,7 +42,6 @@ fn ca_has_critical_name_constraints_and_signs_server_cert() {
         "excluded_subtrees must be empty for a correctly scoped CA"
     );
 
-    // The CA signs a usable server cert.
     let (cert_pem, key_pem) = provision::generate_server_cert(&ca, "10.7.0.1").unwrap();
     assert!(cert_pem.contains("BEGIN CERTIFICATE"));
     assert!(key_pem.contains("PRIVATE KEY"));
@@ -146,7 +143,8 @@ fn wg_and_vapid_keys_are_well_formed() {
 fn provision_writes_vapid_public_key_base64url() {
     let vapid_pem = tunneld::provision::generate_vapid_pem().unwrap();
     let pub_b64u = tunneld::provision::vapid_public_key_b64url(&vapid_pem).unwrap();
-    // base64url, no padding, decodes to a 65-byte uncompressed P-256 point (0x04 || X || Y)
+    // The unpadded base64url value must decode to an uncompressed P-256 point: `0x04`
+    // followed by X and Y, totaling 65 bytes.
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(&pub_b64u)
         .unwrap();

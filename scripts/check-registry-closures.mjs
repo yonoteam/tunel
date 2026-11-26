@@ -1,93 +1,51 @@
 #!/usr/bin/env node
 
-// `crates/tunel-cp/src/daemon/mod.rs` documents a lock order: registry
-// before shims, never the reverse. Safe Rust has no way to enforce that
-// ordering by itself. `RegistryGate::with`/`try_with` take `&self`, and a
-// closure that also captures `self: &Cp` (or a local bound to it, `cp`) is a
-// second *shared* borrow; every field of `Cp` a closure might reach that way
-// is interior-mutable, and two shared borrows never conflict no matter how
-// they nest. The borrow checker has nothing to say about "these two locks
-// must not be taken in this order" — that is a discipline enforced by
-// comments, not by the type system, and comments alone did not hold: this
-// gate exists because a registry closure had already drifted to capture
-// `self` before it was caught.
+// The daemon's lock order requires registry before shims. Shared borrows
+// alone cannot enforce it: `RegistryGate::with`/`try_with` take `&self`, and
+// a closure can also capture `&Cp` through `self` or `cp` and access its
+// interior-mutable fields. Such a capture permits additional lock acquisitions
+// without a conflicting borrow. A registry closure captured `self` despite
+// the documented lock order, so comments alone did not enforce this constraint.
 //
-// So this is a textual check, run at every `make check`, rather than a
-// compiler guarantee: mask every comment (line and nested block) and every
-// string/char literal in a file — tracking raw-string hash counts
-// (`r#"..."#`, `r##"..."##`, byte-prefixed forms) and only treating a `'` as
-// a char-literal opener when what follows actually has that shape, so a
-// lifetime like `&'a str` or a bare `'a` is left alone — then scan what's
-// left for every registry-transaction call site and fail if the closure
-// argument mentions `self` or `cp` as a whole token.
+// This textual gate masks comments, strings and characters, then rejects
+// whole `self` or `cp` tokens in registry transaction arguments. Track nested
+// block comments, raw-string hash counts and byte prefixes. Distinguish
+// character literals from lifetimes such as `&'a str` to avoid masking code.
 //
-// The daemon decomposition moves `RegistryGate::with`/`try_with` transactions
-// out of `Cp`'s own methods and into owner modules (`trace.rs` and beyond),
-// where the gate is reached through a bound parameter — `registry.with(...)`,
-// not `self.registry.with(...)`. An earlier version of `CALL_RE` matched only
-// `.registry.with(`/`.registry.try_with(` — a literal dot before the word
-// `registry` — and so went blind to every transaction that moved: the site
-// count silently dropped from 33 to 30 in the task that first relocated one,
-// with the gate still printing "0 hits" throughout, because a call site it
-// cannot see is a call site it cannot check. `CALL_RE` now matches the method
-// call on *any* receiver whose final identifier segment contains `registry`
-// or `gate` — covering `self.registry.with(`, a bare `registry.with(`,
-// `gate.with(`, `self.gate.try_with(`, and a future owner's
-// `approvals_gate.with(` alike — so a transaction is still seen after it
-// moves. `MIN_SITES` below is the second half of the fix: a receiver-name
-// heuristic can always be dodged by a rename the way the dot-prefix one was,
-// so the count is also floored, and a drop below the floor fails the gate on
-// its own rather than only printing a smaller number for a human to notice.
+// Owner modules can receive a bound `registry` or `gate` parameter rather
+// than access `self.registry`. Requiring a preceding dot once reduced the
+// site count from 33 to 30 after relocation while reporting no violations.
+// Match receivers whose final identifier contains `registry` or `gate`,
+// including bare names and `approvals_gate`. The `MIN_SITES` floor also fails
+// on lost matches, since a rename can evade this receiver-name heuristic.
 //
-// One registry transaction in this crate reads the shims table on purpose,
-// and it is worth knowing where before reading the limits below. `Cp`'s
-// stale-connection rule has to compare a connection's registration time
-// against the state it is about to overwrite, and comparing them anywhere but
-// inside the transaction is check-then-act against the very lock that orders
-// the race. It is written as an associated `promote_within(registry, shims,
-// ...)` rather than a method, so the two tables it reaches are named in its
-// signature where a reviewer sees them and a rename cannot widen them. This
-// gate therefore reports zero, correctly: there is no `self` in that closure
-// to drift through. Do not read the zero as "nothing reaches the shims".
+// The `promote_within(registry, shims, ...)` transaction intentionally reads
+// shims. Comparing connection registration time with the overwritten state
+// outside the registry lock would introduce a check-then-act race. The
+// associated function names both tables in its signature instead of giving
+// the closure access to all of `Cp`. Renaming a receiver cannot widen that
+// signature's access. A report of zero captures does not show that no registry
+// closure reaches the shims.
 //
-// It is honestly limited three ways. First, textually: a capture hoisted
-// under a different alias (`let d = self; ... registry.with(|r| d.shims...)`)
-// evades it, because the threat it guards against is accidental drift, not
-// a determined rewrite. Second, the masking pass is a hand-written
-// approximation of Rust's lexical grammar, not `rustc`'s own tokenizer —
-// it does not special-case every literal form (raw byte strings with
-// unusual hash counts, exotic numeric-literal suffixes) and a construct
-// that confuses it could in principle desync the mask the same way a bare
-// lifetime once did. Two forms were found and fixed during review
-// (a lifetime annotation, and a raw string with an unbalanced internal `"`
-// count); both are covered by the probes this script's own test harness
-// keeps in `tmp/gate-hardening-probe/`.
+// Limits:
+// - Aliases such as `let d = self; ... registry.with(|r| d.shims...)` evade
+//   this check. It detects accidental captures, not deliberate circumvention.
+// - The masker approximates Rust's lexer. Unusual raw-byte-string hash counts
+//   or numeric suffixes can confuse it and hide code. Lifetime annotations
+//   and raw strings with unbalanced internal quotes are covered by probes
+//   in `tmp/gate-hardening-probe/` because both once caused masking failures.
 //
-// Third, `CALL_RE`'s receiver is matched by *name*, not by type — it has no
-// idea what a `registry`- or `gate`-named identifier actually is. That is
-// deliberate (a textual check cannot resolve types), but it means a false
-// match is possible in either direction. This crate already has a
-// near-collision: `daemon/mod.rs`'s `stop_gates: Mutex<HashMap<String,
-// Arc<Mutex<()>>>>` and its `stop_gate()` accessor produce local bindings
-// literally named `gate` at several call sites — per-model stop-serialisation
-// locks with nothing to do with `RegistryGate`. They do not match today only
-// because every one of them calls `.lock(`, never `.with(`/`.try_with(`. If
-// `stop_gate`'s lock — or any other `*gate*`-named type unrelated to
-// `RegistryGate` — ever grew a `.with(`-shaped method, this script would
-// silently *over-count* it as a registry transaction. That is the opposite
-// failure from the blindness `CALL_RE` was broadened to fix, and it is worse
-// in one specific way: an inflated count raises headroom above `MIN_SITES`,
-// so a genuine loss of coverage elsewhere could be masked by a phantom site
-// and the floor would never fire. Nothing here currently triggers it — this
-// is a recorded risk, not a bug — but it is why `MIN_SITES` is a floor to
-// investigate a drop against, not a number to trust blindly just because the
-// gate is green.
+// - Receiver names do not establish types. Per-model stop-serialization locks
+//   returned by `stop_gate()` also have local names such as `gate`. Their
+//   `.lock()` calls do not match, but a future `.with()` or `.try_with()`
+//   method on any unrelated gate would inflate the count. That could hide
+//   lost registry coverage above `MIN_SITES`, so a passing count alone is
+//   insufficient evidence of complete coverage. A textual check cannot resolve
+//   receiver types. No current call site triggers this over-counting.
 //
-// Multi-line receivers are handled, not merely assumed to be: `\s*` around
-// the dot matches newlines, and this was confirmed against a real split
-// receiver in this crate (`daemon/mod.rs`'s `self` / `.registry` / `.with(`
-// spread across three lines) by running the pattern in isolation, not by
-// reasoning about the regex alone.
+// The `\s*` expressions around the dot match newlines. Running the pattern
+// against a real receiver split across `self`, `.registry` and `.with(` on
+// three lines confirmed this match.
 
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -96,38 +54,22 @@ import { fileURLToPath } from 'node:url';
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const srcRoot = join(repoRoot, 'crates', 'tunel-cp', 'src');
 
-// Receiver is any identifier whose final segment contains `registry` or
-// `gate` — not just `self.registry`/`cp.registry` — so a transaction reached
-// through a bound parameter inside an owner module (`registry.with(...)` in
-// `trace.rs`, or a future `approvals_gate.with(...)`) is still counted. See
-// the file header for why the dot-prefixed original went blind to those.
+// Include bound parameters in owner modules, not only `self.registry` access.
 const CALL_RE = /\b\w*(?:registry|gate)\w*\s*\.\s*(?:try_)?with\s*\(/gi;
 const TOKEN_RE = /\b(?:self|cp)\b/g;
 
-// A floor, not the exact expected count: this backstops `CALL_RE` itself
-// being dodged by a rename the way `.registry.` was, by failing the gate the
-// moment the number of transactions it can see drops, rather than only
-// printing a smaller number for a human to notice or not. Raise this
-// deliberately — never lower it to make a failing run pass — whenever a task
-// is legitimately known to add registry transactions; a task that only moves
-// existing ones leaves it where it is.
-//
-// Currently 140, verified by enumerating every match in the product tree and
-// re-running this check after the dictation integration. The earlier floor of
-// 36 predated the daemon decomposition and left enough unguarded headroom for
-// more than a hundred sites to disappear without failing. This value includes
-// the gate's deliberate Rust fixture sites because they are compiled call
-// sites exercising the same closure scanner; JavaScript walkthrough fixtures
-// add none and therefore cannot inflate it.
+// The gate fails when receiver renames or scanner changes reduce coverage below
+// this floor. Never lower it merely to make a failing run pass: investigate the drop.
+// Raise it after verifying added transactions, and leave it unchanged for relocations.
+// Enumeration after dictation integration verified 140 sites. The earlier
+// pre-decomposition floor of 36 allowed more than a hundred sites to disappear
+// without failure. The count includes compiled Rust fixture sites that
+// exercise this scanner. JavaScript walkthrough fixtures add no sites.
 const MIN_SITES = 140;
 
-// A char literal, matched from the opening `'`: either a single character
-// that is not the quote, a backslash, or a newline, or a backslash escape
-// (`\n`, `\t`, `\\`, `\0`, `\'`, `\"`, `\xNN`, `\u{...}`), then a closing
-// `'`. A bare `'a` with no closing quote — a lifetime — does not match this,
-// which is the point: matching it as a string opener is what let a lifetime
-// silently swallow the rest of a closure body in an earlier version of this
-// script.
+// Require a character or escape followed by a closing quote. Treating a bare
+// lifetime such as `'a` as a string opener would mask the remaining closure
+// body and hide captures. The escapes include `\xNN` and `\u{...}`.
 const CHAR_LIT_RE =
   /^'(?:\\(?:['"\\0nrt]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\})|[^'\\\n])'/;
 
@@ -150,14 +92,9 @@ function isIdentChar(ch) {
   return /[A-Za-z0-9_]/.test(ch ?? '');
 }
 
-// Single left-to-right pass that blanks every comment and every
-// string/char literal, replacing each masked character with a space
-// (newlines preserved), and leaves everything else — code, parens,
-// identifiers including `self` and `cp` — untouched. The result is the
-// same length as `src` with the same line structure, so an index or line
-// number computed on it is also valid against the original text; that is
-// what lets a later step report a violation's real file:line while only
-// ever pattern-matching against the masked copy.
+// Preserve source length and newline positions while masking comments and
+// literals. Matching only unmasked code avoids false captures, while aligned
+// offsets still identify each violation's original source line.
 function maskSource(src) {
   const n = src.length;
   let out = '';
@@ -167,7 +104,6 @@ function maskSource(src) {
     const c2 = i + 1 < n ? src[i + 1] : '';
     const prevIsIdent = i > 0 ? isIdentChar(src[i - 1]) : false;
 
-    // Line comment.
     if (c === '/' && c2 === '/') {
       while (i < n && src[i] !== '\n') {
         out += ' ';
@@ -176,7 +112,7 @@ function maskSource(src) {
       continue;
     }
 
-    // Block comment, nestable (Rust's are).
+    // Rust block comments can nest.
     if (c === '/' && c2 === '*') {
       let depth = 1;
       out += '  ';
@@ -200,7 +136,7 @@ function maskSource(src) {
       continue;
     }
 
-    // Raw string, optionally byte-prefixed: r"...", r#"..."#, br##"..."##.
+    // Raw strings require the closing quote's hash count to match the opener.
     if (!prevIsIdent) {
       const rawMatch = /^(b?r)(#*)"/.exec(src.slice(i, i + 64));
       if (rawMatch) {
@@ -223,14 +159,13 @@ function maskSource(src) {
       }
     }
 
-    // Regular string, optionally byte-prefixed: "...", b"...", with escapes.
     if (!prevIsIdent && (c === '"' || (c === 'b' && c2 === '"'))) {
       let k = i;
       if (c === 'b') {
         out += ' ';
         k++;
       }
-      out += ' '; // opening quote
+      out += ' ';
       k++;
       let escaped = false;
       while (k < n) {
@@ -250,9 +185,8 @@ function maskSource(src) {
       continue;
     }
 
-    // Char literal, optionally byte-prefixed: 'x', '\n', b'x' — only when
-    // the text after the quote actually has that shape. Anything else
-    // starting with `'` (a lifetime, `'static`, `'_`) is left as plain text.
+    // Keep lifetimes such as `'static` and `'_` unmasked, while masking
+    // ordinary and byte-prefixed character literals.
     if (!prevIsIdent && (c === "'" || (c === 'b' && c2 === "'"))) {
       const quoteAt = c === 'b' ? i + 1 : i;
       const m = CHAR_LIT_RE.exec(src.slice(quoteAt, quoteAt + 10));
@@ -270,9 +204,8 @@ function maskSource(src) {
   return out;
 }
 
-// Walk from the call's opening paren to its matching close, tracking depth
-// in the already-masked text — no live parens remain inside a comment or a
-// string there, so a plain counter suffices.
+// Call only on masked text so literal and comment parentheses cannot affect
+// the nesting count.
 function closureEnd(masked, openParenIndex) {
   let depth = 0;
   for (let i = openParenIndex; i < masked.length; i++) {

@@ -1,7 +1,9 @@
-//! A byte bound before JSON parsing or line-sized allocation. LF and CRLF
-//! delimiters do not count against the payload cap. Ordinary EOF preserves a
-//! final unterminated line; an overflow ends iteration until a caller that
-//! identified a history RPC explicitly completes its bounded discard.
+//! Splits harness output into lines under a byte limit, enforced before JSON
+//! parsing and before a line-sized buffer is allocated. The LF or CRLF
+//! delimiter does not count toward the limit. At EOF a final unterminated line
+//! is returned. After an overflow, iteration ends unless a caller that has
+//! identified the line as a history reply calls
+//! [`BoundedLines::drain_history`].
 use std::io::{self, BufRead};
 
 pub const MAX_HARNESS_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -35,9 +37,10 @@ pub struct BoundedLines<R> {
 }
 
 impl<R: BufRead> BoundedLines<R> {
-    /// Observe only the small opening prefix, including a short first pipe
-    /// write. This lets the supervisor bound a writer stalled just after its
-    /// history header, before either a newline or the ordinary cap arrives.
+    /// Reads one line, passing its first `PREFIX_BYTES` bytes to `prefix` as
+    /// they arrive, including a short first pipe write. The supervisor uses the
+    /// prefix to bound a writer that stalls just after a history header, before
+    /// a newline or the limit is reached.
     pub fn next_observed(
         &mut self,
         mut prefix: impl FnMut(&[u8]),
@@ -81,7 +84,8 @@ impl<R: BufRead> BoundedLines<R> {
                     .map(|s| Some(BoundedLine::Complete(s)))
                     .map_err(invalid);
             }
-            // One byte of lookahead, except CR may be the first half of CRLF.
+            // Reads at most one byte past the limit, and one more when that
+            // byte is a CR that may start a CRLF.
             let room = if bytes.len() == self.limit + 1 {
                 1
             } else {
@@ -125,9 +129,11 @@ impl<R: BufRead> BoundedLines<R> {
         }
     }
 
-    /// Only a caller that positively identified an outstanding history reply
-    /// may resume after overflow. No payload is retained during this drain.
-    /// The group supervisor independently closes a stalled writer's pipe.
+    /// Discards the rest of an overflowing line without keeping it, then
+    /// resumes iteration. Only a caller that has identified the line as the
+    /// reply to an outstanding history request may call it. The drain is capped
+    /// at `MAX_HISTORY_RESPONSE_BYTES`, and the group supervisor separately
+    /// closes the pipe of a writer that stalls.
     pub fn drain_history(&mut self) -> io::Result<()> {
         loop {
             let buf = self.reader.fill_buf()?;
@@ -173,8 +179,9 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
-/// Incremental UTF-8 validation keeps at most an unfinished scalar. Invalid
-/// bytes in a discarded history page must not be hidden by a successful retry.
+/// Incremental UTF-8 validation that keeps at most one unfinished scalar
+/// between chunks. It also validates a discarded history page, so invalid
+/// bytes there are reported rather than hidden by a successful retry.
 #[derive(Default)]
 struct Utf8 {
     tail: Vec<u8>,

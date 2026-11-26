@@ -1,136 +1,52 @@
-//! The client half of `card.sock` — `crates/tunel-updated/src/card.rs` is the
-//! server this dials, on the same shape `crates/tunel-cp/src/daemon/link.rs`'s
-//! `dial_loop` already established for the control-plane link: connect, serve
-//! until the connection drops, and reconnect. Nothing here authenticates the
-//! far end — `card.sock`'s own file mode is the whole authentication for this
-//! channel; see `proto::update`'s module doc and `tunel_updated::card`'s.
+//! Connect to the updater's `card.sock`, serve until disconnect and retry.
+//! The socket's filesystem permissions authenticate this link, as described
+//! in `proto::update`. No protocol-level peer authentication occurs here.
 //!
-//! ## Why this must never take the tunnel down with it
+//! Keep updater failures inside this reconnect loop so an absent or wedged
+//! updater cannot terminate the tunnel's other services. With no configured
+//! socket, [`drain`] consumes the queue, directly refusing deploy and root
+//! responses. The [`drain`] task logs and drops enrolments because the protocol
+//! has no enrolment-error reply and the operator must compare the displayed
+//! fingerprint at the desk before trusting a key. A commit without an updater
+//! has no pending watchdog install to confirm. Updater failures do not complete
+//! this future, so `app::serve`'s select continues serving the tunnel's other
+//! services.
 //!
-//! `App::updater_tx`'s receiver has to be drained regardless of whether an
-//! updater is reachable at all — the same posture `App::cp_tx` is held to,
-//! and for the same reason: a phone must keep chatting, browsing and
-//! approving stops through a wedged or absent updater. [`run`] therefore
-//! never propagates a connection failure upward; a missing `card.sock`, a
-//! refusal, or a hang on read or write all end the same way, inside this
-//! module's own reconnect loop, and the caller (`app::serve`'s select) sees
-//! nothing but this future never returning.
+//! When a socket is configured but unreachable, the retry loop does not poll
+//! `rx`, so responses queue instead of receiving an immediate refusal. In a
+//! measurement against a socket that accepted but never replied, `updater_tx`
+//! accepted 1069 of 5000 responses before the 1070th indefinitely blocked the
+//! sending connection handler. That blocked handler affects only that device
+//! connection, not the tunnel's other handlers. The control-plane queue has the
+//! same connected-only drain.
 //!
-//! A `card_socket` left unset in config runs [`drain`] instead of ever
-//! dialling anything. `drain` does more than discard: a `Response` is a
-//! device's own signed approval of a card this server can never act on, and
-//! answering it with nothing would leave the phone unable to tell "no
-//! updater on this server" from "your approval was lost" — so `drain`
-//! answers a `Response` directly with a `deploy_result` refusal, addressed
-//! to the device that sent it, and only logs and drops the other two kinds
-//! (`Enroll`/`Commit`; see [`drain`]'s own doc comment for why those stay
-//! silent, by a different, already-established design).
+//! The updater replays state on every connection. Compare deploy cards and
+//! results by value against the last successfully published deploy message
+//! across reconnects. This suppresses consecutive duplicate publication but
+//! does not deduplicate history: `Card A, Result A, Card A` republishes the
+//! last card, as measured. The updater normally sends only state transitions
+//! and one current value on reconnect. A protocol that replays oscillating
+//! values would require more history here. Root cards and results use their
+//! own independent slots.
 //!
-//! **This answers "unset," not "configured but not yet connected."** While
-//! `card_socket` is set and [`dial_loop`] is still failing to `connect` (or
-//! backed off between attempts), `rx` is not being polled at all — nothing
-//! in the outer connect-retry loop reads it — so a `Response` sent during
-//! that window queues in `updater_tx`'s own bounded buffer rather than being
-//! answered immediately. This is the same characteristic `App::cp_tx` /
-//! `cplink::run_unix` already has (its `cp_rx` is likewise only read once a
-//! control-plane connection is accepted), so it is deliberate parity rather
-//! than an oversight — measured directly against a `card.sock` that accepts
-//! a connection and then never replies, `updater_tx` accepted 1069 of 5000
-//! queued `Response`s before the 1070th blocked the sending device's own
-//! connection handler indefinitely. That is a per-connection cost (one
-//! device can only wedge itself), never a whole-tunnel one, but it is the
-//! one real edge in "an unreachable updater costs nothing."
+//! Publish replayable frames with sequence zero and let [`crate::hub::Hub`]
+//! assign the stored sequence. Deduplicate updater values before frame
+//! construction, never by sequence: appending a replayed value would assign
+//! a higher sequence even though its content had not changed. The returned
+//! sequence is checked only for storage success: zero means the hub dropped
+//! this zero-input frame without appending it, including oversized frames.
 //!
-//! ## Replay and duplicate publication
-//!
-//! `card.sock`'s own module doc: "on every fresh connection, this daemon's
-//! state is replayed first." A redial after a drop, or a fresh `tunneld`
-//! process entirely, both produce a fresh connection — so the very first
-//! `Card`/`Result` on a new connection is very often the same one this
-//! process already published on the `update` channel through a previous
-//! one. Publishing it again would mint a second, higher sequence number for
-//! content that has not changed, which is exactly the shape of surprise
-//! a reader of a channel must be warned against
-//! — nothing here promises a device that two different sequences mean two
-//! different records, but nothing should manufacture that appearance
-//! either. [`dial_loop`] keeps the **immediately preceding**
-//! [`UpdaterToTun::Card`]/[`UpdaterToTun::Result`] it actually published, in
-//! a variable that lives across reconnects (outside the per-connection
-//! scope, unlike `pending` below, which is deliberately per-message rather
-//! than per-connection), and compares a newly-received one against it **by
-//! value** before publishing.
-//!
-//! **This is a last-value guard, not a history of everything ever
-//! published.** `Card A, Result A, Card A` on one connection republishes the
-//! second `Card A` at a fresh, wasted sequence — `last_published` holds
-//! `Result A` by the time it arrives, so the comparison misses; two
-//! identical consecutive `Result`s collapse to one, but that third value is
-//! outside the window this guard actually covers. Measured directly.
-//! Nothing here makes that shape unreachable in principle; what makes it
-//! unreached in practice is `card.sock`'s own server
-//! (`tunel_updated::card::poll_loop`), which pushes a live update only on a
-//! transition away from what it itself last sent — a value it has already
-//! sent does not arrive a second time except as the fresh-connection replay
-//! this guard exists for, which is always a single value, never an
-//! oscillating sequence. If that upstream behaviour ever changes, this
-//! guard would need a small history rather than one slot; it does not have
-//! one today.
-//!
-//! ## Sequence numbers on the `update` channel
-//!
-//! A `Card`/`Result` is published through [`crate::hub::Hub::ingest`], the
-//! same function every other stored, replayable frame in this daemon goes
-//! through — it assigns the real sequence via `ChannelLog::append`, exactly
-//! as `control` and every `trace/<model_id>` channel do. This module always
-//! hands it `seq: 0` and never invents one of its own, for a reason
-//! learned the hard way: three separate places in this codebase once
-//! inferred novelty, ordering or completeness from a sequence number alone,
-//! and each was wrong. Deduplication here is done **before** a frame is
-//! built at all, by comparing the updater's own values — never by reading
-//! back a sequence `ingest` assigned to decide whether something is new.
-//! [`handle_updater_msg`] does read `ingest`'s returned frame once, but only
-//! to tell whether it was actually stored (`seq == 0` means it was not —
-//! `ingest` drops a frame over `MAX_FRAME_BYTES` without appending it, and
-//! this module never passes in a nonzero `seq` of its own), never to infer
-//! anything about ordering or novelty from the number itself.
-//!
-//! A `Fingerprint`, by contrast, is never stored and never gets a real
-//! sequence — it rides `Direct`/`seq: 0`, the same convention
-//! `crates/tunel-cp/src/daemon/commands.rs`'s `read_frame` established for a
-//! read's answer: nothing stores it, so no sequence would mean anything, and
-//! a placeholder wider than the `update` channel's real high-water mark would
-//! have a device announce a gap that was never there.
-//!
-//! ## The phone must intercept `deploy_fingerprint` above its channel cache
-//!
-//! [`fingerprint_frame`] puts a `seq: 0` `Direct` frame on `channel:
-//! "update"` — a channel the phone subscribes to and caches like any other.
-//! A cache that dedups a channel by sequence number treats every `seq: 0`
-//! frame after the first as a repeat of it and drops it before a view ever
-//! sees it, because nothing about `seq: 0` on its own distinguishes one
-//! delivery from the next. **A second enroll attempt's fingerprint is
-//! therefore silently unrenderable unless the phone intercepts this frame
-//! kind above its channel cache** — the same way it must already intercept
-//! a `read`'s answer above its own cache, gap check and rejoin — correlating
-//! on the `nonce` this frame carries (echoed straight from the `deploy_enroll`
-//! that asked for it), never on sequence or on frame identity, since two
-//! different fingerprints at `seq: 0` are otherwise indistinguishable.
-//!
-//! This is a **requirement on the phone side, not something this module can
-//! satisfy alone**, and it is not yet built there. The frame shape here
-//! (`Direct`, `seq: 0`, matching every other answer nothing stores) is
-//! correct on its own terms and must not change to work around a gap on the
-//! other end of the link — the interception is the fix, and it belongs
-//! wherever the phone's channel cache and connection layer live, not here.
-//! Without it: every enroll attempt after the first on a given `tunneld`
-//! process silently fails to show the operator a fingerprint to compare,
-//! with nothing in this module or on the wire indicating why.
+//! Fingerprints are direct, unstored frames with sequence zero. A positive
+//! placeholder would announce a false gap. The phone's connection layer
+//! intercepts `deploy_fingerprint` before caching, replay-gap checks and
+//! rejoin, correlating by the echoed enrolment nonce. Otherwise every reply
+//! after the first could be discarded as a duplicate sequence-zero frame.
 
 use crate::app::App;
 use proto::frame::{now_ms, Frame, PROTO_V};
 use proto::update::{
     DeployFingerprint, DeployOutcome, DeployResult, TunToUpdater, UpdaterToTun, DEPLOY_CARD,
-    DEPLOY_FINGERPRINT, DEPLOY_RESULT, UPDATE,
+    DEPLOY_FINGERPRINT, DEPLOY_RESULT, ROOT_CARD, ROOT_RESULT, UPDATE,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -139,24 +55,20 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::mpsc;
 
-/// First delay before redialling after a *failed connection attempt*, doubled
-/// up to [`RECONNECT_MAX`] — the same shape `tunel-cp`'s own `dial_loop` uses
-/// for its mirror image of this link.
+/// Double the delay after failed connections up to [`RECONNECT_MAX`],
+/// as on the control plane's dial loop.
 const RECONNECT_MIN: Duration = Duration::from_millis(250);
 const RECONNECT_MAX: Duration = Duration::from_secs(4);
 
-/// Delay before redialling after a connection that *was* established later
-/// drops. Deliberately the same short, fixed pause `tunel-cp`'s `dial_loop`
-/// takes after `serve` returns rather than the failed-attempt backoff above:
-/// this was a real connection, so nothing about a prior connection failure's
-/// backoff applies, but redialling with no pause at all turns an updater that
-/// accepts and immediately closes into a tight spin.
+/// After an established connection drops, use a fixed short delay rather
+/// than failed-connect backoff. This prevents a busy reconnect loop if
+/// the updater accepts and immediately closes.
 const RECONNECT_AFTER_DROP: Duration = RECONNECT_MIN;
 
-/// Runs until `rx`'s every sender is dropped (the whole `App` going away),
-/// never propagating a failure to the caller — see this module's own doc
-/// comment for why. `card_socket` absent runs [`drain`] instead of ever
-/// dialling anything.
+/// The reconnect loop keeps connection failures local so the tunnel keeps
+/// serving. With no configured socket, it drains the queue instead of
+/// connecting. Once the queue is being polled, dropping every sender ends the
+/// loop.
 pub async fn run(app: Arc<App>, card_socket: Option<PathBuf>, rx: mpsc::Receiver<TunToUpdater>) {
     match card_socket {
         Some(path) => dial_loop(app, path, rx).await,
@@ -164,22 +76,11 @@ pub async fn run(app: Arc<App>, card_socket: Option<PathBuf>, rx: mpsc::Receiver
     }
 }
 
-/// The no-updater fallback: every message `ws.rs` hands to `updater_tx` is
-/// drained here so the channel never fills and blocks a device's connection
-/// handler — see this module's own doc comment.
-///
-/// A `Response` is answered, not merely logged: it is a device's signed
-/// approval of a card this server can never act on, and silence would leave
-/// the phone unable to tell "no updater configured here" from "your
-/// approval was lost." `Enroll` and `Commit` stay silent by a different,
-/// already-established design: `tunel_updated::card`'s own doc for its
-/// `Enroll` handler states plainly that `UpdaterToTun` has no error variant
-/// for a refused enrollment, and the ceremony's whole security property
-/// rests on the operator only proceeding from a fingerprint they were
-/// actually shown — a missing fingerprint is already how "this did not
-/// happen" is meant to read, with or without an updater at all. A `Commit`
-/// with no updater has nothing to confirm: nothing was installed under a
-/// watchdog here, so there is nothing to say back.
+/// Consume the updater queue when no socket is configured so device
+/// handlers cannot block on a full queue. Refuse deploy and root
+/// responses directly to distinguish an unavailable updater from a lost
+/// approval. Enrolments have no error reply and trust cannot proceed
+/// without a fingerprint. Commits have no pending install to confirm.
 async fn drain(app: Arc<App>, mut rx: mpsc::Receiver<TunToUpdater>) {
     while let Some(msg) = rx.recv().await {
         match msg {
@@ -225,12 +126,9 @@ async fn drain(app: Arc<App>, mut rx: mpsc::Receiver<TunToUpdater>) {
     }
 }
 
-/// The `deploy_result` refusal [`drain`] answers a `Response` with when no
-/// updater is configured at all. `request_id`/`serial` are read best-effort
-/// straight off the device's own payload, matching
-/// `tunel_updated::card::refusal_result`'s own posture: a payload malformed
-/// enough to lack either still deserves an answer saying nothing happened,
-/// not a second silence stacked on the first.
+/// Return a refusal even when `request_id` or `serial` is missing. Read
+/// correlation fields best effort from the already parsed payload, as
+/// the updater's `refusal_result` does.
 fn no_updater_refusal_frame(payload: &serde_json::Value) -> Frame {
     let request_id = payload
         .get("request_id")
@@ -265,9 +163,9 @@ fn no_updater_refusal_frame(payload: &serde_json::Value) -> Frame {
     }
 }
 
-/// The `root_result` refusal [`drain`] answers a root response with when no
-/// updater is configured: the phone's approval or decline is not left
-/// looking like a lost one. Nothing ran.
+/// Answer an approval or decline when no updater is configured so the
+/// phone receives a refusal rather than an unexplained missing result.
+/// No root command has run.
 fn no_updater_root_refusal_frame(payload: &serde_json::Value) -> Frame {
     let request_id = payload
         .get("request_id")
@@ -295,16 +193,12 @@ fn no_updater_root_refusal_frame(payload: &serde_json::Value) -> Frame {
     }
 }
 
-/// Redials `path` until `rx`'s every sender is dropped. See this module's
-/// doc comment for the reconnect and replay-dedup posture.
 async fn dial_loop(app: Arc<App>, path: PathBuf, mut rx: mpsc::Receiver<TunToUpdater>) {
     let mut backoff = RECONNECT_MIN;
     let mut last_published: Option<UpdaterToTun> = None;
     let mut roots = RootSlots::default();
-    // A message popped from `rx` that failed to write must not be lost: held
-    // here and retried against the next connection before anything new is
-    // read off `rx`, mirroring `cplink.rs`'s own `pending` — preserving
-    // delivery order across an updater restart.
+    // Retain failed writes across reconnects and resend before dequeuing
+    // new messages, preserving delivery order as `cplink` does.
     let mut pending: Option<TunToUpdater> = None;
 
     loop {
@@ -380,7 +274,6 @@ async fn dial_loop(app: Arc<App>, path: PathBuf, mut rx: mpsc::Receiver<TunToUpd
                 }
                 msg = rx.recv() => {
                     let Some(msg) = msg else {
-                        // Every sender dropped: the App is going away.
                         return;
                     };
                     if write_updater_msg(&mut write_half, &msg).await.is_err() {
@@ -397,26 +290,22 @@ async fn dial_loop(app: Arc<App>, path: PathBuf, mut rx: mpsc::Receiver<TunToUpd
     }
 }
 
-/// The `op` tag of every [`UpdaterToTun`] variant this build understands.
-/// A test pins it against the enum with a match that has no catch-all arm,
-/// so a variant added there without being added here fails to compile.
+/// An exhaustive test match checks this list against every `UpdaterToTun`
+/// variant, requiring updates when the enum gains a variant.
 const KNOWN_UPDATER_OPS: [&str; 5] = ["card", "result", "fingerprint", "root_card", "root_result"];
 
-/// What one line from the updater turned out to be.
 enum Line {
     Known(UpdaterToTun),
-    /// A message type this build has never heard of. Skipped, not fatal: a
-    /// newer updater may add one, and an older tunnel that hung up on it
-    /// would lose its deploy channel until it was itself updated — which
-    /// happens through that very channel.
+    /// An unknown type, skipped so a newer updater does not disconnect an older
+    /// tunnel from the deploy channel it needs to update itself.
     Unknown(String),
-    /// Not JSON, no `op` tag, or a known type whose fields do not parse. The
-    /// connection is closed rather than resynchronized, as it always was.
+    /// Close on invalid JSON, a missing tag, or malformed fields of a known
+    /// type rather than attempting to resynchronize.
     Malformed(String),
 }
 
-/// Reads the envelope's `op` first, so an unknown type can be told apart
-/// from a known one that is malformed.
+/// Read the envelope tag before decoding known fields to distinguish
+/// unknown operations from malformed known messages.
 fn classify_line(line: &str) -> Line {
     let value: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -424,7 +313,7 @@ fn classify_line(line: &str) -> Line {
     };
     match value.get("op").and_then(serde_json::Value::as_str) {
         Some(op) if !KNOWN_UPDATER_OPS.contains(&op) => {
-            // Bounded: the name goes into a log line.
+            // Bound untrusted operation text before logging it.
             Line::Unknown(op.chars().take(64).collect())
         }
         _ => match serde_json::from_value::<UpdaterToTun>(value) {
@@ -434,17 +323,11 @@ fn classify_line(line: &str) -> Line {
     }
 }
 
-/// Serializes `msg` as one NDJSON line and writes it, matching `cplink.rs`'s
-/// own `write_cp_msg`. A `TunToUpdater::Response`'s `payload` travels exactly
-/// as `serde`'s derived `Serialize` renders it — this function neither reads
-/// nor reshapes it. That is deliberate, though not for byte-preservation
-/// reasons: `session.rs`'s signature check already hands this module a
-/// *parsed* `Value`, so the originally-signed bytes are gone before
-/// `Effect::ToUpdater` exists at all, and the updater does not need them back
-/// — it reconstructs `deploy_inner_string` from its own staging record and
-/// reads only field *values* off this payload, never its serialized bytes.
-/// This function's job is transport of those values, never a second opinion
-/// on their shape.
+/// Transport parsed values without reshaping them. The original outer
+/// signed bytes were verified in `session.rs` and are no longer needed
+/// here. The updater reconstructs the inner signing string from its own
+/// record and verifies `deploy_sig` or `root_sig` against that string,
+/// using payload field values rather than this serialization's bytes.
 async fn write_updater_msg(write_half: &mut OwnedWriteHalf, msg: &TunToUpdater) -> Result<(), ()> {
     let line = match serde_json::to_string(msg) {
         Ok(l) => l,
@@ -466,9 +349,6 @@ async fn write_updater_msg(write_half: &mut OwnedWriteHalf, msg: &TunToUpdater) 
     write_half.flush().await.map_err(|_| ())
 }
 
-/// Dispatches one parsed [`UpdaterToTun`]: a `Card`/`Result` is published on
-/// the `update` channel (deduplicated against `last_published` — see the
-/// module doc); a `Fingerprint` is sent directly to the one device it names.
 async fn handle_updater_msg(
     app: &Arc<App>,
     msg: UpdaterToTun,
@@ -478,9 +358,6 @@ async fn handle_updater_msg(
     match &msg {
         UpdaterToTun::Card(_) | UpdaterToTun::Result(_) => {
             if last_published.as_ref() == Some(&msg) {
-                // A replay of state this process already put on the
-                // channel — see the module doc's "Replay and duplicate
-                // publication" section.
                 return;
             }
             let wake = is_new_card(last_published.as_ref(), &msg);
@@ -489,17 +366,11 @@ async fn handle_updater_msg(
             };
             let stored = app.hub.lock().await.ingest(frame);
             if stored.seq == 0 {
-                // `ingest` drops a frame over `MAX_FRAME_BYTES` (or above
-                // the protocol version) without appending it to the log —
-                // see its own doc comment — and this module always hands it
-                // `seq: 0`, so a frame that comes back still at `seq: 0` was
-                // never actually stored. Marking `last_published` here
-                // regardless would dedupe every future identical delivery
-                // against content the channel never held: the channel would
-                // then hold nothing for this request until a `tunneld`
-                // restart cleared `last_published`. Leaving it unset instead
-                // gives a later delivery — of this or a corrected value — a
-                // fresh attempt.
+                // All input frames have sequence zero. A returned zero means the hub
+                // dropped the frame because of its size or protocol version, so do not
+                // record it as published. Otherwise all
+                // identical later deliveries would be suppressed until daemon restart
+                // even though no device could replay the content.
                 tracing::error!(
                     kind = %stored.kind,
                     "card.sock: the hub dropped an updater frame (likely oversized); not \
@@ -510,8 +381,7 @@ async fn handle_updater_msg(
             }
             *last_published = Some(msg.clone());
             if wake {
-                // Spawned: a push can wait out its send timeout per device,
-                // and this loop is what reads the next card.
+                // Keep push-send timeouts off the loop that reads subsequent cards.
                 tokio::spawn(notify_deploy_card(app.clone()));
             }
         }
@@ -530,9 +400,8 @@ async fn handle_updater_msg(
             )
             .await;
         }
-        // Root requests ride the same channel with a dedup of their own, so
-        // a replayed deploy card is not re-published because a root card came
-        // between, and the reverse.
+        // Keep root and deploy deduplication separate so intervening messages
+        // of one kind do not cause re-publication of the other.
         UpdaterToTun::RootCard(_) | UpdaterToTun::RootResult(_) => {
             if roots.already_published(&msg) {
                 return;
@@ -558,9 +427,8 @@ async fn handle_updater_msg(
     }
 }
 
-/// What was last published for root requests: the card and the result are
-/// held apart, so a card replayed after its own result is still recognised
-/// as a replay. Separate from the deploy slot by design.
+/// Separate root card and result slots recognize a replayed card even
+/// after its result. Neither modifies the deploy deduplication slot.
 #[derive(Default)]
 struct RootSlots {
     card: Option<UpdaterToTun>,
@@ -585,8 +453,7 @@ impl RootSlots {
     }
 }
 
-/// Whether publishing `msg` should wake the phones: a root card for a request
-/// other than the one last published. A result never wakes anyone.
+/// Wake only for a different root request id. Results do not notify.
 fn is_new_root_card(roots: &RootSlots, msg: &UpdaterToTun) -> bool {
     let UpdaterToTun::RootCard(card) = msg else {
         return false;
@@ -594,24 +461,22 @@ fn is_new_root_card(roots: &RootSlots, msg: &UpdaterToTun) -> bool {
     !matches!(&roots.card, Some(UpdaterToTun::RootCard(last)) if last.request_id == card.request_id)
 }
 
-/// The wake-up for a new root card, to every subscribed device. Its own
-/// function so a test can await it; the call site spawns it.
+/// Notify all push subscribers. Keep the spawned operation callable
+/// and awaitable independently for tests.
 #[doc(hidden)]
 pub async fn notify_root_card(app: Arc<App>) {
     crate::push::dispatch(
         &app,
         crate::push::NotifyScope::default(),
-        crate::push::PushKind::RootRequested.as_wire(),
+        &crate::push::PushKind::RootRequested.into(),
     )
     .await;
 }
 
-/// Whether publishing `msg` should wake the phones: a `Card` for a request
-/// other than the one just published. A replay on a fresh connection is
-/// caught by the equality guard before this is asked; this also keeps a card
-/// that comes again with only its contents changed from waking anyone twice.
-/// After a `tunneld` restart nothing has been published, so a card still
-/// waiting wakes once more — a reminder, not a fault.
+/// Suppress notifications for changed contents of the immediately prior
+/// card's request. Consecutive identical replays are suppressed before
+/// this check. A fresh daemon has no prior value, so a pending card
+/// notifies again. An intervening result also clears this comparison.
 fn is_new_card(last_published: Option<&UpdaterToTun>, msg: &UpdaterToTun) -> bool {
     let UpdaterToTun::Card(card) = msg else {
         return false;
@@ -619,24 +484,21 @@ fn is_new_card(last_published: Option<&UpdaterToTun>, msg: &UpdaterToTun) -> boo
     !matches!(last_published, Some(UpdaterToTun::Card(last)) if last.request_id == card.request_id)
 }
 
-/// The wake-up for a new deploy card, to every subscribed device: a deploy
-/// is about the server, not one session, so no opt-in narrows it. Its own
-/// function so a test can await it; the call site spawns it.
+/// Notify all push subscribers because a deploy affects the server,
+/// without session opt-in filtering. Keep the operation awaitable in tests.
 #[doc(hidden)]
 pub async fn notify_deploy_card(app: Arc<App>) {
     crate::push::dispatch(
         &app,
         crate::push::NotifyScope::default(),
-        crate::push::PushKind::DeployRequested.as_wire(),
+        &crate::push::PushKind::DeployRequested.into(),
     )
     .await;
 }
 
-/// Builds the `update`-channel [`Frame`] for a `Card` or `Result`, with
-/// `seq: 0` — [`crate::hub::Hub::ingest`] assigns the real one on publish, the
-/// same contract every other publisher of a stored frame in this crate is
-/// held to. `None` for a `Fingerprint` (never published this way) or a
-/// serialization failure (logged; nothing legitimate produces one).
+/// The hub assigns sequences to deploy and root card/result frames.
+/// Fingerprints use direct delivery instead. Log serialization failures
+/// and skip frames that cannot be built.
 fn publishable_frame(msg: &UpdaterToTun) -> Option<Frame> {
     let (kind, body) = match msg {
         UpdaterToTun::Card(card) => (DEPLOY_CARD, serde_json::to_value(card)),
@@ -672,27 +534,13 @@ fn publishable_frame(msg: &UpdaterToTun) -> Option<Frame> {
     })
 }
 
-/// The `Direct`, `seq: 0` frame a `Fingerprint` becomes — see
-/// `crates/tunel-cp/src/daemon/commands.rs`'s `read_frame` for the
-/// established reasoning: nothing stores this frame, so no sequence would
-/// mean anything, and a placeholder wider than the channel's real high-water
-/// mark would announce a gap that isn't there. Carries both the fingerprint
-/// and the echoed nonce: the phone's direct-answer path correlates strictly
-/// by nonce and silently drops what it cannot correlate.
-///
-/// **A second call to this function in one process's lifetime produces a
-/// frame indistinguishable, by sequence, from the first.** See the module
-/// doc's "The phone must intercept `deploy_fingerprint` above its channel
-/// cache" section — the frame shape here is not the thing to change; a
-/// phone-side interception above the channel cache, correlating on `nonce`,
-/// is.
+/// The unstored direct answer uses sequence zero, avoiding false gaps. The
+/// phone intercepts this kind before its channel cache and matches the echoed
+/// nonce, discarding replies without a matching request. The fingerprint is the
+/// exact string the operator compares by eye at the desk.
 fn fingerprint_frame(fingerprint: &str, nonce: &str) -> Frame {
-    // A typed `DeployFingerprint`, not an ad hoc `serde_json::json!` — this is
-    // the exact string the operator compares by eye at the desk during the
-    // key ceremony, and `proto::update::DeployFingerprint` is now the one
-    // statement of its shape, held to a conformance vector on both languages.
-    // `.expect` rather than a fallible path: both fields are plain `String`s,
-    // which `serde_json` cannot fail to serialize.
+    // Use the shared type checked by conformance vectors in both languages.
+    // Both fields are strings, so JSON serialization cannot fail.
     let body = DeployFingerprint {
         fingerprint: fingerprint.to_string(),
         nonce: nonce.to_string(),
@@ -712,6 +560,24 @@ fn fingerprint_frame(fingerprint: &str, nonce: &str) -> Frame {
     }
 }
 
+/// The filter keeps non-root frames and the newest root request in backlog
+/// order. The log retains every root frame since `tunneld` started, so
+/// replaying it without this filter would redraw older completed requests on
+/// reconnect. The updater has one root slot, so the last root frame identifies
+/// the newest request. The phone's persisted completion state decides whether
+/// to draw that request after reconnect.
+pub(crate) fn newest_root_request_only(frames: Vec<Frame>) -> Vec<Frame> {
+    let is_root = |f: &Frame| f.kind == ROOT_CARD || f.kind == ROOT_RESULT;
+    let request_id = |f: &Frame| f.body.as_ref().and_then(|b| b.get("request_id")).cloned();
+    let Some(newest) = frames.iter().rev().find(|f| is_root(f)).map(request_id) else {
+        return frames;
+    };
+    frames
+        .into_iter()
+        .filter(|f| !is_root(f) || request_id(f) == newest)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,12 +587,8 @@ mod tests {
     use std::collections::HashMap;
     use tokio::sync::Mutex as TokioMutex;
 
-    /// A minimal `App` with no live listeners — just the pieces
-    /// `handle_updater_msg` actually reads (`hub`, `direct`), mirroring
-    /// `tests/push.rs`'s own `app_for_test`. The returned `TempDir` need not
-    /// outlive the call: nothing here touches the registry file.
-    /// A nonce log under the test's own directory. Fresh per `App`, so no test
-    /// here can spend a nonce another one is about to use.
+    /// The helper uses a fresh per-app nonce log so tests cannot spend each
+    /// other's nonces.
     fn nonce_log(dir: &std::path::Path) -> std::sync::Arc<proto::freshness::NonceLog> {
         std::sync::Arc::new(
             proto::freshness::NonceLog::open(
@@ -785,8 +647,7 @@ mod tests {
             expires_at: 0,
             provenance: "test".to_string(),
             claimed_commit: None,
-            // Comfortably over `MAX_FRAME_BYTES` (56 KiB) once the rest of
-            // the frame's fields are serialized alongside it.
+            // Exceed `MAX_FRAME_BYTES` even before other serialized fields.
             claimed_summary: Some("x".repeat(80 * 1024)),
             watchdog: false,
             previous_rollback_failed: false,
@@ -810,9 +671,8 @@ mod tests {
         })
     }
 
-    /// A deploy card wakes the phones once per request: the first card, and a
-    /// card for a different request after a result or another card — never a
-    /// result, and never the same request's card again.
+    /// Results never notify. A card with the immediately prior card's
+    /// request id does not notify again.
     #[test]
     fn only_a_card_for_a_new_request_wakes_the_phones() {
         let result = UpdaterToTun::Result(DeployResult {
@@ -832,10 +692,9 @@ mod tests {
         assert!(!is_new_card(Some(&card("req-1", 1)), &result));
     }
 
-    /// The wiring, not the decision: a new card published through
-    /// `handle_updater_msg` does reach the push path. The subscription's
-    /// endpoint is fake and the VAPID key a placeholder, so the attempt shows
-    /// up as one recorded failure against the device.
+    /// The test exercises publication-to-push wiring. The fake endpoint and
+    /// placeholder VAPID key make the attempt observable as a recorded device
+    /// failure.
     #[tokio::test]
     async fn a_published_card_reaches_the_push_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -876,10 +735,7 @@ mod tests {
         .await;
     }
 
-    /// Property: a `Card`/`Result` the hub actually drops (oversized, in this
-    /// case) is not marked as `last_published`. Directly exercises
-    /// `handle_updater_msg` against a bare `App`, at the level the bug
-    /// actually lived at, rather than through a whole daemon and socket.
+    /// An oversized frame must not enter `last_published` or the channel log.
     ///
     /// Mutation: in `handle_updater_msg`, discard `ingest`'s returned frame
     /// and unconditionally run `*last_published = Some(msg.clone());` after
@@ -914,11 +770,9 @@ mod tests {
             "an oversized frame was stored on the update channel anyway: {frames:?}"
         );
 
-        // Because `last_published` was correctly left unset, the identical
-        // oversized value gets a fresh attempt rather than being silently
-        // short-circuited by the equality-dedup guard — still dropped
-        // (still oversized), but genuinely retried rather than permanently
-        // poisoned for the life of this process.
+        // Retry the identical dropped value without marking it published.
+        // A failed publication must not suppress later attempts for the
+        // process's lifetime.
         handle_updater_msg(
             &app,
             oversized_card(),
@@ -929,12 +783,8 @@ mod tests {
         assert!(last_published.is_none());
     }
 
-    /// Property: a `Card`/`Result` the hub actually stores IS marked as
-    /// `last_published`, so the dedup guard in the module doc's "Replay and
-    /// duplicate publication" section still works for the ordinary case —
-    /// this is the sibling assertion to the oversized test above, and
-    /// without it that test alone would also pass an implementation that
-    /// never marks anything as published at all.
+    /// Pair the oversized case with a successful publication: otherwise
+    /// both could pass an implementation that never sets `last_published`.
     #[tokio::test]
     async fn a_normally_sized_frame_is_marked_published() {
         let app = Arc::new(app_for_test());
@@ -965,13 +815,9 @@ mod tests {
         assert_eq!(frames.len(), 1);
     }
 
-    /// Property: `KNOWN_UPDATER_OPS` names exactly the `op` tag every
-    /// `UpdaterToTun` variant serializes with. The match has no catch-all
-    /// arm, so a new variant fails to compile here until it is listed.
-    ///
-    /// Mutation: drop `"fingerprint"` from `KNOWN_UPDATER_OPS` — the
-    /// fingerprint arm's assertion fails, and every fingerprint would be
-    /// skipped as unknown.
+    /// The exhaustive match requires updating samples for new enum variants.
+    /// Removing `fingerprint` from `KNOWN_UPDATER_OPS` makes its assertion
+    /// fail and would classify fingerprint replies as unknown.
     #[test]
     fn known_updater_ops_name_every_variant() {
         let samples = [
@@ -1040,18 +886,9 @@ mod tests {
         assert!(matches!(classify_line("not json"), Line::Malformed(_)));
     }
 
-    /// Pins `fingerprint_frame`'s body to exactly the two fields it has
-    /// always sent — `fingerprint` and `nonce`, nothing else — now that it is
-    /// built from `proto::update::DeployFingerprint` rather than a bare
-    /// `serde_json::json!`. This is the wire shape a conformance vector
-    /// (`crates/proto/tests/vectors/proto-update/deploy_fingerprint.json`)
-    /// holds the TypeScript reader to; a mismatch here would mean the two had
-    /// silently drifted apart.
-    ///
-    /// Property: the body is `{"fingerprint": …, "nonce": …}` and carries no
-    /// `device_id` — that field belongs to the card.sock `Fingerprint`
-    /// variant this frame is built from, not to the `Direct` frame itself,
-    /// which is already addressed to one device's own socket.
+    /// The test matches the body shape in the cross-language conformance
+    /// vector. Keep `device_id` only in the internal addressed message, not in
+    /// the direct frame body.
     ///
     /// Mutation: add `device_id` back into `DeployFingerprint`, or into the
     /// body this function builds — this test's `assert_eq!` against the
@@ -1101,9 +938,6 @@ mod tests {
         }
     }
 
-    /// Property: a root card is published on the `update` channel as kind
-    /// `root_card`, and its wake-up reaches the push path.
-    ///
     /// Mutation: return `None` from `publishable_frame` for `RootCard`; the
     /// channel then holds no frame. Drop the `tokio::spawn(notify_root_card...)`
     /// call; the push is never attempted and the wait expires.
@@ -1142,9 +976,9 @@ mod tests {
         .await;
     }
 
-    /// Property: a deploy card replayed after a root card is not re-ingested
-    /// and the root card does not disturb the deploy slot. A root card
-    /// replayed after its own result is likewise not re-ingested.
+    /// Using one slot for root and deploy messages republishes the deploy
+    /// card after an intervening root card. Separate root card/result slots
+    /// also suppress replay of a card after its result.
     ///
     /// Mutation: store a root card in `last_published` instead of the root
     /// slots; the replayed deploy card then publishes a third frame.
@@ -1176,15 +1010,10 @@ mod tests {
         })
     }
 
-    /// Property: an approved command's `running` result and the final `ran`
-    /// result for the same request both reach the channel, in that order: the
-    /// result dedup does not take the second for a repeat of the first. A
-    /// `running` result the updater replays on a reconnect is not published
-    /// twice.
-    ///
-    /// Mutation: make `RootSlots::already_published` compare results by
-    /// `request_id` alone. Run: the `ran` frame is swallowed and the count is
-    /// two.
+    /// Compare complete root results, not only request ids: `Running` and
+    /// `Ran` for one request must both publish, while repeated `Running`
+    /// replays must not. Mutation checked: comparing request ids alone
+    /// drops `Ran`, leaving two frames instead of three.
     #[tokio::test]
     async fn a_running_result_and_the_final_result_both_reach_the_device() {
         use proto::update::RootOutcome::{Ran, Running};
@@ -1220,10 +1049,7 @@ mod tests {
         );
     }
 
-    /// Property: only a root card for a request other than the one last
-    /// published wakes a device. A result never does.
-    ///
-    /// Mutation: make `is_new_root_card` return true for a result.
+    /// Returning true for a root result from `is_new_root_card` fails this check.
     #[test]
     fn only_a_new_root_card_wakes_a_device() {
         let mut roots = RootSlots::default();
@@ -1234,8 +1060,6 @@ mod tests {
         assert!(is_new_root_card(&roots, &root_card("b")));
     }
 
-    /// Property: with no updater configured, a root response is answered with
-    /// a refused `root_result` naming the request, rather than silence.
     #[test]
     fn a_root_response_with_no_updater_is_answered_with_a_refused_result() {
         let frame = no_updater_root_refusal_frame(&serde_json::json!({"request_id": "root-1"}));
@@ -1244,5 +1068,92 @@ mod tests {
             serde_json::from_value(frame.body.unwrap()).unwrap();
         assert_eq!(result.request_id, "root-1");
         assert_eq!(result.outcome, proto::update::RootOutcome::Refused);
+    }
+
+    fn root_frame(kind: &str, request_id: &str, seq: u64) -> Frame {
+        Frame {
+            seq,
+            kind: kind.into(),
+            ..frame_on_update(serde_json::json!({"request_id": request_id}))
+        }
+    }
+
+    fn frame_on_update(body: serde_json::Value) -> Frame {
+        Frame {
+            v: PROTO_V,
+            channel: UPDATE.to_string(),
+            model_id: None,
+            seq: 0,
+            ts: 0,
+            kind: DEPLOY_CARD.to_string(),
+            content_type: "application/json".to_string(),
+            body: Some(body),
+            blob_ref: None,
+            part: None,
+            parts: None,
+        }
+    }
+
+    fn finished(request_id: &str, first_seq: u64) -> Vec<Frame> {
+        vec![
+            root_frame(ROOT_CARD, request_id, first_seq),
+            root_frame(ROOT_RESULT, request_id, first_seq + 1),
+            root_frame(ROOT_RESULT, request_id, first_seq + 2),
+        ]
+    }
+
+    fn shape(frames: &[Frame]) -> Vec<(u64, String)> {
+        frames.iter().map(|f| (f.seq, f.kind.clone())).collect()
+    }
+
+    #[test]
+    fn root_replay_three_finished_requests_keep_only_the_newest() {
+        let mut frames = finished("r1", 1);
+        frames.push(Frame {
+            seq: 4,
+            ..frame_on_update(serde_json::json!({"request_id": "d1"}))
+        });
+        frames.extend(finished("r2", 5));
+        frames.extend(finished("r3", 8));
+        let kept = newest_root_request_only(frames);
+        assert_eq!(
+            shape(&kept),
+            vec![
+                (4, DEPLOY_CARD.to_string()),
+                (8, ROOT_CARD.to_string()),
+                (9, ROOT_RESULT.to_string()),
+                (10, ROOT_RESULT.to_string()),
+            ]
+        );
+        assert!(kept
+            .iter()
+            .filter(|f| f.kind != DEPLOY_CARD)
+            .all(|f| f.body.as_ref().unwrap()["request_id"] == "r3"));
+    }
+
+    #[test]
+    fn root_replay_a_pending_newest_card_survives() {
+        let mut frames = finished("r1", 1);
+        frames.push(root_frame(ROOT_CARD, "r2", 4));
+        let kept = newest_root_request_only(frames);
+        assert_eq!(shape(&kept), vec![(4, ROOT_CARD.to_string())]);
+        assert_eq!(kept[0].body.as_ref().unwrap()["request_id"], "r2");
+    }
+
+    #[test]
+    fn root_replay_no_root_frames_is_unchanged() {
+        let frames = vec![
+            Frame {
+                seq: 1,
+                ..frame_on_update(serde_json::json!({"request_id": "d1"}))
+            },
+            Frame {
+                seq: 2,
+                kind: DEPLOY_RESULT.into(),
+                ..frame_on_update(serde_json::json!({"request_id": "d1"}))
+            },
+        ];
+        let kept = newest_root_request_only(frames.clone());
+        assert_eq!(shape(&kept), shape(&frames));
     }
 }

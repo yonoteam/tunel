@@ -94,8 +94,8 @@ test('one top-level resident opens directly; two or more are all listed on the l
   expect(two.querySelectorAll('[data-resident]')).toHaveLength(2);
   expect(two.querySelector('[data-open-workspace]')).toBeNull();
 
-  // A third resident joins the other two on the landing rather than folding
-  // the card into a count behind a tap.
+  // Keep all top-level residents visible rather than replacing a larger
+  // workspace's rows with a count that requires another tap.
   const many = document.createElement('div');
   renderWorkspaces(many, groupWorkspaces([
     row('a', { name: 'Stats' }), row('b', { name: 'Measurisa' }), row('c', { name: 'Third' }),
@@ -253,9 +253,9 @@ test('an eligible refusal remains accurately described after the operator desele
   expect(status).toBe('1 not removed: Build session is open in a terminal.');
 });
 
-// The status line under an open selection speaks the landing's words: full
-// success says nothing because the rows leave, and a refusal or a silence
-// reads exactly as the landing's one line would.
+// Reuse landing outcome wording for selection status. Full success
+// needs no status because its rows disappear. Refusals and unanswered
+// requests need the same explanation in both locations.
 test('the selection status line says nothing on success and the landing\'s words otherwise', () => {
   const a = row('alpha', { state: 'stopped', name: 'Alpha' });
   const b = row('beta', { state: 'stopped', name: 'Beta' });
@@ -334,7 +334,7 @@ test('selection controls use checkbox state without a redundant pressed state', 
   const root = document.createElement('div');
   renderWorkspaces(root, groupWorkspaces(residents), h, { bulkRemoval: bulk, allModels: residents });
 
-  // The element is the checkbox; nothing is painted on with ARIA.
+  // Use native checkbox state without redundant ARIA state.
   const control = root.querySelector('[data-bulk-select="first"]') as HTMLInputElement;
   expect(control.type).toBe('checkbox');
   expect(control.checked).toBe(true);
@@ -401,8 +401,8 @@ test('a three-resident card keeps each resident\'s notification label and callba
   expect(h.onSetNotify).toHaveBeenCalledWith('a', true);
 });
 
-// Operator, verbatim: "Why not use a '+' symbol instead of the words 'new
-// resident' in the corresponding button?"
+// Replace the new resident button text with a plus symbol.
+// Use a compact plus icon while retaining an accessible launch label.
 test('launch is a compact + in the toolbar corner whose accessible name still says what it does', () => {
   const root = document.createElement('div');
   renderWorkspaces(root, groupWorkspaces([row('one')]), h);
@@ -411,7 +411,7 @@ test('launch is a compact + in the toolbar corner whose accessible name still sa
   expect(launch.getAttribute('aria-label')).toBe('New resident');
   expect(launch.title).toBe('New resident');
   expect(launch.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
-  // Geometry is the stylesheet's, not inline — see the `+` test below.
+  // Check geometry through stylesheet rules, not inline sizing.
   expect(launch.getAttribute('style')).toBeNull();
   expect(launch.classList.contains('workspace-new')).toBe(true);
   expect(launch.closest('.workspaces-toolbar')).not.toBeNull();
@@ -419,10 +419,10 @@ test('launch is a compact + in the toolbar corner whose accessible name still sa
   expect(h.onOpenBrowser).toHaveBeenCalledOnce();
 });
 
-// Operator, verbatim: "why does the edit button in the landing page sin as the
-// old 'new resident' button covering a whole row when a smaller button in the
-// top right corner of the worskpace round rectangle would suffice? Moreover,
-// why 1 per workspace and not 1 for all as it was before?"
+// Edit occupied a whole row like the old new-resident button and was repeated per
+// workspace. Use one smaller button at the top right for all workspaces.
+// Use one compact Edit for the whole landing rather than full-width
+// controls repeated in each workspace.
 test('the landing has one compact Edit in the top-right action area and none inside any workspace card', () => {
   const rows = [
     row('a'), row('b', { name: 'Old build', state: 'stopped' }),
@@ -451,8 +451,7 @@ test('the landing has one compact Edit in the top-right action area and none ins
   expect(done.closest('.workspaces-top-actions')).not.toBeNull();
   expect(root.querySelectorAll('[data-bulk-done]')).toHaveLength(1);
   expect(root.querySelector('[data-workspace] [data-bulk-done]')).toBeNull();
-  // One selection toolbar for the whole landing, and every stopped top-level
-  // resident of every workspace is selectable from it.
+  // Selection applies across workspaces through one landing toolbar.
   expect(root.querySelectorAll('[data-select-all]')).toHaveLength(1);
   const selectable = Array.from(root.querySelectorAll('[data-bulk-select]'))
     .filter((control) => !(control as HTMLButtonElement).disabled)
@@ -464,8 +463,8 @@ test('the landing has one compact Edit in the top-right action area and none ins
   expect(h.onBulkExit).toHaveBeenCalledOnce();
 });
 
-// Operator, verbatim: "selecting residents after 'Edit' should not be a
-// bizarre button with text, but those boxes that one can tick."
+// After Edit, select residents with checkboxes instead of buttons with text.
+// Use native checkboxes for selection instead of text-labeled buttons.
 test('a selection control is a real checkbox named for its resident, with no words of its own', () => {
   const stopped = row('stopped', { state: 'stopped', name: 'Old build' });
   const running = row('running', { state: 'running', name: 'Busy' });
@@ -486,8 +485,8 @@ test('a selection control is a real checkbox named for its resident, with no wor
   expect(label.classList.contains('bulk-row-select')).toBe(true);
   expect(label.textContent?.trim()).toBe('');
   expect(root.textContent).not.toMatch(/\bSelected\b|\bSelect\b(?! all)/);
-  // The hit area is the stylesheet's, measured by the device gate; here only
-  // that the rule exists and names a finger-sized square.
+  // This assertion checks the declared 44px square. The device gate
+  // measures the actual hit area.
   expect(APP_CSS).toMatch(/\.bulk-row-select\{[^}]*width:44px;height:44px/);
   box.click();
   expect(h.onBulkToggle).toHaveBeenCalledWith('stopped');
@@ -496,10 +495,10 @@ test('a selection control is a real checkbox named for its resident, with no wor
   expect(busy.checked).toBe(false);
 });
 
-// Operator, verbatim: "We should be able to remove all stopped residents."
-// A stopped root and its finished sub-agents go together. The sub-agents are
-// no longer listed on the landing — "for that we have the spawn tab" — so the
-// root's meta line says how many go with it.
+// Allow removal of all stopped residents. List sub-agents in Spawned rather than
+// on the landing.
+// Removing a stopped root includes finished descendants. Keep those
+// rows in Spawned and explain the count in the root's metadata.
 test('in Edit, a stopped root lists no subtree, says how many go with it, and a tick selects the whole tree', () => {
   const rows = [
     row('root', { state: 'stopped', name: 'Root' }),
@@ -532,8 +531,7 @@ test('in Edit, a stopped root lists no subtree, says how many go with it, and a 
   expect((root.querySelector('[data-bulk-select="root"]') as HTMLInputElement).checked).toBe(true);
   expect(root.querySelector('[data-forget-many]')?.textContent).toBe('Remove (1)');
 
-  // A root with a live descendant: disabled, with the reason reachable by
-  // its name and drawn as visible text.
+  // A live descendant must disable removal with a visible, accessible reason.
   const blocked = root.querySelector('[data-bulk-select="blocked"]') as HTMLInputElement;
   expect(blocked.disabled).toBe(true);
   const reason = root.querySelector(`#${blocked.getAttribute('aria-describedby')}`);
@@ -544,7 +542,8 @@ test('in Edit, a stopped root lists no subtree, says how many go with it, and a 
   expect(root.querySelector('[data-bulk-confirmation] p')?.textContent).toBe('Remove 1 resident?');
 });
 
-// Operator, verbatim: "the new resident button (+) should be more squared".
+// The new-resident plus button must be square with limited corner rounding.
+// Keep the launch control square with limited corner rounding.
 test('the + is drawn from the stylesheet as a 44px square with an 8px corner', () => {
   const root = document.createElement('div');
   renderWorkspaces(root, groupWorkspaces([row('one')]), h);
@@ -572,9 +571,10 @@ test('a running root lists no subtree in Edit and says to stop it; its sub-agent
   expect(root.querySelector('[data-resident-meta="done"]')?.textContent).toBe('Claude Code · Stopped · removes 1 sub‑agent too');
 });
 
-// Operator, verbatim: "sometimes, the name of Petunio (current resident)
-// distortionates to read vertically." and "the orphan 'you' looks ugly all
-// alone." The landing draws the grey line as unbreakable parts.
+// A current resident's name sometimes wrapped vertically, and metadata left its
+// final word `you` alone on a line. Keep names horizontal and metadata phrases intact.
+// Group metadata into unbreakable parts so names and phrases such as
+// waiting for you cannot fragment into isolated words.
 test('the grey line of a resident is drawn in whole parts on the landing', () => {
   const petunio = row('petunio', { name: 'Petunio', pending_approvals: 1, capabilities: { coordinator: true } });
   const landing = document.createElement('div');

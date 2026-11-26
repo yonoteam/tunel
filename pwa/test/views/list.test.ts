@@ -41,7 +41,7 @@ test('a row leads with the folder, not the generated id', () => {
   const row = root.querySelector('[data-model="tunel-2f3a"]') as HTMLElement;
   expect(row.querySelector('.name')!.textContent).toBe('tunel');
   expect(row.querySelector('.path')!.textContent).toContain('Programs/my_projects/tunel');
-  // The id stays — it is the real handle for the kill switch — but demoted.
+  // Keep the resident id available because the kill switch addresses it.
   expect(row.querySelector('.idtag')!.textContent).toBe('tunel-2f3a');
 });
 
@@ -67,15 +67,12 @@ test('a row that failed to start explains itself instead of reading as a bare st
   const row = root.querySelector('[data-model="scratch-0e22"]') as HTMLElement;
   expect(row.querySelector('.reasonline')!.textContent)
     .toContain('the harness exited before its first record');
-  // A row with nothing to explain grows no reason banner at all — this is
-  // the negative case: an unconditional `.reasonline` on every row must fail
-  // this test even though the positive case above still passes.
+  // Check the negative case so an unconditional reason line cannot pass.
   const plain = root.querySelector('[data-model="dotfiles-b70a"]') as HTMLElement;
   expect(plain.querySelector('.reasonline')).toBeNull();
 });
 
-// A resident blocked fifteen minutes on a person must not read the same as
-// one that is only thinking.
+// Distinguish a resident waiting for operator input from one still computing.
 test('marks a session that is waiting on the operator, and only that one', () => {
   const root = document.createElement('div');
   const waiting: ModelRow[] = [
@@ -89,17 +86,14 @@ test('marks a session that is waiting on the operator, and only that one', () =>
   expect(blocked.getAttribute('data-pending-approvals')).toBe('1');
   expect(blocked.textContent).toContain('waiting for you');
 
-  // The negative case: a row with nothing pending carries neither the
-  // attribute nor the words — an unconditional badge on every row must fail
-  // this even though the positive case above still passes.
+  // Check the negative case so an unconditional waiting badge cannot pass.
   const clear = root.querySelector('[data-model="tunel-efgh"]') as HTMLElement;
   expect(clear.hasAttribute('data-pending-approvals')).toBe(false);
   expect(clear.textContent).not.toContain('waiting for you');
 });
 
-// The operator can be running one resident under each harness at once. Which
-// one a row is has to be readable from the map, or telling them apart means
-// opening each in turn.
+// Identify the harness from the list so the operator need not open
+// each resident to distinguish simultaneous Claude and Codex sessions.
 test('says which harness each row is without opening it', () => {
   const root = document.createElement('div');
   const both: ModelRow[] = [
@@ -113,8 +107,8 @@ test('says which harness each row is without opening it', () => {
 });
 
 test('names the harness in words, not by colour alone', () => {
-  // A pill that differs only in colour says nothing to an operator who cannot
-  // tell those two colours apart, and nothing at all in a screenshot.
+  // Use text as well as color so harness identity is accessible
+  // without distinguishing the badge colors.
   const root = document.createElement('div');
   const both: ModelRow[] = [
     { id: 'tunel-a', state: 'running', last_activity: NOW, harness: 'codex' },
@@ -128,8 +122,8 @@ test('names the harness in words, not by colour alone', () => {
 });
 
 test('the harness badge rides the name line rather than a line of its own', () => {
-  // The row already carries four lines on a phone. A fifth for one word pushes
-  // the rows the operator is scanning for further apart.
+  // Put the badge on the existing name line to avoid adding a fifth
+  // line to every row and reducing the visible session count.
   const root = document.createElement('div');
   const both: ModelRow[] = [
     { id: 'tunel-a', state: 'running', last_activity: NOW, harness: 'codex' },
@@ -137,15 +131,14 @@ test('the harness badge rides the name line rather than a line of its own', () =
   renderModelList(root, both, 'live', h, undefined, undefined, NOW);
   const row = root.querySelector('[data-model="tunel-a"]') as HTMLElement;
   expect(row.querySelector('.nameline [data-harness]')).not.toBeNull();
-  // The folder is still what the row leads with, and the badge has not been
-  // folded into the name itself.
+  // Preserve the leading folder label independently of the harness badge.
   expect(row.querySelector('.name')!.textContent).toBe('tunel-a');
 });
 
 test('the harness badge is a label, not something the operator can tap', () => {
-  // `assertTargets` measures `button, input, a[href], summary, [role="button"],
-  // [data-tap]` for a 44px touch target. A badge that opted into any of those
-  // would be measured as a control the operator can never usefully press.
+  // The target checker measures buttons, inputs, links, summaries,
+  // `[role=button]` and `[data-tap]`. A harness label must not opt into
+  // those selectors and appear to be an actionable 44px control.
   const root = document.createElement('div');
   const both: ModelRow[] = [
     { id: 'tunel-a', state: 'running', last_activity: NOW, harness: 'codex' },
@@ -188,7 +181,7 @@ test('a lost link is shown as lost, and blocks what needs it', () => {
   renderModelList(root, rows, 'kill switch may be down', h, undefined, undefined, NOW);
   expect(root.querySelector('[data-link-lost]')).toBeTruthy();
   expect((root.querySelector('[data-new-session]') as HTMLButtonElement).disabled).toBe(true);
-  // Stale rows must not read as confidently live.
+  // Use past-tense state when the link cannot confirm current activity.
   expect(root.querySelector('[data-model="tunel-2f3a"]')!.textContent).toContain('Was running');
 });
 
@@ -200,8 +193,8 @@ test('Remove appears on stopped rows in edit mode, and never on running ones', (
   expect(stopped).toBeTruthy();
   expect(stopped.disabled).toBe(false);
 
-  // Present but refused, and saying why: the rule is visible before it is
-  // broken, rather than a control that is simply missing.
+  // Keep the unavailable action visible with its reason so the operator
+  // can understand the prerequisite before trying removal.
   const runningRow = root.querySelector('[data-model="tunel-2f3a"] [data-remove]') as HTMLButtonElement;
   expect(runningRow).toBeTruthy();
   expect(runningRow.disabled).toBe(true);
@@ -231,9 +224,8 @@ test('the confirmation says what is deleted, what is kept, and where', () => {
   expect(sheet).toBeTruthy();
   const text = sheet.textContent ?? '';
   expect(text).toContain('transcript');
-  // The reassurance is the point of the sheet: a user who fears for their
-  // files will not use this, and one who does not read carefully must not
-  // lose them.
+  // Explain that removal preserves files so the operator can distinguish
+  // transcript deletion from deletion of their working directory.
   expect(text).toContain('files are untouched');
   expect(text).toContain('/home/op/dotfiles');
 
@@ -292,11 +284,9 @@ test('there is nothing to edit on an empty list, and nothing offering to', () =>
 
 test('a lost link withdraws removal rather than acting on rows it cannot vouch for', () => {
   const root = document.createElement('div');
-  // Edit mode was already on when the link dropped, and the sheet already
-  // open — both have to give way. The rows read "Was stopped" precisely
-  // because the app cannot currently confirm that they are, and a removal is
-  // refused by the server anyway once the state it was based on turns out to
-  // be stale.
+  // A link loss must withdraw already-open edit and confirmation controls.
+  // The displayed stopped state is now stale, and the server would refuse
+  // removal if the actual state had changed.
   renderModelList(root, rows, 'kill switch may be down', h, undefined, undefined, NOW,
     listView({ editing: true, confirming: 'dotfiles-b70a' }));
   expect((root.querySelector('[data-edit]') as HTMLButtonElement).disabled).toBe(true);
@@ -312,11 +302,12 @@ test('a removal in flight refuses a second tap while still offering a way out', 
   }));
   const sheet = root.querySelector('[data-confirm-forget]') as HTMLElement;
   expect(sheet.textContent).toContain('Removing…');
-  // Asking twice would send a second signed forget for a session the first
-  // one may already have taken.
+  // Disable duplicate signed removal requests while the first may
+  // already have removed the session.
   expect((sheet.querySelector('[data-confirm-yes]') as HTMLButtonElement).disabled).toBe(true);
-  // But the user is not held here: the ack has ten seconds to arrive, and the
-  // outcome follows them out to the list if they leave before it does.
+  // Allow leaving the sheet during `Conn.stopAckTimeoutMs`, which also
+  // bounds removal acknowledgement in `conn.ts`.
+  // The outcome must then appear on the list.
   expect((sheet.querySelector('[data-confirm-no]') as HTMLButtonElement).disabled).toBe(false);
 });
 
@@ -329,7 +320,7 @@ test('a refused removal is explained where the user is looking, not swallowed', 
   const sheet = root.querySelector('[data-confirm-forget]') as HTMLElement;
   expect(sheet.querySelector('[data-forget-result="running"]')).toBeTruthy();
   expect(sheet.textContent).toContain('stop it first');
-  // And the ask is live again, so the user can retry once they have.
+  // Allow retry after the operator has addressed the refusal.
   expect((sheet.querySelector('[data-confirm-yes]') as HTMLButtonElement).disabled).toBe(false);
 });
 
@@ -342,22 +333,19 @@ test('each outcome the server can send is put into words of its own', () => {
     return (root.querySelector('[data-forget-notice]') as HTMLElement).textContent ?? '';
   };
   expect(say('forgotten')).toContain('Removed');
-  // busy is the control plane having no worker free — nothing was attempted,
-  // which is a different fact from a removal that was tried and failed.
+  // The `busy` outcome means no control-plane worker was available,
+  // so no removal was attempted. Distinguish it from a failed attempt.
   expect(say('busy')).toBe('Busy — nothing removed. Try again.');
   expect(say('failed')).toBe('Couldn’t remove it. Try again.');
   expect(say('not-found')).toBe('Not found — nothing to remove.');
-  // An outcome this build has never heard of is still shown, verbatim.
+  // Show unknown outcome words for compatibility with newer servers.
   expect(say('some-new-word')).toBe('Failed (some-new-word).');
 });
 
-// The server tells the two refusals apart, and the screen has to as well.
-// `in-use` is answered only after a terminal was found naming this very
-// session; `maybe-in-use` is answered when the only thing found was an
-// untargeted `codex resume` running in the resident's folder, which may be
-// holding this session, a different one, or nothing. Rendered through the
-// list rather than through `forgetStatusText` alone, because the word has to
-// reach the branch as well as have a branch.
+// The `in-use` refusal identifies a terminal naming this session.
+// The `maybe-in-use` refusal finds only an untargeted `codex resume`
+// in the resident's folder, which may hold this session, another or none.
+// Render through the list to check routing as well as wording.
 test('a hedged terminal refusal does not claim the terminal has this session', () => {
   const say = (result: string) => {
     const root = document.createElement('div');
@@ -366,30 +354,23 @@ test('a hedged terminal refusal does not claim the terminal has this session', (
     }));
     return (root.querySelector('[data-forget-notice]') as HTMLElement).textContent ?? '';
   };
-  // The unhedged word keeps the exact sentence it had; softening it here
-  // would have been the cheap fix and is the one thing not to do.
+  // Keep the definitive sentence for a positively identified session.
   expect(say('in-use')).toContain('A terminal still has this session open.');
   const hedged = say('maybe-in-use');
-  // Not a word the branch has never heard of: an unclassified result is not
-  // invisible, it draws `Failed (…)` under a pending tone.
+  // An unknown outcome already has a fallback. Confirm this refusal
+  // uses a dedicated sentence rather than that fallback.
   expect(hedged).not.toBe(forgetFallbackFor('maybe-in-use'));
   expect(hedged).not.toBe(say('in-use'));
-  // What the check actually established, and no more.
+  // Do not claim more than the process check established.
   expect(hedged).toMatch(/\bmay\b/);
   expect(hedged).not.toMatch(/still has this session/i);
-  // And it still tells the operator the one thing they can do about it.
+  // Retain the actionable instruction to close the terminal.
   expect(hedged).toContain('Close it');
 });
 
-// A word that falls through to `forgetStatusText`'s default branch reads as
-// whatever that branch currently renders for it — derived from the branch
-// itself, via a result no case names, rather than a copy of its wording
-// pasted into the test. A copy goes stale the moment the branch's wording
-// changes; deriving it can't. (A substring check on the raw word is the
-// wrong test here: the correct sentence for `running` naturally says "still
-// running", and for `already-running` — a different question, "there was
-// nothing to pick up" versus "go stop it first" — naturally says "running"
-// too.)
+// Derive fallback wording from an unrecognized outcome to avoid copying
+// text that can change. Substring checks would reject valid sentences
+// containing running for distinct removal and pick-up outcomes.
 const forgetFallbackFor = (result: string): string =>
   forgetStatusText({ modelId: 'm1', state: 'acknowledged', result: ' x' }, 'alpha').replace(' x', result);
 
@@ -405,8 +386,8 @@ test('every removal outcome the server can send has a sentence of its own', () =
   }
 });
 
-// The round's wording rule: say what happened and what to do, with no words
-// for the machinery behind it.
+// On-screen wording must explain the outcome and next action
+// without internal implementation vocabulary.
 test('no removal sentence talks about the server or its records', () => {
   const asks: Parameters<typeof forgetStatusText>[0][] = [
     { modelId: 'm1', state: 'pending' },
@@ -423,21 +404,17 @@ test('no removal sentence talks about the server or its records', () => {
   }
 });
 
-// The refusal that told the operator to stop a session the same screen
-// labelled Handed off, on a row with no Stop to press.
+// A Handed off row has no Stop action. Its refusal must not instruct
+// the operator to stop a running session.
 test('never tells the operator to stop a session that is not running', () => {
   for (const result of ['handing-off', 'in-use', 'maybe-in-use', 'unreachable']) {
     expect(forgetStatusText({ modelId: 'm1', state: 'acknowledged', result }, 'alpha')).not.toMatch(/still running/i);
   }
 });
 
-// `handing-off`, `in-use` and `unreachable` are definitive refusals, not
-// something still to wait on — the banner tone must say so rather than
-// reading as a spinner, the same as `running`, `starting` and `failed`. The
-// icon has to say the same thing: matching `failed`'s icon alone is not
-// enough, since `failed`'s icon would also match an informational one if the
-// two branches drew the same glyph — so this also checks the refusal icon
-// against `busy`'s, an outcome nothing here treats as a halt.
+// Definitive refusals need halt styling, unlike `busy`. Compare refusal
+// icons both with `failed` and against `busy`: matching only `failed`
+// would pass if both branches accidentally used the same icon.
 test('every definite refusal reads as a halt, not a wait', () => {
   const waitIcon = forgetBannerIcon({ modelId: 'm1', state: 'acknowledged', result: 'busy' }).innerHTML;
   for (const result of ['running', 'starting', 'handing-off', 'in-use', 'maybe-in-use',
@@ -458,13 +435,11 @@ test('a not-found answering a second ask reads as gone, not as a refusal', () =>
     }));
     return root.querySelector('[data-forget-notice]') as HTMLElement;
   };
-  // A first ask: the server genuinely had nothing under that id.
+  // The first request has no earlier successful removal to account for.
   expect(shown(false).textContent).toContain('Not found');
   expect(shown(false).className).not.toContain('is-ok');
-  // A second: the earlier ask is what took, and the daemon is turning down
-  // the duplicate rather than the removal. Telling the user there was nothing
-  // to remove — while the row leaves the list in front of them — would be a
-  // refusal this app manufactured for itself.
+  // A repeated not-found may mean the earlier request removed the row.
+  // Describe it as already gone rather than imply removal was refused.
   expect(shown(true).textContent).toContain('Already gone');
   expect(shown(true).textContent).not.toContain('nothing to remove');
   expect(shown(true).className).toContain('is-ok');
@@ -498,17 +473,15 @@ test('the bell shows this session\'s own state and toggles it', () => {
 
   const on = root.querySelector('[data-model="tunel-2f3a"] [data-bell]') as HTMLButtonElement;
   const off = root.querySelector('[data-model="dotfiles-b70a"] [data-bell]') as HTMLButtonElement;
-  // Shape, not colour: the two states differ by a filled vs an outlined bell.
+  // Filled and outlined bells distinguish state without relying on color.
   expect(on.getAttribute('data-bell')).toBe('on');
   expect(off.getAttribute('data-bell')).toBe('off');
   expect(on.querySelector('svg')!.getAttribute('class')).toContain('is-filled');
   expect(off.querySelector('svg')!.getAttribute('class')).not.toContain('is-filled');
-  // And said out loud, for anyone listening to this screen rather than
-  // looking at it.
+  // Expose the same notification state to screen readers.
   expect(on.getAttribute('aria-pressed')).toBe('true');
   expect(off.getAttribute('aria-pressed')).toBe('false');
-  // Rows without the additive resident-name field keep the safe legacy
-  // directory-basename label.
+  // Rows without a resident name retain their directory-basename label.
   expect(on.getAttribute('aria-label')).toBe('Stop notifying me about tunel');
   expect(off.getAttribute('aria-label')).toBe('Notify me about dotfiles');
 
@@ -518,8 +491,8 @@ test('the bell shows this session\'s own state and toggles it', () => {
   expect(h.onSetNotify).toHaveBeenCalledWith('tunel-2f3a', false);
 });
 
-// Off is the default and the whole point of the redesign: a phone that is woken
-// for every resident on the server is a phone whose alerts mean nothing.
+// Default alerts off so every resident does not interrupt the phone
+// without an explicit request.
 test('a session nobody asked about has its bell off', () => {
   const root = document.createElement('div');
   renderModelList(root, rows, 'live', h, undefined, undefined, NOW, listView());
@@ -528,9 +501,8 @@ test('a session nobody asked about has its bell off', () => {
   expect(bells.map((b) => b.getAttribute('data-bell'))).toEqual(['off', 'off', 'off']);
 });
 
-// The trailing edge alternates the chevron and Remove; the bell is not part of
-// that swap, because a session's alerts are worth reading and changing whether
-// or not the list happens to be armed for removal.
+// Edit mode swaps the chevron for Remove, but notification state
+// and controls remain useful during either mode.
 test('the bell survives edit mode, where Remove is also on the row', () => {
   const root = document.createElement('div');
   renderModelList(root, rows, 'live', h, undefined, undefined, NOW,
@@ -543,16 +515,15 @@ test('the bell survives edit mode, where Remove is also on the row', () => {
   expect(h.onSetNotify).toHaveBeenCalledWith('dotfiles-b70a', false);
 });
 
-// The choice is stored on the server and only shown once it has echoed back.
-// A tap with nothing to send it over would move no bell at all, which is the
-// inert control this app keeps rediscovering — so it is withdrawn instead.
+// The server stores notification choices and the view displays its reply.
+// Disable changes while disconnected because no request can be delivered.
 test('the bell is withdrawn while the link is down', () => {
   const root = document.createElement('div');
   renderModelList(root, rows, 'kill switch may be down', h, undefined, undefined, NOW,
     listView({ notify: new Set(['tunel-2f3a']) }));
   const bell = root.querySelector('[data-model="tunel-2f3a"] [data-bell]') as HTMLButtonElement;
   expect(bell.disabled).toBe(true);
-  // Still reporting what it last knew, rather than reading as off.
+  // Retain the last reported state rather than falsely displaying off.
   expect(bell.getAttribute('data-bell')).toBe('on');
 });
 
@@ -562,10 +533,9 @@ test('the permanent Enable notifications button is gone', () => {
   expect(root.textContent).not.toContain('Enable notifications');
 });
 
-// A bell reports what the server will route, which is all it can honestly
-// report — and is no use whatever if nothing on this device can receive what
-// is routed. A lit bell over a browser with no push subscription is the exact
-// failure this app keeps rediscovering: a control that looks like it worked.
+// The bell reports server routing, not device subscription. Warn when
+// the device cannot receive alerts so an enabled bell does not imply
+// delivery that cannot occur.
 test('a bell that cannot reach this phone says so, and says what to do', () => {
   const root = document.createElement('div');
   renderModelList(root, rows, 'live', h, undefined, undefined, NOW,
@@ -574,11 +544,10 @@ test('a bell that cannot reach this phone says so, and says what to do', () => {
   expect(line).toBeTruthy();
   expect(line.getAttribute('role')).toBe('status');
   expect(line.textContent).toContain('cannot reach this phone');
-  // Something to go and do about it, not just the bad news.
+  // Explain the action that can enable reception.
   expect(line.textContent).toContain('Home Screen');
-  // Not a dialog: nothing to acknowledge, nothing over the list, and no
-  // scrim to tap through. Something to dismiss on every render would be
-  // worse than the silence it replaces.
+  // Keep the warning inline without a modal acknowledgement or scrim
+  // that would obstruct the list on every redraw.
   expect(line.querySelector('button')).toBeNull();
   expect(line.closest('.sheetwrap')).toBeNull();
 });
@@ -597,8 +566,8 @@ test('nothing is said where an alert can actually arrive', () => {
   expect(root.querySelector('[data-alerts-blocked]')).toBeNull();
 });
 
-// A build that has not tried yet knows nothing, and says nothing. The warning
-// is for a failure that was watched happening, not for an absence of news.
+// Warn only after an observed subscription failure, not before
+// the app has attempted setup.
 test('nothing is said before the app has tried', () => {
   const root = document.createElement('div');
   renderModelList(root, rows, 'live', h, undefined, undefined, NOW,
@@ -606,9 +575,8 @@ test('nothing is said before the app has tried', () => {
   expect(root.querySelector('[data-alerts-blocked]')).toBeNull();
 });
 
-// `console.error` reaches nobody on an installed PWA — a rejected frame has
-// to say something on the screen itself, or ignoring it is silence with
-// extra steps.
+// An installed PWA does not expose console errors to the operator.
+// Report rejected frames on screen as well as logging them.
 test('a frame the app could not read is said on screen, not only logged', () => {
   const root = document.createElement('div');
   renderModelList(root, rows, 'live', h, undefined, undefined, NOW, listView({ frameError: true }));
@@ -616,8 +584,8 @@ test('a frame the app could not read is said on screen, not only logged', () => 
   expect(line).toBeTruthy();
   expect(line.getAttribute('role')).toBe('status');
   expect(line.textContent).toBeTruthy();
-  // Not the parser's own reason — there is nothing here for the operator to
-  // act on from a field name, only that something was skipped.
+  // Parser field names provide no operator action. Explain that an
+  // update was skipped without printing the parser's internal reason.
   expect(line.textContent).not.toMatch(/must be|reason:/i);
 });
 
@@ -627,7 +595,7 @@ test('nothing is said where nothing was skipped', () => {
   expect(root.querySelector('[data-frame-error]')).toBeNull();
 });
 
-// --- refused commands, which have no conversation to appear in ---
+// Refused commands may have no conversation in which to report failure.
 
 const refusals = (over: Partial<{ command: string; because: string; at: number }>[] = [{}]) =>
   over.map((o) => ({ command: 'launch', because: 'wrong_type', at: NOW - 8_000, ...o }));
@@ -638,8 +606,7 @@ test('refused commands collect above the sessions, not below them', () => {
     listView({ refusals: refusals([{}, { command: 'stop' }]) }));
   const block = root.querySelector('[data-refusals]') as HTMLElement;
   expect(block).toBeTruthy();
-  // Above the first session row in document order — this is a screen the
-  // operator lands on and already looks at the top of.
+  // Place refusals before sessions so the landing exposes the failure.
   const firstRow = root.querySelector('[data-model]') as HTMLElement;
   expect(block.compareDocumentPosition(firstRow) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
@@ -661,8 +628,7 @@ test('an entry reads as the command and when, in the operator\'s words', () => {
     listView({ refusals: refusals([{ command: 'resume', at: NOW - 8_000 }]) }));
   const entry = root.querySelector('[data-refusal="resume"] summary') as HTMLElement;
   expect(entry.textContent).toBe('Pick up · 8 seconds ago');
-  // Never the wire word: the record carries no prose precisely so a piece of
-  // the protocol never lands in front of a person.
+  // Map protocol words to operator-facing labels.
   expect(root.querySelector('[data-refusals]')!.textContent).not.toContain('approval_response');
 });
 
@@ -671,14 +637,14 @@ test('the reason is behind a tap, and the tap actually reveals it', () => {
   renderModelList(root, rows, 'live', h, undefined, undefined, NOW,
     listView({ refusals: refusals([{ because: 'missing_field' }]) }));
   const entry = root.querySelector('[data-refusal="launch"]') as HTMLDetailsElement;
-  // Closed to begin with: the list is the screen the operator lands on, and
-  // five open explanations at the top of it would bury the sessions.
+  // Keep explanations collapsed so multiple refusals do not obscure
+  // the sessions on arrival.
   expect(entry.open).toBe(false);
   const why = entry.querySelector('[data-refusal-why]') as HTMLElement;
   expect(why.textContent).toBe('something it needs was missing');
 
-  // Not "the element exists" — that opening it is what shows the reason. A
-  // native disclosure is what makes the tap work with no handler to be inert.
+  // Exercise native disclosure activation. Merely finding the reason
+  // would not prove that tapping reveals it.
   const summary = entry.querySelector('summary') as HTMLElement;
   expect(summary.tagName).toBe('SUMMARY');
   summary.click();
@@ -708,10 +674,8 @@ test('nothing is drawn where nothing was refused', () => {
   expect(root.querySelector('[data-refusals]')).toBeNull();
 });
 
-// The ordinary case is a malformed `launch`, which is exactly the command a
-// server with no sessions on it gets. Drawn before the early return the empty
-// screen takes, or the one refusal most likely to happen is the one that
-// cannot be shown.
+// A malformed launch can occur with no sessions. Render refusals
+// before the empty-list early return so that failure remains visible.
 test('a refusal is shown even with no sessions at all', () => {
   const root = document.createElement('div');
   renderModelList(root, [], 'live', h, undefined, undefined, NOW, listView({ refusals: refusals() }));
@@ -719,7 +683,7 @@ test('a refusal is shown even with no sessions at all', () => {
   expect(root.querySelector('.empty')).toBeTruthy();
 });
 
-// The rows are what every device story finds a session by.
+// Device stories locate sessions by their row selectors.
 test('collecting refusals does not disturb how a row is found', () => {
   const root = document.createElement('div');
   renderModelList(root, rows, 'live', h, undefined, undefined, NOW, listView({ refusals: refusals() }));
@@ -727,10 +691,10 @@ test('collecting refusals does not disturb how a row is found', () => {
   expect(root.querySelectorAll('[data-model]').length).toBe(rows.length);
 });
 
-// Measured against a real WebKit phone before it was written here: the list is
-// rebuilt on every activity map that changes, which with one resident working
-// is every few seconds, and a rebuilt `details` is a closed one. The reason the
-// operator had just opened shut itself while they were reading it.
+// WebKit measurement showed an opened refusal closing on activity-map
+// redraws. Rebuilding `details` resets its open state while the operator
+// is reading the explanation.
+// With one working resident, those redraws occurred every few seconds.
 test('a reason the operator opened survives the list being redrawn', () => {
   const root = document.createElement('div');
   const refused = refusals([{ because: 'malformed' }]);
@@ -738,12 +702,11 @@ test('a reason the operator opened survives the list being redrawn', () => {
   (root.querySelector('[data-refusal] summary') as HTMLElement).click();
   expect((root.querySelector('[data-refusal]') as HTMLDetailsElement).open).toBe(true);
 
-  // The same refusals, a moment later — an activity map arriving is what
-  // redraws this screen, and it says nothing about refusals at all.
+  // Simulate an activity redraw with unchanged refusals.
   renderModelList(root, rows, 'live', h, undefined, undefined, NOW + 65_000,
     listView({ refusals: refused }));
   expect((root.querySelector('[data-refusal]') as HTMLDetailsElement).open).toBe(true);
-  // And the elapsed time is still the one slot that moves.
+  // Refresh elapsed time while preserving disclosure state.
   expect(root.querySelector('[data-refusal-when]')!.textContent).toBe('1 minute ago');
 });
 
@@ -758,9 +721,8 @@ test('a refusal arriving redraws the block rather than reusing a stale one', () 
     .toEqual(['Alerts · just now', 'Stop · 8 seconds ago']);
 });
 
-// Two refusals that differ only in why they happened are not the same refusal,
-// and a block carried across on a key that ignored the reason would show the
-// first one's sentence under the second one's line.
+// Include the refusal reason in the reuse key. Matching only its
+// command and timestamp could display the earlier reason's sentence.
 test('a block is only carried across when it is about the same refusals', () => {
   const root = document.createElement('div');
   renderModelList(root, rows, 'live', h, undefined, undefined, NOW,

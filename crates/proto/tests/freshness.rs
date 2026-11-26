@@ -1,8 +1,8 @@
 //! What makes a signed command fresh, and what makes it single-use.
 //!
-//! The two are separate mechanisms answering separate questions, and these
-//! tests keep them separate: a window says how long a captured payload is worth
-//! anything at all, and the log says that inside that window it works once.
+//! The two are separate mechanisms, and these tests check them separately.
+//! The freshness window bounds how long a captured payload is accepted at
+//! all, and the nonce log accepts each payload once inside that window.
 
 use proto::freshness::{
     check_issued_at, NonceLog, Persistence, Replayed, Stale, FRESHNESS_WINDOW_MS, UNSTAMPED,
@@ -10,7 +10,7 @@ use proto::freshness::{
 
 const MINUTE: u64 = 60 * 1000;
 
-/// A plausible wall clock, so nothing here depends on the machine's own.
+/// A fixed wall-clock reading, so no test depends on the machine's clock.
 const NOW: u64 = 1_757_000_000_000;
 
 #[test]
@@ -25,9 +25,9 @@ fn a_command_signed_before_the_window_is_stale() {
     assert_eq!(check_issued_at(NOW - 6 * MINUTE, NOW), Err(Stale));
 }
 
-/// Symmetric on purpose. A clock this server cannot check is not evidence in
-/// either direction, and a payload stamped a year ahead would otherwise carry a
-/// year of validity.
+/// The window is symmetric on purpose. The server cannot verify the device's
+/// clock in either direction, and a payload stamped a year ahead would
+/// otherwise stay valid for a year.
 #[test]
 fn a_command_claiming_to_be_signed_after_the_window_is_stale() {
     assert_eq!(check_issued_at(NOW + 6 * MINUTE, NOW), Err(Stale));
@@ -37,19 +37,16 @@ fn a_command_claiming_to_be_signed_after_the_window_is_stale() {
     );
 }
 
-/// An app older than the field signs no `issued_at` at all, and the zero that
-/// leaves is a command whose freshness cannot be judged — so it is refused,
-/// under the same word as one signed too long ago. It was carried for one
-/// release so that the server and the app could be deployed in either order;
-/// that release has shipped, and the only device that can still send a zero is
-/// one running a build older than the server's.
+/// An app built before `issued_at` existed signs no stamp, which reads as
+/// `UNSTAMPED`. Its freshness cannot be judged, so it is refused with the same
+/// `stale` word as a command signed too long ago. Only a device running an app
+/// build older than the server's can still send a zero.
 #[test]
 fn an_unstamped_command_is_refused_as_stale() {
     assert_eq!(check_issued_at(UNSTAMPED, NOW), Err(Stale));
     assert_eq!(UNSTAMPED, 0);
-    // Refused whatever the clock says, so nothing here rests on the machine's
-    // own: a zero is not a reading that happens to be far from now, it is the
-    // absence of one.
+    // A zero is refused at every clock reading, including zero itself: it
+    // means no stamp, not a stamp far from now.
     assert_eq!(check_issued_at(UNSTAMPED, 0), Err(Stale));
     assert_eq!(check_issued_at(UNSTAMPED, MINUTE), Err(Stale));
 }
@@ -72,8 +69,8 @@ fn a_nonce_works_once() {
     );
 }
 
-/// Two devices are two namespaces: an enrolled phone must not be able to make
-/// another device's next command fail by guessing its nonce.
+/// Nonces are scoped per device, so an enrolled phone cannot make another
+/// device's next command fail by spending a guessed nonce first.
 #[test]
 fn one_device_cannot_spend_another_devices_nonce() {
     let dir = tempfile::tempdir().unwrap();
@@ -82,14 +79,13 @@ fn one_device_cannot_spend_another_devices_nonce() {
     assert!(log.note("dev-2", "n1", proto::frame::now_ms()).is_ok());
 }
 
-/// The property an in-process set cannot have. Every deploy restarts both
-/// daemons, so a payload captured before one is replayable after it unless the
-/// log is on disk — which is exactly the window an attacker holding one has
-/// the most time to use.
+/// An in-process set cannot provide this. Every deploy restarts both daemons,
+/// so a payload captured before a restart is replayable after it unless the
+/// log is on disk.
 ///
-/// The first log is **dropped** before the second is opened. A test that merely
+/// The first log is **dropped** before the second is opened. A test that only
 /// constructed a second `NonceLog` beside the first would pass against a set
-/// that never touched a file.
+/// that never wrote a file.
 #[test]
 fn a_replay_is_still_refused_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -106,11 +102,10 @@ fn a_replay_is_still_refused_after_a_restart() {
     );
 }
 
-/// The other half of durability: the log is bounded by the window, so it cannot
-/// grow for as long as the server runs. An entry older than the window is gone
-/// from the file after a reopen, and the nonce is usable again — which is
-/// sound, because a command carrying it is stale by then and refused before the
-/// log is ever consulted.
+/// The log keeps only entries inside the window, so it does not grow for as
+/// long as the server runs. A reopen removes an entry older than the window
+/// from the file, and its nonce is accepted again. That is safe because a
+/// command carrying it is stale by then and refused before the log is checked.
 #[test]
 fn an_entry_older_than_the_window_is_gone_after_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
@@ -120,9 +115,9 @@ fn an_entry_older_than_the_window_is_gone_after_a_reopen() {
         assert!(log.note("dev-1", "old", proto::frame::now_ms()).is_ok());
         assert!(log.note("dev-1", "fresh", proto::frame::now_ms()).is_ok());
     }
-    // Aged on disk rather than by sleeping. `note` keeps an entry from the
-    // moment it takes it, so nothing a test can do in-process makes one old;
-    // what is under test is the reopen, and the file is the reopen's input.
+    // The entry is backdated in the file rather than by sleeping. `note`
+    // stamps an entry with the time it records it, so no in-process call can
+    // make one old. The reopen is under test, and the file is its input.
     age_on_disk(&path, "old");
     assert!(
         std::fs::read_to_string(&path).unwrap().contains("\"old\""),
@@ -153,8 +148,8 @@ fn an_entry_older_than_the_window_is_gone_after_a_reopen() {
 
 /// Backdates the entry naming `nonce`, leaving every other line alone.
 ///
-/// It reads the file the log wrote rather than composing one, so the only thing
-/// this test knows about the format is which field carries the time.
+/// It edits the file the log wrote rather than composing one, so the test
+/// depends on the format only for the name of the time field.
 fn age_on_disk(path: &std::path::Path, nonce: &str) {
     let aged: Vec<String> = std::fs::read_to_string(path)
         .unwrap()
@@ -170,8 +165,9 @@ fn age_on_disk(path: &std::path::Path, nonce: &str) {
     std::fs::write(path, aged.join("\n") + "\n").unwrap();
 }
 
-/// A nonce is the device's own bytes and nothing bounds what is in it, so the
-/// format must survive one carrying a newline, a quote or a brace.
+/// A nonce is device-supplied text with no restriction on its characters, so
+/// the log format must read back a nonce containing a newline, a quote or a
+/// brace as one entry.
 #[test]
 fn a_nonce_carrying_the_formats_own_punctuation_is_still_one_entry() {
     let dir = tempfile::tempdir().unwrap();

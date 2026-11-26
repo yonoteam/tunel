@@ -1,25 +1,12 @@
 // @vitest-environment jsdom
 //
-// A conversation longer than the server keeps.
+// The store drops a channel's oldest records past `trace_cap_bytes` to bound disk use
+// without stopping the resident. The gap marker reports unavailable records.
 //
-// The trace store now has a floor: past `trace_cap_bytes` a channel's oldest
-// records are dropped, so a resident that talks for weeks bounds the disk
-// instead of filling it. Nothing happens to the resident — the cap is on the
-// stored trace, never on the conversation — and the phone is told what is no
-// longer there by the same gap marker an eviction has always produced.
-//
-// The assertion this file exists for is the second one. A gap marker names a
-// span of sequences, and a walk into a span the store no longer holds gets an
-// empty page back every time it asks. `seq_bounds`'s own doc comment warns
-// about exactly this: a marker for records that were never written, or are no
-// longer written, is a control nothing can ever satisfy. The app already ends
-// a walk on an empty page rather than retrying it (`advance` in
-// `conn-gap.ts`), and this is where that is checked against a real store that
-// has really evicted — because the store had no eviction until now, and the
-// only proof that the two halves fit together is to drive both.
-//
-// Its own file rather than more of `stories.test.ts`, because vitest runs
-// files in parallel.
+// Pagination into an evicted sequence span receives an empty page. The app must terminate
+// it in `advance` in `conn-gap.ts`, rather than repeatedly requesting data that no longer
+// exists. These stories verify that behavior against a real evicting store. Separate
+// files let vitest run stories in parallel.
 import { test, expect } from 'vitest';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -32,24 +19,20 @@ import { walkthroughCanRun } from './prerequisites.js';
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
 
-/** Opens a session from the list, the way a thumb does. */
 async function openSession(phone: Phone, modelId: string): Promise<void> {
   await phone.until('the session is listed', () => phone.$(`[data-model="${modelId}"]`), 15000);
   phone.openResident(modelId);
   await phone.until('the session screen is open', () => phone.$('[data-chat]'));
 }
 
-/** Sends a message from the composer, the way a thumb does. */
 function say(phone: Phone, text: string): void {
   phone.typeInto('[data-chat]', text);
   phone.slide('[data-send]');
 }
 
-/** What the control plane's store actually holds for the one resident in this
- *  stack — the server's own answer, read off the file, not the phone's picture
- *  of it. The trace channel is `trace/<model_id>`, and every byte outside
- *  `[A-Za-z0-9_-]` is percent-encoded into the filename, so the slash is the
- *  `%2F` this looks for. */
+/** Inspect the server's trace file independently of the phone's cached view. Channel
+ * filenames percent-encode bytes outside `[A-Za-z0-9_-]`, making the slash in
+ * `trace/<model_id>` become `%2F`. */
 function storeHolds(stack: Stack): { bytes: number; lo: number; hi: number; records: number } {
   const traces = path.join(stack.dir, 'traces');
   const name = readdirSync(traces).find((f) => f.startsWith('trace%2F'));
@@ -75,11 +58,9 @@ function storeHolds(stack: Stack): { bytes: number; lo: number; hi: number; reco
   };
 }
 
-// Big enough that what survives an eviction is still more than the hundred
-// records a session opens on (`OPEN_TAIL`, `conn.ts`) — otherwise the opening
-// tail carries the whole channel and there is no marker to walk at all — and
-// small enough that one `say-a-lot` goes past it several times over. The
-// shipped ceiling is measured in tens of megabytes and no story could reach it.
+// Retain more than `OPEN_TAIL` records after eviction so the opening tail still produces
+// a gap marker. Keep the cap low enough that `say-a-lot` exceeds it several times,
+// avoiding a production-sized trace allocation.
 const CAP = 120_000;
 
 runIf('a conversation outgrows the store, and the walk into what is gone stops', async () => {
@@ -97,8 +78,8 @@ runIf('a conversation outgrows the store, and the walk into what is gone stops',
       90000,
     );
 
-    // The floor is real, and it is the server's file that says so — not a
-    // screen, not a config. Six hundred records is several times the cap.
+    // Verify eviction in the stored file rather than inferring it from config or UI. The
+    // 600-record fixture exceeds the configured cap several times.
     await first.until(
       'the store comes down to its cap',
       () => storeHolds(stack).bytes <= CAP,
@@ -110,8 +91,8 @@ runIf('a conversation outgrows the store, and the walk into what is gone stops',
     expect(held.records, 'less than an opening tail survived, so no marker can appear')
       .toBeGreaterThan(100);
 
-    // The ring goes, so everything the next phone is shown has to come out of
-    // the store — which is the half of the conversation the store still has.
+    // Restart to empty the tunnel ring, forcing the next phone's history to come from
+    // retained store records.
     await stack.restartTunnel();
 
     const second = new Phone(stack);
@@ -122,13 +103,13 @@ runIf('a conversation outgrows the store, and the walk into what is gone stops',
       () => second.screen().includes('record-600'),
       30000,
     );
-    // The beginning is not merely off screen: it is off the server.
+    // The store has evicted the beginning, rather than merely leaving it outside the
+    // rendered tail.
     expect(second.screen()).not.toContain('record-001');
     expect(second.$('.gapmark'), 'the phone was not told anything is missing').toBeTruthy();
 
-    // Now take away what the marker names. One record larger than the whole
-    // cap evicts everything before it in a single append — the shape a long
-    // quiet session reaches over days, reached here in one turn.
+    // A record larger than the cap evicts all preceding records in one append, making the
+    // marker refer entirely to unavailable history.
     const topBefore = storeHolds(stack).hi;
     say(second, 'say-something-enormous');
     await second.until(
@@ -137,10 +118,9 @@ runIf('a conversation outgrows the store, and the walk into what is gone stops',
       60000,
     );
 
-    // Counting the asks, not driving the app: every range request the app
-    // sends goes through this one method, and a marker that spins is a marker
-    // that sends them for ever. The controls below are tapped the way a thumb
-    // taps them.
+    // Every range request the app sends passes through `requestRange`, so counting its
+    // calls covers all retries without changing their behavior. Retrying an empty page
+    // indefinitely would make this count keep increasing.
     let asks = 0;
     second.asThisDevice((conn) => {
       const conn_ = conn as unknown as {
@@ -153,17 +133,13 @@ runIf('a conversation outgrows the store, and the walk into what is gone stops',
       };
     });
 
-    // The tap that walks into a span the server no longer has. Whichever
-    // control the marker is offering — one page or the whole of it — the walk
-    // has nowhere to go.
+    // Either offered expansion control must terminate when its range has been evicted.
     const control = second.$('[data-expand-all]') ?? second.$('[data-expand-some]');
     expect(control, 'the marker offered nothing to tap').toBeTruthy();
     second.tap(second.$('[data-expand-all]') ? '[data-expand-all]' : '[data-expand-some]');
 
-    // Three seconds is many heartbeats. The walk is allowed a handful of asks
-    // — it does not know the span is gone until a page comes back empty — but
-    // it has to stop, and stop for good. Under a walk that retried an empty
-    // page this climbs for as long as anyone watches.
+    // Allow requests until an empty response establishes that the span is unavailable.
+    // After that response, retries must stop across further heartbeats.
     await testWindow(1000, 'a bounded walk has done all its asking inside this');
     const afterOneSecond = asks;
     expect(afterOneSecond, 'the tap started no walk at all').toBeGreaterThan(0);
@@ -172,8 +148,7 @@ runIf('a conversation outgrows the store, and the walk into what is gone stops',
     expect(asks, 'the walk asked far more times than a bounded walk could')
       .toBeLessThan(10);
 
-    // And the session is still usable: a marker that cannot be satisfied must
-    // not take the conversation with it.
+    // An unavailable history range must not prevent reading retained conversation text.
     expect(second.screen()).toContain('BEGIN-');
   }, { traceCapBytes: CAP });
 }, 300000);

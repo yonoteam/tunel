@@ -1,14 +1,7 @@
-//! Asking both harnesses for their usage limits: what each answer is read as,
-//! how the harness is started and stopped, and how the control plane answers
-//! the phone that asked.
-//!
-//! The harnesses here are shell fakes written into each test's own directory,
-//! so a spawn can be counted per fake binary and a fake's argv and working
-//! directory can be read back. The answers they print are real lines, cut into
-//! `tests/fixtures/usage/` from a free capture of both harnesses.
-//!
-//! Every test name carries `usage`, so `cargo nextest run -p tunel-cp -E
-//! 'test(/usage/)'` is the whole of this behaviour.
+//! Test usage parsing, process lifecycle and replies to the requesting device.
+//! Shell harnesses record starts, argv and working directories separately
+//! per fixture. Their answers use captured lines in `tests/fixtures/usage/`.
+//! Run this request family with `cargo nextest run -p tunel-cp -E 'test(/usage/)'`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,12 +27,10 @@ fn fixture_json(name: &str) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(fixture(name)).unwrap()).unwrap()
 }
 
-/// 2026-10-21T16:59:59.556326+00:00, in unix milliseconds.
+/// The reset instant 2026-10-21T16:59:59.556326+00:00 in Unix milliseconds.
 const CLAUDE_WEEK_RESETS_MS: i64 = 1_792_601_999_556;
-/// 2026-10-20T17:19:59.556305+00:00, in unix milliseconds.
+/// The reset instant 2026-10-20T17:19:59.556305+00:00 in Unix milliseconds.
 const CLAUDE_FIVE_HOUR_RESETS_MS: i64 = 1_792_516_799_556;
-
-// ------------------------------------------------------------------ parsing
 
 #[test]
 fn usage_claude_answer_reads_as_weekly_70_and_five_hour_40_with_their_resets() {
@@ -75,8 +66,8 @@ fn usage_codex_prolite_reads_its_primary_window_as_the_weekly_one_and_has_no_fiv
     assert_eq!(got.five_hour, None);
 }
 
-/// The two windows swap places between plans, so position says nothing:
-/// on `plus` the weekly window is `secondary`.
+/// Choose window duration rather than position: the weekly window is
+/// `secondary` on Plus and `primary` on Pro Lite.
 #[test]
 fn usage_codex_plus_chooses_windows_by_length_never_by_position() {
     let got = parse_codex_rate_limits(&fixture_json("codex-rate-limits-plus.json"));
@@ -103,8 +94,8 @@ fn usage_a_refusal_from_either_harness_is_an_error_and_no_window() {
         "type": "control_response",
         "response": {"subtype": "error", "request_id": "r", "error": "not supported"}
     }));
-    // The harness's own words, so the refusal is not mistaken for an
-    // account that simply has no weekly window.
+    // Preserve the harness error so failure is distinct from an account
+    // without a weekly window.
     assert_eq!(
         claude.error.as_deref(),
         Some("Claude Code couldn't report its limits: not supported")
@@ -121,8 +112,8 @@ fn usage_a_refusal_from_either_harness_is_an_error_and_no_window() {
     assert_eq!((codex.weekly, codex.five_hour), (None, None));
 }
 
-/// Measured with no credentials: Claude answers `success` and a null
-/// `rate_limits`. That is not a zero.
+/// Without credentials Claude returned `success` with null `rate_limits`
+/// in the 20 October 2026 probe. Missing limits must not be rendered as zero.
 #[test]
 fn usage_an_answer_with_no_weekly_window_says_so_rather_than_drawing_a_number() {
     let claude = parse_claude_usage(&serde_json::json!({
@@ -137,23 +128,18 @@ fn usage_an_answer_with_no_weekly_window_says_so_rather_than_drawing_a_number() 
     );
 }
 
-// ------------------------------------------------------------ the fakes
-
-/// How a fake waits for a file: `{BOUNDED_UNTIL} <condition>; do tick; done`.
-///
-/// Bounded by the fake itself, never by the check under test. A test that
-/// fails while a fake is waiting exits without the check ever killing it, and
-/// its directory goes with it, so an unbounded loop there would spin for the
-/// rest of the machine's day. Five hundred ticks of 20 ms is ten seconds.
+/// Use `{BOUNDED_UNTIL} <condition>; do tick; done` for fixture file waits.
+/// Bound each loop independently of the check under test, because a failed
+/// assertion can delete its awaited directory before process cleanup.
+/// Five hundred ticks of 20 ms bound that failure to ten seconds.
 const BOUNDED_UNTIL: &str =
     "n=0; tick() { n=$((n+1)); [ $n -lt 500 ] || exit 3; sleep 0.02; }; until";
 
-/// How long a silent fake, or a child one forks, lives at most when nothing
-/// kills it: a minute, far past any deadline here, and short enough that a
-/// failing test leaves nothing behind for long.
+/// Silent fixtures and their children are limited to one minute independently
+/// of probe cleanup. This exceeds the tested deadlines while limiting leaks
+/// after an assertion failure.
 const SILENT_SECS: u32 = 60;
 
-/// One test's directory of fake harnesses.
 struct Fakes {
     dir: tempfile::TempDir,
 }
@@ -169,9 +155,9 @@ impl Fakes {
         self.dir.path().join(name)
     }
 
-    /// Writes an executable fake. Every fake first records its spawn — pid,
-    /// working directory, then one argv element per line — so a test can count
-    /// spawns per binary and read back exactly what each was started with.
+    /// The generated script records pid, cwd and each argv element before
+    /// running the fake, so tests can count starts and inspect the exact launch
+    /// context.
     fn write(&self, name: &str, body: &str) -> String {
         let path = self.path(name);
         let script = format!(
@@ -196,8 +182,6 @@ impl Fakes {
             .unwrap_or(0)
     }
 
-    /// What one spawn of `name` recorded: its working directory, its argv,
-    /// how many entries that directory held at the start, and its mode.
     fn recorded(&self, name: &str) -> (String, Vec<String>, String, String) {
         let entry = std::fs::read_dir(self.dir.path())
             .unwrap()
@@ -228,8 +212,8 @@ impl Fakes {
         (cwd, argv, held, mode)
     }
 
-    /// A Claude that answers `get_usage` with the captured line, under the
-    /// request id it was asked with, after `before` has run.
+    /// Echo the actual `get_usage` request id in the captured Claude response
+    /// after executing the test's `before` script.
     fn claude(&self, before: &str) -> String {
         self.write(
             "claude",
@@ -244,8 +228,8 @@ impl Fakes {
         )
     }
 
-    /// A Codex app-server that answers `initialize`, then the read with the
-    /// captured line, after `before` has run.
+    /// Complete Codex initialization before returning the captured limits
+    /// response, after executing the test's `before` script.
     fn codex(&self, before: &str, answer: &str) -> String {
         self.write(
             "codex",
@@ -273,8 +257,8 @@ fn real_clock() -> i64 {
     now_ms() as i64
 }
 
-/// Whether a process is gone: no `/proc` entry, or a zombie nothing has
-/// reaped yet (it runs nothing, and holds nothing but its exit status).
+/// The helper treats an absent `/proc` entry or a zombie as terminated. A
+/// zombie has no running code and needs only reaping.
 fn gone(pid: i32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Err(_) => true,
@@ -283,8 +267,6 @@ fn gone(pid: i32) -> bool {
             .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
     }
 }
-
-// ------------------------------------------------------------ the check
 
 #[test]
 fn usage_both_harnesses_answer_through_the_check() {
@@ -313,10 +295,9 @@ fn usage_a_harness_that_is_not_installed_says_so() {
     }
 }
 
-/// A harness that never answers is given up on at the deadline — read off an
-/// injected clock, which jumps past it once the fake has forked its child, so
-/// nothing here sleeps — and its whole process group is gone afterwards, the
-/// child it forked included.
+/// Advance the injected clock past the deadline only after the fixture
+/// forks its child. Then verify termination of both parent and child,
+/// without waiting for the real probe deadline.
 #[test]
 fn usage_a_harness_that_never_answers_is_abandoned_and_its_whole_group_killed() {
     let f = Fakes::new();
@@ -369,13 +350,12 @@ fn usage_two_checks_inside_the_cache_window_start_one_process_per_harness() {
     let second = check_all(&cfg, || t0 + CACHE_MS - 1);
     assert_eq!(first, second);
     assert_eq!((f.spawns("claude"), f.spawns("codex")), (1, 1));
-    // And past the window it asks again.
     check_all(&cfg, || t0 + CACHE_MS + 1);
     assert_eq!((f.spawns("claude"), f.spawns("codex")), (2, 2));
 }
 
-/// The shipped lifetime is thirty seconds whatever the environment says; only
-/// a debug build reads the test override, and only a usable value of it.
+/// Only debug builds may honor a usable test override. Release builds
+/// retain the shipped cache lifetime regardless of the environment.
 #[test]
 fn usage_cache_lifetime_is_thirty_seconds_unless_a_debug_build_is_told_otherwise() {
     assert_eq!(CACHE_MS, 30_000);
@@ -387,7 +367,6 @@ fn usage_cache_lifetime_is_thirty_seconds_unless_a_debug_build_is_told_otherwise
     assert_eq!(cache_ms_for(true, Some("-5")), CACHE_MS);
 }
 
-/// The configured lifetime is the one `check_all` honours.
 #[test]
 fn usage_a_shorter_configured_cache_is_honoured() {
     let f = Fakes::new();
@@ -401,12 +380,12 @@ fn usage_a_shorter_configured_cache_is_honoured() {
     assert_eq!((f.spawns("claude"), f.spawns("codex")), (2, 2));
 }
 
-/// Two callers at once share one check: single-flight, not two of each.
+/// Concurrent callers must share a probe rather than each starting harnesses.
 #[test]
 fn usage_concurrent_callers_share_one_check() {
     let f = Fakes::new();
-    // Each fake holds its answer until a second caller has certainly arrived
-    // — the gate file the test writes once both threads are inside.
+    // Hold fixture answers while starting the second caller so it can
+    // join the first probe before results are cached.
     let gate = f.path("gate");
     let hold = format!("{BOUNDED_UNTIL} [ -e '{}' ]; do tick; done", gate.display());
     let cfg = f.config(
@@ -430,8 +409,8 @@ fn usage_concurrent_callers_share_one_check() {
     assert_eq!((f.spawns("claude"), f.spawns("codex")), (1, 1));
 }
 
-/// Each fake refuses to answer until the other has started, so a check that
-/// asked one harness after the other would see the first time out.
+/// Each fake waits for the other to start, so sequential probing would
+/// make the first time out.
 #[test]
 fn usage_both_harnesses_are_asked_at_once() {
     let f = Fakes::new();
@@ -449,10 +428,8 @@ fn usage_both_harnesses_are_asked_at_once() {
     assert_eq!(got.codex.error, None, "{:?}", got.codex);
 }
 
-// ------------------------------------------------------------ the lean start
-
-/// What Step 1 measured: Claude with no settings sources (so no hooks) and no
-/// MCP servers but those named on the command line, which is none.
+/// Disable Claude settings sources to omit hooks, and require the explicit
+/// MCP configuration, which names no servers for usage checks.
 const LEAN_CLAUDE: [&str; 11] = [
     "--print",
     "--input-format",
@@ -474,9 +451,8 @@ fn usage_claude_is_started_lean() {
     assert_eq!(cfg.claude_argv(), LEAN_CLAUDE.map(String::from).to_vec());
 }
 
-/// `-c mcp_servers={}` was measured to leave a configured server running, so
-/// every server the operator's config names is turned off by name; hooks,
-/// plugins and apps are turned off as features.
+/// The 20 October 2026 probe showed `-c mcp_servers={}` retains configured
+/// servers. Disable each by name, plus hooks, plugins and apps as features.
 #[test]
 fn usage_codex_is_started_with_every_configured_mcp_server_off_by_name() {
     let f = Fakes::new();
@@ -515,9 +491,9 @@ fn usage_codex_is_started_with_every_configured_mcp_server_off_by_name() {
     assert_eq!(cfg.codex_argv().unwrap(), want);
 }
 
-/// A name the override syntax cannot address (measured: a dotted one makes
-/// Codex refuse to start) means that server cannot be turned off, so Codex is
-/// not started at all — never a full start.
+/// The 20 October 2026 probe showed dotted override names prevent Codex
+/// startup. If a configured server cannot be disabled by name, skip Codex
+/// rather than starting it with that server enabled.
 #[test]
 fn usage_codex_with_a_server_that_cannot_be_named_is_not_started() {
     let f = Fakes::new();
@@ -539,9 +515,8 @@ fn usage_codex_with_a_server_that_cannot_be_named_is_not_started() {
     assert_eq!(got.claude_code.error, None, "Claude is still asked");
 }
 
-/// Each harness is started with the lean argv, in a folder of its own made
-/// for this one check: owner-only, empty when the harness starts, inside the
-/// dedicated `usage-probe/` parent, and gone once its process group is.
+/// Each harness uses a fresh empty owner-only folder to avoid loading project
+/// configuration. The probe removes it after the process group terminates.
 #[test]
 fn usage_harnesses_run_lean_in_a_fresh_empty_folder_that_is_removed_after() {
     let f = Fakes::new();
@@ -575,10 +550,8 @@ fn usage_harnesses_run_lean_in_a_fresh_empty_folder_that_is_removed_after() {
     assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
 }
 
-/// A file left in `usage-probe/` — by a harness that wrote into its working
-/// directory, say — is no reason to stop checking: every check runs in a
-/// folder made fresh for it, so nothing left behind is ever a harness's
-/// working directory, and nothing ever has to empty the parent by hand.
+/// Stray files in `usage-probe/` must not prevent checks. Fresh child
+/// working directories avoid reusing or manually emptying the parent.
 #[test]
 fn usage_a_stray_file_in_the_check_folder_does_not_stop_the_check() {
     let f = Fakes::new();
@@ -603,7 +576,6 @@ fn usage_a_stray_file_in_the_check_folder_does_not_stop_the_check() {
     assert_eq!(left, [std::ffi::OsString::from(".mcp.json")]);
 }
 
-/// What a harness writes into its folder goes with the folder.
 #[test]
 fn usage_what_a_harness_writes_into_its_folder_is_removed_with_it() {
     let f = Fakes::new();
@@ -615,8 +587,6 @@ fn usage_what_a_harness_writes_into_its_folder_is_removed_with_it() {
     assert_eq!((got.claude_code.error, got.codex.error), (None, None));
     assert_eq!(std::fs::read_dir(&cfg.dir).unwrap().count(), 0);
 }
-
-// ------------------------------------------------------------ the daemon
 
 const ASKED: &str = "phone-a";
 
@@ -652,9 +622,8 @@ fn stop_frame(keys: &Keys, model_id: &str, nonce: &str) -> Frame {
     }
 }
 
-/// A bound control plane — the one that publishes a refusal naming no
-/// session, which an unbound one is not allowed to — with the fakes as its
-/// harnesses and a stand-in tunnel collecting what it sends.
+/// Bind a daemon so sessionless refusals can be published. One-shot
+/// control planes cannot append them. Collect actual link deliveries.
 struct Daemon {
     _dir: tempfile::TempDir,
     cp: Arc<tunel_cp::daemon::Cp>,
@@ -674,7 +643,7 @@ fn daemon(f: &Fakes, claude: String, codex: String) -> Daemon {
         .claude_bin(claude)
         .codex_bin(codex)
         .bind();
-    // Never the operator's own `~/.codex`: the Codex argv reads its config.
+    // Use a fixture Codex home because constructing argv reads its config.
     let home = f.path("codex-home");
     std::fs::create_dir_all(&home).unwrap();
     tunel_cp::testing::configure_usage_probe(&cp, |cfg| cfg.codex_home = home);
@@ -801,8 +770,8 @@ fn usage_a_replayed_ask_is_refused_by_the_control_plane() {
     assert_eq!(usage_answers(&t).len(), 1, "the replay was answered");
 }
 
-/// The check runs on a thread of its own: a stop sent while both harnesses
-/// sit silent is acknowledged while the check is still waiting on them.
+/// Run the check on its own thread so Stop can be acknowledged while
+/// both harnesses remain silent.
 #[test]
 fn usage_a_check_that_never_answers_does_not_delay_a_stop() {
     let f = Fakes::new();
@@ -839,7 +808,7 @@ fn usage_a_check_that_never_answers_does_not_delay_a_stop() {
         usage_answers(&t).is_empty(),
         "the usage check had already finished, so this proves nothing about the stop"
     );
-    // Let the check give up, so nothing outlives the test.
+    // Advance the deadline to finish and reap the silent probes before test exit.
     expired.store(true, Ordering::SeqCst);
     let answers = wait("the usage check gives up", || {
         let a = usage_answers(&t);
@@ -849,21 +818,18 @@ fn usage_a_check_that_never_answers_does_not_delay_a_stop() {
     assert!(body.error.is_some());
 }
 
-/// A payload signed for `usage_limits` is not a stop, and a stop's payload
-/// is not a usage check: each is refused under the kind it arrived as, and
-/// neither starts anything.
+/// The frame kind is unsigned. Require it to match the signed action
+/// for both usage and Stop, with no process started after a mismatch.
 #[test]
 fn usage_a_payload_cannot_be_re_kinded_into_or_out_of_usage_limits() {
     let f = Fakes::new();
     let t = daemon(&f, f.claude(""), f.codex("", "codex-rate-limits-plus.json"));
     let keys = Keys::generate();
-    // A usage payload carried on a frame that says `stop`.
     let as_stop = Frame {
         kind: "stop".into(),
         ..usage_frame(&keys, "u-as-stop", now_ms())
     };
     ask(&t, as_stop);
-    // A stop payload carried on a frame that says `usage_limits`.
     let as_usage = Frame {
         kind: "usage_limits".into(),
         model_id: None,
@@ -905,8 +871,8 @@ fn usage_a_payload_cannot_be_re_kinded_into_or_out_of_usage_limits() {
     assert_eq!((f.spawns("claude"), f.spawns("codex")), (0, 0));
 }
 
-/// A usage thread that panics must not leave the check marked as running,
-/// or no later ask would ever be answered.
+/// The probe's drop guard clears the running flag after a probe panic so later
+/// requests can start another check instead of waiting indefinitely.
 #[test]
 fn usage_a_check_that_panics_does_not_stop_later_asks_being_answered() {
     let f = Fakes::new();

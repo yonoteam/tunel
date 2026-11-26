@@ -1,10 +1,6 @@
-//! The helper process: bind one socket, answer one request per connection.
-//!
-//! Deliberately synchronous and single-threaded. It handles a request when an
-//! operator revokes a device, which is rare and never concurrent with itself,
-//! and an async runtime here would be machinery guarding nothing. What it
-//! buys instead is that the order of the checks below is the order they
-//! execute in, readable top to bottom, with root authority at the end of it.
+//! Serve one request per connection synchronously. Revocation is infrequent,
+//! so a single thread serializes requests without an async runtime. Validation
+//! finishes before any privileged removal.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -48,10 +44,8 @@ fn main() -> anyhow::Result<()> {
     let registry = toml_string(&cfg, "registry_path")
         .map(PathBuf::from)
         .ok_or_else(|| anyhow::anyhow!("no registry_path in {}", args.config.display()))?;
-    // The tunnel's own subnet, used for one thing only: refusing a request
-    // that names the server's address. Absent means the refusal cannot be
-    // made, and this process will not start without it rather than run with
-    // that check silently missing.
+    // Require the subnet so the helper can refuse removal of the server's
+    // address. Starting without it would silently omit that check.
     let subnet_base = toml_string(&cfg, "subnet_base")
         .ok_or_else(|| anyhow::anyhow!("no subnet_base in {}", args.config.display()))?;
 
@@ -83,15 +77,10 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads a bare top-level `key = "value"` out of a TOML file.
-///
-/// A hand-rolled read rather than a `toml` dependency and a mirror of
-/// `tunneld`'s `Config`: this process needs two strings, and a second
-/// deserializer for that file would be a second thing to keep in step with
-/// it. It reads only *above* the first table header, which is where both keys
-/// live and is the same rule the installers follow — a key below `[wg]`
-/// belongs to that table, which is a trap this project has already paid for
-/// once with `card_socket`.
+/// Read only the two strings the helper needs without duplicating the full
+/// `tunneld` config deserializer. Read `registry_path` before the first table
+/// header, as the installers write it. A key below `[wg]` belongs to that table.
+/// For `subnet_base`, continue past headers because it is in `[wg]`.
 fn toml_string(text: &str, key: &str) -> Option<String> {
     for line in text.lines() {
         let t = line.trim();
@@ -112,27 +101,19 @@ fn toml_string(text: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Binds `path` at 0660, owned by root and the group `tunneld` runs as.
+/// Set the bind's umask so the socket is never created with permissions from
+/// a permissive ambient umask. Resolve the `tunneld` group by name because its
+/// numeric id differs between machines.
 ///
-/// The mode is set through the umask around the bind rather than afterwards:
-/// a `chmod` after the fact leaves a window, however short, in which the
-/// socket exists at whatever the ambient umask produced. The group is looked
-/// up by name because a numeric id would differ between machines.
-///
-/// Every failure here names its syscall and its path. This function ran once
-/// against a real install under a bounding set of
-/// `CAP_NET_ADMIN CAP_DAC_READ_SEARCH`, which grants read and traverse but
-/// never write, and the whole of what reached the journal was
-/// `Error: Permission denied (os error 13)` — a message that names neither
-/// which of these three steps failed nor the directory whose mode was the
-/// answer. Each step here fails in a different directory (the socket's, and
-/// on a live server that is one root neither owns nor is in the group of), so
-/// the path is half the diagnosis and the syscall is the other half.
+/// Each error names its syscall and path. A real install with only
+/// `CAP_NET_ADMIN CAP_DAC_READ_SEARCH` failed to create the socket in a directory
+/// root neither owned nor shared a group with. Read and traverse capabilities
+/// do not grant directory write access. The bare permission error omitted both
+/// the failed operation and the directory whose mode explained it.
 fn bind_socket(path: &std::path::Path) -> anyhow::Result<UnixListener> {
     if path.exists() {
-        // A socket left by a previous run of this unit. Removing our own
-        // stale socket is what lets the unit restart; nothing else is
-        // removed, ever.
+        // Remove the previous run's socket to allow a unit restart. No other
+        // path is removed here.
         std::fs::remove_file(path).with_context(|| {
             format!(
                 "unlink {} — a socket left by a previous run of this unit",
@@ -156,15 +137,10 @@ fn bind_socket(path: &std::path::Path) -> anyhow::Result<UnixListener> {
     })?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
         .with_context(|| format!("chmod 0660 {}", path.display()))?;
-    // Only root can hand a file to another group, and only root is a
-    // configuration this helper is meant to run in. The two failures are
-    // therefore reported very differently: as root, a chown that does not
-    // work means the socket is not reachable by the daemon that needs it and
-    // the process must not pretend otherwise; not as root, it means a test is
-    // running the binary, and the socket's group is nothing that test is
-    // about. Collapsing them either way is a mistake — a hard failure would
-    // make the binary untestable, and a warning under root would leave a
-    // production server with a socket `tunneld` silently cannot open.
+    // A failed group change under root must stop startup: otherwise `tunneld`
+    // cannot open the socket. Unprivileged tests do not require that group, so
+    // they log the failure and continue. Treating both cases alike would either
+    // prevent binary tests or leave an unusable production socket.
     let as_root = unsafe { libc::geteuid() } == 0;
     match group_id("tunneld") {
         Some(gid) => {
@@ -172,7 +148,7 @@ fn bind_socket(path: &std::path::Path) -> anyhow::Result<UnixListener> {
                 std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).with_context(|| {
                     format!("chown {} — the path contains a NUL byte", path.display())
                 })?;
-            // Owner stays as it is; only the group moves.
+            // Pass `u32::MAX` to preserve the owner while changing the group.
             if unsafe { libc::chown(c.as_ptr(), u32::MAX, gid) } != 0 {
                 let err = std::io::Error::last_os_error();
                 if as_root {
@@ -213,11 +189,8 @@ fn serve_one(stream: UnixStream, paths: &Paths, subnet_base: &str) -> anyhow::Re
     reader.read_line(&mut line)?;
     let reply = match serde_json::from_str::<Request>(&line) {
         Ok(req) => handle(&req, paths, subnet_base),
-        // An unparseable request is not a signed one, so it is refused with
-        // the same word a bad signature gets. Nothing here reports *why* a
-        // request was malformed: the sender is not the operator, and a parser
-        // that narrates its own failures to an unauthenticated caller is a
-        // probe.
+        // Return the signature refusal for malformed input without parser details,
+        // so an unauthenticated sender cannot probe the parser through diagnostics.
         Err(_) => Reply::no(tunel_wg_helper::REASON_BAD_SIGNATURE),
     };
     let mut out = stream;
@@ -226,24 +199,22 @@ fn serve_one(stream: UnixStream, paths: &Paths, subnet_base: &str) -> anyhow::Re
     Ok(())
 }
 
-/// The seven checks, in the order they run. Nothing before step 6 touches
-/// anything.
+/// Validate the request before changing the interface or config.
 fn handle(req: &Request, paths: &Paths, subnet_base: &str) -> Reply {
     if req.action != ACTION_REVOKE_DEVICE {
         return Reply::no(tunel_wg_helper::REASON_NOT_THIS_DEVICE);
     }
-    // 1 and 2: the signature, against the key on disk rather than the one in
-    // the envelope.
+    // Validate the signature only after checking the key against the registry
+    // on disk. The key supplied in the envelope alone cannot establish enrolment.
     let enrolled = is_enrolled_key(&paths.registry, &req.sign_pub);
     if let verify::Verdict::Refused(reason) = verify::check_signature(req, enrolled) {
         return Reply::no(reason);
     }
-    // 3: never the server's own address.
     if let verify::Verdict::Refused(reason) = verify::address_is_removable(&req.ip, subnet_base) {
         return Reply::no(reason);
     }
-    // 4: the live interface, not the file, decides which key holds the
-    // address — and an address two peers claim is refused rather than guessed.
+    // Use the live interface to identify the peer. Refuse addresses claimed by
+    // multiple peers rather than choosing one.
     match peers_for_address(paths, &req.ip) {
         Ok(0) | Err(_) => {}
         Ok(1) => {}
@@ -257,9 +228,8 @@ fn handle(req: &Request, paths: &Paths, subnet_base: &str) -> Reply {
             return Reply::no(REASON_WG_FAILED);
         }
     };
-    // From the read below to the rewrite in step 7, no other writer of the
-    // config may run: a `tunneld add-device` appending between the two would
-    // have its block written away by this rewrite.
+    // Hold the config writer lock through the read and replacement. Otherwise
+    // an `add-device` append between them would be lost in the replacement.
     let _held = match tunel_wg_helper::wg_lock::hold(&paths.conf) {
         Ok(lock) => lock,
         Err(err) => {
@@ -267,8 +237,8 @@ fn handle(req: &Request, paths: &Paths, subnet_base: &str) -> Reply {
             return Reply::no(REASON_CONF_FAILED);
         }
     };
-    // 5: an address freed by one revoke and reissued by `wg-enroll` belongs
-    // to a different device now. The block's enrolment date is what says so.
+    // Reject an address reassigned by `wg-enroll` after this record's last use.
+    // The peer block's enrolment timestamp detects that reuse.
     let conf_text = match std::fs::read_to_string(&paths.conf) {
         Ok(t) => t,
         Err(err) => {
@@ -282,11 +252,10 @@ fn handle(req: &Request, paths: &Paths, subnet_base: &str) -> Reply {
     {
         return Reply::no(reason);
     }
-    // 6: the interface first. If this succeeds and the file rewrite below
-    // fails, the device is already off the tunnel and the leftover block is
-    // inert until the next `wg-quick up` — which is recoverable at the desk.
-    // The other order would leave a device connected with its block gone,
-    // which looks exactly like success and is not.
+    // Remove from the interface first. If the config rewrite fails, the peer
+    // is disconnected until a later `wg-quick up` restores the remaining block,
+    // and the operator can repair the config at the desk. Rewriting first could
+    // leave traffic flowing after its config block disappeared.
     let out = std::process::Command::new(&paths.wg_command)
         .args(["set", &paths.iface, "peer", &peer_pub, "remove"])
         .output();
@@ -301,9 +270,9 @@ fn handle(req: &Request, paths: &Paths, subnet_base: &str) -> Reply {
             return Reply::no(REASON_WG_FAILED);
         }
     }
-    // 7: the file, so the peer does not come back on the next interface
-    // restart. Written through the same locked replace both registries use,
-    // owned by root, so a crash mid-write cannot leave a truncated wg0.conf.
+    // Remove the config block to prevent reconnection on interface restart.
+    // The root-owned atomic replacement, also used by the registries, prevents
+    // a crash during writing from leaving a truncated config.
     let Some(rewritten) = proto::wg_conf::remove_peer_block(&conf_text, &peer_pub) else {
         tracing::warn!(
             peer = %peer_pub,

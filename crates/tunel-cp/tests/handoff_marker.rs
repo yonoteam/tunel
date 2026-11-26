@@ -1,21 +1,9 @@
-//! A handoff ordered from a terminal is announced in the conversation at once.
-//!
-//! `tunel-cp handoff` is a one-shot process. It kills the resident, waits for
-//! it to be positively gone, and only then records — under the registry lock —
-//! that the handover owes the trace a mark. The daemon sees the shim's socket
-//! close the instant the kill lands, which is *before* that record exists, so
-//! the drain it runs there finds nothing to pay. Nothing else in the daemon
-//! reads the registry for what it owes except the reconciliation loop, and
-//! before the registry watch existed that loop was parked for a whole
-//! `RECONCILE_INTERVAL` — so the operator watched the row change and waited up
-//! to thirty seconds for the line in the conversation saying why.
-//!
-//! This drives that exact shape in one process: a daemon built the way
-//! production builds one, and a second `Cp::open` — the one-shot's own
-//! constructor, binding nothing — calling the same `Cp::handoff` the binary
-//! calls. What is asserted is the *promptness*, so the deadline is the whole
-//! test: a mark that arrives eventually is what this file exists to
-//! distinguish from a mark that arrives while the operator is still looking.
+//! A one-shot handoff queues its trace mark after confirming the kill. The daemon can process
+//! shim closure before that registry write, so its close-handler drain finds nothing. Watch
+//! registry changes to append the handoff mark promptly instead of waiting a full
+//! `RECONCILE_INTERVAL`. Without the watch, the operator observed delays of up to thirty
+//! seconds. Exercise a serving daemon and a separate `Cp::open` handle, and measure delay from
+//! ordering the handoff to receiving the mark.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,12 +14,8 @@ use tunel_cp::daemon::Cp;
 use tunel_cp::launcher::{LaunchSpec, Liveness, Peer, ResidentLauncher, StopOutcome};
 use tunel_cp::testing::CpBuilder;
 
-/// Launches nothing and confirms every kill — the shape
-/// `tests/stale_connection.rs`'s `a_served_resident_stopping_with` uses for the
-/// arm that reaches a completed stop. `Stopped` plus `Gone` is what carries
-/// `handoff` past its own confirmation check and into the `KillConfirmed` that
-/// owes the mark; a `NotFound` would get there too, but by the arm that never
-/// had a resident to lose.
+/// Return `StopOutcome::Stopped` and `Liveness::Gone` so handoff applies `KillConfirmed` and
+/// queues the handoff mark. `NotFound` would exercise a different stop branch.
 struct ConfirmingLauncher;
 
 impl ResidentLauncher for ConfirmingLauncher {
@@ -49,9 +33,9 @@ impl ResidentLauncher for ConfirmingLauncher {
     }
 }
 
-/// The window the operator would call "at once". Deliberately not tuned to the
-/// watch's own slice: if the slice is ever lengthened past this, the failure
-/// belongs here rather than in a constant nobody reads.
+/// The promptness limit is independent of the registry-watch slice so lengthening that slice
+/// can fail the test.
+/// A handoff mark must arrive within one second of ordering the handoff.
 const PROMPTLY: Duration = Duration::from_secs(1);
 
 #[test]
@@ -68,17 +52,15 @@ fn a_handoff_ordered_by_a_one_shot_is_marked_in_the_trace_within_a_second() {
     let mandate = proj.join("mandate.md");
     std::fs::write(&mandate, "x").unwrap();
     let model_id = daemon.start_resident(&proj, &mandate, Some("x")).unwrap();
-    // `handoff` refuses a record with no session to hand over, and there is no
-    // real `claude --resume` line here to parse one out of.
+    // Supply a session id because handoff refuses a record without one, and this fixture runs
+    // no harness to report it.
     tunel_cp::testing::set_session(&daemon, &model_id, "sess-handoff").unwrap();
 
     tunel_cp::testing::spawn_daemon_loops(&daemon);
-    // The reconciliation loop's first pass runs immediately and drains what it
-    // finds. Let it finish and park before the obligation exists, or the mark
-    // could be paid by a pass that was already on its way rather than by
-    // anything reacting to the handoff. The record is `starting` and
-    // `STARTUP_DEADLINE_MS` is a minute away, so a pass here has nothing to say
-    // about it beyond what it owes — which is nothing yet.
+    // Allow the initial reconciliation pass to finish before handoff. Otherwise that
+    // already-running drain could append the mark without reacting to the registry change. The
+    // fresh `Starting` record remains within its startup deadline and initially queues no
+    // marks.
     window(
         Duration::from_millis(500),
         "the reconciliation loop's first pass parks",
@@ -88,12 +70,9 @@ fn a_handoff_ordered_by_a_one_shot_is_marked_in_the_trace_within_a_second() {
         "the trace already carried a handoff mark before the handoff was ordered"
     );
 
-    // The one-shot, in the constructor the CLI uses: `Cp::open` claims no
-    // singleton and binds no adapter listener, so it cannot write the trace
-    // itself — the whole reason the mark is an obligation left in the registry.
-    // Its own trace store spawns an eviction thread of its own; nothing here
-    // comes near `trace_cap_bytes`, and nothing in this test may depend on that
-    // thread doing anything.
+    // Use `Cp::open`, the CLI constructor, which owns no singleton or adapter listener and
+    // must leave trace writes to the daemon through `marks_owed`. Its separate eviction thread
+    // is irrelevant because this test never approaches the cap.
     let one_shot = Cp::open(cfg.clone(), Arc::new(ConfirmingLauncher)).unwrap();
     let ordered = Instant::now();
     one_shot
@@ -111,11 +90,9 @@ fn a_handoff_ordered_by_a_one_shot_is_marked_in_the_trace_within_a_second() {
          the daemon is not noticing that another process wrote the registry"
     );
 
-    // And it is in the store, not only on the wire: `publish` appends before it
-    // delivers, so a phone that reconnects and asks for history gets the same
-    // line. Read through an uncapped `TraceStore` (`u64::MAX` evicts nothing and
-    // starts no thread) rather than by spelling the channel's filename here a
-    // second time.
+    // Verify persistence as well as delivery so reconnecting phones can load the mark from
+    // history. Use `channel_path` rather than duplicating filename encoding. An uncapped store
+    // handle starts no eviction thread.
     let store = tunel_cp::store::TraceStore::open(&cfg.store_dir, u64::MAX).unwrap();
     let on_disk =
         std::fs::read_to_string(store.channel_path(&format!("trace/{model_id}"))).unwrap();

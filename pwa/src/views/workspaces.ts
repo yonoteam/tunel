@@ -15,13 +15,12 @@ import { descendants } from '../model/workspaces.js';
 export interface WorkspacesViewOptions {
   readonly warnings?: readonly DiskWarning[];
   readonly connState?: string;
-  /** A launch outcome to report. `key` is the launch's nonce, so dismissing
-   *  one launch's line never hides the next one's; a plain string is keyed by
-   *  its own text. */
+  /** Key launch dismissal by nonce so one outcome cannot hide the next.
+   * Legacy string notices use their own text as the key. */
   readonly notice?: string | { readonly text: string; readonly key: string };
   readonly list?: ListView;
   readonly deploy?: DeployOverlayView;
-  /** A root command waiting on the operator, or what became of it. */
+  /** Pending root-command approval or its outcome. */
   readonly root?: RootOverlayView;
   readonly now?: number;
   readonly bulkRemoval?: BulkRemovalState;
@@ -38,9 +37,8 @@ interface HomeShellSlots {
   readonly content: HTMLElement;
 }
 
-/** The workspace landing's persistent shell. In particular the deploy card
- *  stays attached to its slot across activity refreshes, retaining an entered
- *  PIN and its focus exactly as the flat list did. */
+/** The landing shell and deploy slot persist across activity refreshes so an
+ * entered PIN and focus remain on the attached card. */
 function ensureHomeShell(root: HTMLElement): HomeShellSlots {
   let shell = root.querySelector('[data-home-shell]') as HTMLElement | null;
   if (!shell) {
@@ -50,8 +48,8 @@ function ensureHomeShell(root: HTMLElement): HomeShellSlots {
     top.setAttribute('data-home-top', '');
     const deploy = el('div', { className: 'home-slot home-deploy-slot' });
     deploy.setAttribute('data-home-deploy', '');
-    // Below the deploy card when both are waiting: two root-level approvals,
-    // each with its own record, one above the other.
+    // Keep root-command approval below deploy approval when both are
+    // pending, with a separate record and card for each.
     const rootSlot = el('div', { className: 'home-slot home-root-slot' });
     rootSlot.setAttribute('data-home-root', '');
     rootSlot.setAttribute('data-root-slot', '');
@@ -87,8 +85,7 @@ function renderHomeDeploy(
   if (node) slot.appendChild(node);
 }
 
-/** A red line with the warn icon and the dismiss control, or null once the
- *  operator has dismissed `key`. */
+/** Return null once the operator has dismissed this key. */
 function haltBanner(text: string, marker: string, key: string): HTMLElement | null {
   const line = el('div', { className: 'statusbanner is-halt' });
   line.setAttribute(marker, '');
@@ -112,8 +109,8 @@ function renderHomeFeedbackSlot(
     const line = haltBanner(text, 'data-launch-notice', `launch:${key}`);
     if (line) slot.appendChild(line);
   }
-  // A settled removal reports here once the selection is gone; while it is
-  // still open, the toolbar's own status line carries the outcome.
+  // After selection closes, report the removal outcome here. During
+  // selection, the toolbar displays it.
   const request = bulk?.state?.request;
   const text = bulk?.state && !bulk.state.active && request
     ? bulkOutcomeText(bulk.state, bulk.rows) : undefined;
@@ -124,8 +121,6 @@ function renderHomeFeedbackSlot(
   slot.append(...nodes);
 }
 
-/** The harness in words, and who serves its model where that is not the
- *  harness's own vendor: `Codex · Ollama`. */
 const harnessName = (harness: string, provider?: string): string => {
   const name = harness === 'codex' ? 'Codex' : 'Claude Code';
   return provider === 'ollama' ? `${name} · Ollama` : name;
@@ -141,9 +136,8 @@ function residentMeta(row: ActivityRow): string[] {
   return values;
 }
 
-/** The landing's one selection scope. Every workspace card reads it, so a
- *  stopped resident is selectable wherever its card is — which is what "one
- *  Edit for all" means. */
+/** Workspace cards share one selection scope so Edit applies to all
+ * removable residents on the landing. */
 const ALL_SCOPE = { kind: 'all' } as const;
 
 function residentEntry(
@@ -177,9 +171,9 @@ function residentEntry(
   return entry;
 }
 
-/** The resident's name: the button that opens it, or — while a selection is
- *  open and a tap means "select" — the same words as plain text, which can
- *  sit tight above the meta line without being a control too small to tap. */
+/** Render names as plain text during selection. A second opening control
+ * would conflict with selection and create an undersized target above
+ * metadata. */
 function residentName(row: ActivityRow, handlers: Handlers, selecting: boolean): HTMLElement {
   if (selecting) {
     const name = el('span', { className: 'resident-name' }, row.name);
@@ -193,16 +187,14 @@ function residentName(row: ActivityRow, handlers: Handlers, selecting: boolean):
   return open;
 }
 
-/** Only a stopped top-level resident can be removed, so only one says what
- *  goes with it; a running root's sub-agents stay where they live, in its
- *  Spawned pane. */
+/** Removal metadata belongs to stopped independent top-level residents. Keep
+ * a running parent's sub-agents in its Spawned pane. */
 export function stoppedRoot(row: ActivityRow): boolean {
   return row.parent_id === undefined && row.state === 'stopped' && row.execution_kind === 'independent';
 }
 
-/** Why a stopped root's box is disabled, for the reason beside it. Only a
- *  root that is otherwise removable gets a sentence: a running root's box is
- *  disabled on its state alone, as it always was. */
+/** Explain descendant blockers only for an otherwise removable root. Other
+ * roots are already disabled by their own lifecycle state. */
 function rootBlocker(
   row: ActivityRow, selection: { state: BulkRemovalState; allRows: readonly ActivityRow[] },
 ): string | undefined {
@@ -210,9 +202,8 @@ function rootBlocker(
   return closureBlocker(selection.allRows, row);
 }
 
-/** What the meta line adds while a selection is open: how many sub-agents a
- *  removable root takes with it (they are not listed), or that a running
- *  root has to be stopped first. */
+/** During selection, count the hidden sub-agents removed with a root, or
+ * explain that a running root must first be stopped. */
 function selectionMeta(
   row: ActivityRow, selection: { state: BulkRemovalState; allRows: readonly ActivityRow[] } | undefined,
 ): string[] {
@@ -225,9 +216,9 @@ function selectionMeta(
   return n > 0 ? [`removes ${n} sub\u2011agent${n === 1 ? '' : 's'} too`] : [];
 }
 
-/** The blocking sentence as visible text, with the descendant's name quoted
- *  whole — a name may hold a space, so it is matched against the tree rather
- *  than cut at the first word. */
+/** The blocker line matches complete descendant names against the tree before
+ * quoting them.
+ * Splitting the reason at a space would truncate names containing spaces. */
 function blockerLine(
   row: ActivityRow, selection: { state: BulkRemovalState; allRows: readonly ActivityRow[] },
 ): HTMLElement | null {
@@ -265,9 +256,8 @@ function workspaceCard(
   card.setAttribute('data-workspace', workspace.id);
   const heading = el('div', { className: 'workspace-heading' });
   const route = workspaceRoute(workspace);
-  // While the landing is in its selection state the whole-card routes are
-  // withheld: a tap then means "select", and a card that also opened a
-  // conversation would take the operator away from the list they are editing.
+  // Suppress conversation routing during selection so a selection tap cannot
+  // navigate away from the list being edited.
   if (!selection && route.kind === 'direct') {
     const open = el('button', { className: 'rowhit' }) as HTMLButtonElement;
     open.setAttribute('data-workspace-direct', workspace.id);
@@ -278,14 +268,12 @@ function workspaceCard(
   heading.appendChild(el('h2', { className: 'workspace-label' }, workspace.label));
 
   const counts = el('div', { className: 'workspace-indicators' });
-  // A pill counting nothing says nothing, so it is not drawn.
   for (const kind of ['residents', 'spawned', 'stopped'] as const) {
     if (workspace.counts[kind] > 0) counts.append(indicator(kind, workspace.counts[kind]));
   }
   heading.appendChild(counts);
   card.appendChild(heading);
 
-  // The rows a card lists: inline cards all of them, direct cards their one.
   if (route.kind === 'inline') {
     const residents = el('div', { className: 'workspace-residents-inline' });
     for (const row of workspace.residents) {
@@ -299,9 +287,7 @@ function workspaceCard(
   return card;
 }
 
-/** A plus, drawn the way the gear is: a glyph that says "add" to a reader who
- *  can see it and nothing to one who cannot, so the control is named for
- *  both. */
+/** Give the icon-only action an accessible name on its containing control. */
 function plusIcon(): SVGElement {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
@@ -313,14 +299,9 @@ function plusIcon(): SVGElement {
   return svg;
 }
 
-/** The landing's one Edit, in the top-right action area beside the gear.
- *
- *  Operator, verbatim: "why does the edit button in the landing page sin as
- *  the old 'new resident' button covering a whole row ... why 1 per workspace
- *  and not 1 for all as it was before?" So: one control, compact, never a
- *  row, and `Done` in the same place while a selection is open. Absent while
- *  the plural confirmation is up, as the Spawned pane's is — Cancel lives on
- *  the confirmation itself. */
+/** Per-workspace Edit buttons occupied a whole row each, as the New resident
+ * button had. Use one compact Edit/Done control beside the gear for all
+ * workspaces. Hide it during confirmation, where Cancel supplies the exit. */
 function homeEditButton(
   handlers: Handlers, bulk: BulkRemovalState | undefined, hasResidents: boolean,
 ): HTMLButtonElement | null {
@@ -344,8 +325,8 @@ function homeEditButton(
   return button;
 }
 
-/** Compact landing composition. The workspace model alone decides grouping,
- *  status totals, and route density; this renderer only emits those decisions. */
+/** The workspace model owns grouping, status totals and routing policy.
+ * Render its decisions here. */
 export function renderWorkspaces(
   root: HTMLElement,
   workspaces: readonly WorkspaceGroup[] | readonly ActivityRow[],
@@ -362,7 +343,7 @@ export function renderWorkspaces(
   top.appendChild(el('div', { className: 'workspaces-brand' }, 'tunel'));
   const right = el('div', { className: 'workspaces-top-actions' });
   const linkLost = options.connState !== undefined && options.connState !== 'live';
-  // Linked is the ordinary state, so it is a dot; only a lost link takes words.
+  // Use a dot for the ordinary linked state and text only for link loss.
   const link = linkLost
     ? el('span', { className: 'workspaces-link is-lost' }, options.connState!)
     : el('span', { className: 'workspaces-link is-linked' });
@@ -387,12 +368,9 @@ export function renderWorkspaces(
   top.appendChild(right);
   const toolbar = el('div', { className: 'workspaces-toolbar' });
   toolbar.appendChild(el('h1', {}, 'Workspaces'));
-  // Operator, verbatim: "Why not use a '+' symbol instead of the words 'new
-  // resident' in the corresponding button?" A 44px square in the position the
-  // words held, named for a reader who cannot see the glyph.
-  // Its geometry is the stylesheet's (`.workspace-new`): a 44px square with
-  // an 8px corner — operator, verbatim, "should be more squared" — so the
-  // device gate measures the rule that ships rather than a style set here.
+  // Show a plus symbol instead of New resident text, with an accessible name. Let
+  // `.workspace-new` set its 44px square and 8px corner radius so device
+  // checks measure the shipped stylesheet and the required squarer corners.
   const launch = el('button', { className: 'btn btn--accent workspace-new' }) as HTMLButtonElement;
   launch.setAttribute('data-new-resident', '');
   launch.setAttribute('aria-label', 'New resident');
@@ -411,9 +389,8 @@ export function renderWorkspaces(
     line.appendChild(el('span', {}, `Low disk space at ${warning.path}: ${(warning.available_bytes / 1024 ** 3).toFixed(1)} GiB available (${(warning.available_bytes * 100 / warning.total_bytes).toFixed(1)}%). Inspect the filesystem and avoid large writes.`));
     topNodes.push(line);
   }
-  // One selection toolbar for the whole landing, below the heading and above
-  // the cards. Edit/Done live in the action area above, so the copies the
-  // shared controls draw are removed rather than shown twice.
+  // Keep one selection toolbar between heading and cards. Edit/Done already
+  // appear in the header, so remove their shared-control copies.
   const allRows = options.allModels ?? groups.flatMap((group) => group.residents);
   const selection = options.bulkRemoval?.active && options.bulkRemoval.scope?.kind === 'all'
     ? { state: options.bulkRemoval, allRows } : undefined;

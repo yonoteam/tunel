@@ -1,12 +1,12 @@
-//! `tunel-resident sudo -- <argv...>`: asks the root updater to run one
-//! command, and waits for the phone's answer.
+//! The `tunel-resident sudo -- <argv...>` subcommand asks the root updater to
+//! run one command and waits for the phone's answer.
 //!
 //! The request is one JSON line on the updater's staging socket. The updater
-//! watches that connection for a hang-up and treats one as the caller
-//! withdrawing, so this client never shuts its write half: a half-close here
-//! would withdraw its own request before anyone could answer it. There is no
-//! client-side deadline either. The card on the phone expires on its own, and
-//! the harness's tool timeout ends this process when it is impatient.
+//! treats a hang-up on that connection as the caller withdrawing, so this
+//! client never shuts its write half: a half-close would withdraw the request
+//! before the operator could answer it. There is no client-side deadline
+//! either. The card on the phone expires by itself, and the harness's tool
+//! timeout ends this process if it runs out first.
 
 use base64::Engine as _;
 use std::ffi::OsString;
@@ -29,7 +29,7 @@ The command runs as root on this computer only after the operator approves it.\n
 The command's stdin is closed, so pass -y or the equivalent to anything that would prompt.\n\
 Waiting for the phone can take minutes. Run this with the harness's longest tool timeout or in the background.";
 
-/// The socket to dial. A debug build alone may name another one, the way
+/// Only a debug build may override the socket, through `STAGE_SOCKET`, as
 /// `scripts/tunel-stage.sh` does.
 pub fn stage_socket() -> std::path::PathBuf {
     #[cfg(debug_assertions)]
@@ -39,8 +39,8 @@ pub fn stage_socket() -> std::path::PathBuf {
     tunel_cp::app::supervisor::UPDATER_STAGE_SOCKET.into()
 }
 
-/// Entry point: `args` is everything after the word `sudo`. Returns the exit
-/// status for this process.
+/// Runs the subcommand. The slice `args` is everything after the word `sudo`. Returns
+/// the exit status for this process.
 pub fn run(args: &[OsString]) -> i32 {
     let mut rest = args;
     if rest.first().is_some_and(|a| a == "--help") {
@@ -79,14 +79,16 @@ pub fn run(args: &[OsString]) -> i32 {
     )
 }
 
-/// The working folder as the text the phone shows and the updater runs in.
-/// A folder name that is not UTF-8 is refused rather than shown altered:
-/// an approval must be for exactly the folder the command runs in.
+/// Returns the working folder as the text the phone shows and the updater
+/// runs the command in. A folder name that is not UTF-8 is refused rather than
+/// shown altered, because an approval must name exactly the folder the command
+/// runs in.
 pub fn folder_text(dir: &std::path::Path) -> Option<String> {
     dir.to_str().map(str::to_string)
 }
 
-/// The whole exchange against `socket`, with the output streams injected.
+/// Runs the whole exchange against `socket`, with the output streams injected
+/// so tests can capture them.
 pub fn run_against(
     socket: &std::path::Path,
     argv: &[String],
@@ -108,13 +110,14 @@ pub fn run_against(
     {
         return say(err, OLD_UPDATER);
     }
-    // The write half stays open until this function returns.
+    // The write half stays open until this function returns, because the
+    // updater reads a half-close as a withdrawal.
     let mut answer = String::new();
     match BufReader::new(&stream).read_line(&mut answer) {
         Ok(n) if n > 0 => {}
         // The request was written and the connection ended with no answer
-        // line. An updater without the root verb still answers one (an
-        // error line with no outcome), so this is an updater that stopped.
+        // line. An updater without the root verb still sends a line (an error
+        // with no outcome), so an empty read means the updater stopped.
         _ => return say(err, STOPPED),
     }
     report(&answer, out, err)
@@ -178,8 +181,8 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    /// What the released updater answers today, copied from its header
-    /// reader: an unknown field, and a line past the header ceiling.
+    /// The two answers of an updater without the root verb, copied from its
+    /// header reader: an unknown field, and a line over the header size limit.
     const OLD_UNKNOWN_FIELD: &str = r#"{"ok":false,"error":"header line is not valid JSON: unknown field `argv`, expected one of `verb`, `provenance` at line 1 column 30"}"#;
     const OLD_TOO_LONG: &str = r#"{"ok":false,"error":"header line exceeds 256 bytes"}"#;
 

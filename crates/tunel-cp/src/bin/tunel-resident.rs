@@ -1,17 +1,17 @@
-//! The per-resident shim: the link between one resident and the control plane.
+//! The per-resident shim, which connects one resident to the control plane.
 //!
-//! What harness the resident actually is lives in `harness/`, behind two
-//! traits. Nothing in this file writes a harness's wire format or reads its
-//! records: it moves messages, spools them when it cannot, and redials.
+//! Harness-specific code lives in `harness/`, behind two traits. This file
+//! neither writes a harness's wire format nor reads its records: it forwards
+//! messages, spools them when the control plane is unreachable, and redials.
 //!
-//! The shim is its unit's main process, so when it exits the manager tears the
-//! unit's cgroup down and the harness dies with it. That is what makes the
-//! adapter connection's failure modes load-bearing: a shim that treated a
-//! closed socket as fatal would turn every restart of the control plane — which
-//! a re-install performs — into the silent death of every resident, mid-turn.
-//! So nothing about the connection is fatal here. Records that cannot be
-//! delivered wait in a bounded spool file, the shim redials until the control
-//! plane is back, re-identifies itself, and drains what it held.
+//! The shim is its unit's main process, so when it exits the manager stops the
+//! unit's cgroup and the harness is killed with it. A shim that treated a
+//! closed adapter socket as fatal would therefore kill every resident, mid-turn
+//! and without a record, on every control-plane restart (a re-install performs
+//! one). No connection error is fatal here. Records that cannot be delivered
+//! are written to a bounded spool file, and the shim redials until the control
+//! plane accepts the connection, sends `Hello` again, and sends the spooled
+//! records.
 
 mod harness;
 
@@ -30,48 +30,46 @@ use tunel_cp::adapter::{McpRequest, McpResponse, ResidentMessageOutcome};
 use tunel_cp::mcp::{self, RelayReply, RelayRequest};
 use tunel_cp::spool::Spool;
 
-/// How much of a resident's trace may wait on disk for a control plane that is
-/// not there.
+/// The maximum size of the on-disk spool that holds trace records while the
+/// control plane is unreachable.
 ///
-/// The case this is sized for is a control plane restarting, which takes
-/// seconds and costs kilobytes. The case it has to be *bounded* for is a
-/// control plane that never comes back: without a cap a resident left running
-/// would fill the disk the trace store shares. Eight mebibytes is roughly an
-/// hour of continuous tracing at the record sizes the harness emits — far more
-/// than any restart needs — while staying small next to the store on the same
-/// disk, and small enough that the whole spool can be read into memory once
-/// when it is drained.
+/// A control-plane restart takes seconds and spools kilobytes. The cap exists
+/// for a control plane that never returns: without it a running resident would
+/// fill the disk the trace store shares. Eight mebibytes is roughly an hour of
+/// continuous tracing at the record sizes the harness emits, far more than a
+/// restart needs, small next to the store on the same disk, and small enough to
+/// read the whole spool into memory once when it is drained.
 const SPOOL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
-/// How often a shim with no control plane tries to get one back. Short,
-/// because a resident whose socket is unregistered cannot be sent chat until
-/// it reconnects; bounded, so a control plane that is gone for good does not
-/// turn into a connect syscall per record.
+/// The minimum interval between redials while the control plane is
+/// unreachable. It is short because chat cannot reach a resident until its
+/// socket is registered again. It exists so that a control plane that never
+/// returns does not cost one `connect` syscall per record.
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(250);
 
-/// How long the shim keeps trying to hand over what it is still holding —
-/// its final `Exited` above all — before exiting anyway. A control plane
-/// restarting is back well inside this; one that is not coming back must not
-/// keep the unit alive indefinitely.
+/// How long an exiting shim keeps trying to deliver spooled records, above all
+/// its final `Exited`, before it exits anyway. A restarting control plane
+/// returns well inside this. One that does not return must not keep the unit
+/// alive indefinitely.
 const FINAL_DRAIN: Duration = Duration::from_secs(5);
 
-/// How long the shim stays alive, after it has nothing left to hand over, for
-/// the control plane to finish with the connection.
+/// How long the shim stays alive after delivering everything, so the control
+/// plane can finish reading the connection.
 ///
-/// A write to a socket returns once the kernel has buffered it, which can be
-/// well before anything reads it. The control plane establishes which resident
-/// a connection belongs to by inspecting the sending *process*, so a shim that
-/// exits the moment its writes return can already be gone when it is looked
-/// at — and everything it sent is refused, including the record explaining why
-/// a harness could not start. That is the case where the record matters most.
+/// A socket write returns once the kernel has buffered it, which can be well
+/// before the peer reads it. The control plane identifies a connection's
+/// resident by inspecting the sending process, so a shim that exits as soon as
+/// its writes return can be gone by then, and everything it sent is refused.
+/// That includes the record explaining why a harness could not start, the case
+/// where the record matters most.
 ///
 /// A quarter of a second is some hundreds of times the gap being covered, and
-/// it is only ever paid by a resident that has already finished: nothing is
-/// waiting on it. A connection that is refused is closed immediately, and this
-/// returns as soon as that happens rather than waiting out the budget.
+/// only a resident that has already finished waits it out. When the control
+/// plane closes the connection, the wait ends at once.
 const SETTLE_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Maximum in-flight resident MCP requests held by one shim.
+/// The maximum number of resident MCP requests one shim holds awaiting a
+/// response.
 const MAX_MCP_RELAY_WAITERS: usize = 32;
 const MCP_RELAY_SOCKET_PATH: &str = mcp::RELAY_SOCKET_PATH;
 struct McpWaiter {
@@ -157,8 +155,9 @@ struct Args {
     spool_max_bytes: u64,
 }
 
-/// Bound distinct filesystem identities, not the number of warning episodes:
-/// a known filesystem can replace its receipt throughout the shim's lifetime.
+/// The cap counts distinct filesystem identities, not warning episodes. A
+/// filesystem already present may replace its receipt for the shim's whole
+/// lifetime.
 const MAX_DISK_RECEIPT_FILESYSTEMS: usize = 128;
 
 #[derive(Default)]
@@ -170,8 +169,9 @@ struct DiskReceipt {
     id: tunel_cp::adapter::DiskNoticeId,
     reader: u64,
     outcome: Option<ResidentMessageOutcome>,
-    /// Reader-generated terminal outcomes wait here for the current Link,
-    /// never on the socket of a reader that may have been replaced meanwhile.
+    /// Set when a reader thread produced the terminal outcome. The current
+    /// `Link` sends it, never the socket of a reader that may since have been
+    /// replaced.
     forward_pending: bool,
 }
 enum DiskAdmission {
@@ -217,8 +217,9 @@ impl DiskReceipts {
                     }
                 }
             } else if reader <= old.reader {
-                // A new Cp instance must arrive on a newer socket generation.
-                // Once adopted, an old reader/instance cannot replace it again.
+                // A new control-plane instance must arrive on a newer reader
+                // generation. Once it is recorded, an older reader or instance
+                // cannot replace it.
                 return Self::refuse("Disk notice belongs to an older control plane.");
             }
         } else if self.latest.len() >= MAX_DISK_RECEIPT_FILESYSTEMS {
@@ -295,9 +296,11 @@ impl DiskReceipts {
     }
 }
 
-/// Reader recreation retains the same sink-lifetime receipts. Disk receipts
-/// retain only the latest identity per filesystem; episodes/attempts replace
-/// older entries, while delayed identities fail closed. No new durable spool.
+/// Outcome receipts that live as long as the harness sink, shared by every
+/// reader thread a reconnect creates. Disk receipts keep only the latest
+/// identity per filesystem: a newer episode or attempt replaces the older
+/// entry, and a delayed older identity is refused. Receipts are held in
+/// memory only, never spooled.
 #[derive(Clone, Default)]
 struct OutcomeReceipts {
     spawn: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -319,49 +322,48 @@ impl OutcomeReceipts {
     }
 }
 
-/// The shim's end of the adapter socket, and everything needed to get it back.
+/// The shim's end of the adapter socket, with the state needed to redial and
+/// resend.
 struct Link {
     socket: PathBuf,
     model_id: String,
     sock: Option<UnixStream>,
     spool: Spool,
-    /// Where a message from the control plane goes, handed to each
-    /// connection's reader thread. `None` only when there is no harness to
-    /// deliver to — a start that failed, whose trace still has to be sent.
+    /// The receiver of control-plane messages, passed to each connection's
+    /// reader thread. It is `None` only when there is no harness, after a failed
+    /// start whose trace must still be sent.
     sink: Option<Arc<dyn HarnessSink>>,
     /// Whether the current adapter connection has a reader thread. A relay
-    /// call can open it before the harness exists; attaching that harness must
-    /// start the reader on this already-connected socket.
+    /// call can open the connection before the harness exists, so attaching
+    /// the harness must start the reader on the already-connected socket.
     reader_started: bool,
-    /// Serializes complete JSON lines written by the harness/link side and the
-    /// control-plane reader thread, both of which hold clones of this stream.
+    /// Serializes whole JSON lines written by the link and by the
+    /// control-plane reader thread, which both hold clones of the stream.
     adapter_write: Arc<Mutex<()>>,
-    /// The earliest a redial may be attempted, so a control plane that is gone
-    /// is not dialled once per record.
+    /// The earliest time of the next redial (see [`RECONNECT_INTERVAL`]).
     next_attempt: Instant,
-    /// The last [`ShimToCp::HarnessModelState`] this link forwarded, kept so it
-    /// can be said again on a fresh connection.
+    /// The last [`ShimToCp::HarnessModelState`] this link forwarded, resent on
+    /// each new connection.
     ///
-    /// The control plane holds which model a resident is running in memory, so
-    /// every restart of it — which is every deploy — empties that from every
-    /// row until each resident happens to speak again. Unlike a context
-    /// reading, which has to be asked for, this is state the shim already
-    /// holds and can simply repeat.
+    /// The control plane holds each resident's model in memory only, so every
+    /// restart of it (every deploy) clears the model from every row until the
+    /// resident sends the state again. Unlike a context reading, which must be
+    /// requested, this state is already held by the shim and can be resent.
     ///
-    /// It lives here rather than in a harness module because a harness module
-    /// is never told a reconnect happened: the `Hello` that re-registers this
-    /// resident is minted below, the source is a pull stream, and the spool
-    /// replays only what was never delivered — not state delivered before the
-    /// control plane restarted. One mechanism, both harnesses.
+    /// It is stored here rather than in a harness module because no harness
+    /// module is notified of a reconnect: the `Hello` that re-registers the
+    /// resident is written by [`Link::connect`], and the spool resends only
+    /// records that were never delivered, not state delivered before the
+    /// control plane restarted. The same code serves both harnesses.
     last_harness_model_state: Option<ShimToCp>,
-    /// Whether the connection now held has been told the state above. Set when
-    /// a connection is opened and cleared when the replay is written, so a
-    /// write that fails is retried on the next redial instead of being lost.
+    /// True while the current connection has not yet been sent
+    /// `last_harness_model_state`. Set when a connection opens and cleared once
+    /// the resend is written, so a failed write is retried on the next redial.
     replay_state_pending: bool,
     mcp_waiters: McpWaiters,
-    /// Outcome ids accepted by this shim process, not by one socket reader.
-    /// A control-plane reconnect replaces the reader while the harness sink
-    /// and this dedupe lifetime both remain alive.
+    /// Outcome ids accepted by this shim process, not by one socket reader. A
+    /// control-plane reconnect replaces the reader while the harness sink and
+    /// these deduplication sets stay alive.
     receipts: OutcomeReceipts,
 }
 
@@ -386,11 +388,11 @@ impl Link {
         }
     }
 
-    /// Hands one message to the control plane, or spools it. Deliberately
-    /// infallible: a control plane that is not there must not end the harness.
+    /// Sends one message to the control plane, or spools it. Returns nothing
+    /// because an unreachable control plane must not end the harness.
     fn send(&mut self, msg: &ShimToCp) {
-        // Cache the actual terminal outcome before any socket write/reconnect:
-        // a lost acknowledgement must not cause a second harness input.
+        // The terminal outcome is recorded before any socket write or redial,
+        // so a lost acknowledgement cannot cause a second harness input.
         if matches!(msg, ShimToCp::ResidentMessageOutcome { .. }) {
             self.receipts
                 .disk
@@ -409,20 +411,18 @@ impl Link {
             tracing::debug!(error = %err, "spooling a record the control plane could not take");
             self.spool.push(&line);
         }
-        // Remembered *after* the delivery above, not before it. Armed first,
-        // the connection this very message opens would count as a reconnect
-        // and the state would be written twice on it. Saying it twice is
-        // harmless — it is state, so a repeat says the same thing — but it is
-        // the common path, and a doubled message on every first connection is
-        // the kind of noise a later reader has to work out from scratch.
+        // Stored after the delivery, not before. Stored first, the connection
+        // this message opens would resend the state and it would be written
+        // twice on that connection. A repeated state is harmless, but this is
+        // the common path, and a doubled message on every first connection
+        // would confuse anyone reading the adapter traffic.
         if matches!(msg, ShimToCp::HarnessModelState { .. }) {
             self.last_harness_model_state = Some(msg.clone());
         }
     }
 
-    /// Delivers one already-encoded message, whatever is spooled ahead of it
-    /// first: the trace is a sequence, and a record that overtook the backlog
-    /// would put the transcript out of order.
+    /// Delivers one encoded message after everything already spooled. A record
+    /// sent ahead of the spooled backlog would put the transcript out of order.
     fn deliver(&mut self, line: &str) -> anyhow::Result<()> {
         self.connect()?;
         self.drain()?;
@@ -460,8 +460,8 @@ impl Link {
         let model_id = self.model_id.clone();
         let mcp_waiters = Arc::clone(&self.mcp_waiters);
         let adapter_write = Arc::clone(&self.adapter_write);
-        // Allocate the generation before spawning; scheduler order must not
-        // let an older reader become newer than its replacement.
+        // The generation is allocated before spawning, so thread scheduling
+        // cannot give an older reader a newer generation than its replacement.
         let receipts = self.receipts.reader();
         std::thread::spawn(move || {
             read_control_plane(
@@ -476,21 +476,19 @@ impl Link {
         self.reader_started = true;
     }
 
-    /// Opens a connection if there is not one already, and announces the
-    /// resident on it.
+    /// Opens a connection unless one with a live peer is held, and sends
+    /// `Hello` on it.
     ///
-    /// The announcement is what makes a reconnect a reconnect. The control
-    /// plane binds a connection to a model on its first message, and a
-    /// resident between turns has no record to send — without this its socket
-    /// would stay unregistered, and chat to it would go nowhere, until the
-    /// harness happened to speak again.
+    /// The control plane binds a connection to a model on its first message,
+    /// and a resident between turns has no record to send. Without `Hello` the
+    /// new socket would stay unregistered, and chat to the resident would be
+    /// dropped, until the harness next wrote a record.
     ///
-    /// "Not one already" has to mean a connection that still has somebody on
-    /// the other end. Holding one is otherwise indistinguishable here from
-    /// being connected, and a socket whose peer has gone is only discovered by
-    /// writing to it — which an idle resident, the one case the redial exists
-    /// for, never does. That closes a loop: the keeper below redials on a
-    /// schedule, finds a socket, returns satisfied, and the resident stays
+    /// A held socket counts only if its peer is still connected. A socket whose
+    /// peer has closed is otherwise discovered only by writing to it, which an
+    /// idle resident never does, and the idle resident is the case the redial
+    /// exists for. Without the [`peer_hung_up`] check the keeper thread in
+    /// `main` would find the dead socket, return, and leave the resident
     /// unreachable for the rest of its life.
     fn connect(&mut self) -> anyhow::Result<()> {
         if let Some(sock) = self.sock.as_ref() {
@@ -498,11 +496,10 @@ impl Link {
                 self.start_control_plane_reader();
                 return Ok(());
             }
-            // Whatever the control plane knew about this connection went with
-            // it, so the reader thread on the other side of it is finished too
-            // (its read returned EOF). Dropping the socket here is what lets
-            // the dial below run, and with it the announcement that re-registers
-            // this resident.
+            // The control plane discarded its registration with the closed
+            // connection, and this connection's reader thread has ended on EOF.
+            // Dropping the socket lets the dial below run and send the `Hello`
+            // that re-registers the resident.
             tracing::info!("the control plane closed the adapter connection; redialling");
             self.sock = None;
             self.reader_started = false;
@@ -515,20 +512,20 @@ impl Link {
         let hello = serde_json::to_string(&ShimToCp::Hello {
             model_id: self.model_id.clone(),
         })?;
-        // Hello shares the line lock too. No reader has started yet on a new
-        // socket, but using the same guard keeps every adapter write under one
-        // invariant if connection setup changes later.
+        // The `Hello` message is written under the line lock as well. No reader has started
+        // on a new socket yet, but one guard for every adapter write keeps the
+        // invariant if connection setup changes.
         write_adapter_line(&self.adapter_write, &mut sock, &hello)?;
-        // The `Hello` re-registers the resident; this re-states what the
-        // control plane forgot while it was away. Written by `drain`, which
-        // every caller runs immediately after this, so it lands behind
-        // whatever was spooled rather than ahead of it — an older state still
-        // in the spool would otherwise arrive last and undo the replay.
+        // The `Hello` re-registers the resident, and the model state is resent
+        // because the control plane lost it on restart. The function `drain`, which every
+        // caller runs right after this, writes it after the spooled records. An
+        // older state still in the spool would otherwise arrive last and
+        // overwrite the resent one.
         self.replay_state_pending = self.last_harness_model_state.is_some();
-        // Messages from the control plane are read on their own thread so a
-        // long-running turn never blocks them. There is no stop verb in the
-        // adapter contract (see adapter.rs), so it is never joined: it ends
-        // when its own connection does.
+        // Control-plane messages are read on their own thread so a long turn
+        // never blocks them. The adapter contract has no stop message (see
+        // adapter.rs), so the thread is never joined. It ends when its
+        // connection closes.
         self.sock = Some(sock);
         self.reader_started = false;
         self.start_control_plane_reader();
@@ -541,7 +538,7 @@ impl Link {
         };
         let written = write_adapter_line(&self.adapter_write, sock, line);
         if let Err(err) = written {
-            // The connection is finished either way; holding it would only
+            // The connection is unusable after a failed write. Holding it would
             // make the next write fail the same way instead of redialling.
             self.sock = None;
             self.reader_started = false;
@@ -550,15 +547,16 @@ impl Link {
         Ok(())
     }
 
-    /// Sends everything held, oldest first, then says what was lost.
+    /// Sends every spooled record, oldest first, then pending disk outcomes,
+    /// the spool-overflow record and the model state.
     fn drain(&mut self) -> anyhow::Result<()> {
         if self.spool.bytes() > 0 {
             let text = self.spool.read_all()?;
             let mut sent = 0usize;
             for line in text.lines() {
                 if let Err(err) = self.write_line(line) {
-                    // Whatever has not been handed over stays spooled,
-                    // starting with the line that just failed.
+                    // Undelivered lines stay spooled, starting with the line
+                    // whose write failed.
                     if let Err(err) = self.spool.keep(&text[sent..]) {
                         tracing::error!(error = %err, "the spool could not be rewritten; records were lost");
                     }
@@ -569,10 +567,10 @@ impl Link {
             self.spool.keep("")?;
         }
         // A sink may return an immediate error on an old reader after its
-        // replacement suppressed the same Pending ID. Only the current Link
-        // may route that terminal outcome. The existing keeper drains while
-        // the harness is idle, too. Failed writes leave the bounded receipt
-        // pending for the next reconnect/drain; no extra queue or spool.
+        // replacement answered the same id as `Pending`. Only the current
+        // `Link` sends that terminal outcome. The keeper thread in `main`
+        // drains while the harness is idle as well. A failed write leaves the receipt marked
+        // pending for the next redial and drain, with no extra queue or spool.
         let pending = self
             .receipts
             .disk
@@ -591,9 +589,9 @@ impl Link {
         self.replay_harness_model_state()
     }
 
-    /// Re-states the resident's model on a connection that has just been
-    /// opened. See [`Link::last_harness_model_state`] for why the link says
-    /// this and not the harness module that learned it.
+    /// Resends the resident's model on a newly opened connection. See
+    /// [`Link::last_harness_model_state`] for why the link resends it rather
+    /// than the harness module.
     fn replay_harness_model_state(&mut self) -> anyhow::Result<()> {
         if !self.replay_state_pending {
             return Ok(());
@@ -608,9 +606,9 @@ impl Link {
         Ok(())
     }
 
-    /// Puts the loss in the trace itself. A spool that silently discarded
-    /// records would leave a transcript with a hole in it that reads exactly
-    /// like a resident that had nothing to say.
+    /// Writes a `spool_overflow` record into the trace. Without it a transcript
+    /// missing dropped records would read exactly like a resident that wrote
+    /// nothing in that time.
     fn report_drops(&mut self) -> anyhow::Result<()> {
         if self.spool.dropped_records() == 0 {
             return Ok(());
@@ -631,16 +629,15 @@ impl Link {
         Ok(())
     }
 
-    /// Keeps trying, up to `budget`, to hand over what is still held. Called
-    /// on the way out: the last thing spooled is usually the `Exited` message,
-    /// and losing that is what leaves a finished resident on the activity map
-    /// as though it were still working.
+    /// Retries delivering the spool for up to `budget`, on exit. The last
+    /// spooled message is usually `Exited`, and losing it leaves a finished
+    /// resident on the activity map as though it were still working.
     fn flush_before_exit(&mut self, budget: Duration) {
         let deadline = Instant::now() + budget;
         while self.spool.holding() && Instant::now() < deadline {
-            // The redial floor exists to bound a shim that is producing
-            // records, not to make this wait out an interval it has already
-            // waited out below.
+            // The redial interval limits a shim that is producing records. This
+            // loop already sleeps that interval between attempts, so it resets
+            // the floor.
             self.next_attempt = Instant::now();
             if self.connect().is_ok() {
                 let _ = self.drain();
@@ -657,22 +654,19 @@ impl Link {
                 "the control plane never came back; records were left in the spool"
             );
         }
-        // Everything was delivered, so the file says nothing and nobody will
-        // ever read it. Under systemd it would die with the unit's private
-        // tmpfs; outside systemd nothing else cleans it up. A spool that is
-        // still holding is kept by `discard` itself — it is the evidence the
-        // warning above points at.
+        // Under systemd the spool file is removed with the unit's private
+        // tmpfs, but outside systemd nothing else removes it. The function `discard` keeps
+        // a spool that still holds records, because the warning above names it.
         self.spool.discard();
         self.settle(SETTLE_TIMEOUT);
     }
 
-    /// Waits for the control plane to be done with this connection, or for
-    /// `budget` to expire. See [`SETTLE_TIMEOUT`] for why the wait exists.
+    /// Waits until the control plane closes this connection, or for `budget`.
+    /// See [`SETTLE_TIMEOUT`] for why the wait exists.
     ///
-    /// `poll` rather than a read: the inbound half of this same socket is
-    /// being read by another thread, and consuming bytes here would take a
-    /// user's message out from under it. `POLLRDHUP` reports that the peer has
-    /// closed its end without touching the stream.
+    /// It uses `poll`, not a read: another thread reads the inbound half of
+    /// this socket, and a read here would consume an operator's message.
+    /// The event `POLLRDHUP` reports the peer's close without reading from the stream.
     fn settle(&mut self, budget: Duration) {
         let Some(sock) = self.sock.as_ref() else {
             return;
@@ -693,16 +687,15 @@ impl Link {
 
 /// Whether the peer has closed its end of `sock`.
 ///
-/// `poll` with no timeout to wait out, and reading nothing: the inbound half of
-/// this socket belongs to another thread, and consuming a byte here would take
-/// a user's message out from under it. `POLLRDHUP` reports the peer's close
-/// without touching the stream; `POLLHUP`, `POLLERR` and `POLLNVAL` are
-/// reported whether or not they were asked for, and all mean the same thing to
-/// a caller deciding whether this connection is still worth holding.
+/// The check is a zero-timeout `poll` that reads nothing, because another
+/// thread reads the inbound half of this socket and a read here would consume
+/// an operator's message. The event `POLLRDHUP` reports the peer's close without reading.
+/// The events `POLLHUP`, `POLLERR` and `POLLNVAL` are reported whether or not requested,
+/// and each means the connection is no longer usable.
 ///
-/// A `poll` that fails or reports nothing reads as "still connected". The cost
-/// of being wrong that way is one redial interval; the cost of the opposite is
-/// a connection dropped out from under a working link.
+/// A `poll` that fails or reports nothing counts as connected. Being wrong in
+/// that direction costs one redial interval, and the opposite error would drop
+/// a working connection.
 fn peer_hung_up(sock: &UnixStream) -> bool {
     let mut fd = libc::pollfd {
         fd: sock.as_raw_fd(),
@@ -718,13 +711,12 @@ fn peer_hung_up(sock: &UnixStream) -> bool {
     fd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
-/// One connection's inbound half: what the operator sent, handed to the
-/// harness. Ends when the connection does.
+/// Reads one connection's inbound messages and passes them to the harness
+/// sink, until the connection closes.
 ///
-/// It decodes the adapter's own message and stops there. What that message has
-/// to become before a harness will read it is the harness's business, and a
-/// link that encoded it would be writing one harness's format into whatever
-/// process it happened to be holding.
+/// It decodes only the adapter message. Converting it into a harness's input
+/// format is the harness module's job. A link that encoded it would write one
+/// harness's format to whichever harness process it held.
 fn read_control_plane(
     inbound: UnixStream,
     sink: Arc<dyn HarnessSink>,
@@ -913,9 +905,9 @@ fn read_control_plane(
     }
 }
 
-/// Write one full newline-delimited adapter frame while holding the per-link
-/// lock. The shim and its reader use cloned `UnixStream`s, so the kernel's
-/// stream ordering alone does not keep concurrent JSON lines intact.
+/// Writes one newline-terminated adapter line while holding the per-link lock.
+/// The link and its reader thread write through cloned `UnixStream`s, and
+/// without the lock their concurrent JSON lines could interleave.
 fn write_adapter_line<W: std::io::Write>(
     adapter_write: &Mutex<()>,
     writer: &mut W,
@@ -952,9 +944,9 @@ fn serve_mcp_relay(
             match accepted {
                 Ok(stream) => {
                     let deadline = Instant::now() + mcp::RELAY_TIMEOUT;
-                    // Reject before cloning state or creating a handler thread.
-                    // The outstanding waiter ceiling is the same size, so the
-                    // client bound also keeps operation admission finite.
+                    // The connection is refused before any state is cloned or a
+                    // handler thread is created. The waiter cap and the client
+                    // cap together bound the number of requests in flight.
                     if waiters.lock().expect("MCP waiters").len() >= MAX_MCP_RELAY_WAITERS {
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                         continue;
@@ -1116,13 +1108,13 @@ fn write_mcp_relay_reply(stream: &mut UnixStream, reply: &RelayReply) -> std::io
     stream.flush()
 }
 
-/// Which harness a word on this process's command line names.
+/// Parses the `--harness` word.
 ///
-/// Read through the same type the signed launch and the registry use, so the
-/// vocabulary is declared in one place: a word this build does not know is
-/// refused here rather than becoming a harness by default. Running the wrong
-/// harness against a resumed session is silent and unrecoverable — the wrong
-/// binary is handed another one's session id and writes its work somewhere
+/// It deserializes through the same type the signed launch and the registry
+/// use, so the accepted words are declared in one place. An unrecognised word
+/// is refused rather than defaulted. Running the wrong harness against a
+/// resumed session fails without any error and cannot be undone: the wrong
+/// binary receives another harness's session id and writes its work where
 /// nobody will look for it.
 fn harness_named(word: &str) -> anyhow::Result<proto::harness::Harness> {
     serde_json::from_value(serde_json::Value::String(word.to_string())).map_err(|_| {
@@ -1143,13 +1135,10 @@ fn provider_named(word: &str) -> anyhow::Result<proto::harness::Provider> {
     })
 }
 
-/// Start the harness this resident was launched as.
+/// Starts the harness this resident was launched as.
 ///
-/// The match is exhaustive and has no catch-all: a third harness cannot be
-/// added to the type without this failing to compile, which is the point at
-/// which the place that has to learn about it announces itself. Without this
-/// dispatch every line of a harness module is unreachable code — a resident
-/// launched as one would silently run the other.
+/// The match has no catch-all arm, so adding a third harness to the type
+/// fails to compile here until its start is written.
 fn start_harness(
     harness: proto::harness::Harness,
     args: &harness::StartArgs,
@@ -1160,23 +1149,16 @@ fn start_harness(
     }
 }
 
-/// What this process's command line says a harness needs to start.
+/// Reads the opening prompt from whichever of the three sources was given.
 ///
-/// Its own function so a test can read it. Inline in `main` it was only
-/// reachable by starting a harness, and a field that never made the crossing —
-/// which is what a chosen model looks like when it silently reverts to the
-/// harness's default — would look exactly like a harness that ignored it.
-/// The opening prompt, from whichever of the three ways it was handed over.
+/// The sources are tried most private first. A credential is on a tmpfs the
+/// manager created for this unit alone. A file is 0600 and unlinked on read.
+/// The argv value is readable by every process running as this user and is
+/// accepted only so that an older launcher still works.
 ///
-/// Ordered most private first. A credential lives on a tmpfs the manager
-/// created for this unit alone; a file is 0600 and unlinked on read; argv is
-/// readable by anything running as this user and is only still here so a
-/// launcher that predates this shim keeps working.
-///
-/// A named source that cannot be read is an error rather than a silent
-/// absence. A resident started with no words to say looks exactly like one
-/// whose operator sent an empty message, and the two want completely
-/// different responses.
+/// A named source that cannot be read is an error, not an absent prompt. A
+/// resident started with no prompt looks exactly like one whose operator sent
+/// an empty message, and the two need different responses.
 fn opening_prompt(args: &Args) -> anyhow::Result<Option<String>> {
     if let Some(name) = &args.prompt_credential {
         let dir = std::env::var("CREDENTIALS_DIRECTORY").map_err(|_| {
@@ -1195,9 +1177,9 @@ fn opening_prompt(args: &Args) -> anyhow::Result<Option<String>> {
     if let Some(path) = &args.prompt_file {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("could not read the prompt at {}: {e}", path.display()))?;
-        // Best-effort: the words are already in this process's memory, and
-        // failing the launch because a temporary file outlived its purpose
-        // would trade a working session for tidiness.
+        // Removal is best-effort. The prompt is already in memory, and failing
+        // the launch over a leftover temporary file would lose a working
+        // session.
         if let Err(err) = std::fs::remove_file(path) {
             tracing::warn!(path = %path.display(), error = %err, "the prompt file could not be removed after reading");
         }
@@ -1206,6 +1188,10 @@ fn opening_prompt(args: &Args) -> anyhow::Result<Option<String>> {
     Ok(args.prompt.clone())
 }
 
+// Builds the harness start arguments from the command line. It is a separate
+// function so a test can call it. Inside `main` it was reachable only by
+// starting a harness, and a field lost on the way (a chosen model reverting to
+// the harness's default) would look exactly like a harness ignoring it.
 fn start_args_for(
     args: &Args,
     prompt: Option<String>,
@@ -1228,24 +1214,24 @@ fn start_args_for(
     })
 }
 
-/// Takes `NOTIFY_SOCKET` out of this process's environment and returns it.
+/// Removes `NOTIFY_SOCKET` from this process's environment and returns it.
 ///
-/// First thing in `main`, before any thread or child exists: the socket is
-/// the manager's channel for this unit's main process alone, and a harness or
-/// any of its tools inheriting it could report the unit ready, or stopping,
-/// on the shim's behalf.
+/// The function `main` calls it first, before any thread or child exists. The socket is the
+/// manager's channel for the unit's main process only, and a harness or one of
+/// its tools that inherited it could report the unit ready, or stopping, in
+/// the shim's place.
 fn take_notify_socket() -> Option<std::ffi::OsString> {
     let socket = std::env::var_os("NOTIFY_SOCKET");
-    // Single-threaded here, which is what makes changing the environment sound.
+    // No other thread exists yet, so changing the environment is sound.
     std::env::remove_var("NOTIFY_SOCKET");
     socket.filter(|s| !s.is_empty())
 }
 
-/// Tells the manager this unit is up: one `READY=1` datagram from this
-/// process, which is the unit's main pid. No socket means no manager is
-/// waiting (a plain child, a test), which is not an error. A send that fails
-/// is logged; the manager then times the start out and the launch is refused,
-/// which is the answer for a resident the manager cannot hear from.
+/// Sends one `READY=1` datagram to the manager from this process, the unit's
+/// main pid. With no socket (a plain child, a test) no manager is waiting and
+/// nothing is sent. A failed send is logged. The manager then times the start
+/// out and the launch is refused, which is the intended result for a resident
+/// that cannot notify the manager.
 fn notify_ready(socket: Option<&std::ffi::OsStr>) {
     use std::os::unix::ffi::OsStrExt as _;
     let Some(socket) = socket else {
@@ -1287,27 +1273,25 @@ fn main() -> anyhow::Result<()> {
         }
         return mcp::run_stdio_bridge();
     }
-    // Diagnostics to stderr: this process is spawned with the launching
-    // process's own stdout, and that stdout carries the model id `tunel-cp
-    // start` prints for a caller to read.
+    // Diagnostics go to stderr. This process inherits the launcher's stdout,
+    // which carries the model id `tunel-cp start` prints for its caller.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
     let harness = harness_named(&args.harness)?;
-    // The model id names this resident's unit everywhere else, and it becomes
-    // part of the spool's file name here. It is held to the same rule the rest
-    // of the control plane holds it to rather than trusted because it arrived
-    // on this process's own command line.
+    // The model id names this resident's unit and becomes part of the spool's
+    // file name. It is validated with the control plane's unit-name rule
+    // rather than trusted because it arrived on the command line.
     tunel_cp::launcher::validate_unit_name(&tunel_cp::launcher::unit_for(&args.model_id))?;
 
-    // Read before anything else uses it, so a credential the manager failed
-    // to place stops the launch here with a sentence naming the cause rather
-    // than starting a session with nothing to say.
+    // Read first, so a credential the manager failed to place stops the
+    // launch with an error naming the cause instead of starting a session
+    // with no prompt.
     let prompt = opening_prompt(&args)?;
-    // Ready once the prompt is in hand and before the first thread or child:
-    // the launch is acknowledged only for a shim that is running inside its
-    // view with what it was started to say.
+    // Readiness is reported after the prompt is read and before the first
+    // thread or child, so the launch is acknowledged only for a shim running
+    // inside its unit with its prompt in hand.
     notify_ready(notify_socket.as_deref());
     let (mcp_version_supported, claude_version) = match harness {
         proto::harness::Harness::Codex => (mcp::codex_mcp_supported(&args.harness_bin), None),
@@ -1354,20 +1338,18 @@ fn main() -> anyhow::Result<()> {
             serve_mcp_relay(listener, Arc::clone(&link), waiters);
         }
     }
-    // Which model this resident is starting on, in the journal as well as in
-    // the argv. A launch takes the harness's own default and a relaunch takes
-    // whatever the operator last chose; nothing else on this side of the link
-    // records which of the two just happened.
+    // Logs the starting model. A launch uses the harness's default and a
+    // relaunch uses the operator's last choice, and nothing else on the shim
+    // side records which of the two happened.
     if let Some(harness_model) = start_args.harness_model.as_deref() {
         tracing::info!(harness_model, "starting on the model the operator chose");
     }
     let started = match start_harness(harness, &start_args) {
         Ok(started) => started,
         Err(failure) => {
-            // Whatever the harness had to say about why it never ran goes into
-            // the resident's own trace, where the phone reads it, before this
-            // process ends. Without it the model sits on the activity map as
-            // `starting` with nothing anywhere saying why.
+            // The harness's failure records are sent to the resident's trace,
+            // which the phone reads, before this process ends. Without them the
+            // row stays `starting` on the activity map with no reason shown.
             if !failure.records.is_empty() {
                 let mut link = Link::new(&args, None);
                 for record in &failure.records {
@@ -1381,10 +1363,10 @@ fn main() -> anyhow::Result<()> {
     let harness::Started { sink, mut source } = started;
 
     link.lock().expect("link").attach_sink(sink);
-    // Reconnecting only when there is a record to send would leave a resident
-    // that is waiting on its user unreachable for as long as it stayed quiet:
-    // the socket the control plane writes chat to is registered by connecting,
-    // not by tracing. So the link is kept up on its own schedule too.
+    // The control plane registers the chat socket when the shim connects, not
+    // when it sends a record. If the shim redialled only to send a record, an
+    // idle resident waiting for the operator would stay unreachable. This
+    // keeper thread therefore redials on a fixed interval.
     let keeper = Arc::clone(&link);
     std::thread::spawn(move || loop {
         std::thread::sleep(RECONNECT_INTERVAL);

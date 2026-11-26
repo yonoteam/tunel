@@ -6,9 +6,8 @@ import {
 } from '../../src/views/session-status.js';
 import type { StopStatus } from '../../src/views/types.js';
 import type { SessionState } from '../../src/views/session.js';
-// Entered through session-status.js, not through session.js — the entry
-// order the app never uses, and the one that would expose it if
-// `session-parts.ts` ever stopped being a leaf module.
+// Import through `session-status.js` before `session-parts.js` to expose
+// initialization cycles if `session-parts.ts` stops being a leaf module.
 import { COMPOSER_MAX_ROWS } from '../../src/views/session-parts.js';
 
 const DERIVED = COMPOSER_MAX_ROWS * 2;
@@ -17,13 +16,9 @@ test('a top-level const derived from a shared constant is initialised', () => {
   expect(DERIVED).toBeGreaterThan(0);
 });
 
-// A word that falls through to `resumeStatusText`'s default branch reads as
-// whatever that branch currently renders for it — derived from the branch
-// itself, via a result no case names, rather than a copy of its wording
-// pasted into the test. A copy goes stale the moment the branch's wording
-// changes; deriving it can't. (A substring check on the raw word is the
-// wrong test here: a good sentence for `starting` naturally says "starting
-// up".)
+// Derive fallback wording from an unrecognized outcome so the comparison
+// stays valid when that wording changes. Checking for the raw outcome as
+// a substring would reject valid wording such as starting up for `starting`.
 const resumeFallbackFor = (result: string): string =>
   resumeStatusText({ state: 'acknowledged', result: ' x' }).replace(' x', result);
 
@@ -39,9 +34,8 @@ test('every pick-up outcome the server can send has a sentence of its own', () =
   }
 });
 
-// `handing-off`, `in-use` and `unreachable` are definitive refusals, not
-// something still to wait on — the banner tone must say so rather than
-// reading as a spinner.
+// The `handing-off`, `in-use` and `unreachable` outcomes refuse the request.
+// Their tone must not imply it is still pending.
 test('handing-off, in-use and unreachable read as a halt, not a wait', () => {
   for (const result of ['handing-off', 'in-use', 'unreachable']) {
     expect(resumeBannerClass({ state: 'acknowledged', result }), result).toBe('is-halt');
@@ -50,11 +44,8 @@ test('handing-off, in-use and unreachable read as a halt, not a wait', () => {
   }
 });
 
-// ---------- the stop side, previously untested — see the round's I-2 finding ----------
-//
-// Everything below asserts the sentence itself, not a substring of it: a
-// `.toContain` on the first word would still pass with the rest of the
-// sentence silently wrong, which is the exact gap this closes.
+// Assert entire stop sentences. Checking only the first word would
+// allow an incorrect explanation of whether the resident may still run.
 
 test('every stop outcome has its own exact sentence', () => {
   expect(stopStatusText({ state: 'pending', mode: 'stop' }))
@@ -90,10 +81,9 @@ test('stopBannerClass reads pending, halt and ok exactly where each outcome mean
   expect(stopBannerClass({ state: 'acknowledged', mode: 'stop', result: 'something-new' })).toBe('is-halt');
 });
 
-// Matched one-for-one with `stopBannerIcon`'s own branch comment: a confirmed
-// stop is a check, a failed one a warning, a silent server a cross, and
-// everything still waiting a clock — the same icon within a branch, and a
-// different one across branches.
+// Check icons within and across branches: confirmed stops use a check,
+// failures a warning, unacknowledged requests a cross, and pending
+// or not-found requests a clock.
 test('stopBannerIcon matches its branch and only its branch', () => {
   const unacked: StopStatus = { state: 'unacknowledged', mode: 'stop' };
   const cross = stopBannerIcon(unacked);
@@ -108,7 +98,6 @@ test('stopBannerIcon matches its branch and only its branch', () => {
   const notFound = stopBannerIcon({ state: 'acknowledged', mode: 'stop', result: 'not-found' });
   expect(pending.innerHTML).toBe(notFound.innerHTML);
 
-  // Every branch above is a genuinely different icon from every other.
   const distinct = [cross.innerHTML, stoppedOk.innerHTML, failed.innerHTML, pending.innerHTML];
   expect(new Set(distinct).size).toBe(distinct.length);
 });
@@ -138,7 +127,7 @@ test('stoppedDivider prefers the last frame\'s own ts over the row\'s stoppedAt'
   expect(stoppedDivider(fromRow, now)).toBe('stopped here · just now');
 
   const fromFrame = stoppedState({
-    stoppedAt: now - 10 * 60 * 1000, // 10 minutes ago — must be ignored in favour of the frame
+    stoppedAt: now - 10 * 60 * 1000, // Ignore the older row timestamp when a frame timestamp exists.
     frames: [{ v: 1, channel: 'trace/m1', seq: 1, ts: now, type: 'trace', content_type: 'application/json', body: {} }],
   });
   expect(stoppedDivider(fromFrame, now)).toBe('stopped here · just now');

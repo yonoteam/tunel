@@ -6,6 +6,7 @@ import {
 
 const h: PreviewHandlers & Record<string, ReturnType<typeof vi.fn>> = {
   onClosePreview: vi.fn(),
+  onPdfFailed: vi.fn(),
 };
 
 function handlers(): PreviewHandlers {
@@ -17,8 +18,7 @@ beforeEach(() => {
   document.body.replaceChildren();
 });
 
-/** The screen as the operator reaches it: a PDF a resident wrote, its size
- *  known from the listing row that was tapped, and a token the server minted. */
+// The listing supplies the PDF's size and the server supplies its token.
 const previewView = (over: Partial<PreviewView> = {}): PreviewView => ({
   modelId: 'dotfiles-db55',
   path: 'drafts/design/state-of-play/state-of-play.pdf',
@@ -28,12 +28,7 @@ const previewView = (over: Partial<PreviewView> = {}): PreviewView => ({
   ...over,
 });
 
-/** Mounts the screen and hands back the element it was drawn into.
- *
- *  `renderPreview` takes the root rather than returning a fresh element, as
- *  every other full screen in this app does: it has to reuse the shell it drew
- *  last time. Rebuilding would replace the Open control on every heartbeat,
- *  under the operator's finger. */
+// Reuse the shell in the supplied root so redraws cannot reload the viewer.
 function mount(v: PreviewView, hs: PreviewHandlers = h): HTMLElement {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -42,10 +37,7 @@ function mount(v: PreviewView, hs: PreviewHandlers = h): HTMLElement {
 }
 
 describe('the preview screen', () => {
-  // A PDF is the only thing this screen shows, so there is nothing about it
-  // to qualify: no switch, no source control, and no sentence of any other
-  // kind. The operator, after reading one on their phone, was explicit that a
-  // screen reporting its own limits is not a screen worth drawing.
+  // The document is the screen: no switches, source controls or notices.
   it('draws no switch, no source control and no sentence over a PDF', () => {
     const root = mount(previewView({ kind: 'pdf' }));
     expect(root.querySelector('[data-scripts-switch]')).toBe(null);
@@ -55,77 +47,45 @@ describe('the preview screen', () => {
     expect(root.querySelector('input')).toBe(null);
   });
 
-  // **A PDF is never framed.** On the operator's phone a framed PDF is its
-  // first page and nothing more — no scroll, no zoom — so it is handed to the
-  // engine's own viewer instead. This is the assertion that keeps it from
-  // quietly coming back: a frame here is the defect they reported.
-  it('never frames a PDF', () => {
+  // A PDF framed as itself showed only its first page on the phone. pdf.js
+  // draws every page, in a frame that may run scripts and nothing else.
+  it('draws a PDF in the sandboxed viewer, in the body', () => {
     const root = mount(previewView({ kind: 'pdf', token: 'abc' }));
-    expect(root.querySelector('iframe')).toBe(null);
+    const frames = root.querySelectorAll('iframe');
+    expect(frames).toHaveLength(1);
+    const f = frames[0]!;
+    expect(f.hasAttribute('data-pdf-frame')).toBe(true);
+    expect(f.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(f.getAttribute('src')).toBe('/pdf-viewer.html');
+    expect(f.closest('.preview-body')).not.toBe(null);
+    // The capability is fetched by the app, never handed to the frame as a URL.
+    expect(root.innerHTML).not.toContain('/preview/abc');
+    expect(root.querySelector('a')).toBe(null);
   });
 
-  // **Nothing but a PDF is a document here.** The parser refuses every other
-  // kind before it reaches this screen. If one ever did, it must not be
-  // framed and must not be offered: a page a model wrote, drawn on this
-  // origin, is what this screen stopped doing.
+  it('says nothing came back when the viewer cannot show the document', () => {
+    const root = mount(previewView({ kind: 'pdf', token: 'abc' }));
+    const f = root.querySelector('[data-pdf-frame]') as HTMLIFrameElement;
+    window.dispatchEvent(new MessageEvent('message', { data: { t: 'fatal' }, source: f.contentWindow }));
+    expect(h.onPdfFailed).toHaveBeenCalledWith('abc');
+  });
+
+  // The parser accepts only PDFs here. Reject unexpected kinds in the
+  // view too, rather than offer or frame model-written pages on this origin.
   it('neither frames nor offers anything that is not a PDF', () => {
     for (const kind of ['html', 'txt', '']) {
       const root = mount(previewView({ kind, token: 'abc' }));
       expect(root.querySelector('iframe'), kind).toBe(null);
-      expect(root.querySelector('[data-preview-open]'), kind).toBe(null);
       expect(root.querySelector('a'), kind).toBe(null);
     }
   });
 
-  // The operator, from their phone, with a PDF framed in front of them:
-  // *"I cannot zoom in nor out and also I cannot scroll to the second page."*
-  // A framed PDF on their phone draws its first page and then stops being a
-  // document — no scroll, no zoom, no page two. The engine's own viewer does
-  // all three, and the only way to reach it is to stop framing the file, so
-  // this control is the whole of the fix.
-  // This screen is the **fallback**: a PDF is normally handed to the phone's
-  // viewer the moment its token arrives, without this being drawn. It is what
-  // the operator sees when that hand-off could not be made — an engine that
-  // refused the new context, or a file reached under a name that gave no
-  // reason to open one. One control and no explanation: there is nothing to
-  // explain, only somewhere to go.
-  it('offers one control to the phone\u2019s own viewer, pointing at its own token', () => {
-    const root = mount(previewView({ kind: 'pdf', token: 'abc' }));
-    const out = root.querySelector('[data-preview-open]') as HTMLAnchorElement;
-    expect(out).not.toBe(null);
-    expect(out.getAttribute('href')).toBe('/preview/abc');
-    // In the body, where the document would have been — not an action in the
-    // bar, which holds the way back and nothing else.
-    expect(root.querySelector('.filesnav [data-preview-open]')).toBe(null);
-    expect(out.closest('.preview-body')).not.toBe(null);
-  });
-
-  // **This view, not another one.** The control has to do by hand exactly what
-  // the automatic path does — send the view the app is in — because a second
-  // context is the design the operator rejected: they launch from the home
-  // screen, so the view that appears has no chrome and no way back to the app.
-  // A `target` here would quietly recreate the stranding this exists to avoid.
-  it('sends this view to the document rather than opening another', () => {
-    const root = mount(previewView({ kind: 'pdf', token: 'abc' }));
-    const out = root.querySelector('[data-preview-open]') as HTMLAnchorElement;
-    expect(out.getAttribute('target')).toBe(null);
-    expect(out.getAttribute('href')).toBe('/preview/abc');
-  });
-
-  // Nothing to open until the server has minted something. A control pointing
-  // at `/preview/undefined` is a control that fails after the tap rather than
-  // before it.
-  //
-  // **Two cases, because one of them tests nothing.** With no kind the control
-  // is already refused by the kind gate, so that case never reaches the token
-  // at all and stays green with the token guard deleted — the same shape as an
-  // ineffective mutation. The second case is the one that pins the guard: a
-  // kind that *does* ask for the control, with nothing to point it at.
-  it('offers no way out while the ask is still open', () => {
-    expect(mount(previewView({ kind: undefined, token: undefined }))
-      .querySelector('[data-preview-open]')).toBe(null);
-    expect(mount(previewView({ kind: 'pdf', token: undefined }))
-      .querySelector('[data-preview-open]')).toBe(null);
+  // Never frame `/preview/undefined` while no token exists. Test both
+  // an absent kind and an accepted PDF kind: the former fails the kind
+  // guard first and stays green with the token guard deleted.
+  it('frames nothing while the ask is still open', () => {
+    expect(mount(previewView({ kind: undefined, token: undefined })).querySelector('iframe')).toBe(null);
+    expect(mount(previewView({ kind: 'pdf', token: undefined })).querySelector('iframe')).toBe(null);
   });
 
   it('goes back to the files it was opened from', () => {
@@ -147,12 +107,10 @@ describe('the preview screen', () => {
     expect(root.textContent).toMatch(/40(\.0)? MB/);
   });
 
-  // The whole of what four distinct server-side failures produce, because
-  // there is no refusal on this wire: no preview socket configured, no free
-  // worker on the control plane, a path the opener will not serve, or a
-  // descriptor handoff that failed. The operator is told that nothing came
-  // back and that the server's log is where the reason is — not guessed at,
-  // and not left as a frame that never loads.
+  // Preview failures have no detailed refusal response: a failed socket
+  // handoff, unavailable worker, unservable path or descriptor transfer
+  // can all produce no preview. Report the unanswered request without
+  // guessing its cause. The server log carries diagnostic detail.
   it('says so when nothing came back at all', () => {
     const root = mount(previewView({ token: undefined, unanswered: true }));
     expect(root.querySelector('iframe')).toBe(null);
@@ -160,82 +118,64 @@ describe('the preview screen', () => {
     expect(said?.textContent).toBe('Couldn’t open. Try again.');
   });
 
-  // A preview is one round trip to a server that may say nothing, so the wait
-  // is a state of its own and has to be visible: an empty screen with a back
-  // control is indistinguishable from a preview that has already failed.
+  // Show waiting explicitly so an unanswered request can be distinguished
+  // from a preview that is still opening.
   it('says it is waiting before the answer arrives', () => {
     const root = mount(previewView({ token: undefined, kind: undefined }));
     expect(root.querySelector('iframe')).toBe(null);
     expect(root.querySelector('[data-preview-status]')?.textContent).toMatch(/opening/i);
   });
 
-  // The reason this screen takes a root instead of returning a fresh element.
-  // `tunel-cp` heartbeats every few seconds and the app re-renders on every
-  // frame; a control rebuilt under a finger can be missed mid-tap, which no
-  // test that only asserts the control *exists* can tell apart from working.
-  it('keeps the same Open control across a re-render, and does not re-point it', () => {
+  // A redraw must not reload the viewer: the reading position and zoom
+  // live in the frame.
+  it('keeps the same frame across a re-render', () => {
     const root = mount(previewView());
-    const first = root.querySelector('[data-preview-open]') as HTMLAnchorElement;
-    let writes = 0;
-    const set = first.setAttribute.bind(first);
-    first.setAttribute = (name: string, value: string) => { writes += 1; set(name, value); };
-
-    renderPreview(root, previewView(), h); // same data, another heartbeat
-
-    expect(root.querySelector('[data-preview-open]')).toBe(first);
-    expect(writes).toBe(0);
+    const first = root.querySelector('[data-pdf-frame]');
+    renderPreview(root, previewView(), h); // Simulate an unrelated redraw with the same preview.
+    expect(root.querySelector('[data-pdf-frame]')).toBe(first);
+    expect(root.querySelectorAll('iframe')).toHaveLength(1);
   });
 
-  // A second preview *is* a different document, and the control has to follow.
-  it('re-points the control when a different preview is opened', () => {
+  it('frames the new document when a different preview is opened', () => {
     const root = mount(previewView());
+    const first = root.querySelector('[data-pdf-frame]');
     renderPreview(root, previewView({ path: 'docs/other.pdf', token: 'zzz' }), h);
-    expect(root.querySelectorAll('[data-preview-open]')).toHaveLength(1);
-    expect(root.querySelector('[data-preview-open]')?.getAttribute('href')).toBe('/preview/zzz');
+    expect(root.querySelectorAll('iframe')).toHaveLength(1);
+    expect(root.querySelector('[data-pdf-frame]')).not.toBe(first);
     expect(root.querySelector('[data-preview-title]')?.textContent).toBe('other.pdf');
   });
 
-  // A newer token for the same file, which a second ask produces.
-  it('points the kept control at a newer token for the same file', () => {
+  // A new token for the same file is a new ask, so a new frame fetches it.
+  it('frames a newer token for the same file afresh', () => {
     const root = mount(previewView());
-    const first = root.querySelector('[data-preview-open]');
+    const first = root.querySelector('[data-pdf-frame]');
     renderPreview(root, previewView({ token: 'def' }), h);
-    expect(root.querySelector('[data-preview-open]')).toBe(first);
-    expect(first?.getAttribute('href')).toBe('/preview/def');
+    expect(root.querySelectorAll('iframe')).toHaveLength(1);
+    expect(root.querySelector('[data-pdf-frame]')).not.toBe(first);
   });
 
-  // Deliberately NOT a jsdom `assertTargets` call. It returns the offenders,
-  // so ignoring the return can never fail — and even asserting the return is
-  // vacuous here, because jsdom reports zero height and `assertTargets` skips
-  // a zero-height control rather than failing it. The 44px guarantee is
-  // measured in the device story and in `check:targets`, and nowhere else.
-  // What this layer can honestly check is that the controls exist and carry
-  // the attributes those two gates select on.
+  // Check target selectors here, not geometry. Without measured mode,
+  // `assertTargets` skips jsdom's zero-height controls, and ignoring
+  // its returned failures would never fail a test. The device story
+  // and `check:targets` measure the actual 44px targets.
   it('gives every control something the target gates can select', () => {
     const root = mount(previewView());
     expect(root.querySelector('[data-preview-back]')!.tagName).toBe('BUTTON');
-    expect(root.querySelector('[data-preview-open]')!.tagName).toBe('A');
   });
 });
 
-// The size is a spec element of this screen — the drawn frame carries
-// `/drafts/design/…/state-of-play.pdf · 58 KB` — and it is the end of the
-// line, which is the end an ellipsis eats. So the path elides in the middle,
-// the way the drawing does, and the size is its own element that cannot be
-// shrunk away.
-//
-// `check:targets` cannot catch this by itself: an ellipsis produces no
-// overflow, so a clipped size measures as a screen that fits. What it does
-// catch, through this screen's `inspect`, is the size's own box running past
-// the right edge; what this test catches is the string being built so long
-// that it had to be clipped in the first place.
+// Preserve the size at the end of the path line by eliding the path
+// in the middle and using a separate, nonshrinking size element.
+// Overflow checks alone cannot detect ellipsis hiding the size.
+// The target harness can detect a size box past the right edge,
+// while these assertions check the shortened path text itself.
 describe('the path line', () => {
   const long = 'drafts/design/state-of-play/history/2026/august/state-of-play.pdf';
 
   it('keeps the size when the path is too long to show whole', () => {
     const root = mount(previewView({ path: long, total: 58 * 1024 }));
-    // The separator belongs to the size, so the two appear and disappear
-    // together — a line ending in a lone `·` is a line that lost something.
+    // Keep separator and size in one element so an absent size cannot
+    // leave a trailing separator.
     expect(root.querySelector('[data-preview-size]')?.textContent).toBe(' · 58 KB');
   });
 
@@ -247,9 +187,9 @@ describe('the path line', () => {
   it('elides the middle of a long path, not its end', () => {
     const root = mount(previewView({ path: long, total: 58 * 1024 }));
     const shown = root.querySelector('[data-preview-pathtext]')!.textContent!;
-    // The name is what identifies the file and it is last, so it survives…
+    // Preserve the filename at the end of the path.
     expect(shown.endsWith('state-of-play.pdf')).toBe(true);
-    // …and so does where the path starts, which is what orients the operator.
+    // Preserve the initial directory to orient the operator.
     expect(shown.startsWith('/drafts')).toBe(true);
     expect(shown).toContain('…');
     expect(shown.length).toBeLessThan(`/${long}`.length);
@@ -262,9 +202,8 @@ describe('the path line', () => {
   });
 });
 
-// Every test at every layer used to match the sentence with a regex, which
-// couples a wording change to a test change for no reason. The state is what
-// they are about.
+// Assert state through its attribute so behavioral checks do not
+// depend on parsing the status wording.
 describe('the state the screen is in', () => {
   it('names itself, rather than leaving the sentence to be parsed', () => {
     const at = (v: Partial<PreviewView>) =>
@@ -275,38 +214,33 @@ describe('the state the screen is in', () => {
   });
 });
 
-// A live region rebuilt is a live region re-announced. The app re-renders on
-// every frame — a chat message, an approval, an activity tick — so a screen
-// reader would say the sentence again on each of them while the operator
-// reads. Asserting the node is the *same* node is the only assertion that
-// fails against that: a replacement exists too, and says the same words.
+// Replacing a live region can repeat its announcement on unrelated
+// redraws. Check node identity because matching text in a replacement
+// would not detect repeated screen-reader announcements.
 describe('the live regions', () => {
   it('keeps the status line across a re-render rather than rebuilding it', () => {
     const waiting = previewView({ token: undefined, kind: undefined });
     const root = mount(waiting);
     const first = root.querySelector('[data-preview-status]');
     expect(first).not.toBe(null);
-    renderPreview(root, waiting, h); // another heartbeat
+    renderPreview(root, waiting, h); // Simulate an unrelated redraw.
     expect(root.querySelector('[data-preview-status]')).toBe(first);
   });
 
-  // And the Open control goes when the answer stops being one: a link to a
-  // document under a sentence saying nothing came back is a stale capability.
-  it('takes the Open control away when there is no document', () => {
+  // Remove the frame when status becomes unanswered so no stale document
+  // stays beneath the sentence.
+  it('takes the frame away when there is no document', () => {
     const root = mount(previewView());
-    expect(root.querySelector('[data-preview-open]')).not.toBe(null);
+    expect(root.querySelector('[data-pdf-frame]')).not.toBe(null);
     renderPreview(root, previewView({ unanswered: true }), h);
-    expect(root.querySelector('[data-preview-open]')).toBe(null);
+    expect(root.querySelector('iframe')).toBe(null);
     expect(root.querySelector('[data-preview-status]')?.getAttribute('data-preview-state'))
       .toBe('unanswered');
   });
 });
 
-// The bar: the way back and the file's name, and nothing else.
-//
-// Asserted as the whole list of controls rather than as "back is present",
-// because the claim is about what is *not* there: a test that only looks for
-// what it expects cannot fail when something comes back beside it.
+// Assert the complete bar control list. Checking only Back would
+// miss an unintended extra control.
 describe('the bar', () => {
   const controls = (v: Partial<PreviewView>) =>
     Array.from(mount(previewView(v)).querySelectorAll('.filesnav button, .filesnav input, .filesnav a'))

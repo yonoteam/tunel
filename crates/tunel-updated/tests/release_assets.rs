@@ -422,7 +422,8 @@ fn requirements_json_has_the_parts() {
         doc,
         serde_json::json!({"schema":1,"version":"0.1.0","requires":{"sandbox_interface":1,"updater":1,"wg_helper":1,"units":2,"config":1}})
     );
-    // The binary and desk levels are read, rather than fixed in the builder.
+    // The builder reads the levels from the binary and the desk file. They are
+    // not constants in the builder.
     std::fs::write(
         dir.path().join("target/release/tunel-cp"),
         "#!/bin/sh\n[ \"$1\" = sandbox-interface ] || exit 1\necho 7\n",

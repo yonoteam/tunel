@@ -2,16 +2,17 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <!-- maximum-scale=1 is meant to stop iOS zooming when the editor's 13px
+       text takes focus, without raising that size. Assumed, not yet
+       measured on a phone: iOS still allows a pinch with it. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
   <title>tunel</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/app.css" />
-  <!-- iOS reads this and never the manifest for a home-screen icon. Delete the
-       line and the home screen shows a white square; the file is opaque for
-       the same reason, since iOS composites white behind a transparent icon —
-       white being the whole of what this icon is not. Nothing tests this. The
-       consequence is written here instead, where somebody would be deleting
-       it. -->
+  <!-- iOS uses this link rather than the manifest for home-screen icons.
+       Removing it produces a white square. Keep the image opaque because
+       iOS composites white behind transparent icons. No automated test
+       checks this home-screen behaviour. -->
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <meta name="theme-color" content="#E7EAE5" media="(prefers-color-scheme:light)" />
   <meta name="theme-color" content="#0A1211" media="(prefers-color-scheme:dark)" />

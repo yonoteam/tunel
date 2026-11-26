@@ -1,6 +1,6 @@
-//! sd_notify without libsystemd: one datagram to `$NOTIFY_SOCKET`, and the
-//! barrier that tells the sender systemd has processed everything it sent
-//! before it. Only the app-shape helper uses it.
+//! Notifications without libsystemd for the app readiness helper.
+//! Send datagrams to `$NOTIFY_SOCKET` and use a barrier to confirm that
+//! systemd processed prior notifications from this process.
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
@@ -21,7 +21,7 @@ fn address() -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
         a.sun_path[i] = *c as libc::c_char;
     }
     if b[0] == b'@' {
-        a.sun_path[0] = 0; // abstract namespace
+        a.sun_path[0] = 0; // An initial `@` denotes the abstract socket namespace.
     }
     let base = std::mem::size_of::<libc::sa_family_t>();
     Ok((a, (base + b.len()) as libc::socklen_t))
@@ -64,14 +64,13 @@ fn send_with_fd(msg: &[u8], fd: Option<RawFd>) -> io::Result<()> {
     Ok(())
 }
 
-/// Sends one notification message from the calling process.
 pub fn send(msg: &str) -> io::Result<()> {
     send_with_fd(msg.as_bytes(), None)
 }
 
-/// `BARRIER=1` with a pipe's write end: systemd closes its copy once it has
-/// processed every message this process sent before, so the read end sees
-/// POLLHUP. Blocks on that signal, with no time limit.
+/// Send `BARRIER=1` with a pipe's write end. Systemd closes its copy after
+/// processing this process's prior messages. Block on the resulting
+/// `POLLHUP` at the read end, with no time limit.
 pub fn barrier() -> io::Result<()> {
     let mut p = [0 as RawFd; 2];
     if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {

@@ -452,8 +452,8 @@ fn subset_checks_keep_nested_pins_and_permanent_socket_exclusions() {
     assert!(child_with_explicit_baseline.is_child_policy_subset_of(&parent, &baseline));
     assert!(!child_missing_pin.is_subset_of(&parent));
     assert!(!child_missing_exclusion.is_subset_of(&parent));
-    // A generic subset check correctly sees that these roots are all parent
-    // roots, but a child launch must not copy an unrelated grant into a child.
+    // Generic subset checks allow unrelated parent grants. Child launch checks must exclude
+    // them.
     assert!(child_with_unrelated_parent_grant.is_subset_of(&parent));
     assert!(!child_with_unrelated_parent_grant.is_child_policy_subset_of(&parent, &baseline));
 }

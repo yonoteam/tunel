@@ -13,17 +13,13 @@ test('an invalid snapshot preserves the previous rows by reference', () => {
   const seeded = applySnapshot(initialActivity, good).state;
   const r = applySnapshot(seeded, { models: 'not a list' });
   expect(r.ok).toBe(false);
-  // Reference equality, not deep equality: a copy that happens to look the
-  // same would pass a deep check while proving nothing about preservation.
+  // Deep equality would also accept a copy and miss loss of array identity.
   expect(r.state.models).toBe(seeded.models);
 });
 
-// `applySnapshot` is the one place that has already parsed the body and knows
-// why it was rejected, so its failure carries the report-error message
-// byte-identical to what the app used to print — the composition point must
-// not have to re-parse to recover it. Pinned here because `errors.test.ts`
-// only exercises `raise`'s own passthrough of a message it is handed, which
-// cannot catch the snapshot path losing the reason on its way there.
+// Snapshot parsing must return the exact report-error message so composition
+// need not parse again. Tests of `raise` passing through a supplied message
+// cannot detect loss of the rejection reason in this path.
 test('an invalid snapshot reports why it was rejected', () => {
   const r = applySnapshot(initialActivity, { models: 'not a list' });
   expect(r.effects).toEqual([

@@ -144,10 +144,12 @@ describe('startPcmCapture', () => {
     expect(interrupted).not.toHaveBeenCalled();
   });
 
-  // Operator, 2026-10-28: "if that permission appears again, the screen goes down again" …
-  // "tapping allow does not move the screen back up".
-  // Quantity: how many times MEDIA_SETTLED_EVENT reaches `window` per permission answer. The
-  // session column relocks on it, because the iOS sheet leaves with no viewport event.
+  // The iOS permission sheet can close without a viewport event, leaving the session
+  // column displaced. Emit `MEDIA_SETTLED_EVENT` once per granted or refused permission
+  // answer so the column can restore its position.
+  // A repeated permission sheet displaced the screen downward, and allowing access
+  // did not restore its position.
+  // Count events reaching `window` per answer.
   it('getUserMedia settling, granted or refused, is announced once on window', async () => {
     const target = new EventTarget();
     vi.stubGlobal('window', target);
@@ -160,7 +162,7 @@ describe('startPcmCapture', () => {
       const grantedMedia = new Promise((resolve) => { grant = resolve; });
       (granted.p.getUserMedia as ReturnType<typeof vi.fn>).mockReturnValueOnce(grantedMedia);
       const first = startPcmCapture(vi.fn(), granted.p);
-      first.catch(() => { /* never made ready here; its own deadline ends it */ });
+      first.catch(() => { /* The fixture never reports ready. Its deadline rejects this promise. */ });
       expect(count).toBe(0);
       grant({ getAudioTracks: () => [granted.track], getTracks: () => [granted.track] });
       await grantedMedia;

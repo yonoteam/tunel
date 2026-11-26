@@ -117,8 +117,8 @@ class SessionTest(unittest.TestCase):
                                        Segment(1000, 2000, " beta"))),
             Hypothesis("alpha beta", (Segment(0, 1000, "alpha"),
                                        Segment(1000, 3500, " beta"))),
-            # Relative to the third call's sliced PCM; the scheduler must add
-            # its 3000ms origin before merging this overlap and revised tail.
+            # These timestamps are relative to the third call's PCM slice. Add the
+            # 3000ms origin before merging the overlap and revised tail.
             Hypothesis(" beta gamma", (Segment(0, 500, " beta"),
                                         Segment(500, 2500, " gamma"))),
             Hypothesis("alpha beta gamma", ()),

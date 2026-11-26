@@ -1,16 +1,7 @@
-//! The account of a session carried on at a keyboard, when the harness answers
-//! it over its own protocol instead of leaving a file behind.
-//!
-//! Everything here drives the daemon through `on_shim_message`, which is what a
-//! resident's shim reaches: the verbs are decoded by the adapter and acted on
-//! there, and a test that called the handlers directly would pass with the arm
-//! that dispatches to them deleted.
-//!
-//! The control planes are built with `Cp::new` — bound, with an adapter
-//! listener, the daemon's own shape — because held items arrive on that socket
-//! and only a daemon may write the trace. Nothing here touches `HOME`: a
-//! thread's history never comes off the disk, which is the whole reason this
-//! import exists.
+//! These tests exercise shim dispatch of Codex held-history events so deleting a dispatch arm cannot pass
+//! direct-handler tests. Use bound daemon handles because only the daemon may append trace
+//! records. These imports receive thread history through the harness protocol and do not
+//! change HOME or read Claude transcript files.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,8 +12,7 @@ use tunel_cp::launcher::{unit_for, LaunchSpec, Liveness, Peer, ResidentLauncher,
 use tunel_cp::registry::{ImportCursor, Registry, ResidentRecord, ResidentState};
 use tunel_cp::store::TraceStore;
 
-/// Launches nothing. Every test here is about what the daemon does with the
-/// messages a resident sends, not about the resident starting.
+/// Launch no process so tests isolate held-message handling.
 struct InertLauncher;
 
 impl ResidentLauncher for InertLauncher {
@@ -40,12 +30,11 @@ impl ResidentLauncher for InertLauncher {
     }
 }
 
-/// When the session went down. Everything the tunnel witnessed is before it and
-/// everything the keyboard did is after it.
+/// Separate previously delivered records from later keyboard work with this stop timestamp.
 const STOPPED_AT: u64 = 1_786_713_000_000;
-/// A turn the tunnel watched go by, live, before the stop.
+/// Timestamp a previously delivered turn before stop.
 const WATCHED_AT: u64 = STOPPED_AT - 60_000;
-/// A turn done at the keyboard afterwards.
+/// Timestamp keyboard work after stop.
 const KEYBOARD_AT: u64 = STOPPED_AT + 60_000;
 
 const MODEL: &str = "proj-codex";
@@ -63,8 +52,8 @@ fn config(scratch: &Path) -> CpConfig {
         heartbeat_ms: 10_000,
         browse_root: None,
         preview_socket: None,
-        // The shipped ceilings. A test that means to drive one names it for
-        // itself; nothing here is about what a resident may take.
+        // Use default ceilings because these cases exercise import rather than resource
+        // limits.
         memory_max: "8G".into(),
         tasks_max: 4096,
         cpu_weight: 50,
@@ -72,8 +61,8 @@ fn config(scratch: &Path) -> CpConfig {
     }
 }
 
-/// A stopped Codex resident with a thread to resume, and whatever a previous
-/// import or a watched turn left on the record.
+/// Seed the selected state, completed-turn bound and previous import cursor on a resumable
+/// Codex record.
 fn register(
     cfg: &CpConfig,
     dir: &Path,
@@ -115,8 +104,7 @@ fn register(
         .unwrap();
 }
 
-/// A control plane in the daemon's own shape, with a stopped Codex resident on
-/// its registry.
+/// Bind the daemon so held events can append trace records.
 fn daemon(scratch: &Path, last_seen_turn_id: Option<&str>) -> (Arc<Cp>, CpConfig) {
     let dir = scratch.join("project");
     std::fs::create_dir_all(&dir).unwrap();
@@ -126,12 +114,10 @@ fn daemon(scratch: &Path, last_seen_turn_id: Option<&str>) -> (Arc<Cp>, CpConfig
     (cp, cfg)
 }
 
-/// What the harness gives back for something the model said.
 fn agent_item(id: &str, text: &str) -> serde_json::Value {
     serde_json::json!({ "type": "agentMessage", "id": id, "text": text })
 }
 
-/// What it gives back for something a person typed.
 fn user_item(id: &str, text: &str) -> serde_json::Value {
     serde_json::json!({
         "type": "userMessage",
@@ -156,8 +142,7 @@ fn done() -> ShimToCp {
     }
 }
 
-/// Every record in the resident's channel, as `(seq, label)` — the words where
-/// there are any, otherwise the record's own subtype.
+/// Represent persisted records by sequence and text, falling back to subtype for markers.
 fn channel(cfg: &CpConfig) -> Vec<(u64, String)> {
     let store = TraceStore::open(&cfg.store_dir, u64::MAX).unwrap();
     store
@@ -193,8 +178,6 @@ fn record(cfg: &CpConfig) -> ResidentRecord {
         .clone()
 }
 
-/// Every body in the resident's channel, whole, for the assertions that are
-/// about the shape of a record rather than about the words in it.
 fn bodies(cfg: &CpConfig) -> Vec<serde_json::Value> {
     let store = TraceStore::open(&cfg.store_dir, u64::MAX).unwrap();
     store
@@ -205,8 +188,6 @@ fn bodies(cfg: &CpConfig) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// The whole feature in one sentence: a session picked back up carries an
-/// account of what was done at the keyboard.
 #[test]
 fn a_codex_pick_up_carries_what_was_said_at_the_keyboard() {
     let scratch = tempfile::tempdir().unwrap();
@@ -236,15 +217,14 @@ fn a_codex_pick_up_carries_what_was_said_at_the_keyboard() {
             "keyboard_resume",
             "what I asked at the desk",
             "done at the desk",
-            // And the mark that says the session was brought back comes after
-            // the conversation it closes, never before it.
+            // Append `resumed` after the imported keyboard period it closes.
             "resumed",
         ],
         "picking the session up did not bring back what was said at the keyboard"
     );
 
-    // Each of them says it was imported, by its own kind on the wire rather
-    // than by a label inside the text of a witnessed record.
+    // Distinguish imported data from live records through the wire type rather than prose
+    // labels.
     let carried = bodies(&cfg);
     let kinds: Vec<Option<&str>> = carried
         .iter()
@@ -262,8 +242,8 @@ fn a_codex_pick_up_carries_what_was_said_at_the_keyboard() {
          can tell what the tunnel witnessed from what it was told afterwards"
     );
 
-    // And the record says how far it got, keyed by the turn as well as the
-    // item, so the next pick-up does not do it again — and owes nothing more.
+    // Persist both turn and item ids for every item sharing the final timestamp, then clear
+    // `import_owed` so another pick-up cannot duplicate the period.
     let rec = record(&cfg);
     assert_eq!(
         rec.imported_through.as_ref().map(|c| c.uuids.clone()),
@@ -280,8 +260,8 @@ fn a_codex_pick_up_carries_what_was_said_at_the_keyboard() {
     );
 }
 
-/// The cursor's whole job. A duplicate here is not the accepted trade — that
-/// one is for a turn the tunnel saw only part of.
+/// Deduplicate completed imports. Reimporting an interrupted live turn is a separate
+/// deliberate tradeoff.
 #[test]
 fn a_second_pick_up_does_not_carry_it_again() {
     let scratch = tempfile::tempdir().unwrap();
@@ -302,9 +282,8 @@ fn a_second_pick_up_does_not_carry_it_again() {
          nothing: {after_one:?}"
     );
 
-    // The session goes down again and is picked back up, and the harness hands
-    // back the same history it did before — which is what a resumed thread
-    // does: it carries the whole conversation, not the part that is new.
+    // Return the same history on a second resume because the harness reports the full snapshot
+    // rather than only newly added turns.
     stop(&cfg);
     tunel_cp::testing::resume_resident(&cp, MODEL, None).unwrap();
     cp.deliver_shim_message(held(
@@ -331,10 +310,8 @@ fn a_second_pick_up_does_not_carry_it_again() {
     );
 }
 
-/// `last_seen_turn_id`. Without it the first pick-up carries the whole
-/// conversation the tunnel witnessed live and delivered already. Keyed on the
-/// turn id, which is the one identity that survives the live/resumed boundary —
-/// item ids do not.
+/// The importer uses `last_seen_turn_id` to exclude completed turns already delivered live. Turn ids remain
+/// stable across live and resumed representations, while item ids can change.
 #[test]
 fn a_turn_the_tunnel_already_watched_is_not_imported() {
     let scratch = tempfile::tempdir().unwrap();
@@ -356,9 +333,8 @@ fn a_turn_the_tunnel_already_watched_is_not_imported() {
     );
 }
 
-/// The other half of the bound above, and the reason it is a fallback rather
-/// than a rule: a turn the tunnel *did not* watch, in the same period as one it
-/// did, is carried.
+/// Import turns after the completed-turn bound rather than treating its entire period as
+/// already delivered.
 #[test]
 fn the_turn_after_the_last_one_watched_is_carried() {
     let scratch = tempfile::tempdir().unwrap();
@@ -386,14 +362,10 @@ fn the_turn_after_the_last_one_watched_is_carried() {
     );
 }
 
-/// The headline case, and the one the time bound alone gets wrong.
-///
-/// A resident stopped mid-turn has a turn that *started* while the tunnel was
-/// watching and ended at the keyboard — or never ended at all. Measured: what
-/// comes back for it is the operator's prompt and nothing the model said, and
-/// the model's own words exist only in whatever the tunnel witnessed live. So
-/// the prompt is worth carrying, and a bound that compared the turn's own time
-/// against the stop would drop it: it started before the stop.
+/// An interrupted turn starts before stop but can continue at the keyboard. Measured history
+/// for that case retained the prompt without the model's prior output, which existed only in
+/// live trace. A timestamp-only lower bound would discard that prompt, so use the last
+/// completed turn.
 #[test]
 fn the_turn_that_was_in_flight_at_the_stop_is_carried() {
     let scratch = tempfile::tempdir().unwrap();
@@ -406,9 +378,8 @@ fn the_turn_that_was_in_flight_at_the_stop_is_carried() {
         WATCHED_AT,
     ))
     .unwrap();
-    // Interrupted: it began before the session went down, its `completedAt` is
-    // null, and `startedAt` is what stands in — so its time is *below* the
-    // stop, and only the turn bound can tell it from a turn already delivered.
+    // A null `completedAt` falls back to `startedAt`, before stop. Only the completed-turn
+    // bound can retain this interrupted turn.
     cp.deliver_shim_message(held(
         "turn-10",
         user_item("item-8", "the prompt that was cut off"),
@@ -425,10 +396,9 @@ fn the_turn_that_was_in_flight_at_the_stop_is_carried() {
     );
 }
 
-/// A bound naming a turn this thread's history does not carry cannot answer,
-/// and must not be read as "skip nothing" on its own: the fallback is the time
-/// the session went down, or the first pick-up after a deploy floods the trace
-/// with duplicates of a whole watched session.
+/// If the recorded turn bound is absent from history, fall back to the stop timestamp.
+/// Treating it as no bound would duplicate an entire previously delivered session after
+/// deployment.
 #[test]
 fn a_bound_that_names_no_turn_falls_back_to_when_the_session_went_down() {
     let scratch = tempfile::tempdir().unwrap();
@@ -456,8 +426,8 @@ fn a_bound_that_names_no_turn_falls_back_to_when_the_session_went_down() {
     );
 }
 
-/// The same fallback with no bound recorded at all, which is every resident
-/// stopped before this shipped.
+/// Also use the time fallback for records lacking a completed-turn bound, including older
+/// persisted records.
 #[test]
 fn a_record_with_no_bound_carries_only_what_came_after_the_stop() {
     let scratch = tempfile::tempdir().unwrap();
@@ -486,9 +456,8 @@ fn a_record_with_no_bound_carries_only_what_came_after_the_stop() {
     );
 }
 
-/// Claude is deliberately silent here, and so is this: a note would be noise
-/// standing where an absence of news belongs. The failure note is for a reply
-/// that is structurally wrong, never for a thread with nothing new in it.
+/// An empty held period adds no import note. Reserve unreadable notes for invalid history
+/// responses, matching Claude transcript import.
 #[test]
 fn a_quiet_pick_up_says_nothing_at_all() {
     let scratch = tempfile::tempdir().unwrap();
@@ -509,11 +478,9 @@ fn a_quiet_pick_up_says_nothing_at_all() {
     );
 }
 
-/// `drain_owed` puts the held period first, deliberately: a drain that wrote
-/// the mark first would file the keyboard's words after the record announcing
-/// they were over. For a harness whose period arrives over the socket the mark
-/// would otherwise drain on the pick-up itself, long before the resume is
-/// answered.
+/// The daemon holds the queued pick-up mark until imported history is written. Otherwise shim registration
+/// can drain it before the protocol history arrives and place keyboard output after its
+/// closing mark.
 #[test]
 fn the_pick_up_mark_does_not_precede_the_words_it_announces() {
     let scratch = tempfile::tempdir().unwrap();
@@ -526,8 +493,8 @@ fn the_pick_up_mark_does_not_precede_the_words_it_announces() {
         "the mark landed before the account it announces"
     );
 
-    // The shim's first messages, before the resume has been answered. Every one
-    // of them drains what the record owes on its way in.
+    // Registration messages also drain queued marks, so test them before delivering held
+    // history.
     cp.deliver_shim_message(ShimToCp::Hello {
         model_id: MODEL.to_string(),
     })
@@ -562,9 +529,8 @@ fn the_pick_up_mark_does_not_precede_the_words_it_announces() {
     );
 }
 
-/// A mark held for a period that never arrives is written once the record stops
-/// being one anything can speak from — the hold is bounded by the resident's
-/// life, not by a timeout, and never by giving up on the debt.
+/// Release the queued pick-up mark when the resident stops even if `HeldDone` never arrives.
+/// Retain `import_owed`: no history was imported, and no timeout authorises discarding it.
 #[test]
 fn a_mark_held_for_a_period_that_never_arrives_lands_when_the_resident_goes_down() {
     let scratch = tempfile::tempdir().unwrap();
@@ -573,7 +539,7 @@ fn a_mark_held_for_a_period_that_never_arrives_lands_when_the_resident_goes_down
     tunel_cp::testing::resume_resident(&cp, MODEL, None).unwrap();
     assert_eq!(labels(&cfg), Vec::<String>::new());
 
-    // The shim is killed before it answers: no period, no `HeldDone`.
+    // Model termination before any held history or `HeldDone` is delivered.
     stop(&cfg);
     tunel_cp::testing::drain_marks_for(&cp, MODEL);
 
@@ -589,8 +555,7 @@ fn a_mark_held_for_a_period_that_never_arrives_lands_when_the_resident_goes_down
     );
 }
 
-/// The bound is written as each turn ends, because the session may not end in a
-/// way that gets to write anything: a stop SIGKILLs the shim.
+/// Persist the bound at each completed turn because SIGKILL prevents an end-of-session write.
 #[test]
 fn a_turn_watched_to_its_end_is_recorded_as_the_bound() {
     let scratch = tempfile::tempdir().unwrap();
@@ -603,7 +568,7 @@ fn a_turn_watched_to_its_end_is_recorded_as_the_bound() {
     .unwrap();
     assert_eq!(record(&cfg).last_seen_turn_id.as_deref(), Some("turn-9"));
 
-    // And it moves with each turn rather than sticking at the first.
+    // Advance the completed-turn bound rather than retaining only the first turn.
     cp.deliver_shim_message(ShimToCp::TurnCompleted {
         model_id: MODEL.to_string(),
         turn_id: "turn-10".to_string(),
@@ -627,8 +592,7 @@ fn a_turn_watched_to_its_end_is_recorded_as_the_bound() {
         "a watched turn's authoritative end is absent from the trace"
     );
 
-    // Which is what the next import measures from, end to end: nothing here
-    // wrote that bound by hand.
+    // Resume using the bound written by real turn events rather than a manually seeded value.
     tunel_cp::testing::resume_resident(&cp, MODEL, None).unwrap();
     cp.deliver_shim_message(held(
         "turn-10",
@@ -657,10 +621,8 @@ fn a_turn_watched_to_its_end_is_recorded_as_the_bound() {
     );
 }
 
-/// What the phone is shown and what it is only offered, which is the same split
-/// a transcript import makes because it is the same code making it: the last
-/// exchange is delivered, and everything before it is in the store for the gap
-/// marker to offer.
+/// The shared import policy delivers the last exchange and retains earlier exchanges in
+/// storage for gap loading.
 #[test]
 fn only_the_last_exchange_is_delivered_and_the_rest_waits_behind_the_gap() {
     let scratch = tempfile::tempdir().unwrap();
@@ -695,7 +657,6 @@ fn only_the_last_exchange_is_delivered_and_the_rest_waits_behind_the_gap() {
     .unwrap();
     cp.deliver_shim_message(done()).unwrap();
 
-    // All four are in the store, in the order they were said.
     assert_eq!(
         labels(&cfg),
         vec![
@@ -707,8 +668,8 @@ fn only_the_last_exchange_is_delivered_and_the_rest_waits_behind_the_gap() {
             "resumed",
         ]
     );
-    // Two of them were delivered, and so was the boundary that explains them:
-    // the rest is behind the phone's own gap marker.
+    // Deliver only the final exchange and boundary, leaving earlier sequences available
+    // through history.
     let delivered: Vec<String> = link
         .bodies("trace")
         .iter()
@@ -737,8 +698,7 @@ fn only_the_last_exchange_is_delivered_and_the_rest_waits_behind_the_gap() {
     );
 }
 
-/// A period that ends in something nobody answered says so, which is what keeps
-/// a turn the model never replied to from looking answered.
+/// The importer marks a trailing unanswered prompt so the imported period cannot imply a model reply exists.
 #[test]
 fn a_period_ending_in_an_unanswered_prompt_marks_it() {
     let scratch = tempfile::tempdir().unwrap();
@@ -779,16 +739,14 @@ fn a_period_ending_in_an_unanswered_prompt_marks_it() {
         marked[0].pointer("/item/content/0/text").unwrap(),
         "the one nobody answered"
     );
-    // And it is the operator's own words, marked the way `deliver_chat` marks
-    // what they type into the phone.
+    // Preserve operator origin using the same field as phone chat.
     assert_eq!(
         marked[0].get("tunel_origin").and_then(|v| v.as_str()),
         Some("operator")
     );
 }
 
-/// Puts the resident back down between pick-ups, the way a stop does, without
-/// disturbing what the record has learned in the meantime.
+/// Reset only state and stop time between pick-ups, preserving learned bounds and cursors.
 fn stop(cfg: &CpConfig) {
     let mut registry = Registry::load_or_create(&cfg.registry_path).unwrap();
     let mut rec = registry.get(MODEL).expect("registered").clone();

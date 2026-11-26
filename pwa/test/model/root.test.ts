@@ -6,9 +6,9 @@ import {
   rootCardExpired, rootUnanswered, rootNoKey, rootResultDismissed, ROOT_DONE_KEEP, type RootResult,
 } from '../../src/model/root.js';
 
-// Property: a plain word is drawn as itself; anything that could hide an
-// argument boundary or hide characters is drawn as a JSON string with every
-// invisible character written `\uXXXX`. Mutation: dropping the `\uXXXX`
+// Quote arguments that could obscure boundaries or characters. Escape
+// invisible characters as `\uXXXX`.
+// Mutation: dropping the `\uXXXX`
 // branch leaves the bidi override, the zero-width space and the controls raw,
 // and the first, fourth and fifth rows fail.
 test.each([
@@ -68,7 +68,6 @@ test('each outcome has its fixed sentence', () => {
     .toBe('Not run: a deploy is being installed.');
   expect(rootResultSentence(result({ outcome: 'refused', message: 'no updater is set up on this computer' })))
     .toBe('Not run: no updater is set up on this computer.');
-  // Exactly one full stop, whichever way the sender ended it.
   expect(rootResultSentence(result({ outcome: 'refused', message: 'Not run: the updater is busy' })))
     .toBe('Not run: the updater is busy.');
   expect(rootResultSentence(result({ outcome: 'refused', message: 'Not run: the updater is busy..' })))
@@ -89,15 +88,13 @@ test('a result for the card on screen replaces it; one for an older request is d
   expect(rootResultReceived(s, { request_id: 'rr-0', outcome: 'ran', exit_code: 0 }).state).toBe(s);
   const settled = rootResultReceived(s, { request_id: 'rr-1', outcome: 'declined' }).state;
   expect(settled.result?.outcome).toBe('declined');
-  // A newer card starts afresh.
   const next = rootCardReceived(settled, { ...CARD, request_id: 'rr-2' }).state;
   expect(next.result).toBeNull();
   expect(next.card?.request_id).toBe('rr-2');
 });
 
-// Property: a card carries its own deadline, and reaching it with nothing on
-// screen for that card reads exactly as the updater's `expired`. Mutation:
-// return the state unchanged from `rootCardExpired` — the result stays null.
+// Local card expiry must match the updater's `expired` outcome.
+// Mutation: return the state unchanged from `rootCardExpired` — the result stays null.
 test('a card reaching its expires_at reads as expired; an answered or replaced one does not', () => {
   const t = rootCardReceived(initialRoot, CARD);
   expect(t.effects).toEqual([{ kind: 'expire-root-card', request_id: 'rr-1', expires_at: 2 }]);
@@ -111,14 +108,14 @@ test('a card reaching its expires_at reads as expired; an answered or replaced o
   expect(rootCardExpired(newer, 'rr-1').state).toBe(newer);
 });
 
-// Property: an answer nobody answered frees Approve and Decline again, for
-// the card it was sent for only.
+// An unanswered decline must unlock only the card it was sent for, allowing
+// another Approve or Decline attempt.
 test('an unanswered decline lets the card be answered again', () => {
   const sent = rootDeclining(rootCardReceived(initialRoot, CARD).state);
   expect(sent.inFlight).toBe(true);
   expect(rootUnanswered(sent, 'rr-1')).toMatchObject({ inFlight: false, verifying: false });
   expect(rootUnanswered(sent, 'rr-other')).toBe(sent);
-  // A failed send that was mid-unwrap is not left checking.
+  // A send failure during PIN unwrap must also clear verification state.
   expect(rootSendFailed(rootApproving(sent))).toMatchObject({ inFlight: false, verifying: false });
 });
 
@@ -164,7 +161,6 @@ test('a green or grey line starts the installed-line clock once, when drawn; a r
   const red = rootResultReceived(card, { request_id: 'rr-1', outcome: 'refused', message: 'Not run: x.' }).state;
   expect(red.timed).toBeNull();
   expect(rootResultDrawn(red).effects).toEqual([]);
-  // A newer card since the clock started is left alone.
   const newer = rootCardReceived(drawn.state, { ...CARD, request_id: 'rr-2' }).state;
   expect(rootResultExpired(newer, 'rr-1')).toBe(newer);
 });
@@ -174,9 +170,9 @@ test('two folders that differ only in a run of spaces are drawn differently', ()
   expect(JSON.parse(displaySafe('/srv/a  b'))).toBe('/srv/a  b');
 });
 
-// Property: a second card under the same id with a different command or
-// folder clears the card and is never drawn, and the id stays refused; the
-// same card again changes nothing; a fresh id is drawn as usual.
+// Reusing an id with changed command or directory must clear the card and
+// retain `distrusted` so neither version can be approved. An identical replay
+// is harmless, while a fresh id remains usable.
 // Mutation: accept the second card as a replacement — `card` is the swapped
 // command.
 test('a request id offered twice with different contents is cleared and refused', () => {
@@ -192,8 +188,8 @@ test('a request id offered twice with different contents is cleared and refused'
   expect(fresh.card?.request_id).toBe('rr-2');
 });
 
-// Property: a missing key and a wrong PIN are separate facts, and trying
-// again clears both.
+// Distinguish a missing key from a wrong PIN so the card can offer the
+// appropriate remedy. A new attempt clears either local error.
 test('no deploy key is not a wrong PIN', () => {
   const s = rootNoKey(rootApproving(rootCardReceived(initialRoot, CARD).state));
   expect(s).toMatchObject({ noKey: true, pinError: false, verifying: false });
@@ -201,29 +197,28 @@ test('no deploy key is not a wrong PIN', () => {
   expect(rootPinFailed(s)).toMatchObject({ noKey: false, pinError: true });
 });
 
-// Property: after an approval went out, only the updater ends the card.
+// Once approval is sent, only an updater result may end the card.
 test('an approved card neither expires on its own clock nor unlocks on a deadline', () => {
   const sent = rootSent(rootApproving(rootCardReceived(initialRoot, CARD).state));
   expect(sent.approvalSent).toBe(true);
   expect(rootCardExpired(sent, 'rr-1').state).toBe(sent);
   expect(rootUnanswered(sent, 'rr-1')).toBe(sent);
-  // A refusal by tunneld means nothing reached the updater: the card is
-  // answerable again, and its own clock applies again.
+  // A `tunneld` refusal means the approval never reached the updater.
+  // Re-enable answering and local expiry in that case.
   const notSent = rootNotSent(sent, 'rr-1', 'n');
   expect(notSent.approvalSent).toBe(false);
   expect(rootCardExpired(notSent, 'rr-1').state.result?.outcome).toBe('expired');
-  // A decline keeps the deadline unlock.
   const declining = rootDeclining(rootCardReceived(initialRoot, CARD).state);
   expect(rootUnanswered(declining, 'rr-1').inFlight).toBe(false);
 });
 
-// The operator, on the first root command: "The card appeared, I slided and
-// entered the pin, but the card was not going away. I force-closed (swiped
-// up) tunel and opened it again. The card was there, I slided and entered the
-// pin again. It said that the card was no longer there."
-//
-// Property: `running` replaces the card with one grey line that has no clock
-// of its own and no ×; the final result replaces it as any result does.
+// On the first root command, the card remained after sliding and entering the PIN.
+// Force-closing by swiping up and reopening restored the card, but repeating the
+// slide and PIN entry was refused because the request was no longer pending.
+// Keeping the approval card after execution starts can invite a repeated
+// approval that is refused after reload. The `running` result must replace
+// the card with an untimed grey line without a dismissal control. Only the
+// final result replaces that line.
 // Mutation: time the running line like the other grey ones — `timed` is set
 // and the clock starts when drawn.
 test('a running result replaces the card with a grey line that nothing on the phone ends', () => {
@@ -235,7 +230,6 @@ test('a running result replaces the card with a grey line that nothing on the ph
   expect(s.result).toEqual({ request_id: 'rr-1', outcome: 'running', message: '' });
   expect(s.timed).toBeNull();
   expect(rootResultDrawn(s).effects).toEqual([]);
-  // Neither the card's own clock nor the answer deadline touches it.
   expect(rootCardExpired(s, 'rr-1').state).toBe(s);
   expect(rootUnanswered(s, 'rr-1')).toBe(s);
   const ran = rootResultReceived(s, { request_id: 'rr-1', outcome: 'ran', exit_code: 0 }).state;
@@ -243,36 +237,33 @@ test('a running result replaces the card with a grey line that nothing on the ph
   expect(ran.timed).toEqual({ request_id: 'rr-1', started: false });
 });
 
-// Property: after a reload the ring replays the card and then the running
-// result, so the line reads running. And a card for a request this phone has
-// seen running is never armed again, even once the line is gone.
+// Replay can deliver the card before `running`. Once running was recorded,
+// later card replays must never restore approval, even after final-result
+// expiry.
 // Mutation: drop the `runningSeen` check in `rootCardReceived` — the card
 // replayed after the line cleared is armed again.
 test('a card for a request seen running is never armed again', () => {
   const replayed = rootCardReceived(initialRoot, CARD).state;
   const running = rootResultReceived(replayed, { request_id: 'rr-1', outcome: 'running', message: '' }).state;
   expect(running.result?.outcome).toBe('running');
-  // The card again (a tunnel restart replays it) keeps the running line.
   const again = rootCardReceived(running, CARD);
   expect(again.state.result?.outcome).toBe('running');
   expect(again.effects).toEqual([]);
-  // The final result, its line put away, then the card once more: nothing.
   const ran = rootResultReceived(running, { request_id: 'rr-1', outcome: 'ran', exit_code: 0 }).state;
   const cleared = rootResultExpired(rootResultDrawn(ran).state, 'rr-1');
   expect(cleared.card).toBeNull();
   const late = rootCardReceived(cleared, CARD);
   expect(late.state.card).toBeNull();
   expect(late.effects).toEqual([]);
-  // A running result that came first (a reconnect's order) also holds.
+  // Reconnect can deliver `running` before its card. Preserve that result.
   const first = rootResultReceived(initialRoot, { request_id: 'rr-1', outcome: 'running', message: '' }).state;
   const thenCard = rootCardReceived(first, CARD).state;
   expect(thenCard.result?.outcome).toBe('running');
-  // A fresh request is drawn as usual.
   expect(rootCardReceived(cleared, { ...CARD, request_id: 'rr-2' }).state.card?.request_id).toBe('rr-2');
 });
 
-// Property: a card that expired on the phone's clock before the replayed
-// running result arrived still ends up reading running.
+// Local expiry can precede the replayed `running` result. The updater's
+// result must replace that local expiry.
 test('a running result replaces an expiry the phone drew from its own clock', () => {
   const card = rootCardReceived(initialRoot, CARD).state;
   const expired = rootCardExpired(card, 'rr-1').state;
@@ -281,13 +272,11 @@ test('a running result replaces an expiry the phone drew from its own clock', ()
   expect(running.timed).toBeNull();
 });
 
-// The operator: "the 'Ran as root. Exit status 0' reappears every time the
-// tunel app is open."
-//
-// Property: a result shown to the end (its clock ran out, or its × was
-// tapped) is remembered, and the card and result a reconnect replays for that
-// request draw nothing; a result for a request this device never saw still
-// draws once; the list is bounded.
+// The successful root result with exit status 0 reappeared every time the app opened.
+// Persist completed result ids to prevent status reappearing every time
+// the app opens. Completion means timeout or dismissal. Suppress card and
+// result replay for those ids, display unseen requests once, and bound the
+// stored list.
 // Mutation: skip the `done` check in `rootResultReceived` — the replayed
 // result is drawn again.
 test('a result shown to the end is not drawn again when it is replayed', () => {
@@ -295,24 +284,21 @@ test('a result shown to the end is not drawn again when it is replayed', () => {
   const ran = rootResultReceived(card, { request_id: 'rr-1', outcome: 'ran', exit_code: 0 }).state;
   const cleared = rootResultExpired(rootResultDrawn(ran).state, 'rr-1');
   expect(cleared.done).toEqual(['rr-1']);
-  // A reload: the remembered list comes back, then the ring replays.
+  // Restore the persisted completed ids before replaying the ring.
   const reloaded = { ...initialRoot, done: cleared.done };
   const replayCard = rootCardReceived(reloaded, CARD);
   expect(replayCard.state.card).toBeNull();
   expect(replayCard.effects).toEqual([]);
   expect(rootResultReceived(replayCard.state, { request_id: 'rr-1', outcome: 'running' }).state.result).toBeNull();
   expect(rootResultReceived(replayCard.state, { request_id: 'rr-1', outcome: 'ran', exit_code: 0 }).state.result).toBeNull();
-  // Red, put away with its ×: the same.
   const red = rootResultReceived(card, { request_id: 'rr-1', outcome: 'refused', message: 'Not run: x.' }).state;
   const putAway = rootResultDismissed(red, 'rr-1');
   expect(putAway.result).toBeNull();
   expect(putAway.done).toEqual(['rr-1']);
-  // Red, not put away: still drawn after a reload.
+  // An undismissed red result remains eligible for display after reload.
   expect(rootResultReceived(initialRoot, { request_id: 'rr-9', outcome: 'refused', message: 'Not run: x.' }).state.result?.outcome)
     .toBe('refused');
-  // A result for a request this device never saw draws once.
   expect(rootResultReceived(reloaded, { request_id: 'rr-2', outcome: 'ran', exit_code: 0 }).state.result?.request_id).toBe('rr-2');
-  // Bounded, newest kept.
   let s = initialRoot;
   for (let i = 0; i < ROOT_DONE_KEEP + 3; i += 1) {
     s = rootResultDismissed(rootResultReceived(s, { request_id: `r${i}`, outcome: 'declined' }).state, `r${i}`);

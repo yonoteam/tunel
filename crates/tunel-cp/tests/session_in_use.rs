@@ -1,9 +1,6 @@
-//! What counts as a session being held by a live harness.
-//!
-//! The check exists to stop a second writer opening a transcript that already
-//! has one. It is best-effort by nature — a harness invoked with a hidden
-//! command line is undetectable — but it must not answer "held" for a process
-//! that merely mentions the id.
+//! Prevent a second transcript writer without treating unrelated processes
+//! mentioning a session id as holders. Processes whose command lines omit
+//! the session id may evade the id-based check.
 
 #[path = "support/group.rs"]
 mod owned_group;
@@ -12,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use tunel_cp::daemon::{session_in_use, HolderRule};
 
-/// Waits until `/proc` shows `child` running the command line under test —
-/// its argv ending in `tail` — rather than the test binary it forked from.
+/// Wait until `/proc` shows the requested argv suffix after exec, rather
+/// than the forked test binary's command line.
 #[track_caller]
 fn exec_shown(child: &Child, tail: &[&str]) {
     let path = format!("/proc/{}/cmdline", child.id());
@@ -36,9 +33,8 @@ fn fake_harness() -> PathBuf {
     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-claude.sh").into()
 }
 
-/// A grep, an editor, a log tail: anything whose command line happens to carry
-/// the id. Reading these as a live session makes a free session unpickable, and
-/// the operator has no way to see why.
+/// A grep, editor or log reader can mention a session id without owning
+/// its transcript. Such mentions must not block pick-up.
 #[test]
 fn a_process_that_merely_mentions_the_session_is_not_holding_it() {
     let session_id = "mentions-only-9c41-not-a-harness";
@@ -60,7 +56,6 @@ fn a_process_that_merely_mentions_the_session_is_not_holding_it() {
     );
 }
 
-/// The case the check is for: the harness itself, resumed onto the session.
 #[test]
 fn the_harness_resumed_onto_a_session_is_holding_it() {
     let session_id = "harness-holds-4b7e-this-session";
@@ -71,8 +66,8 @@ fn the_harness_resumed_onto_a_session_is_holding_it() {
             .arg(session_id)
             .arg("--hold-open"),
     );
-    // `env` execs the interpreter after the first exec, so `/proc` showing
-    // the arguments is not yet the harness: the scan itself is the signal.
+    // The fixture's `env` execs its interpreter in a second exec. Argv
+    // alone is insufficient readiness, so wait for the holder scan to match.
     let held = proto::testing::try_wait("the scan to see the harness holding it", || {
         Ok(session_in_use(session_id, &harness, HolderRule::IdNamed).then_some(()))
     })
@@ -82,8 +77,8 @@ fn the_harness_resumed_onto_a_session_is_holding_it() {
     assert!(held, "the harness holding the session was not detected");
 }
 
-/// A substring of a longer id is a different session. Matching on substrings
-/// makes one session's terminal refuse another's pick-up.
+/// Substring matching would let one session's terminal block pick-up
+/// of another session with a shorter id.
 #[test]
 fn a_session_whose_id_is_a_prefix_of_another_is_not_confused_with_it() {
     let held_id = "prefix-8ad2-long-form-of-the-id";
@@ -95,8 +90,8 @@ fn a_session_whose_id_is_a_prefix_of_another_is_not_confused_with_it() {
             .arg(held_id)
             .arg("--hold-open"),
     );
-    // Seen holding its own id first, so a "not held" below is about the
-    // prefix and not about a harness that has not finished starting.
+    // First establish the full id as held so the prefix assertion cannot
+    // pass merely because the harness has not finished starting.
     proto::testing::wait("the scan to see the harness holding its own id", || {
         Ok(session_in_use(held_id, &harness, HolderRule::IdNamed).then_some(()))
     });
@@ -110,7 +105,6 @@ fn a_session_whose_id_is_a_prefix_of_another_is_not_confused_with_it() {
     );
 }
 
-/// Nothing running means nothing holding it.
 #[test]
 fn a_session_no_process_names_is_free() {
     assert!(!session_in_use(
@@ -120,9 +114,7 @@ fn a_session_no_process_names_is_free() {
     ));
 }
 
-/// A harness binary that is not the configured one is not this control plane's
-/// harness — matching on any executable would make an unrelated tool block a
-/// pick-up.
+/// Matching arbitrary binaries would let unrelated tools block pick-up.
 #[test]
 fn a_different_binary_resumed_onto_the_session_is_not_the_harness() {
     let session_id = "other-binary-71fc-holds-this";
@@ -146,43 +138,28 @@ fn a_different_binary_resumed_onto_the_session_is_not_the_harness() {
     assert!(!held, "an unrelated binary was read as the harness");
 }
 
-// --- The wider rule: an untargeted Codex resume in the resident's directory ---
-//
-// `codex resume` reached through its picker, and `codex resume --last`, put no
-// thread id in argv at all, so the id-naming clause is blind to the ordinary
-// Codex keyboard holder. The wider rule reads those shapes as holders when they
-// are running in the resident's own directory, and it is offered only to
-// `forget` — a deletion nothing can undo. The tests below pin both halves: what
-// it must catch, and the far more expensive thing it must not.
+// Codex picker resumes and `codex resume --last` omit the thread id from
+// argv. Only forget uses `IdNamedOrUntargetedResume`, which treats these
+// processes in the resident's directory as possible holders to prevent
+// irreversible deletion. Pick-up retains the narrower `IdNamed` rule.
 
-/// Only the file name is read from a harness path, so this stands for a Codex
-/// binary without one having to be installed to run these tests.
+/// The scan reads only the binary's filename, so no Codex installation
+/// is required by this fixture.
 fn codex_harness() -> PathBuf {
     PathBuf::from("/usr/local/bin/codex")
 }
 
-/// A thread id in the shape the app-server mints them — the 8-4-4-4-12 form
-/// measured on 24 August 2026.
-///
-/// Built per test rather than shared as a constant, because the scan under test
-/// reads the whole of `/proc`: these tests run concurrently in one binary, and
-/// a single id would let one test's stand-in process answer another test's
-/// question. `tag` separates the tests; the pid separates this run from
-/// anything else on the machine.
+/// The helper uses the 8-4-4-4-12 thread-id shape measured on 24 August 2026.
+/// The scan reads all of `/proc`, so distinct tags isolate tests and the pid
+/// isolates this run from other processes using the fixture.
 fn thread_id(tag: &str) -> String {
     assert_eq!(tag.len(), 4, "a UUID's second group is four hex digits");
     format!("01a030e8-{tag}-7932-93a2-{:012x}", std::process::id())
 }
 
-/// A live process with an exact `argv` and an exact working directory, without
-/// needing a fixture binary per command shape.
-///
-/// `sh <name> <args…>` runs the script `<name>` found in the process's own
-/// working directory, so a file written there called `resume` or `app-server`
-/// lands that word in argv exactly where a real harness puts its subcommand,
-/// and `arg0` supplies the harness's own name. What `/proc` then shows is the
-/// command line under test and nothing else — no `-c`, no script text, none of
-/// the noise a spawning shell would otherwise add.
+/// Run a script named after the subcommand so argv contains `resume` or
+/// `app-server` where Codex places it. Set `arg0` to the harness name without
+/// adding `-c` or script text that could alter the scan's result.
 fn spawn_command(dir: &Path, arg0: &str, verb: &str, args: &[&str]) -> Group {
     use std::os::unix::process::CommandExt as _;
     std::fs::write(dir.join(verb), "sleep 30\n").expect("write the stand-in subcommand");
@@ -202,12 +179,9 @@ fn reap(child: Group) {
     drop(child);
 }
 
-/// **The expensive mistake this rule could make.** The tunnel runs its own
-/// Codex residents as `codex app-server` with the cwd set to exactly the
-/// resident's directory, and resumes them over JSON-RPC rather than argv. A
-/// rule that read "a codex process in this directory" as a holder would match
-/// every one of them, and every Codex pick-up and every Codex forget would be
-/// refused for a reason no operator could see.
+/// Tunel starts `codex app-server` in the resident's directory and resumes
+/// threads by RPC. Treating every Codex process there as a keyboard holder
+/// would incorrectly block pick-up and forget of Tunel's own residents.
 #[test]
 fn the_tunnels_own_codex_resident_is_not_a_holder() {
     let session_id = thread_id("0aa0");
@@ -231,8 +205,6 @@ fn the_tunnels_own_codex_resident_is_not_a_holder() {
     );
 }
 
-/// The shape the wider rule exists for: the common Codex keyboard holder, which
-/// names no thread anywhere in argv.
 #[test]
 fn a_codex_resume_with_last_holds_the_session_under_the_forget_rule() {
     let session_id = thread_id("0bb0");
@@ -262,7 +234,6 @@ fn a_codex_resume_with_last_holds_the_session_under_the_forget_rule() {
     );
 }
 
-/// The other shape that names nothing: `codex resume` with its picker open.
 #[test]
 fn a_bare_codex_resume_holds_the_session_under_the_forget_rule() {
     let session_id = thread_id("0cc0");
@@ -288,8 +259,7 @@ fn a_bare_codex_resume_holds_the_session_under_the_forget_rule() {
     assert!(!under_pickup, "the pick-up rule inherited the wider clause");
 }
 
-/// A resume that names a thread has said which one, and it is not this one.
-/// Reading it as a holder would refuse a forget for a session nobody is in.
+/// An explicitly named different thread must not block forget of this one.
 #[test]
 fn a_codex_resume_on_a_different_thread_is_not_a_holder() {
     let session_id = thread_id("0dd0");
@@ -313,9 +283,8 @@ fn a_codex_resume_on_a_different_thread_is_not_a_holder() {
     );
 }
 
-/// The rule the design refused to write: any running `codex` counting as a
-/// holder. A Codex session in an unrelated directory has nothing to do with
-/// this resident's transcript.
+/// An untargeted resume in an unrelated directory must not block this
+/// resident's forget.
 #[test]
 fn a_codex_resume_in_another_directory_is_not_a_holder() {
     let session_id = thread_id("0ee0");
@@ -339,10 +308,9 @@ fn a_codex_resume_in_another_directory_is_not_a_holder() {
     );
 }
 
-/// The wider clause is Codex's resume grammar, and Claude's is not it. A Claude
-/// keyboard holder always carries the session id (`claude --resume <id>`), so
-/// the id-naming clause already sees it and nothing here needs widening — a
-/// `resume` word in some other tool's argv must not stand in for one.
+/// The untargeted-resume grammar applies only to Codex. Claude's explicit
+/// `--resume <id>` is covered by `IdNamed`, and another tool's `resume`
+/// argument must not count as a Codex holder.
 #[test]
 fn the_untargeted_resume_clause_does_not_apply_to_claude() {
     let session_id = thread_id("0ff0");
@@ -378,10 +346,8 @@ fn the_untargeted_resume_clause_does_not_apply_to_claude() {
     );
 }
 
-/// Clause (a) is untouched by any of this, including for Codex: a thread id
-/// typed out in full is still a holder, and still under both rules. The
-/// UUID-shaped argument that makes the wider clause stand down is the same
-/// argument the id-naming clause matches on.
+/// A UUID argument disables the untargeted-resume clause but must still
+/// match the named-id clause under both holder rules.
 #[test]
 fn a_codex_resume_that_names_this_session_is_a_holder_under_either_rule() {
     let session_id = thread_id("0ab0");

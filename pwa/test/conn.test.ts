@@ -1,21 +1,13 @@
-/**
- * The connection itself (pairing, reconnecting, ranges and gaps) and every
- * request family that has no file of its own.
+/** Test pairing, reconnects, ranges, gaps and request families without a dedicated
+ * suite. Shared paired connections come from `helpers/conn-fixture.ts`.
  *
- * These families have their own file beside this one, over the same fixture
- * (`helpers/conn-fixture.ts`):
- *   - `conn-reads.test.ts`: reading inside a resident's working directory
- *   - `conn-preview.test.ts`: asking for a preview
- *   - `conn-found-transcript.test.ts`: found Claude Code conversations
- *   - `conn-root-card.test.ts`: root cards and their responses
- *   - `conn-harness-model.test.ts`: switching a resident's model
- *   - `conn-launch-models.test.ts`: the launch wheel's models
- * A test for one of those goes in its file, and a new family gets a file of
- * its own rather than a section here.
+ * Keep read, preview, found-transcript, root-card, harness-model and launch-model tests
+ * in their matching `conn-*.test.ts` files. Add a separate file for each new request
+ * family instead of adding to this file.
  */
 import { test, expect, vi, describe, it } from 'vitest';
 import { MAX_IDS_PER_REQUEST } from '../src/model/bulk-removal.js';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import 'fake-indexeddb/auto';
 import { Conn, pairCodeWaitMs, PairRefusedError, type Transport, type ConnEvent } from '../src/conn.js';
 import { TraceCache } from '../src/cache.js';
@@ -33,21 +25,19 @@ import {
   fromB64, ROOT_CARD, SNAP, rootFrame,
 } from './helpers/conn-fixture.js';
 
-// The deploy-key tests here are about signing and refusing, not the
-// derivation, and the real Argon2id was most of this file's time.
-// `deploy-identity.test.ts` keeps the real one.
+// Use fast key derivation for signing and refusal tests. Real Argon2id dominated this
+// file's runtime and remains covered in `deploy-identity.test.ts`.
 vi.mock('@vendor/@noble/hashes/argon2.js', async () => (await import('./helpers/fast-argon2.js')).fastArgon2Module());
 
-// Flush pending microtasks (Promise reactions) without advancing simulated
-// time. Needed after driving a fake transport's onClose synchronously in a
-// test, since resume()'s internal reject -> scheduleReconnect()'s .catch()
-// chain settles over a couple of microtask ticks that fake timers don't
-// step through on their own.
+// Drain promise reactions without advancing fake time after a synchronous transport
+// close. The rejection from `resume()` reaches `scheduleReconnect()` through a catch
+// continuation that fake timers alone do not execute.
 async function flushMicrotasks(n = 5): Promise<void> {
   for (let i = 0; i < n; i++) await Promise.resolve();
 }
 
 const textEnc = new TextEncoder();
+const constants = JSON.parse(readFileSync(new URL('../../crates/proto/tests/constants.json', import.meta.url), 'utf8'));
 
 function dictationConn() {
   const keys = generateDeviceKeys();
@@ -130,7 +120,7 @@ test('heartbeat loss raises the alarm after the timeout', () => {
     connect: () => t, now: () => Date.now(), heartbeatTimeoutMs: 5000,
   });
   conn.on((e) => events.push(e));
-  conn.noteHeartbeat();     // start the watch
+  conn.noteHeartbeat();
   vi.advanceTimersByTime(6000);
   expect(events.some((e) => e.kind === 'heartbeat-lost')).toBe(true);
   conn.dispose();
@@ -138,9 +128,8 @@ test('heartbeat loss raises the alarm after the timeout', () => {
 });
 
 test('a decrypted frame is dispatched and cached', () => {
-  // Build a real paired Session pair (client<->server) so transport crypto is
-  // real. Pairing against a live tunneld is covered by the integration test;
-  // only a Session is needed here.
+  // Exercise transport encryption with real paired sessions. Integration tests cover
+  // the live daemon pairing path.
   const clientKeys = generateDeviceKeys();
   const serverNoisePriv = x25519.utils.randomSecretKey();
 
@@ -163,9 +152,6 @@ test('a decrypted frame is dispatched and cached', () => {
   const events: ConnEvent[] = [];
   conn.on((e) => events.push(e));
 
-  // Wire the already-established (real) Session and transport into the Conn
-  // instance the same way resume()/pair() do once their handshake completes,
-  // then register the transport's onBinary to Conn's private frame dispatcher.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const anyConn = conn as any;
   anyConn.session = clientSession;
@@ -186,15 +172,14 @@ test('a decrypted frame is dispatched and cached', () => {
 });
 
 test('pair() aborts when the responder key does not match the pinned bundle key', async () => {
-  // The responder answers with a real, randomly-generated static key that is
-  // guaranteed not to equal the bundle's pinned key.
+  // Use a random responder key against the all-zero pinned key to force a pin mismatch.
   const clientKeys = generateDeviceKeys();
   const serverStaticPriv = x25519.utils.randomSecretKey();
   const responder = new XXResponder(serverStaticPriv);
 
   const bundle: PairingBundle = {
     token: 'tok',
-    server_pub_hex: '00'.repeat(32), // deliberately wrong pin
+    server_pub_hex: '00'.repeat(32),
     ca_fingerprint: 'fp',
     ws_url: 'wss://example.invalid',
     wg_endpoint: 'wg.example.invalid:51820',
@@ -206,22 +191,20 @@ test('pair() aborts when the responder key does not match the pinned bundle key'
   const conn = new Conn({ keys: clientKeys, cache, connect: () => t });
 
   const p = conn.pair(bundle);
-  // pair() synchronously sends {op:'pair'} (text) then msg1 (binary) before
-  // suspending on the pairing promise, so `sent` is already populated here.
+  // The pairing greeting and message 1 are sent synchronously before the promise
+  // suspends, so the transport already contains them.
   const m1 = sent[1] as Uint8Array;
   responder.readMsg1(m1);
   const m2 = responder.writeMsg2();
   feed(m2);
 
   await expect(p).rejects.toThrow('server key mismatch');
-  // No msg3 (the third binary send) should ever have gone out — the abort
-  // must happen before any key material or PoP is sent to the mismatched peer.
+  // Abort before message 3 so the mismatched responder receives no client static key or
+  // possession proof.
   expect(sent.length).toBeLessThan(3);
 });
 
 test('a live frame after a seq skip emits a non-null gap before it is cached', () => {
-  // Build a real paired Session pair (client<->server), same as the frame
-  // dispatch test above, so transport crypto is real.
   const clientKeys = generateDeviceKeys();
   const serverNoisePriv = x25519.utils.randomSecretKey();
 
@@ -268,7 +251,6 @@ test('a live frame after a seq skip emits a non-null gap before it is cached', (
 });
 
 test('requestRange sends a range_request with the given bounds, and a history reply is dispatched as an event', () => {
-  // Real paired Session pair, same setup as the frame-dispatch test above.
   const clientKeys = generateDeviceKeys();
   const serverNoisePriv = x25519.utils.randomSecretKey();
 
@@ -318,7 +300,6 @@ test('requestRange sends a range_request with the given bounds, and a history re
 });
 
 test('sendStop signs mode: "stop" inside the body, with no mode parameter', () => {
-  // Real paired Session pair, same setup as the requestRange test above.
   const clientKeys = generateDeviceKeys();
   const serverNoisePriv = x25519.utils.randomSecretKey();
 
@@ -352,9 +333,8 @@ test('sendStop signs mode: "stop" inside the body, with no mode parameter', () =
   expect(decoded.frame.type).toBe('stop');
   const body = decoded.frame.body as { payload: string; sig: string };
   const payload = JSON.parse(body.payload) as { mode: string; model_id: string };
-  // The app only ever asks for 'stop' now, but the control plane still reads
-  // a mode, so it is signed regardless — inside the payload so it cannot be
-  // downgraded or escalated in transit.
+  // Sign `mode` even though this app always selects `stop`. The control plane reads the
+  // field, so an unsigned value could change the requested stop operation.
   expect(payload.mode).toBe('stop');
   expect(payload.model_id).toBe('m1');
   expect(typeof body.sig).toBe('string');
@@ -377,21 +357,18 @@ test('auto-reconnect: a live transport closing schedules a backoff reconnect tha
   const events: ConnEvent[] = [];
   conn.on((e) => events.push(e));
 
-  // Simulate an already-live session the same way the frame-dispatch test
-  // injects session/transport, then wire the live transport's close handler
-  // the same way resume() does once its handshake completes (this is the
-  // real private method resume() calls, not test-only logic).
+  // Inject a live session and invoke the real `scheduleReconnect` method to isolate
+  // backoff from handshake setup.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const anyConn = conn as any;
   const live = fakeTransport();
   transports.push(live);
-  connectCalls++; // stands in for the transport resume() would have opened
+  connectCalls++; // Count the injected live transport as the initial resume connection.
   anyConn.pairedState = { serverPubHex: '00'.repeat(32), deviceId: 'dd', wsUrl: 'wss://h/ws' };
   anyConn.session = {};
   anyConn.transport = live.t;
-  // Wire the live transport's close handler the same way resume()'s single
-  // onClose does once the handshake is established (established === true
-  // branch): emit reconnecting, then hand off to scheduleReconnect().
+  // Match the established-session branch of resume: emit reconnecting, then schedule
+  // the retry.
   live.t.onClose(() => {
     anyConn.emit({ kind: 'status', state: 'reconnecting' });
     anyConn.scheduleReconnect();
@@ -402,10 +379,10 @@ test('auto-reconnect: a live transport closing schedules a backoff reconnect tha
   live.drop();
 
   expect(events.some((e) => e.kind === 'status' && e.state === 'reconnecting')).toBe(true);
-  expect(connectCalls).toBe(1); // no new transport until the backoff elapses
+  expect(connectCalls).toBe(1);
 
-  vi.advanceTimersByTime(600); // past the ~500ms initial backoff
-  expect(connectCalls).toBe(2); // resume() re-ran and requested a new transport
+  vi.advanceTimersByTime(600);
+  expect(connectCalls).toBe(2);
 
   conn.dispose();
   vi.useRealTimers();
@@ -441,21 +418,17 @@ test('auto-reconnect: dispose() cancels a pending reconnect so no further transp
 
   live.drop();
   conn.dispose();
-  vi.advanceTimersByTime(20000); // well past the backoff cap
+  vi.advanceTimersByTime(20000);
 
-  expect(connectCalls).toBe(1); // disposed: no reconnect attempt was made
+  expect(connectCalls).toBe(1);
 
   vi.useRealTimers();
 });
 
 test('auto-reconnect: a pre-handshake close (server still down) does not stall the loop — it keeps retrying with growing backoff', async () => {
-  // Regression test for the real resume()->scheduleReconnect() path, not the
-  // whitebox session/transport injection the other reconnect tests use. Prior
-  // to the fix, resume()'s inner promise only settled on handshake success or
-  // a thrown decrypt error; a transport close BEFORE msg2 arrived (server
-  // still down mid-reconnect, exactly the backoff scenario) left the promise
-  // pending forever, so scheduleReconnect()'s .catch() never fired and the
-  // reconnect loop silently died after one failed attempt.
+  // Exercise real `resume()` handshake failure. A transport closing before message 2
+  // must reject its promise so `scheduleReconnect().catch()` can retry. Leaving that
+  // promise pending would stop the loop after one failed reconnect.
   vi.useFakeTimers();
 
   const serverNoisePriv = x25519.utils.randomSecretKey();
@@ -478,7 +451,6 @@ test('auto-reconnect: a pre-handshake close (server still down) does not stall t
 
   const state: PairedState = { serverPubHex, deviceId: 'dd', wsUrl: 'wss://h/ws' };
 
-  // First resume(): complete a REAL IK handshake so it resolves and goes live.
   const p = conn.resume(state);
   expect(connectCalls).toBe(1);
   {
@@ -490,36 +462,33 @@ test('auto-reconnect: a pre-handshake close (server still down) does not stall t
   await p;
   expect(events.some((e) => e.kind === 'status' && e.state === 'live')).toBe(true);
 
-  // Drop the now-live transport: schedules a reconnect, no new transport yet.
   transports[0]!.drop();
   expect(connectCalls).toBe(1);
 
-  // Backoff #1 (~500ms) elapses -> resume() re-runs, opens transport #2.
+  // Advance beyond `backoffStart`. The next two advances exceed its first and second
+  // doublings, respectively, so each expected retry is due.
   await vi.advanceTimersByTimeAsync(600);
   expect(connectCalls).toBe(2);
 
-  // Server is still down: transport #2 closes WITHOUT ever delivering msg2.
+  // Close before message 2 to model a server still unavailable during reconnect.
   transports[1]!.drop();
   await flushMicrotasks();
 
-  // This is the regression: the failed handshake must reject resume()'s
-  // promise so scheduleReconnect()'s .catch() doubles the backoff (~1000ms)
-  // and reschedules — proving the loop does NOT stall after one failure.
+  // Handshake rejection must trigger the reconnect catch continuation and the doubled
+  // backoff. Otherwise no third transport would open.
   await vi.advanceTimersByTimeAsync(1100);
   expect(connectCalls).toBe(3);
 
-  // And again: another pre-handshake close must keep the loop going (~2000ms).
   transports[2]!.drop();
   await flushMicrotasks();
   await vi.advanceTimersByTimeAsync(2100);
   expect(connectCalls).toBe(4);
 
-  // dispose() must stop further reconnects even if a retry is in flight.
   conn.dispose();
   transports[3]!.drop();
   await flushMicrotasks();
   await vi.advanceTimersByTimeAsync(20000);
-  expect(connectCalls).toBe(4); // frozen: no reconnect attempted after dispose()
+  expect(connectCalls).toBe(4);
 
   vi.useRealTimers();
 });
@@ -528,8 +497,6 @@ function histFrame(seq: number): Frame {
   return { v: 1, channel: 'trace/m1', seq, ts: 1000 + seq, type: 'trace', content_type: 'application/json', body: { text: `step ${seq}` } };
 }
 
-/** One piece of a record too large for a single frame, at `seq`, told apart
- *  from its siblings by `part` of `parts`. */
 function pieceFrame(channel: string, seq: number, chunk: string, part: number, parts: number): Frame {
   return {
     v: 1, channel, seq, ts: 1000 + seq, type: 'trace', content_type: 'application/json',
@@ -542,26 +509,24 @@ test('expanding a gap walks it page by page until the whole range is back', () =
   const reader = clientReader(sent, serverSession);
   conn.subscribe('trace/m1', 'live');
 
-  // The server can only answer part of a long range in one message: its
-  // transport fails on anything over 64KiB, so a busy model's history comes
-  // back in pieces.
+  // The transport rejects messages over 64KiB, so a long history range must be returned
+  // in several pages.
   serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 2, missing_to: 10 });
   conn.expandGap('trace/m1');
 
   let asked = reader.rangeRequests();
   expect(asked.length).toBe(1);
-  // Half-open, matching the server: an inclusive `to` would leave the last
-  // frame of every gap permanently unfetchable.
+  // Use a half-open end matching the server. Passing the inclusive gap end unchanged
+  // would omit its last frame.
   expect(asked[0]).toEqual({ from_seq: 2, to_seq: 11 });
 
   serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: [histFrame(2), histFrame(3), histFrame(4)] });
 
-  // The rest is asked for without another tap: the user asked for the gap,
-  // not for a page of it.
+  // Continue automatically because expanding the whole gap requests all pages, not one
+  // server response.
   asked = reader.rangeRequests();
   expect(asked.length).toBe(2);
   expect(asked[1]).toEqual({ from_seq: 5, to_seq: 11 });
-  // And the marker shrinks to what is still missing rather than vanishing.
   const narrowed = events.filter((e) => e.kind === 'gap').at(-1);
   expect(narrowed).toEqual({ kind: 'gap', channel: 'trace/m1', from: 5, to: 10, count: 6 });
 
@@ -583,7 +548,6 @@ test('a history reply that brings nothing back closes the gap instead of asking 
   conn.expandGap('trace/m1');
   expect(reader.rangeRequests().length).toBe(1);
 
-  // Whatever was in that range is not on the server any more.
   serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: [] });
 
   expect(reader.rangeRequests().length).toBe(1);
@@ -591,10 +555,8 @@ test('a history reply that brings nothing back closes the gap instead of asking 
   conn.dispose();
 });
 
-// A record too large for one frame arrives as several frames sharing one
-// sequence, told apart by `part`. Nothing above `rejoin` should see the
-// pieces: the app must be handed one whole record, not three fragments each
-// carrying a `chunk`.
+// Multipart records share a sequence and differ by `part`. Emit only the rejoined
+// record above `rejoin`, rather than exposing separate chunk bodies to the app.
 test('rejoins a record delivered in pieces and emits it once', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   conn.subscribe('trace/m-01', 'live');
@@ -608,7 +570,6 @@ test('rejoins a record delivered in pieces and emits it once', () => {
   });
 
   const frames = events.filter((e) => e.kind === 'frame').map((e) => (e as { frame: Frame }).frame);
-  // One record reaches the app, not three, and it is the record that was sent.
   expect(frames).toHaveLength(1);
   expect(frames[0]!.seq).toBe(5);
   expect(frames[0]!.body).toEqual(body);
@@ -616,20 +577,16 @@ test('rejoins a record delivered in pieces and emits it once', () => {
   conn.dispose();
 });
 
-// The walk cursor is (seq, part): a history page that stops mid-record must
-// resume inside that same sequence, not step past it. `advanceGap` is what
-// carries that — asking for the sequence after it would lose the rest of the
-// record permanently, since the server's contract is that an incomplete set
-// in the buffer means "more is coming", not "some was lost".
+// Resume history with `(seq, part)` when a page ends inside a record. Advancing to the
+// next sequence would permanently skip remaining parts because an incomplete buffer
+// means more parts are still expected.
 test('does not advance past a record whose pieces it has not all seen', () => {
   const { conn, sent, feed, serverSession } = pairedConn();
   const reader = clientReader(sent, serverSession);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (conn as any).noteGap('trace/m-01', 5, 9);
-  // The walk has to be started, not merely the span known: a reply against a
-  // gap nobody asked about is somebody else's delivery and is ignored, so
-  // without this the page below would never reach `advanceGap` at all and the
-  // resume cursor this test is about would never be computed.
+  // Start the fetch so the history page reaches `advanceGap`. A reply for an idle gap
+  // is ignored and would never exercise the part cursor.
   conn.expandGap('trace/m-01');
 
   serverSend(feed, serverSession, {
@@ -637,26 +594,21 @@ test('does not advance past a record whose pieces it has not all seen', () => {
     frames: [pieceFrame('trace/m-01', 5, '{"a":', 0, 2)],
   });
 
-  // The next ask resumes inside seq 5, not at 6 — asking for 6 would lose the
-  // rest of this record permanently.
   expect(reader.lastRangeRequest()).toEqual({
     op: 'range_request', channel: 'trace/m-01', from_seq: 5, to_seq: 10, from_part: 1,
   });
   conn.dispose();
 });
 
-/** The history frames for a whole span, oldest first. */
 function histFrames(from: number, to: number): Frame[] {
   const out: Frame[] = [];
   for (let s = from; s <= to; s += 1) out.push(histFrame(s));
   return out;
 }
 
-// The marker offers two choices, and "a bit more" has to mean a bit more: a
-// conversation of a thousand records is megabytes through the tunnel for a tap
-// that meant one screenful. A bounded ask takes the *newest* end of the span,
-// because that is the end the reader is at — the marker sits immediately above
-// the records already on screen.
+// Bounded expansion fetches the newest missing records nearest the visible tail.
+// Fetching an entire long conversation could transfer megabytes for a tap requesting
+// only another screenful.
 test('a bounded expansion asks for the newest page of a gap and stops there', () => {
   const { conn, events, sent, feed, serverSession } = pairedConn();
   const reader = clientReader(sent, serverSession);
@@ -671,20 +623,16 @@ test('a bounded expansion asks for the newest page of a gap and stops there', ()
 
   serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: histFrames(401, 500) });
 
-  // No second request: the walk stops where it was told to, rather than
-  // draining the rest of the conversation page by page.
   asked = reader.rangeRequests();
   expect(asked.length).toBe(1);
-  // And the marker stays, naming exactly what is still older.
   expect(events.filter((e) => e.kind === 'gap').at(-1))
     .toEqual({ kind: 'gap', channel: 'trace/m1', from: 1, to: 400, count: 400 });
   expect(events.some((e) => e.kind === 'gap-closed')).toBe(false);
   conn.dispose();
 });
 
-// The server pages a reply to what one message can carry, so the hundred asked
-// for can come back as two replies. The bound is on what the operator asked
-// for, not on how many replies it takes to deliver it.
+// The record limit applies across server pages. A bounded request may need multiple
+// replies because each reply must fit the transport limit.
 test('a bounded expansion finishes its own page when the server answers in parts', () => {
   const { conn, events, sent, feed, serverSession } = pairedConn();
   const reader = clientReader(sent, serverSession);
@@ -697,9 +645,9 @@ test('a bounded expansion finishes its own page when the server answers in parts
   let asked = reader.rangeRequests();
   expect(asked.length).toBe(2);
   expect(asked[1]).toEqual({ from_seq: 451, to_seq: 501 });
-  // Nothing is announced part-way: what is missing is still the older span
-  // plus whatever of this page has not landed, and the marker can only count
-  // one of them.
+  // Defer gap announcements until the bounded range finishes. Mid-fetch missing records
+  // consist of both the older remainder and the current range, which one marker cannot
+  // count separately.
   expect(events.filter((e) => e.kind === 'gap').at(-1))
     .toEqual({ kind: 'gap', channel: 'trace/m1', from: 1, to: 500, count: 500 });
 
@@ -712,10 +660,8 @@ test('a bounded expansion finishes its own page when the server answers in parts
   conn.dispose();
 });
 
-// A record too large for one frame arrives as several frames sharing one
-// sequence. A bounded walk that stopped between them would leave that record
-// half-fetched forever — nothing else ever comes back for it — so the piece
-// resume runs whether or not the walk is bounded.
+// Finish split records even during bounded expansion. Stopping between their parts
+// would leave them incomplete with no later request to fetch the rest.
 test('a bounded expansion still finishes a record its page stopped inside', () => {
   const { conn, sent, feed, serverSession } = pairedConn();
   const reader = clientReader(sent, serverSession);
@@ -738,14 +684,10 @@ test('a bounded expansion still finishes a record its page stopped inside', () =
   conn.dispose();
 });
 
-// A reply is only this walk's next page while a walk is running, and a live
-// frame is not an answer about that either way. Opening a long session is
-// where the two meet: the truncation marker draws the control before the
-// tail's own records have landed, so a tap can start a walk and the first tail
-// record then arrives as a live frame past a cursor still at zero. Re-noting
-// the span as an idle gap there makes the walk's own next page read as
-// somebody else's delivery, and the walk stops after one server page with the
-// marker unchanged.
+// A truncation marker can be tapped before its live tail arrives. The first live tail
+// frame then detects the gap again from a zero cursor. Preserve the active fetch when
+// updating that gap or its next history page will be ignored and fetching will stop
+// after one page.
 test('a live frame revealing a gap does not stop a walk already running', () => {
   const { conn, sent, feed, serverSession } = pairedConn();
   const reader = clientReader(sent, serverSession);
@@ -754,27 +696,21 @@ test('a live frame revealing a gap does not stop a walk already running', () => 
   conn.expandGap('trace/m1');
   expect(reader.rangeRequests().length).toBe(1);
 
-  // The tail, arriving after the tap: its first record is far past anything
-  // cached, so gap detection announces the same span all over again.
+  // Deliver the tail after the tap to trigger another announcement of the missing span
+  // while a fetch is active.
   serverSend(feed, serverSession, { op: 'frame', frame: histFrame(501) });
 
-  // The page this walk asked for, answered.
   serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: histFrames(1, 200) });
 
-  // And the walk carries on rather than stalling on its own first page.
   const asked = reader.rangeRequests();
   expect(asked.length).toBe(2);
   expect(asked[1]).toEqual({ from_seq: 201, to_seq: 501 });
   conn.dispose();
 });
 
-// The same interleaving as above, but against a *bounded* walk, which is the
-// one that has something set aside. A tap on "load a bit more" leaves the older
-// part of the span in `rest`; a live frame arriving before the page comes back
-// re-announces the span, and if that announcement forgets `rest` the walk
-// finishes believing it drained everything. The marker then vanishes with
-// hundreds of records still missing and nothing on screen admitting it — the
-// app looks complete while lying, which is worse than a visible gap.
+// Preserve `rest` when a live frame updates a bounded fetch's gap. Losing that older
+// remainder would remove the marker after the requested page even though older records
+// are still missing.
 test('a live frame arriving mid-walk does not drop what a bounded ask set aside', () => {
   const { conn, events, sent, feed, serverSession } = pairedConn();
   const reader = clientReader(sent, serverSession);
@@ -784,38 +720,31 @@ test('a live frame arriving mid-walk does not drop what a bounded ask set aside'
   conn.expandGap('trace/m1', 100);
   expect(reader.rangeRequests()).toEqual([{ from_seq: 401, to_seq: 501 }]);
 
-  // The tail, arriving after the tap: its first record is past anything cached,
-  // so gap detection announces the whole missing span all over again.
+  // Deliver the tail after the tap to trigger another announcement of the missing span
+  // while a fetch is active.
   serverSend(feed, serverSession, { op: 'frame', frame: histFrame(501) });
 
-  // The page the tap asked for, answered in full.
   serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: histFrames(401, 500) });
 
-  // The hundred asked for are here; the four hundred older ones are not, and
-  // the marker still says so.
   expect(events.some((e) => e.kind === 'gap-closed')).toBe(false);
   expect(events.filter((e) => e.kind === 'gap').at(-1))
     .toEqual({ kind: 'gap', channel: 'trace/m1', from: 1, to: 400, count: 400 });
 
-  // And it is a marker that works, not one that merely shows: tapping it asks
-  // the server for exactly the span it names.
+  // Verify the retained marker can request its missing range, rather than only display
+  // its count.
   conn.expandGap('trace/m1');
   expect(reader.rangeRequests().at(-1)).toEqual({ from_seq: 1, to_seq: 401 });
   conn.dispose();
 });
 
-// A record too large for one frame arrives as several sharing one sequence, and
-// a page can stop between them: the walk's cursor is then `(seq, part)`, not a
-// sequence alone. A live frame re-announcing the same span must not reset the
-// part half of that cursor — the next ask would step back to the first piece of
-// a record whose later pieces are already held.
+// Preserve both sequence and part cursor when live traffic updates an active gap.
+// Resetting the part cursor would request already-buffered initial parts again.
 test('a live frame arriving mid-record does not reset the walk\'s piece cursor', () => {
   const { conn, cache, sent, feed, serverSession } = pairedConn();
   const reader = clientReader(sent, serverSession);
   conn.subscribe('trace/m1', 'live');
-  // Records up to 100 are already held, so a live frame later on reveals a span
-  // starting at 101 — the same sequence the walk below stops inside, which is
-  // what makes the part cursor meaningful across the re-announcement.
+  // Seed sequence 100 so the next detected gap starts at 101, the record whose part
+  // cursor must be preserved across the announcement.
   cache.append(histFrame(100));
   serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 101, missing_to: 500 });
 
@@ -824,7 +753,6 @@ test('a live frame arriving mid-record does not reset the walk\'s piece cursor',
     op: 'range_request', channel: 'trace/m1', from_seq: 101, to_seq: 501, from_part: 0,
   });
 
-  // The page stops inside record 101, so the walk's cursor is now part 1 of it.
   serverSend(feed, serverSession, {
     op: 'history', channel: 'trace/m1',
     frames: [pieceFrame('trace/m1', 101, '{"a":', 0, 2)],
@@ -833,11 +761,8 @@ test('a live frame arriving mid-record does not reset the walk\'s piece cursor',
     op: 'range_request', channel: 'trace/m1', from_seq: 101, to_seq: 501, from_part: 1,
   });
 
-  // A live record lands while that page is still out.
   serverSend(feed, serverSession, { op: 'frame', frame: histFrame(600) });
 
-  // Tapping the marker resumes where the walk actually is — inside record 101,
-  // at the piece after the one already held — rather than at its first piece.
   conn.expandGap('trace/m1');
   expect(reader.lastRangeRequest()).toEqual({
     op: 'range_request', channel: 'trace/m1', from_seq: 101, to_seq: 600, from_part: 1,
@@ -845,8 +770,8 @@ test('a live frame arriving mid-record does not reset the walk\'s piece cursor',
   conn.dispose();
 });
 
-// The second choice on the marker. What a bounded ask set aside is a gap like
-// any other afterwards, so asking for all of it walks it to the end.
+// The older remainder after bounded expansion must still support fetching the entire
+// range.
 test('after a bounded expansion, asking for everything walks what is left', () => {
   const { conn, events, sent, feed, serverSession } = pairedConn();
   const reader = clientReader(sent, serverSession);
@@ -886,8 +811,6 @@ test('a stop is pending until its own ack lands, and the outcome is reported', (
   const nonce = conn.sendStop('m1');
   expect(events).toContainEqual({ kind: 'stop', modelId: 'm1', nonce, mode: 'stop', state: 'pending' });
 
-  // An ack for somebody else's stop resolves nothing: the nonce is what ties
-  // an answer to the request that asked for it.
   serverSend(feed, serverSession, { op: 'frame', frame: ackFrame('someone-elses', 'stopped') });
   expect(events.filter((e) => e.kind === 'stop').length).toBe(1);
 
@@ -905,11 +828,10 @@ test('a stop that is never acknowledged becomes visibly unacknowledged', () => {
   const nonce = conn.sendStop('m1');
   vi.advanceTimersByTime(60_000);
 
-  // The control plane goes to real lengths never to drop a stop_ack, because
-  // the phone reads its absence as the kill switch being down. That has to
-  // reach the user as a stated outcome, not as a spinner that never stops.
+  // A missing stop acknowledgement leaves kill status uncertain. End pending state with
+  // an explicit unacknowledged outcome so the operator is not left with an indefinite
+  // spinner.
   expect(events).toContainEqual({ kind: 'stop', modelId: 'm1', nonce, mode: 'stop', state: 'unacknowledged' });
-  // And an ack arriving after the deadline does not quietly resurrect it.
   expect(events.filter((e) => e.kind === 'stop' && e.state === 'acknowledged').length).toBe(0);
   conn.dispose();
   vi.useRealTimers();
@@ -927,12 +849,8 @@ test('each failing outcome is reported rather than swallowed', () => {
   }
 });
 
-// A malformed stop_ack must be ignored outright, not partly applied — the
-// nonce here matches a real pending stop, so `pendingStops.get(nonce)` would
-// succeed if the body reached that far, which is what makes this a real
-// exercise of `parseAck` rather than something the old `?? 'unknown'` cast
-// would also have caught. A regression here would show up as an
-// `acknowledged` event carrying a `result` that is not a string.
+// Use a real pending nonce with an invalid result so `parseAck` must reject before
+// consuming the entry. Otherwise an acknowledged event could carry a non-string result.
 test('a stop_ack whose result is not a string is ignored, and the stop is still genuinely pending', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   const nonce = conn.sendStop('m1');
@@ -947,9 +865,7 @@ test('a stop_ack whose result is not a string is ignored, and the stop is still 
   });
   expect(events.filter((e) => e.kind === 'stop' && e.state === 'acknowledged').length).toBe(0);
 
-  // Not silently resolved either: a well-formed ack for the same nonce still
-  // lands, which it could not if the malformed one had already consumed the
-  // pending entry.
+  // A valid later receipt proves the invalid one did not consume the pending stop.
   serverSend(feed, serverSession, { op: 'frame', frame: ackFrame(nonce, 'stopped') });
   expect(events).toContainEqual({
     kind: 'stop', modelId: 'm1', nonce, mode: 'stop', state: 'acknowledged', result: 'stopped',
@@ -971,21 +887,20 @@ function launchAckFrame(body: unknown): Frame {
   };
 }
 
+// Browse is an unsigned read, like file reads and device listings. It does not grant
+// process or filesystem write authority.
 test('sendBrowse asks for a path on the control channel, unsigned', () => {
   const { conn, sent, serverSession } = pairedConn();
   conn.sendBrowse('/a/b');
   const frame = lastSentFrame(sent, serverSession);
   expect(frame.channel).toBe('control');
   expect(frame.type).toBe('browse');
-  // The path, plus the token its listing has to come back with.
   expect(frame.body).toEqual({ path: '/a/b', nonce: expect.any(String) });
-  // Unsigned, in the same class as chat: it is a read.
   expect(JSON.stringify(frame.body)).not.toContain('sig');
   conn.dispose();
 });
 
-// The client is never told where the root is, so it must be able to ask for it
-// without naming one.
+// An empty browse path requests the root before a listing has supplied its actual path.
 test('sendBrowse with an empty path asks for the root', () => {
   const { conn, sent, serverSession } = pairedConn();
   conn.sendBrowse('');
@@ -993,12 +908,10 @@ test('sendBrowse with an empty path asks for the root', () => {
   conn.dispose();
 });
 
-/** Every `browse` frame sent so far, in order.
- *
- *  The session's cipher state advances with every message, so each one may be
- *  decrypted exactly once and in order — reaching straight for the newest
- *  frame the way `lastSentFrame` does works only while a test sends one thing.
- *  These tests send two browses and need both. */
+/** Decrypt every message exactly once and in order because session cipher state advances
+ * per message. Unlike a single-send `lastSentFrame` call, these tests must decode both
+ * browse requests.
+ */
 function browseFrames(
   sent: (Uint8Array | string)[],
   session: { decrypt(b: Uint8Array): Uint8Array },
@@ -1013,12 +926,8 @@ function browseFrames(
   return out;
 }
 
-// A directory read happens on a worker thread over a filesystem that can be
-// slow, so two folder taps in quick succession can be answered in either
-// order. Without a token on the request there is nothing in the reply that
-// says which tap it answers, and the app applied whichever arrived last: the
-// first folder's refusal landing on the second folder's screen, telling the
-// operator something untrue about where they are.
+// Filesystem worker replies can arrive out of order after rapid folder taps. Correlate
+// replies so the first folder's late refusal cannot replace the second folder's screen.
 test('a listing for a folder the operator has already left does not land on the one they are on', () => {
   const { conn, events, sent, feed, serverSession } = pairedConn();
   conn.sendBrowse('/a');
@@ -1028,12 +937,10 @@ test('a listing for a folder the operator has already left does not land on the 
   expect(typeof nonces[0]).toBe('string');
   expect(nonces[1]).not.toBe(nonces[0]);
 
-  // The second tap is answered first — the operator is now looking at /b.
   serverSend(feed, serverSession, {
     op: 'frame',
     frame: listingFrame({ path: '/b', parent: '/', entries: [], nonce: nonces[1] }),
   });
-  // Then the first tap's answer arrives, and it is a refusal.
   serverSend(feed, serverSession, {
     op: 'frame',
     frame: listingFrame({
@@ -1047,9 +954,8 @@ test('a listing for a folder the operator has already left does not land on the 
   conn.dispose();
 });
 
-// The same rule from the other side: the control channel is shared, so a
-// listing served for another phone's browse carries that phone's token and
-// answers nothing this device asked for.
+// A listing carrying another device's nonce must not settle this device's browse or
+// replace its current folder.
 test('a listing carrying a token this device never sent is ignored', () => {
   const { conn, events, sent, feed, serverSession } = pairedConn();
   conn.sendBrowse('/a');
@@ -1060,8 +966,8 @@ test('a listing carrying a token this device never sent is ignored', () => {
   });
   expect(events.some((e) => e.kind === 'listing')).toBe(false);
 
-  // And the browse this device is actually waiting for is still outstanding:
-  // it could not be, if the stray listing had consumed it.
+  // Apply the current request's answer afterwards to verify the unrelated nonce did not
+  // consume it.
   serverSend(feed, serverSession, {
     op: 'frame',
     frame: listingFrame({
@@ -1072,10 +978,8 @@ test('a listing carrying a token this device never sent is ignored', () => {
   conn.dispose();
 });
 
-// The correlation is additive, so it must not be required. A control plane
-// that predates it echoes nothing, and a client that insisted on a token
-// would show a blank browse screen for the whole window where a phone is
-// newer than the server it is talking to.
+// Accept legacy listings without a nonce. Requiring the additive correlation field
+// would leave browsing blank when the phone is newer than the control plane.
 test('a listing from a control plane that predates the token is still applied', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   conn.sendBrowse('/a');
@@ -1101,10 +1005,9 @@ test('sendLaunch signs the action, the path, the create flag and the harness', (
   conn.dispose();
 });
 
-// The harness rides inside the signed payload, beside the action, the path and
-// the create flag. A launch starts a process with write authority over a
-// directory; a harness read from bytes nobody signed is a harness an attacker
-// chooses.
+// Sign the chosen harness because launch grants a process write access to the
+// directory. Reading an unsigned harness field would allow the process choice to be
+// substituted.
 test('sendLaunch puts the chosen harness inside the bytes it signs', () => {
   const { conn, sent, serverSession } = pairedConn();
   const nonce = conn.sendLaunch('/srv/p', false, 'codex', 'Resident', false);
@@ -1118,9 +1021,8 @@ test('sendLaunch puts the chosen harness inside the bytes it signs', () => {
   conn.dispose();
 });
 
-// A name is optional: the server calls a launch that names none after its
-// folder. A blank field leaves the key out of the signed bytes altogether, so
-// it reads as "no name" on any server rather than as an empty name to refuse.
+// Omit a blank name so the server selects the folder-based default. Sending an empty
+// name could be rejected by servers that distinguish it from absence.
 test('sendLaunch leaves a blank name out of the payload it signs', () => {
   for (const blank of ['', '   ']) {
     const { conn, sent, serverSession } = pairedConn();
@@ -1144,9 +1046,8 @@ test('sendLaunch trims the name it signs', () => {
 });
 
 test('sendLaunch names the harness inside the payload rather than beside it', () => {
-  // The frame body carries only the payload and its signature. A `harness`
-  // key out here would be one the signature does not cover, and the control
-  // plane reading that one is the whole failure this guards.
+  // Keep the harness inside the signed payload. A duplicate envelope field would be
+  // unsigned and unsafe for the control plane to use.
   const { conn, sent, serverSession } = pairedConn();
   conn.sendLaunch('/srv/p', false, 'codex', 'Resident', false);
   const body = lastSentFrame(sent, serverSession).body as Record<string, unknown>;
@@ -1186,8 +1087,8 @@ test('a listing frame becomes a listing event', () => {
   conn.dispose();
 });
 
-// A listing carries the root it resolved against and how many residents are
-// already in the directory being looked at, not just what its children hold.
+// Preserve the resolved root and current-directory resident count in addition to
+// child-directory counts.
 test('a listing carries the root and what is running where we are looking', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   serverSend(feed, serverSession, {
@@ -1206,9 +1107,8 @@ test('a listing carries the root and what is running where we are looking', () =
   conn.dispose();
 });
 
-// root and here_sessions are additive: a server that predates them must not
-// have its listing rejected or reshaped into something with fabricated
-// values for fields it never sent.
+// Keep missing `root` and `here_sessions` absent for older servers. Do not reject the
+// listing or fabricate values.
 test('a listing from a server that predates root and here_sessions omits them rather than fabricating them', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   serverSend(feed, serverSession, {
@@ -1247,17 +1147,12 @@ test('a listing entry carries a real session count and mtime rather than an occu
   conn.dispose();
 });
 
-// A listing whose `entries` is not an array — exactly what `?? []` used to
-// let straight through — must be refused whole, not handed to the view with
-// a garbage `entries`. This is the handler-level guarantee behind
-// `frame-body.test.ts`'s own coverage of `parseListing`: the wiring, not
-// just the parser, has to actually reject.
+// Reject an invalid listing as a whole through the connection handler. A parser-only
+// test cannot detect the handler bypassing validation.
 //
-// The `error` assertion here is a contract on what `Conn` puts out, and that
-// is all it is worth on its own — this event was emitted for a while with
-// nothing in the app consuming it, so the refusal reached the user as
-// nothing at all. What the *screen* does with it is asserted in
-// `app-notify.test.ts`, where the app's own dispatcher is driven.
+// This test verifies error emission. The real screen response is checked in
+// `app-notify.test.ts`, because emitting an error alone cannot detect the app
+// discarding it.
 test('a listing whose entries is not an array is refused, not partly applied', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   serverSend(feed, serverSession, {
@@ -1265,9 +1160,8 @@ test('a listing whose entries is not an array is refused, not partly applied', (
     frame: listingFrame({ path: '/x', parent: null, entries: 'not an array' }),
   });
   expect(events.some((e) => e.kind === 'listing')).toBe(false);
-  // `about` is what tells the app this belongs on the folder the user tapped
-  // rather than on the session list — the server reports unrelated things
-  // through the same event kind.
+  // The `about` tag routes this error to the requested folder. Other errors use the
+  // same event kind without identifying a listing failure.
   expect(events).toContainEqual({
     kind: 'error', message: 'a listing could not be read: entries must be an array', about: 'listing',
   });
@@ -1279,7 +1173,6 @@ test('a launch is pending until its own ack lands, and carries the new model id'
   const nonce = conn.sendLaunch('/a/new', true, 'claude-code', 'Resident', false);
   expect(events).toContainEqual({ kind: 'launch', nonce, state: 'pending' });
 
-  // An ack for somebody else's launch resolves nothing.
   serverSend(feed, serverSession, {
     op: 'frame',
     frame: launchAckFrame({ nonce: 'someone-elses', result: 'started', model_id: 'mX' }),
@@ -1310,9 +1203,8 @@ test('a refused launch reports the server’s own reason', () => {
   conn.dispose();
 });
 
-// A launch the server never answers must be reported as its own outcome. A
-// spinner that never stops tells the user nothing about whether a resident is
-// now running.
+// Report unanswered launch explicitly so an indefinite spinner cannot imply the
+// resident is still starting.
 test('a launch that is never acknowledged becomes visibly unacknowledged', () => {
   vi.useFakeTimers();
   const { conn, events } = pairedConn();
@@ -1324,9 +1216,8 @@ test('a launch that is never acknowledged becomes visibly unacknowledged', () =>
   vi.useRealTimers();
 });
 
-// Same guarantee as the stop_ack test above, for launch_ack: a `model_id`
-// of the wrong type is rejected outright rather than passed through, even
-// though the nonce matches a real pending launch.
+// Use a matching pending nonce with an invalid model id to exercise validation without
+// consuming the launch.
 test('a launch_ack whose model_id is not a string is ignored, and the launch is still pending', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   const nonce = conn.sendLaunch('/a/new', true, 'claude-code', 'Resident', false);
@@ -1354,10 +1245,8 @@ function resumeAckFrame(body: unknown): Frame {
   };
 }
 
-// The mode of a stop is signed for exactly this reason: a field outside the
-// signature can be changed in transit. A resume starts a process with write
-// authority over an existing directory, same as a launch, so it gets the
-// same treatment.
+// Resume starts a process with write authority over an existing directory. Sign its
+// action, resident and prompt to prevent substitution in transit.
 test('a resume is signed, names the model, and carries the prompt inside the signature', () => {
   const { conn, sent, serverSession } = pairedConn();
   const nonce = conn.sendResume('m1', 'carry on with the resolver');
@@ -1388,8 +1277,6 @@ test('a resume is pending until its own ack lands, and the outcome is reported',
   const nonce = conn.sendResume('m1');
   expect(events).toContainEqual({ kind: 'resume', modelId: 'm1', nonce, state: 'pending' });
 
-  // An ack for somebody else's resume resolves nothing: the nonce is what
-  // ties an answer to the request that asked for it.
   serverSend(feed, serverSession, {
     op: 'frame', frame: resumeAckFrame({ model_id: 'm1', nonce: 'someone-elses', result: 'resumed' }),
   });
@@ -1404,8 +1291,8 @@ test('a resume is pending until its own ack lands, and the outcome is reported',
   conn.dispose();
 });
 
-// Same contract as sendLaunch's unacknowledged timeout: a resume the server
-// never answers must be reported as its own outcome, not left as a spinner.
+// Report an unanswered resume explicitly instead of retaining pending status
+// indefinitely.
 test('a resume that is never acknowledged is reported, not left pending forever', () => {
   vi.useFakeTimers();
   const { conn, events } = pairedConn();
@@ -1417,10 +1304,6 @@ test('a resume that is never acknowledged is reported, not left pending forever'
   vi.useRealTimers();
 });
 
-// The control plane's resume ack vocabulary: resumed | not-found |
-// already-running | starting | handing-off | in-use | no-session |
-// unreachable | failed. Every one of them must reach the app as its own
-// event rather than being swallowed or folded into a generic one.
 test('every resume outcome the control plane can send is reported rather than swallowed', () => {
   const outcomes = [
     'resumed', 'not-found', 'already-running', 'starting', 'handing-off', 'in-use', 'no-session',
@@ -1439,7 +1322,6 @@ test('every resume outcome the control plane can send is reported rather than sw
   }
 });
 
-// Same guarantee as the stop_ack test above, for resume_ack.
 test('a resume_ack whose result is not a string is ignored, and the resume is still pending', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   const nonce = conn.sendResume('m1');
@@ -1465,10 +1347,8 @@ function forgetAckFrame(body: unknown): Frame {
   };
 }
 
-// The action lives inside the signature for the same reason a stop's mode
-// does: a field outside it can be changed by anything between here and the
-// control plane, and a forget frees a session's storage — it must not be
-// re-kindable into a stop or a launch in transit.
+// Forget frees session storage. Sign its action so the same payload cannot be applied
+// as a stop or launch.
 test('a forget signs the action inside the payload, so it cannot be re-kinded in transit', () => {
   const { conn, sent, serverSession } = pairedConn();
   const nonce = conn.sendForget('m1');
@@ -1487,8 +1367,6 @@ test('a forget is pending until its own ack lands, and the outcome is reported',
   const nonce = conn.sendForget('m1');
   expect(events).toContainEqual({ kind: 'forget', modelId: 'm1', nonce, state: 'pending' });
 
-  // An ack for somebody else's forget resolves nothing: the nonce is what
-  // ties an answer to the request that asked for it.
   serverSend(feed, serverSession, {
     op: 'frame', frame: forgetAckFrame({ model_id: 'm1', nonce: 'someone-elses', result: 'forgotten' }),
   });
@@ -1508,9 +1386,8 @@ test('a forget is pending until its own ack lands, and the outcome is reported',
   conn.dispose();
 });
 
-// Same contract as sendStop's unacknowledged timeout: a forget that is never
-// answered must not sit as a spinner over a session the user believes is
-// already gone.
+// End pending removal with an unanswered outcome rather than implying the session was
+// removed.
 test('a forget that is never acknowledged becomes visibly unacknowledged', () => {
   vi.useFakeTimers();
   const { conn, events } = pairedConn();
@@ -1522,11 +1399,8 @@ test('a forget that is never acknowledged becomes visibly unacknowledged', () =>
   vi.useRealTimers();
 });
 
-// The control plane's forget ack vocabulary: forgotten | not-found | running |
-// starting | handing-off | in-use | unreachable | busy | failed. `busy` is
-// the control plane answering rather than dropping the request when it has
-// no free worker slot — it and every other word here must reach the app as
-// their own event rather than being folded into a generic failure.
+// Preserve distinct forget outcomes. In particular, `busy` reports exhausted worker
+// slots rather than a dropped request or generic removal failure.
 test('every forget outcome the control plane can send is reported rather than swallowed', () => {
   const outcomes = [
     'forgotten', 'not-found', 'running', 'starting', 'handing-off', 'in-use', 'unreachable', 'busy', 'failed',
@@ -1544,7 +1418,6 @@ test('every forget outcome the control plane can send is reported rather than sw
   }
 });
 
-// Same guarantee as the stop_ack test above, for forget_ack.
 test('a forget_ack whose model_id is not a string is ignored, and the forget is still pending', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   const nonce = conn.sendForget('m1');
@@ -1600,7 +1473,6 @@ test('more_than_max_forget_many_goes_in_several_batches', () => {
   let wireNonce = nonce;
   let sentBefore = sent.length - 1;
   for (let index = 0; index < 3; index += 1) {
-    // Exactly one request is out at a time: one more message per answer.
     expect(sent.length).toBe(sentBefore + 1);
     sentBefore = sent.length;
     const frame = lastSentFrame(sent, serverSession);
@@ -1672,7 +1544,6 @@ test('a batch that goes unanswered settles the whole removal as unanswered and s
     { kind: 'forget-many', modelIds: ids, nonce, state: 'unacknowledged' },
   ]);
   expect(sent).toHaveLength(before);
-  // A late answer to the silent batch settles nothing.
   serverSend(feed, serverSession, {
     op: 'frame', frame: forgetManyAckFrame({ nonce: secondNonce, results: [{ model_id: ids.at(-1)!, result: 'forgotten' }] }),
   });
@@ -1810,10 +1681,9 @@ test('an unanswered native cancellation becomes unacknowledged', () => {
   vi.useRealTimers();
 });
 
-// The bell's write. Unsigned like chat — it is self-affecting, and tunneld
-// takes the device from the Noise session rather than from this body — and
-// carrying no nonce, because the answer is the `notify_state` the server sends
-// back rather than an ack to correlate.
+// Notification writes affect only the session's own device, which `tunneld` derives
+// from Noise. They are unsigned and have no nonce because the reply is the complete
+// `notify_state`, not a correlated acknowledgement.
 test('sendNotify names the session and what it is being set to, unsigned', () => {
   const { conn, sent, serverSession } = pairedConn();
   conn.sendNotify('tunel-2f3a', true);
@@ -1824,16 +1694,13 @@ test('sendNotify names the session and what it is being set to, unsigned', () =>
   expect(on.body).toEqual({ model_id: 'tunel-2f3a', on: true });
   expect(JSON.stringify(on.body)).not.toContain('sig');
 
-  // Off is the same frame with the flag turned over — not a second kind, and
-  // not an omission the server would have to read as false.
   conn.sendNotify('tunel-2f3a', false);
   expect(lastSentFrame(sent, serverSession).body).toEqual({ model_id: 'tunel-2f3a', on: false });
   conn.dispose();
 });
 
-// Nothing is tracked for it: a bell is not a request with an outcome, it is a
-// write whose result arrives as state. A pending map here would be a spinner
-// with nothing to clear it.
+// Notification writes resolve through state updates. A pending request entry would have
+// no acknowledgement to clear it.
 test('sendNotify raises no pending request of its own', () => {
   const { conn, events } = pairedConn();
   conn.sendNotify('tunel-2f3a', true);
@@ -1848,10 +1715,9 @@ function approvalAckFrame(body: unknown): Frame {
   };
 }
 
-// The action lives inside the signature, and the control plane reads it from
-// there: a payload signed for a stop cannot be re-kinded into an answer that
-// lets a tool call run. The decision itself is inside it for the same reason
-// — nothing between here and the resident can turn a decline into an allow.
+// Sign both approval action and decision. An unsigned action could reuse another
+// command's payload as approval, and an unsigned decision could change decline to
+// allow.
 test('a decision signs the action, the request and the decision inside the payload', () => {
   const { conn, sent, serverSession } = pairedConn();
   const nonce = conn.sendApproval('m1', 'r1', { decision: 'decline' });
@@ -1886,9 +1752,8 @@ test('a write-grant answer signs its subtype and correlates the ack to that requ
   conn.dispose();
 });
 
-// The control plane forwards a suggestion only if it equals one the harness
-// itself offered, byte for byte, so anything reshaped on the way out becomes
-// an allow carrying no rule at all.
+// The server compares suggestions as JSON values with harness offers. Preserve their
+// content so a changed suggestion cannot silently become an allow without a rule.
 test('a suggestion goes out exactly as the harness offered it', () => {
   const { conn, sent, serverSession } = pairedConn();
   const offer = { type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'echo:*' }] };
@@ -1898,9 +1763,9 @@ test('a suggestion goes out exactly as the harness offered it', () => {
   conn.dispose();
 });
 
-// Absent rather than empty: the control plane reads an `answer` whose reply is
-// blank as a decline, and ignores `reply` on the other two decisions. A field
-// sent as '' on every decision would be indistinguishable from one meant.
+// Send only decision-specific fields. A blank `answer` reply means decline, while other
+// decisions ignore replies. Sending an empty field indiscriminately would obscure
+// whether an answer was intended.
 test('a decision carries only the fields that decision uses', () => {
   const { conn, sent, serverSession } = pairedConn();
   conn.sendApproval('m1', 'r1', { decision: 'answer', reply: 'Spaces' });
@@ -1922,9 +1787,8 @@ test('a decision is pending until its own ack lands, and the outcome is reported
     kind: 'approval', modelId: 'm1', requestId: 'r1', nonce, state: 'pending',
   });
 
-  // An ack for somebody else's decision resolves nothing — including another
-  // phone's answer to this very request, which must not take the buttons off
-  // a card whose own decision is still out on the wire.
+  // Another phone's response to the same request must not settle this device's pending
+  // decision or remove its card controls.
   serverSend(feed, serverSession, {
     op: 'frame',
     frame: approvalAckFrame({ model_id: 'm1', request_id: 'r1', nonce: 'someone-elses', result: 'resolved' }),
@@ -1940,9 +1804,8 @@ test('a decision is pending until its own ack lands, and the outcome is reported
   conn.dispose();
 });
 
-// A phone can be holding several cards for one session at once, so an ack
-// naming a different request than the one this nonce answered is not an answer
-// to anything this device asked.
+// Multiple approval cards can belong to one session. Require both the nonce and its
+// request id so an outcome cannot update another card.
 test('an ack that names a different request than the decision it answers is ignored', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   const nonce = conn.sendApproval('m1', 'r1', { decision: 'allow' });
@@ -1953,10 +1816,9 @@ test('an ack that names a different request than the decision it answers is igno
   conn.dispose();
 });
 
-// The five words the control plane can answer with. Two of them are failures
-// that mean opposite things — `stale` is "nothing left to answer", while
-// `undelivered` and `busy` mean the same tap will work again — so none of them
-// may be folded into a generic failure on the way to the card.
+// Keep approval outcomes distinct: `stale` means nothing remains to answer, while
+// `undelivered` and `busy` permit retry. A generic failure would hide those different
+// next steps.
 test('every approval outcome the control plane can send is reported rather than swallowed', () => {
   const outcomes = ['resolved', 'stale', 'undelivered', 'busy', 'invalid'] as const;
   for (const result of outcomes) {
@@ -1972,10 +1834,8 @@ test('every approval outcome the control plane can send is reported rather than 
   }
 });
 
-// A payload signed for another action is answered with nothing at all, so a
-// decision with no ack is not a hypothetical: without a deadline the card
-// would sit with its buttons disabled forever, having sent nothing anyone
-// will ever answer.
+// Lost or rejected approval acknowledgements must eventually end pending status.
+// Without a deadline, the card could retain disabled buttons indefinitely.
 test('a decision that is never acknowledged becomes visibly unacknowledged', () => {
   vi.useFakeTimers();
   const { conn, events } = pairedConn();
@@ -1989,9 +1849,8 @@ test('a decision that is never acknowledged becomes visibly unacknowledged', () 
   vi.useRealTimers();
 });
 
-// Same guarantee as the other acks: a body the app cannot read is ignored
-// rather than half-applied, and the decision stays pending until a readable
-// one arrives.
+// Reject unreadable approval bodies before consuming pending state, so a valid later
+// acknowledgement can still settle the decision.
 test('an approval ack missing the request it answers is ignored, and the decision is still pending', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   const nonce = conn.sendApproval('m1', 'r1', { decision: 'allow' });
@@ -2010,13 +1869,11 @@ test('an approval ack missing the request it answers is ignored, and the decisio
   conn.dispose();
 });
 
-// Opening a session asks for the end of the conversation, not the whole of it.
-// A trace that had run overnight replayed every record it held, visibly, one
-// after another — eleven megabytes on one channel. What is left behind is not
-// dropped: the server answers with a stated gap, which this app already draws
-// as something to tap.
+// Limit initial conversation replay to its tail. Replaying an overnight session
+// transferred eleven megabytes on one channel, displaying each record in sequence.
+// Represent excluded records as a tappable gap so the limit does not hide older
+// history.
 test('opening a session asks for the last hundred records, not the whole channel', () => {
-  // Real paired Session pair, the same setup the tests above use.
   const clientKeys = generateDeviceKeys();
   const serverNoisePriv = x25519.utils.randomSecretKey();
   const clientHs = new XXInitiator(clientKeys.noisePriv);
@@ -2043,9 +1900,8 @@ test('opening a session asks for the last hundred records, not the whole channel
   )) as { op: string; channel: string; after_seq: number; tail: number };
   expect(opened).toEqual({ op: 'subscribe', channel: 'trace/m1', after_seq: 0, tail: 100 });
 
-  // The control channel is not a conversation and is subscribed live; a tail
-  // on it would mean nothing, and asking for one would be asking the server to
-  // walk a log that grows by thousands of heartbeats a day.
+  // Subscribe live without a tail on `control`. Its heartbeat log is not conversation
+  // history and would add thousands of irrelevant records per day.
   conn.subscribe('control', 'live');
   const live = JSON.parse(new TextDecoder().decode(
     serverSession.decrypt(sent[sent.length - 1] as Uint8Array),
@@ -2053,18 +1909,16 @@ test('opening a session asks for the last hundred records, not the whole channel
   expect(live.tail).toBe(0);
 });
 
-// ---------------------------------------------------------------------------
-// The version handshake, and the refusal an out-of-date app is answered with.
-//
-// One number decides whether the server will talk to this app at all. There is
-// no grace period: the operator agreed to pay a force-close once, at a deploy
-// that is being watched, rather than find out the mechanism does not work at
-// the first moment it is genuinely needed.
+// Require an exact protocol version match without a grace period. Exercise the refusal
+// during an observed deploy, including the installed app's required reload, before a
+// schema incompatibility relies on it.
+// Accepted limitation: a watched deploy may require one force-close and reopen of the
+// installed app, allowing exact protocol matching without a compatibility grace period.
 
-/** The sentence the server composes for an app it will not talk to. Written
- *  out here rather than imported, because no part of it is this side's to
- *  compose: the client does not know the server's version and does not know it
- *  is old. This is the shape the tests below expect to survive the wire. */
+/** The fixture contains the server's complete refusal sentence. The client cannot compose
+ * the unknown server version or diagnose its own incompatibility. Both versions must
+ * reach the app unchanged.
+ */
 const REFUSAL = 'This app is out of date and the server will not talk to it. '
   + 'Force-close it and open it again to get the current version. '
   + 'server v3 · this app v2';
@@ -2077,9 +1931,8 @@ test('the pairing greeting names the schema this app speaks', () => {
     ws_url: 'wss://example.invalid', wg_endpoint: 'wg.example.invalid:51820',
     wg_subnet_base: '10.66.0.0/24',
   };
-  // Never resolves — nothing answers it. The greeting is sent synchronously,
-  // before the handshake suspends, which is the whole point: the version is
-  // stated before a token is offered or a key is exchanged.
+  // Inspect the greeting sent synchronously before the unanswered handshake suspends.
+  // It states the version before token submission or key exchange.
   void conn.pair(bundle).catch(() => {});
   expect(JSON.parse(sent[0] as string)).toEqual({ op: 'pair', v: PROTO_V });
   conn.dispose();
@@ -2094,10 +1947,8 @@ test('the resume greeting names the schema this app speaks', () => {
 });
 
 test('every frame this app sends carries the schema version, not a literal', () => {
-  // Eight senders, and each one used to write `v: 1` by hand against a
-  // constant that said the same thing in another file. That is the duplication
-  // this round exists to delete, and a sender that keeps its own copy sends
-  // the old number the day the constant moves.
+  // Compare outgoing versions with `PROTO_V`. A sender with its own literal would keep
+  // sending an old version after the shared constant changes.
   const { conn, sent, serverSession } = pairedConn();
   conn.sendBrowse('/w');
   conn.sendLaunch('/w', true, 'claude-code', 'Resident', false);
@@ -2135,10 +1986,8 @@ test('native chat carries its selected generation while independent chat keeps t
 });
 
 test('a refused pairing reaches the pairing screen as the server wrote it', () => {
-  // The one path where the sentence already reaches a screen verbatim: `pair`
-  // rejects with the server's message and the pairing view prints it. A phone
-  // pairing fresh from a stale cached bundle is a real state, so the version
-  // gates pairing too, and this is what that operator reads.
+  // Pairing can start from a stale cached app. Preserve the server refusal verbatim in
+  // the rejected promise so pairing can display the version error too.
   const serverStaticPriv = x25519.utils.randomSecretKey();
   const responder = new XXResponder(serverStaticPriv);
   const { t, sent, feed } = fakeTransport();
@@ -2158,10 +2007,8 @@ test('a refused pairing reaches the pairing screen as the server wrote it', () =
 });
 
 test('a refusal on a live link reaches the app naming both versions', () => {
-  // The resume path. `error` is the op it rides because it is the only one an
-  // app too old to know about a new op still renders — this asserts the
-  // sentence arrives whole, both numbers included, rather than being
-  // summarised or replaced on the way.
+  // Use the established `error` operation so an older client can display the refusal.
+  // Preserve the complete server sentence and both version numbers on the resume path.
   const { conn, events, feed, serverSession } = pairedConn();
   serverSend(feed, serverSession, { op: 'error', message: REFUSAL });
   expect(events).toContainEqual({ kind: 'error', message: REFUSAL });
@@ -2171,10 +2018,6 @@ test('a refusal on a live link reaches the app naming both versions', () => {
   conn.dispose();
 });
 
-// ---------------------------------------------------------------------------
-// The deploy overlay's wiring: the `update` channel's own backlog subscribe,
-// enrolling a deploy-signing key, approving a staged build, and the
-// `deploy_fingerprint` direct-answer path a ceremony's ack rides.
 
 function deployCardFrame(seq: number, body: unknown): Frame {
   return { v: PROTO_V, channel: 'update', seq, ts: seq, type: 'deploy_card', content_type: 'application/json', body };
@@ -2185,21 +2028,21 @@ const CARD_BODY = {
   targets: [], staged_at: 1, expires_at: 2, provenance: 'ci',
 };
 
-/** An answer to a `deploy_enroll`, as the updater sends one: `update`, `seq:
- *  0` — never `control`, unlike a read's answer, because the whole ceremony
- *  lives on `update` alongside `deploy_card`/`deploy_result`. */
+/** Deploy enrolment replies use sequence zero on `update` beside deploy cards and
+ * results, rather than the `control` channel used by read replies.
+ */
 function fingerprintAnswer(body: unknown): Frame {
   return { v: PROTO_V, channel: 'update', seq: 0, ts: 3, type: 'deploy_fingerprint', content_type: 'application/json', body };
 }
 
-// Property: `Conn.subscribe`'s `'backlog'` mode asks for `after_seq: 0, tail:
-// 0` — the one shape `session.rs` answers from `tunneld`'s ring rather than
-// `tunel-cp`'s trace store, which the `update` channel has never reached.
+// Use `backlog` with `after_seq: 0, tail: 0` to replay `tunneld`'s ring. A `from-zero`
+// tail routes to the control plane trace store, which has no update-channel records, so
+// cards staged while the app was closed would not appear.
 // Mutation: subscribe `update` with `'from-zero'` instead of a real `'backlog'`
 // mode — the assertion below sees `tail: 100` and fails, which is the exact
 // wrong-daemon routing this mode exists to prevent: a card staged while the
-// app is closed would be asked for from a store that has never heard of it,
-// and the from-bed scenario would deliver nothing.
+// app is closed would be asked for from a store with no update-channel records,
+// and reopening the app would deliver nothing.
 test('subscribing "update" with backlog asks for after_seq 0, tail 0', () => {
   const { conn, sent, serverSession } = pairedConn();
   conn.subscribe('update', 'backlog');
@@ -2226,18 +2069,13 @@ test('sendDeployEnroll signs the action and the public key with the enrolment ke
   conn.dispose();
 });
 
-// Property: `sendDeployResponse` produces an outer envelope that verifies
-// against this device's ordinary enrolment key, and — nested inside it — an
-// inner `deploy_sig` that verifies against the *deploy* key over exactly
-// `deployInnerString(request_id, bundle_sha256, serial)`, never over the
-// envelope's own JSON. `bundle_sha256`/`serial` come from the `deploy_card`
-// frame this test feeds first, never from an argument.
-// Mutations, each checked by running it and watching the corresponding
-// assertion fail: (1) sign the outer envelope with the deploy key instead of
-// `this.keys` — the outer `ed25519.verify` against `signPub` fails; (2) sign
-// the inner commitment over `JSON.stringify(payload)` instead of
-// `deployInnerString(...)` — the inner `ed25519.verify` fails because the
-// bytes it covers differ from what the test (and the real updater) reconstruct.
+// Verify the outer envelope with the device enrolment key and the inner `deploy_sig`
+// with the deploy key over `deployInnerString(request_id, bundle_sha256, serial)`. Take
+// hash and serial from the received card.
+//
+// Mutations that signed the outer envelope with the deploy key or the inner commitment
+// over JSON each failed their corresponding signature assertion. The updater
+// reconstructs the same inner bytes.
 test('sendDeployResponse signs the outer envelope with the enrolment key and the inner commitment with the deploy key', async () => {
   const { conn, sent, feed, serverSession } = pairedConn();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -2278,10 +2116,8 @@ test('sendDeployResponse sends nothing when no build has ever been staged to thi
   conn.dispose();
 }, 20_000);
 
-// Property: an approval names the card it answers, and a request that is not
-// the one currently held — already superseded by a newer staging attempt —
-// produces no frame at all, rather than signing over the *previous* card's
-// hash under the new request's id.
+// Reject an approval for a request other than the held card. Otherwise the app could
+// sign the previous card's hash under an unrelated request id.
 test('sendDeployResponse refuses a request that is not the card currently held', async () => {
   const { conn, sent, feed, serverSession } = pairedConn();
   await saveDeployKey(await wrapDeployKey(generateDeployKey().signPriv, '1111'));
@@ -2302,15 +2138,16 @@ test('sendDeployResponse returns null on a wrong PIN, and nothing reaches the wi
   conn.dispose();
 }, 20_000);
 
-// Property: a `deploy_fingerprint` is a `Direct`/`seq: 0` answer, exactly the
-// shape a read's answer takes (`conn-reads.test.ts`), and is handled the same
-// way — above the rejoin, the gap check and the cache. Mutation: remove the
-// `noteFingerprintAnswer` interception (or move it below `this.rejoin`) — the
-// frame then reaches `cache.gapBefore`, which reads "same seq as last time"
-// as a repeat rather than a second, distinct answer, and — worse — every
-// later live frame on `update` compares against a cache position this
-// digression never actually advanced. This test only pins the visible half of
-// that: no gap event and no cache entry for a frame that was never stored.
+// Intercept direct sequence-zero fingerprint replies before joining, gap detection and
+// caching. Otherwise sequence-based deduplication could drop distinct replies, and
+// cache positions would mix unstored replies with real update records.
+// Mutations: remove `noteFingerprintAnswer`, or move it below `this.rejoin`.
+// The frame then reaches `cache.gapBefore`, which reads "same seq as last time"
+// as a repeat rather than a second, distinct answer, and every later live frame
+// on `update` compares against a cache position this direct reply never actually
+// advanced.
+// This test covers only the visible effects: no gap event, range request or cache entry
+// for a frame that was never stored. It does not test duplicate suppression directly.
 test('a deploy_fingerprint is consumed above gap detection — no gap, no cache entry', () => {
   const { conn, cache, events, sent, feed, serverSession } = pairedConn();
   conn.subscribe('update', 'backlog');
@@ -2325,12 +2162,9 @@ test('a deploy_fingerprint is consumed above gap detection — no gap, no cache 
   conn.dispose();
 });
 
-// Adversarial: the case the cache would swallow. Both answers ride `seq: 0`
-// on `update` — indistinguishable from each other by sequence alone — and a
-// cache that dedups a channel by sequence number would treat the second as a
-// repeat of the first and drop it before this app ever saw it. Two separate
-// enroll attempts, each answered before the next is sent (the pending map
-// supersedes, so both cannot be outstanding at once).
+// Two enrolment attempts both receive sequence-zero replies. Deduplicating by sequence
+// would drop the second. Answer each before starting the next because enrolment
+// requests supersede each other.
 test('a second deploy_fingerprint at the same seq: 0 is not swallowed as a repeat of the first', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   const nonce1 = conn.sendDeployEnroll('11'.repeat(32));
@@ -2346,15 +2180,11 @@ test('a second deploy_fingerprint at the same seq: 0 is not swallowed as a repea
   conn.dispose();
 });
 
-// Adversarial: HARD REQUIREMENT — the interception is channel-scoped as well
-// as kind-scoped. `tunneld`'s own fence keeps the forgeable control-plane
-// link from naming the `update` channel, but that fence is server-side and
-// this app must not assume it: a `Direct { channel: "control", type:
-// "deploy_fingerprint" }` must not be treated as a real ceremony answer just
-// because the kind matches.
-// Mutation: drop the `frame.channel !== 'update'` half of
-// `noteFingerprintAnswer`'s guard, matching on `type` alone — this test then
-// finds a `deploy-fingerprint` event and fails.
+// Require `update` as well as `deploy_fingerprint`. The server fences the
+// resident-accessible link from update traffic, but matching only frame type here would
+// still accept a forged control-channel reply.
+// Mutation: remove `frame.channel !== 'update'` from `noteFingerprintAnswer`'s guard.
+// A `deploy-fingerprint` event is emitted, failing the no-event assertion.
 test('a deploy_fingerprint on a channel other than "update" is not treated as one', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   const nonce = conn.sendDeployEnroll('cc'.repeat(32));
@@ -2369,10 +2199,8 @@ test('a deploy_fingerprint on a channel other than "update" is not treated as on
   conn.dispose();
 });
 
-// Adversarial: a fingerprint answering no enroll this device is still waiting
-// on — either it never sent one, or a later enroll already superseded it —
-// is swallowed rather than shown against whichever ceremony screen happens to
-// be open.
+// Ignore fingerprints for unknown or superseded enrolment nonces so they cannot update
+// an unrelated setup screen.
 test('a deploy_fingerprint answering no outstanding enroll is swallowed', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   conn.subscribe('update', 'backlog');
@@ -2381,19 +2209,14 @@ test('a deploy_fingerprint answering no outstanding enroll is swallowed', () => 
   conn.dispose();
 });
 
-// A reconnect after a deploy reaches a *restarted* `tunneld`, whose ring
-// numbers the `update` channel from 1 again. Resuming from the old high-water
-// mark would ask for everything after seq 7 from a ring that holds seq 1 —
-// the updater's "awaiting" state among it — and get nothing, so a device open
-// through the restart would never confirm the new build. So `update` is asked
-// for from 0 on every reconnect and its cache emptied first; `control` still
-// lands at "now", and a conversation still resumes from its own cursor.
-//
-// Mutation: drop the `update` special case in `resubscribeAll` — the
-// subscribe asks `after_seq: 7` and the first assertion fails. Mutation: keep
-// the subscribe but skip the cache reset — the seq-1 frame the new ring sends
-// is dropped by the cache as a repeat of the old seq-1 card, and the last
-// assertion fails.
+// A restarted `tunneld` numbers `update` from 1 again. Replay it from zero on reconnect
+// and clear its old cache. Resuming after the old sequence could miss `awaiting_commit`
+// and prevent deploy confirmation. Keeping the cache could drop the new sequence-1 card
+// as a duplicate. Control still subscribes live and trace channels resume from their
+// own cursors.
+// Mutations: remove the `update` branch in `resubscribeAll` and the subscribe asks for
+// `after_seq: 7`, failing its equality assertion. Omit the cache reset and the new seq-1
+// card is discarded as a duplicate, failing the cached-request assertion.
 test('a reconnect asks for "update" from 0 and empties its cache, leaving control and trace alone', async () => {
   vi.useFakeTimers();
   const serverNoisePriv = x25519.utils.randomSecretKey();
@@ -2447,8 +2270,6 @@ test('a reconnect asks for "update" from 0 and empties its cache, leaving contro
   expect(cache.lastSeq('update')).toBe(0);
   expect(cache.lastSeq('trace/m1')).toBe(5);
 
-  // The restarted ring's first record lands, and no gap is announced for the
-  // old numbering.
   const events: ConnEvent[] = [];
   conn.on((e) => events.push(e));
   const restaged = { ...CARD_BODY, request_id: 'req-2' };
@@ -2460,11 +2281,10 @@ test('a reconnect asks for "update" from 0 and empties its cache, leaving contro
   vi.useRealTimers();
 });
 
-// Property: `sendDeployCommit` puts one unsigned `deploy_commit` on `update`
-// whose body names only the request. The device is the session's, stamped by
-// `tunneld`, so the body carries no `device_id` and no signature.
-// Mutation: sign the body as `sendDeployEnroll` does — the `toEqual` sees a
-// `payload`/`sig` pair instead of the bare request id.
+// Deploy commit is unsigned and contains only the request id. The daemon derives device
+// identity from the session.
+// Mutation: sign the body like `sendDeployEnroll`. The body equality assertion receives
+// a `payload`/`sig` pair instead of the bare request id.
 test('sendDeployCommit sends an unsigned deploy_commit naming only the request', () => {
   const { conn, sent, serverSession } = pairedConn();
   expect(conn.sendDeployCommit('req-9')).toBe(true);
@@ -2481,8 +2301,6 @@ test('sendDeployCommit with no link sends nothing and says so', () => {
   conn.dispose();
 });
 
-// ---------------------------------------------------------------------------
-// Compacting a resident's conversation.
 
 function compactAckFrame(nonce: string, result: string, detail?: string): Frame {
   return {
@@ -2503,8 +2321,8 @@ test('a compact is signed, so neither the action nor the target can be changed i
   const body = decoded.frame.body as { payload: string; sig: string };
   expect(body.sig).toBeTruthy();
   const payload = JSON.parse(body.payload) as { action: string; model_id: string; nonce: string };
-  // The action lives *inside* the signature, so a payload signed for one
-  // command cannot be re-kinded into another on the way.
+  // Sign the action word so another command's signed payload cannot be reused as
+  // compaction.
   expect(payload.action).toBe('compact');
   expect(payload.model_id).toBe('m1');
   expect(payload.nonce).toBeTruthy();
@@ -2517,7 +2335,6 @@ test('a compact is pending until its own ack lands, and the harness\'s sentence 
   const nonce = conn.sendCompact('m1');
   expect(events).toContainEqual({ kind: 'compact', modelId: 'm1', nonce, state: 'pending' });
 
-  // Another device's compact, or a replay, resolves nothing here.
   serverSend(feed, serverSession, { op: 'frame', frame: compactAckFrame('someone-elses', 'compacted') });
   expect(events.filter((e) => e.kind === 'compact').length).toBe(1);
 
@@ -2532,8 +2349,8 @@ test('a compact is pending until its own ack lands, and the harness\'s sentence 
 });
 
 test('busy comes back as its own word and never as a failure', () => {
-  // Two different facts. A session that is merely working must not read as one
-  // whose compaction went wrong.
+  // Preserve `busy` separately from failed compaction. A resident already working has
+  // not necessarily encountered a compaction error.
   const { conn, events, feed, serverSession } = pairedConn();
   const nonce = conn.sendCompact('m1');
   serverSend(feed, serverSession, { op: 'frame', frame: compactAckFrame(nonce, 'busy') });
@@ -2544,10 +2361,9 @@ test('busy comes back as its own word and never as a failure', () => {
 });
 
 test("the phone's own compact deadline outlasts the server's, so one tap gives one outcome", () => {
-  // The server waits three minutes and then *sweeps*, so its `unanswered` can
-  // arrive up to a reconcile interval later still. A shorter deadline here
-  // would fire first and the operator would be shown two outcomes for one tap,
-  // in whichever order they landed.
+  // Allow the server's three-minute deadline plus a reconciliation interval before the
+  // phone expires compaction. An earlier client timeout could display two outcomes for
+  // one tap.
   vi.useFakeTimers();
   const { conn, events } = pairedConn();
   const nonce = conn.sendCompact('m1');
@@ -2562,8 +2378,6 @@ test("the phone's own compact deadline outlasts the server's, so one tap gives o
 });
 
 
-// ---------------------------------------------------------------------------
-// Listing the devices enrolled on this server, and taking one's access away.
 
 function deviceRow(over: Partial<Record<string, unknown>> = {}): Record<string, unknown> {
   return {
@@ -2588,9 +2402,8 @@ function revokeAckFrame(nonce: string, ok: boolean, reason: string | null, devic
 }
 
 test('asking which devices are enrolled is unsigned, and it says so on the wire', () => {
-  // Unsigned like `chat` and `browse`: it creates nothing and destroys
-  // nothing, and the answer is composed from the session's own device id, so
-  // there is nothing in the body for a signature to bind.
+  // Device listing is an unsigned read, like browse and file reads. The server derives
+  // the requesting device from the Noise session, leaving no device selector to sign.
   const { conn, sent, serverSession } = pairedConn();
   conn.sendListDevices();
   const lastSent = sent[sent.length - 1] as Uint8Array;
@@ -2605,9 +2418,8 @@ test('asking which devices are enrolled is unsigned, and it says so on the wire'
 });
 
 test('a revoke is signed, and the device it names lives inside the signature', () => {
-  // Read off the envelope instead, an approval the operator gave for one
-  // device could be re-aimed at another in transit — including at the phone in
-  // their hand.
+  // Sign the target device id so an approved revocation cannot be redirected to another
+  // device, including the approving phone.
   const { conn, sent, serverSession } = pairedConn();
   const nonce = conn.sendRevoke('b')!;
   const lastSent = sent[sent.length - 1] as Uint8Array;
@@ -2621,8 +2433,6 @@ test('a revoke is signed, and the device it names lives inside the signature', (
   expect(payload.action).toBe('revoke_device');
   expect(payload.device_id).toBe('b');
   expect(payload.nonce).toBe(nonce);
-  // The signature is over the payload string as sent, and it verifies under
-  // this device's own signing key.
   const pub = (conn as unknown as { keys: { signPub: Uint8Array } }).keys.signPub;
   expect(ed25519.verify(
     Uint8Array.from(atob(body.sig), (c) => c.charCodeAt(0)),
@@ -2633,9 +2443,9 @@ test('a revoke is signed, and the device it names lives inside the signature', (
 });
 
 test('a device listing arrives as its own event and never as a record', () => {
-  // It carries `seq: 0` on `control` and nothing stored it, so every step that
-  // reads a sequence — novelty, gap detection, the cache — would be comparing
-  // it against sequences it has nothing to do with.
+  // Device listings are unstored sequence-zero replies. Bypass novelty checks, gap
+  // detection and cache updates, whose sequence positions describe unrelated log
+  // records.
   const { conn, events, feed, serverSession, cache } = pairedConn();
   serverSend(feed, serverSession, {
     op: 'frame', frame: deviceListFrame([deviceRow({ device_id: 'a', this_one: true, revocable: false }), deviceRow()]),
@@ -2643,15 +2453,14 @@ test('a device listing arrives as its own event and never as a record', () => {
   const listed = events.find((e) => e.kind === 'devices-listed');
   expect(listed).toBeDefined();
   expect((listed as { devices: { device_id: string }[] }).devices.map((d) => d.device_id)).toEqual(['a', 'b']);
-  // Not a frame event, and not in the trace cache.
   expect(events.some((e) => e.kind === 'frame')).toBe(false);
   expect(cache.frames('control').length).toBe(0);
   conn.dispose();
 });
 
-// A rename is unsigned and names only the name: the server takes the device
-// from the session. Mutation: put a `device_id` in the body; the equality
-// assertion fails.
+// Rename only the device selected by the session. Including a body device id would
+// introduce a second device selector.
+// Mutation: include `device_id` in the body. The body equality assertion fails.
 test('a rename is unsigned and carries only the name', () => {
   const { conn, sent, serverSession } = pairedConn();
   expect(conn.sendRenameDevice('Work iPad')).toBe(true);
@@ -2663,9 +2472,9 @@ test('a rename is unsigned and carries only the name', () => {
   conn.dispose();
 });
 
-// Settings opens before the link is up, so the two things it asks for on the
-// way in must say they went nowhere rather than throw. Mutation: drop either
-// guard; the send reaches a transport that does not exist and throws.
+// Settings can open before connection. Device-list and usage sends must return unsent
+// status rather than dereference a missing transport.
+// Mutation: remove either send's link guard. The missing transport causes a throw.
 test('with no link the device list and the weekly limits send nothing and say so', () => {
   const conn = new Conn({ keys: generateDeviceKeys(), cache: new TraceCache(8), connect: () => fakeTransport().t });
   expect(conn.sendListDevices()).toBe(false);
@@ -2679,9 +2488,10 @@ test('with a link the device list is sent and says so', () => {
   conn.dispose();
 });
 
-// A revoke slid while the link is down: nothing is sent, nothing throws, and
-// no deadline is armed to report a silence later. Mutation: drop the guard in
-// `sendRevoke`; it throws on the missing transport.
+// With no link, revocation must return unsent without throwing or arming an unanswered
+// deadline for a request that never left.
+// Mutation: remove the link guard in `sendRevoke`. The missing transport causes a throw,
+// failing the no-throw assertion.
 test('a revoke with no link sends nothing, arms nothing, and does not throw', () => {
   vi.useFakeTimers();
   try {
@@ -2699,8 +2509,9 @@ test('a revoke with no link sends nothing, arms nothing, and does not throw', ()
   }
 });
 
-// The refusal is consumed above the record path, like the listing.
-// Mutation: drop the `noteRenameRefused` call; no event, and a frame event.
+// Intercept rename refusal before record dispatch.
+// Mutation: omit `noteRenameRefused`. No `rename-refused` event is emitted. A frame event
+// is emitted and the non-record reply is cached, failing all three assertions.
 test('a rename_refused arrives as its own event and never as a record', () => {
   const { conn, events, feed, serverSession, cache } = pairedConn();
   serverSend(feed, serverSession, {
@@ -2716,8 +2527,8 @@ test('a rename_refused arrives as its own event and never as a record', () => {
 });
 
 test('a row this app cannot read is dropped, and the rest of the listing is still shown', () => {
-  // `revocable` in particular has no forgiving default: guessing `true` offers
-  // a slide that cannot work and guessing `false` withholds one that would.
+  // Do not default an invalid `revocable` value. True could offer an unusable slider,
+  // and false could hide a valid revocation control.
   const { conn, events, feed, serverSession } = pairedConn();
   serverSend(feed, serverSession, {
     op: 'frame',
@@ -2729,8 +2540,8 @@ test('a row this app cannot read is dropped, and the rest of the listing is stil
 });
 
 test('a revoke ack for a nonce this device never sent resolves nothing', () => {
-  // Another phone's revoke, or a replay of one, must not clear a row whose
-  // device may still hold access.
+  // An unrelated or replayed revocation acknowledgement must not remove a device row
+  // while its access may remain.
   const { conn, events, feed, serverSession } = pairedConn();
   const nonce = conn.sendRevoke('b')!;
   serverSend(feed, serverSession, { op: 'frame', frame: revokeAckFrame('someone-elses', true, null) });
@@ -2752,9 +2563,8 @@ test("a refusal carries the server's own word, and does not read as an outcome t
 });
 
 test('a revoke nobody answers becomes silence, not a refusal', () => {
-  // Different facts with different next steps: a refusal is the server saying
-  // it did not act; silence leaves the operator unable to say whether the
-  // device still has access.
+  // Distinguish refused from unanswered revocation. A refusal reports no action, while
+  // a missing answer leaves access status uncertain.
   vi.useFakeTimers();
   const { conn, events } = pairedConn();
   const nonce = conn.sendRevoke('b')!;
@@ -2778,11 +2588,8 @@ test('an ack that lands inside the deadline retires it', () => {
   vi.useRealTimers();
 });
 
-// ---------------------------------------------------------------------------
-// Weekly limits. Operator: "Can we make tunel track the weekly session limits
-// for both harnesses in the settings page?" — asked when Settings opens and on
-// "Check again".
 
+// Settings requests weekly limits for both harnesses on open and through Check again.
 function usageLimitsFrame(body: unknown): Frame {
   return {
     v: PROTO_V, channel: 'control', seq: 0, ts: Date.now(),
@@ -2799,8 +2606,8 @@ const USAGE_BODY = {
 };
 
 test('asking for the limits is signed, stamped and single-use, and names nothing else', () => {
-  // Answering it starts harness processes on the server, which is what the
-  // signed set is for.
+  // Sign usage-limit requests because answering them starts harness processes on the
+  // server.
   const { conn, sent, serverSession } = pairedConn();
   const before = Date.now();
   const nonce = conn.sendUsageLimits();
@@ -2820,7 +2627,6 @@ test('asking for the limits is signed, stamped and single-use, and names nothing
   expect(ed25519.verify(
     Uint8Array.from(atob(body.sig), (c) => c.charCodeAt(0)), textEnc.encode(body.payload), pub,
   )).toBe(true);
-  // A second ask is a second nonce: each is spent once.
   expect(conn.sendUsageLimits()).not.toBe(nonce);
   conn.dispose();
 });
@@ -2829,7 +2635,6 @@ test('the answer arrives as its own event, above the cache, and is never a recor
   const { conn, events, feed, serverSession, cache } = pairedConn();
   conn.sendUsageLimits();
   serverSend(feed, serverSession, { op: 'frame', frame: usageLimitsFrame(USAGE_BODY) });
-  // A second answer at the same `seq: 0` is not a repeat of the first.
   serverSend(feed, serverSession, { op: 'frame', frame: usageLimitsFrame(USAGE_BODY) });
   const got = events.filter((e) => e.kind === 'usage-limits');
   expect(got.length).toBe(2);
@@ -2850,8 +2655,8 @@ test('the answer arrives as its own event, above the cache, and is never a recor
 });
 
 test('a check nobody answers becomes silence after a deadline above the server\'s own', () => {
-  // The server gives the two harnesses ten seconds, concurrently. Equal to it,
-  // a reading that landed on time would be beaten by this side's own timer.
+  // The server probes both harnesses concurrently within its ten-second deadline. Allow
+  // extra time on the phone so its timeout cannot race an on-time server answer.
   vi.useFakeTimers();
   const { conn, events } = pairedConn();
   conn.sendUsageLimits();
@@ -2874,7 +2679,6 @@ test('an answer inside the deadline retires it, and a second ask restarts it', (
   vi.advanceTimersByTime(15_000);
   conn.sendUsageLimits();
   vi.advanceTimersByTime(15_000);
-  // Still inside the second ask's own window.
   expect(events.some((e) => e.kind === 'usage-limits-unanswered')).toBe(false);
   vi.advanceTimersByTime(6_000);
   expect(events.filter((e) => e.kind === 'usage-limits-unanswered').length).toBe(1);
@@ -2917,26 +2721,19 @@ test('an unrelated direct answer does not retire an outstanding dictation', () =
   conn.dispose();
 });
 
-// A signature says who wrote a command and that nothing changed it; it says
-// nothing about when. Without a stamp, a signed payload captured off the link
-// is a stop, a forget or a launch that can be replayed for as long as the key
-// stays enrolled. `proto::freshness::check_issued_at` is the server half — it
-// refuses anything outside `FRESHNESS_WINDOW_MS` (five minutes each way) — and
-// this is the half that gives it something to judge. An absent stamp reads as
-// `UNSTAMPED` and is tolerated for one release with a warning naming the
-// device, so a site that forgets it fails nowhere on the server: it has to
-// fail here.
+// A signature establishes origin and integrity, not freshness. Stamp signed payloads so
+// `proto::freshness::check_issued_at` can enforce `FRESHNESS_WINDOW_MS`, five minutes
+// either side of the server clock. Missing stamps become `UNSTAMPED` and are refused as
+// stale.
 //
-// Each sender is driven for real and the payload is read back out of the bytes
-// that were signed, because only a call can show the stamp is a reading of the
-// clock rather than a constant sitting in a literal. The tolerance is two
-// seconds — orders of magnitude under the freshness window, so passing it
-// means the stamp is *now* and not merely somewhere acceptable.
+// Invoke every sender and inspect its signed bytes to distinguish a clock reading from
+// a constant. The two-second tolerance is much smaller than the freshness window, so an
+// acceptable old stamp alone cannot pass.
 describe('every signed command the app sends says when it was signed', () => {
   type Stack = ReturnType<typeof pairedConn>;
 
-  // Listing the senders by hand is what makes them run; it is also what cannot
-  // notice a twelfth signing site. `the source itself` below closes that.
+  // The manual sender list executes each path. The source scan also detects signing
+  // sites missing from that list.
   const signers: { name: string; drive: (s: Stack) => Promise<void> }[] = [
     { name: 'sendRevoke', drive: async ({ conn }) => { conn.sendRevoke('b'); } },
     { name: 'sendCompact', drive: async ({ conn }) => { conn.sendCompact('m1'); } },
@@ -2968,6 +2765,9 @@ describe('every signed command the app sends says when it was signed', () => {
     { name: 'sendApproval', drive: async ({ conn }) => { conn.sendApproval('m1', 'r1', { decision: 'decline' }); } },
     { name: 'sendUsageLimits', drive: async ({ conn }) => { conn.sendUsageLimits(); } },
     { name: 'askLaunchModels', drive: async ({ conn }) => { conn.askLaunchModels({ harness: 'codex' }); } },
+    { name: 'sendWritePart', drive: async ({ conn }) => {
+      conn.sendWritePart({ modelId: 'm1', path: 'a.txt', uploadId: 'ab', part: 0, parts: 1, baseSha256: 'a'.repeat(64), text: 'x' });
+    } },
     { name: 'sendDictateBegin', drive: async ({ conn }) => {
       conn.sendDictateBegin({ modelId: 'm1', requestId: 'r1', leftContext: 'left', rightContext: 'right' });
     } },
@@ -2992,33 +2792,39 @@ describe('every signed command the app sends says when it was signed', () => {
     }, 20_000);
   }
 
-  // The senders above are a list somebody has to remember to extend. This
-  // reads the source instead, so a signing site added tomorrow either stamps
-  // the field or fails here — a missed one is otherwise a command that warns
-  // on the server for ever with nothing going red.
+  // Scan source as well as the manual sender list so a new signing site cannot omit
+  // `issued_at` unnoticed.
   it('the source itself has no signing site that skips the stamp', () => {
-    const src = readFileSync(new URL('../src/conn.ts', import.meta.url), 'utf8');
-    const marker = 'signedBody(this.keys, {';
+    // The connection and each of its request families, which sign with the core's keys.
+    const dir = new URL('../src/', import.meta.url);
+    const files = readdirSync(dir).filter((name) => /^conn(-[\w-]+)?\.ts$/.test(name));
+    const markers = ['signedBody(this.keys, {', 'signedBody(this.core.keys, {'];
     const literals: string[] = [];
-    for (let at = src.indexOf(marker); at !== -1; at = src.indexOf(marker, at + 1)) {
-      let depth = 0;
-      let end = at + marker.length - 1;
-      for (; end < src.length; end++) {
-        if (src[end] === '{') depth++;
-        else if (src[end] === '}' && --depth === 0) break;
+    let calls = 0;
+    for (const file of files) {
+      const src = readFileSync(new URL(file, dir), 'utf8');
+      calls += [...src.matchAll(/signedBody\(/g)].length;
+      for (const marker of markers) {
+        for (let at = src.indexOf(marker); at !== -1; at = src.indexOf(marker, at + 1)) {
+          let depth = 0;
+          let end = at + marker.length - 1;
+          for (; end < src.length; end++) {
+            if (src[end] === '{') depth++;
+            else if (src[end] === '}' && --depth === 0) break;
+          }
+          literals.push(src.slice(at, end + 1));
+        }
       }
-      literals.push(src.slice(at, end + 1));
     }
-    // Every call this scan can read, against every call there is: a site
-    // written in some other shape is invisible to the loop above, and would
-    // pass it while stamping nothing.
+    // Compare recognized literals with all signing calls and executed senders.
+    // Otherwise an unrecognized call shape could bypass timestamp validation.
     expect(
       literals.length,
-      'a signedBody call in conn.ts is written in a shape this scan cannot read',
-    ).toBe([...src.matchAll(/signedBody\(/g)].length);
+      'a signedBody call in conn*.ts is written in a shape this scan cannot read',
+    ).toBe(calls);
     expect(
       literals.length,
-      'conn.ts has a signing site that no sender in the list above drives',
+      'conn*.ts has a signing site that no sender in the list above drives',
     ).toBe(signers.length);
     for (const literal of literals) {
       expect(literal, 'this signing site does not stamp issued_at').toContain('issued_at');
@@ -3026,15 +2832,13 @@ describe('every signed command the app sends says when it was signed', () => {
   });
 });
 
+// A conversation opened offline must request its stored tail on reconnect. A ring-only
+// resume after deploy would return no history because the restarted ring is empty.
+// Inspect the outgoing subscription and displayed gap. Calling `resubscribeAll()`
+// exercises the final part of resume.
 // "I cannot load the previous conversations from any of the residents that
 // were there before the deploy" … "It seems they were all taking some time to
 // load"
-//
-// A conversation opened while the link was down asked for nothing, and the
-// resume that followed asked the ring — empty after every deploy — instead of
-// the store. The observable quantities are the `subscribe` sent on resume and
-// the gap the conversation ends up drawing. `resubscribeAll()` stands in for a
-// completed resume; it is the tail of `resume()`.
 describe('a conversation tail is re-asked until the server says it is complete', () => {
   const trace = (seq: number): Frame => histFrame(seq);
   const lastSubscribe = (reader: ReturnType<typeof clientReader>) => {
@@ -3068,8 +2872,8 @@ describe('a conversation tail is re-asked until the server says it is complete',
     expect(anyConn.gaps.get('trace/m1')).toMatchObject({ from: 1, to: 400 });
     expect(cache.lastSeq('trace/m1')).toBe(500);
 
-    // The tail has arrived whole, so the next resume carries a cursor and no
-    // tail — the same resume every complete channel has always made.
+    // Only `tail_complete` switches future reconnects to cursor-based replay without
+    // another tail request.
     anyConn.resubscribeAll();
     expect(lastSubscribe(reader)).toEqual({ op: 'subscribe', channel: 'trace/m1', after_seq: 500, tail: 0 });
     conn.dispose();
@@ -3101,15 +2905,12 @@ describe('a conversation tail is re-asked until the server says it is complete',
     conn.dispose();
   });
 
-  // The op word is mirrored by hand, so it is read from the Rust test that
-  // pins the server's serialization (`tail_complete_has_its_wire_shape` in
-  // crates/proto/tests/wire.rs) and fed to the app verbatim: a rename on
-  // either side leaves the tail owed for ever, which nothing else would show.
+  // Read the `tail_complete` the server serializes, which Rust writes to
+  // `crates/proto/tests/constants.json`, and pass it through unchanged. The operation
+  // is mirrored manually, so renaming either side could leave tail completion pending
+  // indefinitely.
   test('the tail_complete the server writes is the one the app reads', () => {
-    const rust = readFileSync(new URL('../../crates/proto/tests/wire.rs', import.meta.url), 'utf8');
-    const literal = /fn tail_complete_has_its_wire_shape\(\)[\s\S]*?r#"(\{"op":"tail_complete"[^"]*"[^}]*\})"#/.exec(rust);
-    expect(literal, 'the Rust wire-shape literal for tail_complete').not.toBeNull();
-    const wire = JSON.parse(literal![1]!) as { op: string; channel: string };
+    const wire = constants.tail_complete as { op: string; channel: string };
     expect(wire).toEqual({ op: 'tail_complete', channel: 'trace/m1' });
 
     const { conn, sent, feed, serverSession } = pairedConn();
@@ -3144,13 +2945,11 @@ describe('a conversation tail is re-asked until the server says it is complete',
       }
     };
 
-    // The first tail is cut off by the link going down part-way.
     deliver(450);
     anyConn.resubscribeAll();
     expect(lastSubscribe(reader)).toMatchObject({ after_seq: 0, tail: 100 });
     const before = events.length;
 
-    // The re-asked tail overlaps everything already held.
     deliver(500);
     serverSend(feed, serverSession, { op: 'tail_complete', channel: 'trace/m1' });
 
@@ -3166,11 +2965,9 @@ describe('a conversation tail is re-asked until the server says it is complete',
   });
 });
 
-// Sliding Send while the link is down or reconnecting used to throw out of
-// `txSend` (the transport is null then), escaping the slider's handler before
-// anything recorded the send — the words stayed in the box and nothing said
-// they had not left. Not sent is an answer, the same one `askFoundTranscript`
-// gives with no link, and it writes nothing anywhere.
+// A chat send without a transport must return `null` without writing. Throwing from
+// `txSend` would escape the slider handler before the app could record undelivered
+// feedback.
 test('sendChat with no link reports not sent instead of throwing', () => {
   const { t, sent } = fakeTransport();
   const conn = new Conn({ keys: generateDeviceKeys(), cache: new TraceCache(8), connect: () => t });
@@ -3178,11 +2975,7 @@ test('sendChat with no link reports not sent instead of throwing', () => {
   expect(sent).toEqual([]);
 });
 
-// ---------------------------------------------------------------------------
-// Pairing by a code the operator types at the computer.
 
-/** A code pairing driven up to the server's answer: greeting, msg1, msg2 from
- *  a responder holding `serverPriv`, and msg3 read back. */
 function codePairing(opts: { pinnedHex?: string; pairCodeWaitMs?: number } = {}) {
   const serverPriv = x25519.utils.randomSecretKey();
   const serverPubHex = hex(x25519.getPublicKey(serverPriv));
@@ -3228,8 +3021,8 @@ test('a code pairing sends nothing after msg3 while the operator types, and wait
     const { p, sent } = codePairing();
     const settled = vi.fn();
     p.then(settled, settled);
-    // The computer's pairing step lasts PAIRING_TTL (15 minutes). Nothing may
-    // end the wait inside it, and nothing may be sent on the socket.
+    // Keep the code-pairing wait open throughout `PAIRING_TTL` without sending
+    // additional socket messages while the operator completes the computer step.
     await vi.advanceTimersByTimeAsync(15 * 60_000);
     expect(settled).not.toHaveBeenCalled();
     expect(sent.length).toBe(3);
@@ -3265,7 +3058,6 @@ test('a pasted pairing sends the name it is given', () => {
   conn.dispose();
 });
 
-/** A fake transport that counts how often it is hung up. */
 function countingTransport() {
   const f = fakeTransport();
   let closes = 0;
@@ -3273,7 +3065,6 @@ function countingTransport() {
   return { ...f, t, closes: () => closes };
 }
 
-/** A code pairing on a counting transport, driven to the wait after msg3. */
 function waitingCodePairing() {
   const serverPriv = x25519.utils.randomSecretKey();
   const responder = new XXResponder(serverPriv);
@@ -3314,14 +3105,10 @@ test('an unreadable answer hangs up the code pairing socket', async () => {
   expect(ct.closes()).toBe(1);
 });
 
-// ---------- records the cache drops under the marker ----------
-//
-// A busy live session overflows the per-channel cache, which drops the oldest
-// records it holds. The marker has to go on counting them, and must never
-// count a record the phone still holds: a held record counted is one a tap
-// fetches again, the count drops and nothing new appears.
+// Include evicted records in the gap count, but never count records still cached.
+// Counting a held record would fetch it again, reducing the marker without adding
+// visible history.
 
-/** The marker's span as the last gap event drew it, or null once it closed. */
 function markerSpan(events: ConnEvent[]): { from: number; to: number } | null {
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const e = events[i]!;
@@ -3338,7 +3125,6 @@ function heldSeqs(cache: TraceCache): number[] {
 test('a record the cache drops from under a front gap widens the marker by exactly that record', () => {
   const { conn, events, cache, feed, serverSession } = pairedConn({ cacheSize: 4 });
   conn.subscribe('trace/m1', 'live');
-  // Records 1..10 missing at the front, then 11..14 held: the cache is full.
   serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 10 });
   for (let s = 11; s <= 14; s += 1) serverSend(feed, serverSession, { op: 'frame', frame: histFrame(s) });
   expect(markerSpan(events)).toEqual({ from: 1, to: 10 });
@@ -3353,15 +3139,14 @@ test('a record the cache drops from under a front gap widens the marker by exact
 test('with records still held below a middle gap, a drop is not counted until the marker can count it alone', () => {
   const { conn, events, cache, feed, serverSession } = pairedConn({ cacheSize: 4 });
   conn.subscribe('trace/m1', 'live');
-  // 1 and 2 held, a live frame jumps to 20: the gap 3..19 sits in the middle.
   serverSend(feed, serverSession, { op: 'frame', frame: histFrame(1) });
   serverSend(feed, serverSession, { op: 'frame', frame: histFrame(2) });
   serverSend(feed, serverSession, { op: 'frame', frame: histFrame(20) });
   serverSend(feed, serverSession, { op: 'frame', frame: histFrame(21) });
   expect(markerSpan(events)).toEqual({ from: 3, to: 19 });
 
-  // The cache drops 1. Record 2 is still held between it and the gap, so
-  // merging would count 2, which is on screen.
+  // Record 2 still separates evicted record 1 from the gap. Merging would incorrectly
+  // count record 2 while it remains cached.
   serverSend(feed, serverSession, { op: 'frame', frame: histFrame(22) });
   expect(heldSeqs(cache)).toEqual([2, 20, 21, 22]);
   const span = markerSpan(events)!;
@@ -3369,8 +3154,8 @@ test('with records still held below a middle gap, a drop is not counted until th
   expect(held.filter((s) => s >= span.from && s <= span.to), 'the marker counts no held record').toEqual([]);
   expect(span).toEqual({ from: 3, to: 19 });
 
-  // The cache drops 2 as well. Nothing held separates the two any more, so
-  // the marker counts both drops with the gap: 1..19, every one missing.
+  // Once record 2 is evicted too, no held record separates the spans. Merge both
+  // evictions into the missing range.
   serverSend(feed, serverSession, { op: 'frame', frame: histFrame(23) });
   expect(heldSeqs(cache)).toEqual([20, 21, 22, 23]);
   expect(markerSpan(events)).toEqual({ from: 1, to: 19 });
@@ -3382,44 +3167,39 @@ test('a drop while a walk runs waits for the walk, then is counted with what it 
   conn.subscribe('trace/m1', 'live');
   serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 10 });
   for (let s = 11; s <= 16; s += 1) serverSend(feed, serverSession, { op: 'frame', frame: histFrame(s) });
-  // A bounded ask for 9..10, with no room reserved, so the page itself
-  // overflows the cache when it lands.
+  // Deliberately omit reservation so the bounded history page overflows the cache and
+  // exposes eviction accounting.
   conn.expandGap('trace/m1', 2);
   const gapEventsBefore = events.filter((e) => e.kind === 'gap').length;
 
-  // A live record arrives while the walk is in flight and pushes 11 out.
   serverSend(feed, serverSession, { op: 'frame', frame: histFrame(17) });
   expect(heldSeqs(cache)).toEqual([12, 13, 14, 15, 16, 17]);
   expect(events.filter((e) => e.kind === 'gap').length, 'nothing announced mid-walk').toBe(gapEventsBefore);
 
-  // The page lands the way the shell appends it, pushing itself out again,
-  // then the reply ends the walk, leaving 1..8 behind.
+  // Append as the shell does before delivering history: the page evicts its own
+  // records, then ends the fetch with the older remainder still missing.
   const page = [histFrame(9), histFrame(10)];
   for (const f of page) conn.noteEvicted('trace/m1', cache.append(f));
   serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: page });
 
-  // Everything dropped is counted with what the walk left, and only that.
   expect(heldSeqs(cache)).toEqual([12, 13, 14, 15, 16, 17]);
   expect(markerSpan(events)).toEqual({ from: 1, to: 11 });
   conn.dispose();
 });
 
-// A walk's reply can be lost (a reconnect takes the socket), and the server
-// then announces the span afresh: a gap replaced without any walk ending.
-// What the cache dropped while that walk was in flight must not wait on an
-// `endWalk` that never comes.
+// A reconnect can replace a gap after its history reply was lost, without calling
+// `endWalk`. Include evictions accumulated during that abandoned fetch instead of
+// leaving them deferred forever.
 test('a gap replaced without a walk takes in what was dropped while the abandoned walk ran', () => {
   const { conn, events, cache, feed, serverSession } = pairedConn({ cacheSize: 4 });
   conn.subscribe('trace/m1', 'live');
   serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 10 });
   for (let s = 11; s <= 14; s += 1) serverSend(feed, serverSession, { op: 'frame', frame: histFrame(s) });
   conn.expandGap('trace/m1', 2);
-  // 11 is pushed out mid-walk and waits.
   serverSend(feed, serverSession, { op: 'frame', frame: histFrame(15) });
   expect(heldSeqs(cache)).toEqual([12, 13, 14, 15]);
   expect(markerSpan(events)).toEqual({ from: 1, to: 10 });
 
-  // The walk's reply never comes; the server announces the span again.
   serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 10 });
 
   expect(markerSpan(events)).toEqual({ from: 1, to: 11 });

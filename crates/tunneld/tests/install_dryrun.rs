@@ -1,25 +1,9 @@
-//! Dry-run test for `install.sh`.
-//!
-//! Runs the top-level install script with `DRY_RUN=1` against a scratch
-//! `PREFIX`, pointing `TUNNELD_BIN` at the binary Cargo already built for
-//! this test crate (`CARGO_BIN_EXE_tunneld`) so the script does not shell
-//! out to `cargo build --release` — keeping the test fast and hermetic. No
-//! privileged (wg interface / systemd / cron) commands should run.
-//!
-//! Every test uses [`tunneld_bin_with_updated_sibling`] rather than the raw
-//! `env!("CARGO_BIN_EXE_tunneld")`, because `install.sh`'s section-1
-//! pre-flight now requires a `tunel-updated` binary next to `TUNNELD_BIN`
-//! before it will even provision (see `dry_run_install_requires_the_
-//! tunel_updated_sibling_before_provisioning` below). Cargo guarantees
-//! `CARGO_BIN_EXE_tunneld` exists whenever this crate's own tests are being
-//! compiled, but gives no such guarantee for `tunel-updated`'s binary — a
-//! sibling, code-independent crate — so `cargo test -p tunneld` in
-//! isolation (a real, documented workflow)
-//! has no Cargo-level assurance it was ever built. The helper below builds
-//! its own scratch directory once per test process, holding a copy of the
-//! real `tunneld` binary next to a placeholder `tunel-updated` file, so
-//! every *other* test in this file keeps testing what it already tests
-//! (install.sh's rendering and flow control) without also depending on
+//! Run `install.sh` with `DRY_RUN=1` against a scratch prefix. Supply the test-built
+//! `tunneld` and skip the PWA build so no release build or privileged WireGuard, systemd or
+//! cron operation runs. The helper `tunneld_bin_with_updated_sibling` supplies scratch
+//! sibling programs for installer preflight. Cargo guarantees this crate’s binary exists
+//! but does not build sibling crates for `cargo test -p tunneld`. The fixture hard-links
+//! the real `tunneld` and provides executable stubs, keeping rendering tests independent of
 //! workspace build order.
 
 #[path = "common/install.rs"]
@@ -52,7 +36,7 @@ fn install_sh_dry_run_generates_all_artifacts() {
         .env("WG_ENDPOINT", "vpn.example.com:51820")
         .env("TUNNELD_BIN", tunneld_bin_with_updated_sibling())
         .env("CLAUDE_BIN", "/opt/harness/claude")
-        // Hermetic: don't shell out to npm for the PWA build.
+        // Skip npm so the rendering test does not build the app.
         .env("SKIP_PWA_BUILD", "1")
         .output()
         .expect("run install.sh");
@@ -77,13 +61,11 @@ fn install_sh_dry_run_generates_all_artifacts() {
         assert!(dir.path().join(f).exists(), "missing {f}");
     }
 
-    // The generated config points at the generated material.
     let toml = std::fs::read_to_string(dir.path().join("tunneld.toml")).unwrap();
     assert!(toml.contains("vapid_key_path"));
     assert!(toml.contains("[wg]"));
     assert!(toml.contains("pwa_dir"));
 
-    // vapid_pub.txt copied into pwa_dir is the same content provision wrote.
     let vapid_pub = std::fs::read_to_string(dir.path().join("vapid_pub.txt")).unwrap();
     let pwa_vapid_pub = std::fs::read_to_string(dir.path().join("pwa/vapid-pub.txt")).unwrap();
     assert_eq!(vapid_pub, pwa_vapid_pub);
@@ -119,7 +101,6 @@ fn rendered_config_ws_url_and_https_listen_ports_agree() {
     );
     let toml = std::fs::read_to_string(dir.path().join("tunneld.toml")).unwrap();
     let port_after_colon = |val: &str| -> Option<String> {
-        // strip a trailing path (…:PORT/ws) then take the segment after the last ':'
         let hostport = val.split('/').next().unwrap_or(val);
         hostport.rsplit(':').next().map(|s| s.to_string())
     };
@@ -140,11 +121,9 @@ fn rendered_config_ws_url_and_https_listen_ports_agree() {
     );
 }
 
-/// `HOST` now defaults to the wg address, so a derived `$HOST:51820` endpoint
-/// would be reachable only through the tunnel it is meant to establish: the
-/// install would succeed, the enrollment QR would print, and the phone would
-/// never hand-shake. The installer must therefore refuse an unset — or
-/// inside-the-subnet — `WG_ENDPOINT` instead of defaulting.
+/// The default `HOST` is the WireGuard address. Using `$HOST:51820` as the endpoint would
+/// require the tunnel before it could be established. Refuse missing or in-subnet
+/// `WG_ENDPOINT` values rather than producing an unusable QR.
 #[test]
 fn installer_rejects_missing_or_in_subnet_wg_endpoint() {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -182,15 +161,13 @@ fn installer_rejects_missing_or_in_subnet_wg_endpoint() {
         stderr.contains("WG_ENDPOINT is not set"),
         "stderr: {stderr}"
     );
-    // The error must say what to set it to.
     assert!(
         stderr.contains("dyndns") && stderr.contains("forwarded"),
         "the error must point at the public/dyndns host and forwarded UDP port: {stderr}"
     );
-    // It fails before writing anything into the prefix.
     assert!(!dir.path().join("tunneld.toml").exists());
 
-    // An endpoint inside the wg /24 is the exact broken default this replaces.
+    // An endpoint inside the tunnel subnet cannot establish that tunnel.
     let (ok, stderr, _dir) = run(Some("10.7.0.1:51820"));
     assert!(
         !ok,
@@ -198,10 +175,8 @@ fn installer_rejects_missing_or_in_subnet_wg_endpoint() {
     );
     assert!(stderr.contains("10.7.0.0/24"), "stderr: {stderr}");
 
-    // A trailing colon with no port passes a bare `*:*` check, renders
-    // `endpoint = "vpn.example.com:"` into tunneld.toml (which the WireGuard
-    // app then rejects), and prints "Forward UDP  on your router" in the
-    // next-steps text. The port must actually be a non-empty run of digits.
+    // A bare `*:*` match accepts an empty port, which the WireGuard app rejects and which
+    // leaves the forwarding instruction’s port blank. Require a nonempty numeric port.
     let (ok, stderr, dir) = run(Some("vpn.example.com:"));
     assert!(
         !ok,
@@ -210,16 +185,13 @@ fn installer_rejects_missing_or_in_subnet_wg_endpoint() {
     assert!(stderr.contains("numeric"), "stderr: {stderr}");
     assert!(!dir.path().join("tunneld.toml").exists());
 
-    // A valid host:port endpoint must still be accepted.
     let (ok, stderr, _dir) = run(Some("vpn.example.com:51820"));
     assert!(ok, "installer must accept a valid WG_ENDPOINT: {stderr}");
 }
 
-/// The installer must keep its hardened ownership model — no
-/// blanket recursive chown of `$PREFIX` to the daemon user, a dedicated
-/// state dir owned by tunneld with only execute (not read) open to the
-/// `tunel-link` group, and no same-file `install SRC DST` (which aborts
-/// under `set -e`).
+/// The installer does not recursively transfer prefix ownership to the daemon. Keep a
+/// dedicated daemon-owned state directory traversable but not readable by `tunel-link`.
+/// Avoid identical `install` source and destination paths, which abort under `set -e`.
 #[test]
 fn installer_keeps_hardened_ownership_model() {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -228,12 +200,9 @@ fn installer_keeps_hardened_ownership_model() {
         !sh.contains(r#"chown -R tunneld:tunneld "$PREFIX""#),
         "install.sh must not recursively chown $PREFIX to the daemon user"
     );
-    // 0710, not 0700: tunel-cp (a separate unprivileged user) has to reach
-    // $PREFIX/state/cp.sock by path without being able to list the
-    // directory, so the group gets execute-only, never read. Widening this
-    // to 0750 (or dropping the group and going back to 0700, which would
-    // sever the one channel tunneld<->tunel-cp needs) are both regressions
-    // this assertion exists to catch.
+    // Mode `0710` lets the operator’s control plane traverse to `state/cp.sock` without
+    // listing the directory. Mode `0700` breaks the link, while `0750` grants unintended
+    // directory reads.
     assert!(
         sh.contains(r#"install -d -m 710 -o tunneld -g tunel-link "$PREFIX/state""#),
         "install.sh must create a 0710 tunneld-owned, tunel-link-grouped state dir \
@@ -245,13 +214,9 @@ fn installer_keeps_hardened_ownership_model() {
     );
 }
 
-/// The control plane cannot dial `$PREFIX/state/cp.sock` at all unless the
-/// account it runs as shares a group with tunneld that's granted onto that
-/// directory — this is the fix for the two sides otherwise being unable
-/// to connect once `$PREFIX/state` stopped being 0700-tunneld-only. That
-/// account is now the operator, not a service user: the control plane is a user
-/// unit in the operator's own systemd manager, which is what removes the need
-/// for any systemd privilege on the launch and stop path.
+/// The operator’s control plane and `tunneld` need shared `tunel-link` membership to reach
+/// the state socket. Running the control plane in the operator’s user manager permits
+/// launching and stopping resident units without systemd privilege.
 #[test]
 fn installer_creates_the_shared_link_group_and_adds_both_sides() {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -268,33 +233,29 @@ fn installer_creates_the_shared_link_group_and_adds_both_sides() {
         sh.contains(r#"usermod -aG tunel-link "$OPERATOR""#),
         "install.sh must add the operator to tunel-link"
     );
-    // No service account for the control plane any more: creating one would
-    // mean a system unit, and a system unit cannot create a transient resident
-    // unit without a grant that cannot be scoped.
+    // A separate control-plane service account would require system-unit launch authority
+    // that cannot be safely restricted to transient resident properties.
     assert!(
         !sh.contains("nologin tunel-cp"),
         "install.sh must not create a tunel-cp service account"
     );
-    // The operator's manager has to outlive their login session, or the watch
-    // and stop path disappears when they log out and does not come back on
-    // boot.
+    // Lingering preserves watch and stop operations after logout and starts the operator’s
+    // manager at boot.
     assert!(
         sh.contains(r#"loginctl enable-linger "$OPERATOR""#),
         "install.sh must enable lingering for the operator"
     );
-    // A re-install over a live deployment replaces the binary and widens the
-    // group; a tunneld that keeps running has neither.
+    // Restart an active daemon after replacement and group changes. Its existing process
+    // retains the old executable and supplementary groups.
     assert!(
         sh.contains("systemctl try-restart tunneld.service"),
         "install.sh must restart a running tunneld after the binary and group steps"
     );
 }
 
-/// Re-running the installer over an installed prefix must NOT re-provision:
-/// `/etc/wireguard/wg0.conf` (and hence the live interface's PrivateKey) is
-/// only written when absent, so a regenerated wg server key would leave
-/// `tunneld.toml` and every issued enrollment QR advertising a public key the
-/// interface no longer holds. `REPROVISION=1` is the explicit opt-in.
+/// The installer preserves the server identity unless `REPROVISION=1` is explicit.
+/// Regenerating the WireGuard key without updating the existing interface config would
+/// make enrolment QRs advertise a key the interface does not hold.
 #[test]
 fn rerunning_the_installer_preserves_the_server_identity_unless_reprovision_is_set() {
     let dir = installer_fixture::scratch().unwrap();
@@ -345,7 +306,6 @@ fn rerunning_the_installer_preserves_the_server_identity_unless_reprovision_is_s
         std::fs::read_to_string(dir.path().join("ca.crt")).unwrap(),
         "re-running the installer must not regenerate the CA"
     );
-    // The rendered config still names the preserved key.
     let toml = std::fs::read_to_string(dir.path().join("tunneld.toml")).unwrap();
     assert!(toml.contains(first_pub.trim()), "toml: {toml}");
 
@@ -364,9 +324,8 @@ fn rerunning_the_installer_preserves_the_server_identity_unless_reprovision_is_s
     );
 }
 
-/// Run as root without prebuilt artifacts, the installer must refuse
-/// rather than execute `cargo build` / `npm ci` (untrusted build scripts) as
-/// root. Simulated with a fake `id -u` returning 0 on PATH.
+/// Refuse builds as root because Cargo and npm execute untrusted build scripts. Simulate
+/// root with a fake `id -u` on `PATH`.
 #[test]
 fn installer_refuses_to_build_as_root_without_prebuilt_artifacts() {
     let dir = installer_fixture::scratch().unwrap();
@@ -418,15 +377,10 @@ fn installer_refuses_to_build_as_root_without_prebuilt_artifacts() {
     );
 }
 
-/// Re-provisioning regenerates the wg server key, so `/etc/wireguard/wg0.conf`
-/// must be rewritten to match. Leaving the previous `PrivateKey` in place makes
-/// `tunneld.toml` — and every `wg-enroll` QR issued afterwards — advertise a
-/// public key the interface does not hold, and no tunnel hand-shakes, with
-/// nothing pointing at the cause. The installer must therefore rewrite the file
-/// rather than only warning about it, take the interface down under the old
-/// config first, and keep the superseded file so a mistaken REPROVISION is
-/// recoverable. (The block itself is privileged, so it never runs under
-/// DRY_RUN; assert on the script text.)
+/// Reprovisioning must rewrite the interface config for the new WireGuard key, or enrolment
+/// QRs advertise a public key the interface does not hold. Stop the interface under the old
+/// config first and preserve that config for recovery. The privileged block does not run
+/// under `DRY_RUN`, so inspect its script text.
 #[test]
 fn reprovision_rewrites_the_wg_interface_config() {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -449,9 +403,8 @@ fn reprovision_rewrites_the_wg_interface_config() {
     );
 }
 
-/// The daemon binds `10.7.0.1`, which only exists while wg0 is up, so its unit
-/// must start after and be bound to wg-quick@wg0; and the installer must bring
-/// the interface up as that managed unit (not a bare `wg-quick up`).
+/// The daemon’s `10.7.0.1` bind requires `wg0` to be up. Order and bind its unit to
+/// `wg-quick@wg0`, and start that managed unit rather than invoking `wg-quick up` directly.
 #[test]
 fn tunneld_unit_is_ordered_after_wg_quick_and_installer_enables_it() {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -477,11 +430,8 @@ fn tunneld_unit_is_ordered_after_wg_quick_and_installer_enables_it() {
     );
 }
 
-/// The rendered `tunneld.toml` must actually deserialize into `Config` — not
-/// just contain the right strings. (TOML tables capture every key that follows
-/// them, so a top-level field placed after `[wg]` silently becomes `wg.<field>`
-/// and `Config` fails to load. No other test parses the rendered file, so this
-/// is the guard against that whole class of ordering bug.)
+/// Parse the rendered config to catch top-level fields placed below `[wg]`. Text-presence
+/// checks would accept `wg.<field>` even though `Config` cannot load it.
 #[test]
 fn rendered_config_deserializes_into_config_struct() {
     let dir = installer_fixture::scratch().unwrap();
@@ -509,17 +459,16 @@ fn rendered_config_deserializes_into_config_struct() {
     );
     let cfg = tunneld::config::Config::load(&dir.path().join("tunneld.toml"))
         .expect("rendered tunneld.toml must parse into Config");
-    // Top-level fields that would land under [wg] if the table weren't last.
+    // A misplaced table header would parse these top-level fields as members of `wg`.
     assert_eq!(cfg.ca_cert_path, dir.path().join("ca.crt"));
-    // Bound to the wg address (default WG_ADDR), reachable only over wg0.
+    // Default listeners bind the tunnel address to restrict access to `wg0`.
     assert_eq!(cfg.https_listen, "10.7.0.1:8443");
     assert_eq!(cfg.http_listen, "10.7.0.1:8080");
     assert_eq!(cfg.pwa_dir, dir.path().join("pwa"));
     assert_eq!(cfg.wg.endpoint, "vpn.example.com:51820");
 }
 
-/// The wg0 firewall helper must be valid bash, print its intent under DRY_RUN
-/// without invoking nft, and be staged into the prefix by a dry-run install.
+/// The firewall dry run must parse as Bash and report intended ports without invoking nft.
 #[test]
 fn wg0_firewall_sh_is_valid_bash_and_dry_runs() {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -552,10 +501,8 @@ fn wg0_firewall_sh_is_valid_bash_and_dry_runs() {
     );
 }
 
-/// The dumped ruleset is the exact text handed to `nft -f -` (see
-/// `DUMP_RULESET` in wg0-firewall.sh), so asserting on it here catches an nft
-/// syntax error or a rule-ordering mistake that the DRY_RUN echo text alone
-/// would never expose.
+/// Inspect the exact ruleset passed to `nft -f -`, not only the dry-run echo. This checks
+/// expected structure and order without validating nft syntax through the kernel.
 #[test]
 fn wg0_firewall_sh_dump_ruleset_has_correct_structure_and_order() {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -575,7 +522,7 @@ fn wg0_firewall_sh_dump_ruleset_has_correct_structure_and_order() {
     );
     let ruleset = String::from_utf8_lossy(&out.stdout).to_string();
 
-    // `inet` covers both IPv4 and IPv6.
+    // The `inet` table covers IPv4 and IPv6.
     assert!(ruleset.contains("table inet tunel"), "ruleset: {ruleset}");
     assert!(
         ruleset.contains("type filter hook input priority 0; policy accept;"),
@@ -589,16 +536,13 @@ fn wg0_firewall_sh_dump_ruleset_has_correct_structure_and_order() {
     assert!(ruleset.contains(wg0_accept_line), "ruleset: {ruleset}");
     let drop_line = "tcp dport { 8080, 8443, 9443, 8600-8799 } drop";
     assert!(ruleset.contains(drop_line), "ruleset: {ruleset}");
-    // The drop is the last rule in the chain: only the closing `}`s for the
-    // chain/table (and whitespace) may follow it.
     let after_drop = &ruleset[ruleset.find(drop_line).unwrap() + drop_line.len()..];
     assert!(
         after_drop.chars().all(|c| c.is_whitespace() || c == '}'),
         "the drop must be the last rule in the chain: {ruleset}"
     );
 
-    // Order matters: the wg0 accept must precede the drop, or the drop would
-    // shadow it and block the ports on wg0 too.
+    // Accept `wg0` before the drop rule, or the tunnel’s own ports become unreachable.
     let accept_pos = ruleset
         .find(wg0_accept_line)
         .expect("wg0 accept line present");
@@ -608,22 +552,17 @@ fn wg0_firewall_sh_dump_ruleset_has_correct_structure_and_order() {
         "wg0 accept (offset {accept_pos}) must appear before the drop (offset {drop_pos}): {ruleset}"
     );
 
-    // 51820/udp (the wg listen port itself) must be left untouched by this
-    // ruleset.
+    // Leave the WireGuard listen port, 51820/udp, reachable so the tunnel can be established.
     assert!(!ruleset.contains("51820"), "ruleset: {ruleset}");
 
-    // Not validated with `nft --check -f -` here: on this development
-    // machine that command fails with "Operation not permitted" (netlink
-    // cache initialization) even for an unprivileged syntax check, so a test
-    // built on it could not run in this environment.
+    // The command `nft --check -f -` fails during netlink cache initialization with
+    // `Operation not permitted` on this development host, so this unprivileged test cannot
+    // use it for syntax validation.
 }
 
-/// The app ports are a compiled range (`proto::app::APP_PORTS`) and the
-/// firewall script is plain text, so nothing but this test makes the two
-/// agree. Every place the script names its ports names the range: the two
-/// rules that enforce it, and the header and both echoes an operator reads to
-/// learn what was restricted. A range missing from the drop alone would leave
-/// the app ports open on every other interface while the script still loads.
+/// The test checks that the plain-text firewall range equals `proto::app::APP_PORTS` in
+/// both rules, the header and both operator-facing echoes. Omitting it from the drop
+/// rule would leave app ports open on other interfaces while the script still loads.
 #[test]
 fn wg0_firewall_sh_names_the_app_ports_everywhere_it_names_ports() {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -683,18 +622,16 @@ fn wg0_firewall_sh_names_the_app_ports_everywhere_it_names_ports() {
         );
     }
 
-    // Loopback first, then the tunnel interface's accept, then the drop: a
-    // drop placed earlier would shadow the accept and close the ports on the
-    // tunnel too.
+    // Place loopback and tunnel accepts before the drop, or the tunnel’s own ports become
+    // unreachable.
     assert!(
         lo_accept < accept && accept < drop,
         "rule order must be lo accept (line {lo_accept}), accept (line {accept}), drop (line {drop})"
     );
 }
 
-/// The control plane must be installable by the same script as the tunnel, and
-/// must carry no systemd privilege at all: it is a *user* unit, so the resident
-/// units it creates live in a manager the operator already owns.
+/// Install the control plane as a user unit so resident units run in the operator’s own
+/// manager without privileged systemd grants.
 #[test]
 fn dry_run_install_stages_the_control_plane_as_an_unprivileged_user_unit() {
     let dir = installer_fixture::scratch().unwrap();
@@ -720,11 +657,9 @@ fn dry_run_install_stages_the_control_plane_as_an_unprivileged_user_unit() {
     assert!(cp_toml.contains("registry_path"), "cp.toml: {cp_toml}");
     assert!(cp_toml.contains("tunnel_socket"), "cp.toml: {cp_toml}");
 
-    // cp.toml's tunnel_socket and tunneld.toml's unix_socket name the same
-    // AF_UNIX path from two different config files rendered by two different
-    // `sed` calls — nothing enforces they agree except this assertion. A
-    // mismatch here is silent at install time (both files render fine) and
-    // fatal at runtime (the control plane dials a path tunneld never binds).
+    // Separate template substitutions must render `tunnel_socket` and `unix_socket`
+    // identically. Both configs can render successfully while naming different paths,
+    // leaving the control plane unable to connect.
     let cp_val: toml::Value = toml::from_str(&cp_toml).expect("cp.toml must parse");
     let tunneld_toml = std::fs::read_to_string(dir.path().join("tunneld.toml")).unwrap();
     let tunneld_val: toml::Value = toml::from_str(&tunneld_toml).expect("tunneld.toml must parse");
@@ -738,13 +673,9 @@ fn dry_run_install_stages_the_control_plane_as_an_unprivileged_user_unit() {
     let unit = std::fs::read_to_string(dir.path().join("tunel-cp.service")).unwrap();
     assert!(unit.contains("ExecStart="), "unit: {unit}");
 
-    // A user unit: it runs as its manager's own user, which is what makes the
-    // resident units it creates need no authorisation. A `User=`/`Group=` here
-    // would mean it had been turned back into a system unit, and a system unit
-    // cannot create a transient unit without a grant that cannot be scoped —
-    // every property of a transient unit is chosen by its caller, so permission
-    // to create a `resident-*` unit is permission to create one running as
-    // root.
+    // User units need no launch authorization beyond access to their manager. A system-unit
+    // creation grant cannot restrict caller-selected transient properties: permission to
+    // create `resident-*` could also create a root unit.
     assert!(
         unit.contains("WantedBy=default.target"),
         "the control plane must install into a user manager: {unit}"
@@ -756,8 +687,8 @@ fn dry_run_install_stages_the_control_plane_as_an_unprivileged_user_unit() {
         );
     }
 
-    // No authorisation rule ships with the control plane, and none may be
-    // reintroduced: there is no privilege left to grant.
+    // User-manager launches require no polkit rule. Shipping one would grant unnecessary
+    // privilege.
     assert!(
         !std::path::Path::new(&format!("{repo_root}/deploy"))
             .read_dir()
@@ -770,10 +701,9 @@ fn dry_run_install_stages_the_control_plane_as_an_unprivileged_user_unit() {
         !sh.contains("install -m 644 \"$SCRIPT_DIR/deploy/50-tunel-resident.rules\""),
         "install.sh must install no polkit rule"
     );
-    // And an upgrade over a deployment that had one must take it away, along
-    // with the system unit it was keyed to — left in place, the old control
-    // plane would keep running and contend for the same registry, trace store
-    // and adapter socket as the new user unit.
+    // Remove legacy system units and their polkit rule on upgrade. Otherwise the old
+    // control plane could contend with the user unit for the registry, trace store and
+    // adapter socket.
     assert!(
         sh.contains("rm -f /etc/polkit-1/rules.d/50-tunel-resident.rules"),
         "install.sh must remove a polkit rule left by an earlier deployment"
@@ -812,11 +742,9 @@ fn dry_run_install_stages_the_wg0_firewall_unit() {
     )));
 }
 
-/// A resident is a systemd *user* unit, whose PATH excludes `~/.local/bin`
-/// and, under lingering, is inherited from no login shell at all. A bare
-/// command name therefore does not resolve inside one — while `systemd-run`
-/// still succeeds, so the failure surfaces only as a resident that starts and
-/// dies with nothing explaining why. The install resolves it once, here.
+/// A lingering user manager inherits no login-shell `PATH`, and resident units exclude
+/// `~/.local/bin`. Resolve the harness to an absolute path at install time, or
+/// `systemd-run` can succeed while its resident immediately fails to execute the harness.
 #[test]
 fn the_rendered_config_names_the_harness_by_absolute_path() {
     let dir = installer_fixture::scratch().unwrap();
@@ -886,14 +814,12 @@ fn the_install_refuses_a_harness_path_that_is_not_absolute() {
         stderr.contains("absolute path"),
         "the refusal does not say what is wrong: {stderr}"
     );
-    // And it stopped before writing a config that would not work.
     assert!(
         !dir.path().join("cp.toml").exists(),
         "a config naming an unusable harness was written anyway"
     );
 }
 
-/// `install.sh` renders the browsable root when one is asked for.
 #[test]
 fn install_sh_writes_the_browse_root_it_is_given() {
     let dir = installer_fixture::scratch().unwrap();
@@ -927,8 +853,8 @@ fn install_sh_writes_the_browse_root_it_is_given() {
     );
 }
 
-/// Without one, launching from a phone stays off: a deployment that has not
-/// chosen a root must not acquire the ability by upgrading.
+/// The installer does not enable phone launching on upgrade unless the operator
+/// selected a browse root.
 #[test]
 fn install_sh_leaves_the_browse_root_unset_when_none_is_given() {
     let dir = installer_fixture::scratch().unwrap();
@@ -951,7 +877,6 @@ fn install_sh_leaves_the_browse_root_unset_when_none_is_given() {
         .expect("run install.sh");
     assert!(output.status.success());
     let cp_toml = std::fs::read_to_string(dir.path().join("cp.toml")).unwrap();
-    // Present as documentation, but commented out — so `load()` reads `None`.
     assert!(
         !cp_toml
             .lines()
@@ -960,29 +885,13 @@ fn install_sh_leaves_the_browse_root_unset_when_none_is_given() {
     );
 }
 
-// ------------------------------------------------------------ tunel-updated
-
-/// `deploy/tunel-updated.service`'s STATIC declarations, asserted against
-/// the unit file's own text. This is deliberately narrow: it cannot see
-/// whether the *daemon* actually respects `RuntimeDirectory`'s traversable
-/// default at runtime, because `bind_narrowed` (`crates/tunel-updated/src/
-/// main.rs`) re-chmods that directory on every socket bind regardless of
-/// what systemd created it at or what this unit declares -- a unit-text-only
-/// version of this test cannot distinguish "the daemon leaves the directory
-/// traversable" from "the daemon silently narrows it back to 0700 while the
-/// unit's own text says nothing wrong." **The real, load-bearing proof of
-/// the traversable-directory property is `crates/tunel-updated/src/main.rs`'s
-/// own `bind_narrowed_*` unit tests** (which call the real function against
-/// a real filesystem and assert on the resulting mode) and `crates/
-/// tunel-updated/tests/runtime_directory.rs`'s
-/// `daemon_leaves_a_systemd_created_runtime_directory_traversable_after_a_real_start`
-/// (which starts the real compiled binary against a directory pre-created at
-/// `0755`, the way systemd's `RuntimeDirectory=` actually creates it, and
-/// stats the directory after startup). This test only pins that the unit's
-/// own declarations are internally consistent -- it does NOT and cannot pin
-/// that `0700` is avoided, because a correct fix could legitimately spell
-/// `RuntimeDirectoryMode=0755` explicitly, which is a different bug than
-/// what a bare "must not contain RuntimeDirectoryMode" check would allow.
+/// Unit text establishes directory declarations, not runtime modes. The updater’s
+/// `bind_narrowed` can chmod the runtime directory after systemd creates it. Check actual
+/// modes in its `bind_narrowed_*` unit tests and `tests/runtime_directory.rs`’s
+/// `daemon_leaves_a_systemd_created_runtime_directory_traversable_after_a_real_start`,
+/// which starts the binary against a directory at mode `0755`. This test cannot detect
+/// runtime narrowing to `0700`, and an explicit `RuntimeDirectoryMode=0755` would also be
+/// valid.
 #[test]
 fn tunel_updated_service_declares_traversable_runtime_dir_and_hardened_state_dir() {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -1003,19 +912,16 @@ fn tunel_updated_service_declares_traversable_runtime_dir_and_hardened_state_dir
          0700, unlike RuntimeDirectory above: {unit}"
     );
     assert!(unit.contains("UMask=0077"), "unit: {unit}");
-    // Root by construction: no User=/Group= line. tunel-updated is the one
-    // daemon in this round that must run as root (see its own module doc),
-    // and a User= line here would silently take that away.
+    // The updater requires root. A `User=` or `Group=` declaration would change that
+    // execution identity.
     assert!(
         !unit.contains("\nUser=") && !unit.contains("\nGroup="),
         "tunel-updated.service must run as root (no User=/Group=): {unit}"
     );
 }
 
-/// `install.sh` must stage `tunel-updated.service` alongside `tunneld.service`
-/// under `DRY_RUN`, with `__PREFIX__` actually substituted (there is no TOML
-/// config for this daemon — see its unit's own comment — so `--pwa-dir` has
-/// to track a non-default `PREFIX` and `--operator` the configured account).
+/// The updater has no TOML config. Its rendered unit must substitute `PREFIX` into
+/// `--pwa-dir` and `ReadWritePaths`, and the configured account into `--operator`.
 #[test]
 fn dry_run_install_stages_tunel_updated_service_with_prefix_substituted() {
     let operator = "ci_runner-2";
@@ -1065,10 +971,8 @@ fn dry_run_install_stages_tunel_updated_service_with_prefix_substituted() {
     );
 }
 
-/// An operator the updater would refuse at startup is refused by the
-/// installer before anything is provisioned or rendered, so the failure is
-/// at the desk and not on the first phone deploy, and a typo mints no
-/// identity material.
+/// The installer rejects invalid operator names before provisioning or rendering,
+/// rather than failing at updater startup after identity creation.
 ///
 /// Mutation: drop the character check from `install.sh`'s OPERATOR
 /// validation. Run: `a b` (and `-x`) render a unit and the install succeeds.
@@ -1120,19 +1024,10 @@ fn dry_run_install_refuses_an_operator_the_updater_would_refuse() {
     }
 }
 
-/// A missing `tunel-updated` sibling must be refused BEFORE section 2 ever
-/// provisions -- `tunneld provision` overwrites (or, under `REPROVISION`,
-/// regenerates) the CA/TLS/wg/VAPID material at `PREFIX`, which is not
-/// reversible from a terminal. Provisioning is not gated on `DRY_RUN` at all
-/// (only the truly root-requiring steps are, per this script's own
-/// documented `DRY_RUN` behaviour), so this property has to hold under
-/// `DRY_RUN` too, and is testable without any privileged step.
-///
-/// `vapid_pub.txt` is the sentinel this file's own
-/// `rerunning_the_installer_preserves_the_server_identity_unless_reprovision_
-/// is_set` test already trusts as proof provisioning ran (it is the LAST of
-/// the eight files `tunneld provision` writes) -- its absence here is
-/// therefore proof provisioning never started.
+/// The installer rejects a missing updater sibling before provisioning can create or
+/// regenerate CA, TLS, WireGuard and VAPID material. Provisioning runs even under
+/// `DRY_RUN`. The last provisioned file, `vapid_pub.txt`, detects completed
+/// provisioning before a later refusal.
 ///
 /// Mutation: move the `tunel-updated` pre-flight `-x` check back down to
 /// where `install_bin` alone would catch it (deep in the privileged block,
@@ -1145,9 +1040,8 @@ fn dry_run_install_requires_the_tunel_updated_sibling_before_provisioning() {
     let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
-    // A bin dir holding ONLY tunneld -- no tunel-updated sibling at all --
-    // built fresh here (never sharing `tunneld_bin_with_updated_sibling`'s
-    // own scratch dir, which deliberately DOES carry one).
+    // Use a fresh binary directory without an updater sibling. The shared fixture
+    // deliberately supplies one.
     let bin_only_dir = installer_fixture::scratch().unwrap();
     let tunneld_only = bin_only_dir.path().join("tunneld");
     std::fs::copy(env!("CARGO_BIN_EXE_tunneld"), &tunneld_only).unwrap();
@@ -1189,18 +1083,10 @@ fn dry_run_install_requires_the_tunel_updated_sibling_before_provisioning() {
     );
 }
 
-/// `install.sh` turns `card_socket` ON unconditionally — it is what makes
-/// phone-approved deploys work at all — and writes **nothing at all** for
-/// `cp_peer_check`. The two are not symmetric: `card_socket`'s own doc
-/// comment in `deploy/tunneld.toml.example` states its authentication is the
-/// socket's file mode, independent of this daemon's identity, so a wrong
-/// value cannot break the control-plane link.
-///
-/// `cp_peer_check` is written nowhere because an absent key now *means* the
-/// check is on, at `DEFAULT_CP_PEER_UNIT`. The default lives in the binary
-/// rather than in a rendered line for one reason: a deploy bundle carries
-/// binaries and static assets and never a config file, so a protection this
-/// script had to write could never reach a server updated from the phone.
+/// Enable `card_socket` for phone deploys. Its file-mode authentication is independent of
+/// the daemon's identity, so a wrong value cannot break the control-plane link.
+/// Leave `cp_peer_check` absent so `DEFAULT_CP_PEER_UNIT` comes
+/// from the binary: phone bundles cannot update config files.
 ///
 /// Mutation: remove the `card_socket` uncomment `sed` line from install.sh —
 /// the first assertion fails. Reintroduce a `cp_peer_check` render line —
@@ -1244,13 +1130,8 @@ fn dry_run_install_enables_card_socket_and_writes_no_cp_peer_check_line() {
     );
 }
 
-/// The rendered config parses, and what it resolves to is **on, by default**.
-///
-/// Asserting the absence of a line (above) and asserting what that absence
-/// *means* are different claims, and only the second one is about the
-/// operator's server. A template that dropped the key entirely, or a
-/// `resolved_peer_check` that read an absent key as off, would both pass the
-/// absence test and fail this one.
+/// Checking key absence alone does not establish its default behavior. Parse the rendered
+/// config and require `DEFAULT_CP_PEER_UNIT` with status `default`.
 ///
 /// Mutation: make `resolved_peer_check`'s `None` arm return `(None, "off")` —
 /// this fails.
@@ -1286,13 +1167,8 @@ fn a_rendered_config_resolves_the_peer_check_on_by_default() {
     );
 }
 
-/// The retired knob is retired, not merely undocumented.
-///
-/// `CP_PEER_CHECK` was `install.sh`'s opt-in for this check. A stale runbook,
-/// a shell that still exports it, or a copied command line would otherwise
-/// change what a server gets with nothing on either side saying so — and the
-/// value that used to mean "on" would now be writing a line where saying
-/// nothing is already on. Setting it must do exactly nothing.
+/// The installer ignores the retired `CP_PEER_CHECK` variable, including values left in
+/// shells or runbooks. An absent config key already enables the default check.
 ///
 /// Mutation: reintroduce install.sh's `cp_peer_check_sed` case — this fails.
 #[test]
@@ -1319,8 +1195,8 @@ fn the_retired_cp_peer_check_variable_no_longer_changes_the_rendered_config() {
         };
         let output = cmd.output().expect("run install.sh");
         assert!(output.status.success());
-        // The prefix is baked into the rendered paths, so compare only the
-        // lines that could carry the retired knob's effect.
+        // Rendered paths contain different scratch prefixes. Compare only lines affected by
+        // `CP_PEER_CHECK`.
         std::fs::read_to_string(dir.path().join("tunneld.toml"))
             .unwrap()
             .lines()
@@ -1346,23 +1222,16 @@ fn the_retired_cp_peer_check_variable_no_longer_changes_the_rendered_config() {
     );
 }
 
-/// `tunel-updated`'s state and runtime directories come from its own unit's
-/// `StateDirectory=`/`RuntimeDirectory=` — systemd creates them (0700 and
-/// 0755 respectively) the first time the unit starts. `install.sh` must
-/// never create either by hand: a hand-rolled `/run/tunel-updated` is the
-/// exact way a future edit could reintroduce a 0700 override under a
-/// different name than `RuntimeDirectoryMode`, silently reproducing the same
-/// dead-channel-at-the-desk defect the unit test above guards on the unit's
-/// own text.
+/// The installer lets systemd create updater state and runtime directories at `0700`
+/// and `0755` through `StateDirectory=` and `RuntimeDirectory=`. Creating them manually
+/// could reinstate mode `0700` on the runtime directory and block `card.sock` access
+/// despite correct unit declarations.
 #[test]
 fn install_sh_never_creates_tunel_updated_state_or_runtime_dirs_by_hand() {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let sh = std::fs::read_to_string(format!("{repo_root}/install.sh")).unwrap();
-    // A blanket substring check would also trip on this script's own
-    // explanatory comments (which do name these paths, to say why they are
-    // NOT created here) -- the real hazard is a *command* that creates one
-    // of them, so only lines that look like a directory-creation call are
-    // checked.
+    // Inspect directory-creation commands only. The script’s explanatory comments also name
+    // these paths and must not trigger the assertion.
     for line in sh.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with('#') {
@@ -1380,12 +1249,6 @@ fn install_sh_never_creates_tunel_updated_state_or_runtime_dirs_by_hand() {
     }
 }
 
-/// Re-running the installer under `DRY_RUN` against the same `PREFIX` must be
-/// idempotent for the artifacts this task adds: the second run's rendered
-/// `tunel-updated.service` and `tunneld.toml` must be byte-identical to the
-/// first, the same property `rerunning_the_installer_preserves_the_server_
-/// identity_unless_reprovision_is_set` already holds for the provisioned
-/// material above them.
 #[test]
 fn dry_run_install_of_tunel_updated_artifacts_is_idempotent_across_reruns() {
     let dir = installer_fixture::scratch().unwrap();
@@ -1431,13 +1294,8 @@ fn dry_run_install_of_tunel_updated_artifacts_is_idempotent_across_reruns() {
     );
 }
 
-// ----------------------------------------------------- the preview socket
-
-/// `scripts/update-deploy.sh` — the in-place code-update path, as
-/// opposed to `install.sh`'s first install.
-///
-/// This is tracked application tooling, so a fresh checkout always carries
-/// the exact implementation these integration tests exercise.
+/// The helper uses the tracked desk-update script so a fresh checkout tests the shipped
+/// implementation.
 fn update_deploy_sh() -> PathBuf {
     PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1445,8 +1303,6 @@ fn update_deploy_sh() -> PathBuf {
     ))
 }
 
-/// A dry-run `install.sh` into `prefix`, with the arguments every test in this
-/// file passes. Returns nothing: the artifacts are read off `prefix`.
 fn dry_run_install(prefix: &Path) {
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let output = Command::new("bash")
@@ -1472,15 +1328,13 @@ fn dry_run_install(prefix: &Path) {
     );
 }
 
-/// Runs `update-deploy.sh` over `prefix` in its config-only mode, returning
-/// whatever it did — success is the caller's assertion to make, because one
-/// of these tests is about the script refusing.
+/// Return failed config-only updates too, since callers test refusals as well as success.
 fn try_update_deploy(script: &Path, prefix: &Path) -> std::process::Output {
     try_update_deploy_with_store(script, prefix, &prefix.join("no-updater-store"))
 }
 
-/// [`try_update_deploy`] with the updater's store named explicitly, so no
-/// test ever reads the host's own `/var/lib/tunel-updated`.
+/// Name a scratch updater store so tests cannot inspect the host’s
+/// `/var/lib/tunel-updated`.
 fn try_update_deploy_with_store(
     script: &Path,
     prefix: &Path,
@@ -1502,8 +1356,8 @@ fn try_update_deploy_with_store(
         .expect("run update-deploy.sh")
 }
 
-/// The updater's own name for its state file, read out of its source so
-/// the script and the daemon cannot drift apart on it unnoticed.
+/// Read the state filename from the updater’s constant so script and daemon cannot silently
+/// disagree.
 fn updater_watchdog_file_name() -> String {
     let source = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1517,9 +1371,8 @@ fn updater_watchdog_file_name() -> String {
     line.split('"').nth(1).expect("a quoted name").to_string()
 }
 
-/// Property: while the updater's `watchdog.json` exists, `update-deploy.sh`
-/// refuses before touching anything, and says why; without it, the same
-/// prefix updates. The file name is the updater's own constant.
+/// An active watchdog can restore the previous build, undoing a concurrent desk update.
+/// Refuse before config writes while the updater’s state file exists.
 ///
 /// Mutation: delete the `watchdog.json` check from `update-deploy.sh`. Run:
 /// the script succeeds and adds `preview_socket`, and the refusal assertion
@@ -1570,8 +1423,6 @@ fn dry_run_update_deploy_with_store(script: &Path, prefix: &Path, store: &Path) 
     );
 }
 
-/// A dry-run `update-deploy.sh` over an already-installed `prefix`, which
-/// must succeed.
 fn dry_run_update_deploy(script: &Path, prefix: &Path) {
     let output = try_update_deploy(script, prefix);
     assert!(
@@ -1582,12 +1433,8 @@ fn dry_run_update_deploy(script: &Path, prefix: &Path) {
     );
 }
 
-/// The value of a **root-table** key, or `None` if the file does not carry one
-/// there. This is the whole point of these tests: a key written below a
-/// `[table]` header is captured by that table, so it is still in the file's
-/// text — `grep` finds it, a `contains` assertion passes — and it is a
-/// different key that no daemon ever reads. Parsing and reading off the root
-/// table is what tells those two apart.
+/// Parse the root table because a key below `[table]` becomes `<table>.<key>`. A substring
+/// assertion would still pass even though the daemon reads a different key.
 fn top_level_string(path: &Path, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
     let table: toml::Table = toml::from_str(&text)
@@ -1598,9 +1445,8 @@ fn top_level_string(path: &Path, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Deletes every `preview_socket` line from a config, standing in for a server
-/// installed before the key existed — which is exactly what an update runs
-/// over.
+/// Simulate an installed config that depends on the derived preview socket rather than an
+/// explicit key.
 fn strip_preview_socket(path: &Path) {
     let text = std::fs::read_to_string(path).unwrap();
     let kept: String = text
@@ -1612,30 +1458,13 @@ fn strip_preview_socket(path: &Path) {
     assert!(top_level_string(path, "preview_socket").is_none());
 }
 
-/// `tunneld` binds the preview handoff socket and `tunel-cp` dials it with the
-/// open descriptor. A fresh install writes the key into both configs, and
-/// writes the *same* path into both — a pair that disagreed would leave
-/// `tunel-cp` dialling a path nothing binds, and every preview would fail with
-/// nothing on screen saying why.
-///
-/// Not the only thing standing between a server and a working preview any
-/// more: an absent key derives the sibling of the control-plane socket, which
-/// is this same path (see
-/// `both_daemons_default_the_preview_socket_to_one_path_when_neither_config_names_it`).
-/// What this still pins is that the installer writes what it says it writes,
-/// and writes it where a daemon can read it — which the derivation cannot
-/// answer for, because it answers with the same path either way.
-///
-/// Asserted on position, not presence. `Config` and `CpConfig` both read
-/// `preview_socket` as a top-level field; a line placed below a table header
-/// parses as `<table>.preview_socket`, which `tunneld` refuses outright
-/// (`deny_unknown_fields`) and `tunel-cp` reads as absent. A `contains` check
-/// passes in both cases, so these read the root table instead.
-///
-/// The path must also sit under `$PREFIX/state`: that is the one directory
-/// `tunneld.service` grants with `ReadWritePaths=`, and the one `install.sh`
-/// makes group-`tunel-link` traversable so the control plane can reach a
-/// socket in it by name.
+/// The installer must write the same top-level `preview_socket` into both configs:
+/// `tunneld` binds it and `tunel-cp` sends the descriptor there. Socket derivation can make
+/// preview work without the key, so successful resolution alone does not verify the
+/// installer’s write. Below a table header, the key becomes `<table>.preview_socket`,
+/// rejected by `tunneld` and treated as absent by `tunel-cp`. Check the root table. Keep
+/// the socket under `$PREFIX/state`, writable through the daemon unit’s `ReadWritePaths`
+/// and traversable by `tunel-link`.
 ///
 /// Mutation: move the `preview_socket` line in `deploy/tunneld.toml.example`
 /// to below the `[wg]` header — the root-table lookup returns `None` and this
@@ -1665,22 +1494,18 @@ fn dry_run_install_writes_the_preview_socket_into_both_configs_at_top_level() {
         "the daemon that binds the socket and the one that dials it must name the same path"
     );
 
-    // And the rendered file still loads, with the field actually populated —
-    // the strongest form of the position assertion for tunneld, since
-    // `deny_unknown_fields` refuses a `wg.preview_socket` outright.
+    // Also deserialize the daemon config, which rejects an unintended `wg.preview_socket`
+    // through `deny_unknown_fields`.
     let cfg = tunneld::config::Config::load(&dir.path().join("tunneld.toml"))
         .expect("rendered tunneld.toml must parse into Config");
     assert_eq!(cfg.preview_socket.as_deref(), Some(Path::new(expected)));
 }
 
-/// A server that predates the key is updated, not reinstalled — `install.sh`
-/// over an existing prefix is the path that re-mints keys and un-pairs every
-/// phone. So the update path has to add the key to both configs itself, or the
-/// feature is live in a fresh install and dead on every machine that has been
-/// running.
+/// Desk updates must add a missing preview key at the top level of both existing configs.
+/// Socket derivation also supports keyless configs.
 ///
 /// Mutation: replace `insert_top_level` in update-deploy.sh's tunneld.toml
-/// branch with an append — the key lands under `[wg]`, the root-table lookup
+/// branch with an append — the key is written under `[wg]`, the root-table lookup
 /// returns `None`, and this fails.
 #[test]
 fn update_deploy_adds_the_preview_socket_to_both_configs_when_it_is_absent() {
@@ -1690,8 +1515,8 @@ fn update_deploy_adds_the_preview_socket_to_both_configs_when_it_is_absent() {
 
     let tunneld_toml = dir.path().join("tunneld.toml");
     let cp_toml = dir.path().join("cp.toml");
-    // What the first-install path chose, before removing it: the update must
-    // arrive at the same value, not at a second literal that can drift.
+    // Compare against the installer’s chosen value so update and install defaults cannot
+    // diverge.
     let installed = top_level_string(&tunneld_toml, "preview_socket").expect("install writes it");
     strip_preview_socket(&tunneld_toml);
     strip_preview_socket(&cp_toml);
@@ -1711,8 +1536,8 @@ fn update_deploy_adds_the_preview_socket_to_both_configs_when_it_is_absent() {
     tunneld::config::Config::load(&tunneld_toml)
         .expect("the updated tunneld.toml must still parse into Config");
 
-    // Idempotent: a second run must not add the key twice (which makes the
-    // file refuse to parse) or otherwise rewrite it.
+    // A repeated insert must leave bytes unchanged. Duplicate TOML keys make the config
+    // fail to parse.
     let after_first = (
         std::fs::read_to_string(&tunneld_toml).unwrap(),
         std::fs::read_to_string(&cp_toml).unwrap(),
@@ -1728,9 +1553,8 @@ fn update_deploy_adds_the_preview_socket_to_both_configs_when_it_is_absent() {
     );
 }
 
-/// An operator who moved the socket keeps it. The update path adds a missing
-/// key; it does not enforce a value, the way it already leaves an existing
-/// `browse_root` exactly as it was found.
+/// The desk-update script preserves an operator-selected socket path. As with
+/// `browse_root`, only add a value when the key is absent.
 #[test]
 fn update_deploy_leaves_an_operator_chosen_preview_socket_alone() {
     let script = update_deploy_sh();
@@ -1770,9 +1594,9 @@ fn update_deploy_leaves_an_operator_chosen_preview_socket_alone() {
     );
 }
 
-/// An installation that predates `browse_root` must not gain a value naming a
-/// directory it may not have: the update appends the key commented out, so
-/// launching from the phone stays off until the operator chooses a root.
+/// A missing `browse_root` must be added only as a commented example. An uncommented
+/// example would enable phone launching in a directory the operator never selected and may
+/// not have.
 ///
 /// Mutation: write the example line without its leading `# ` in
 /// `update-deploy.sh` — the key becomes a real top-level value and this fails.
@@ -1807,19 +1631,10 @@ fn update_deploy_adds_a_missing_browse_root_only_as_a_comment() {
     );
 }
 
-/// A write that cannot land must be a refusal, not an announcement.
-///
-/// `insert_top_level` anchors on the WireGuard banner or the `[wg]` header.
-/// Given a `tunneld.toml` with neither, `awk` copies the file through
-/// unchanged and `mv` succeeds — so without a check the script prints
-/// `preview_socket added as …` over a config that gained nothing, and the
-/// restart that follows succeeds too, because a *missing* optional key does
-/// not stop a daemon from starting. That is the same silent-death failure
-/// this whole task exists to close, reproduced inside the fix for it.
-///
-/// The refusal is what has to be asserted, and so is the file being left
-/// alone: a script that gives up halfway through rewriting a live server's
-/// config is worse than one that never started.
+/// The insert requires the WireGuard banner or `[wg]` header. With neither anchor, an
+/// unchecked `awk` pass can copy the config unchanged and `mv` can succeed, falsely
+/// announcing an added key. Missing optional keys also permit startup, so restart success
+/// cannot detect this failure. Assert refusal and unchanged config.
 ///
 /// Mutation: delete the `else die` branch from `insert_top_level` (falling
 /// back to the `[wg]` awk pass on a file with no `[wg]`) — the script exits 0
@@ -1833,7 +1648,6 @@ fn update_deploy_refuses_a_tunneld_config_it_cannot_insert_into() {
     let tunneld_toml = dir.path().join("tunneld.toml");
     strip_preview_socket(&tunneld_toml);
     strip_preview_socket(&dir.path().join("cp.toml"));
-    // A config with no table header and no banner: nothing to anchor above.
     let no_anchor = "listen = \"127.0.0.1:9443\"\nkeys_path = \"/etc/tunel/state/keys.json\"\n";
     std::fs::write(&tunneld_toml, no_anchor).unwrap();
 
@@ -1856,11 +1670,8 @@ fn update_deploy_refuses_a_tunneld_config_it_cannot_insert_into() {
         no_anchor,
         "a refused insert must leave the config exactly as it found it"
     );
-    // Total, not partial. The refusal has to land before anything is written,
-    // or the run leaves the control plane naming a socket the tunnel was never
-    // told to bind — a half-applied update, and the operator is the one who
-    // has to work out which half. So *neither* config may have been announced
-    // as edited, not merely the one that could not be.
+    // Refuse before either config changes. Editing the control plane first would leave a
+    // partially applied socket update when the daemon config has no insertion anchor.
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         !stdout.contains("added"),
@@ -1872,10 +1683,9 @@ fn update_deploy_refuses_a_tunneld_config_it_cannot_insert_into() {
     );
 }
 
-/// The other way a write disappears: an unwritable prefix. A non-root run
-/// against the real `/etc/tunel` used to print "added" for both configs while
-/// changing nothing, because neither the backup `cp`, nor the `awk`
-/// redirection, nor the `mv` was checked and there is no `set -e` here.
+/// An unwritable prefix must fail at backup rather than print successful config additions.
+/// Without checked backup, `awk` redirection and `mv` failures, a non-root run against
+/// `/etc/tunel` was observed to report additions without changing files.
 ///
 /// Mutation: drop the `|| die` from `backup_config` — the script runs to
 /// completion, prints its success lines and exits 0, and this fails.
@@ -1915,9 +1725,8 @@ fn update_deploy_refuses_a_prefix_it_cannot_write() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // Compared as a boolean rather than with `assert_eq!`: these are
-    // multi-kilobyte config files, and a failure that prints both of them
-    // twice buries the one line that differs.
+    // Use a boolean assertion to avoid printing multi-kilobyte configs twice and obscuring
+    // the differing line.
     let after = std::fs::read_to_string(&cp_toml).unwrap();
     assert!(
         after == stripped,
@@ -1929,25 +1738,12 @@ fn update_deploy_refuses_a_prefix_it_cannot_write() {
     );
 }
 
-/// A server installed before the key existed — or updated only from a phone —
-/// still finds the socket, and both daemons find the same one.
-///
-/// This is the test that makes the preview reachable without a desk visit. A
-/// deploy bundle allows exactly `bin/*`, `pwa/` and `meta.json`, deliberately,
-/// so that a bundle can never carry a configuration file; a phone-approved
-/// deploy therefore installs every preview binary and can never write the key
-/// that switches them on. Without a default, the feature is one only somebody
-/// at this keyboard can turn on, and its failure mode is a ten-second silence
-/// because a refused preview says nothing on the wire.
-///
-/// Run over the **rendered** pair rather than over hand-written TOML, because
-/// the hazard the derivation has is naming the wrong base: `tunneld` is told
-/// `unix_socket` and `tunel-cp` is told `tunnel_socket`, which are the same
-/// path and must be, while `tunel-cp` is also told `adapter_socket`, which is
-/// a **different directory** in the installer's layout (`state-cp/`, the
-/// operator's) from the one `tunneld.service` may write (`state/`). Only a
-/// real rendered pair has those directories apart, so only a real rendered
-/// pair can fail when the wrong one is used.
+/// Phone bundles carry binaries, PWA assets and metadata, never config files. Preview
+/// therefore needs matching derived defaults when no key is configured. Use rendered
+/// configs: the correct bases are `unix_socket` and `tunnel_socket`, both in writable
+/// `state/`. The control plane’s `adapter_socket` is in `state-cp/`, outside the daemon’s
+/// write grant. A failed handoff has no preview-specific refusal frame, so a mismatched path
+/// can leave the app waiting for its deadline.
 ///
 /// Mutation: derive `tunel-cp`'s default from `adapter_socket` — the two
 /// daemons then name `state-cp/preview.sock` and `state/preview.sock`, and
@@ -1988,10 +1784,8 @@ fn both_daemons_default_the_preview_socket_to_one_path_when_neither_config_names
     );
 }
 
-/// A missing `tunel-wg-helper` sibling is refused before section 2 provisions,
-/// for the reason the `tunel-updated` test above gives: install.sh installs the
-/// helper at the end of its privileged block, after identity may already have
-/// been regenerated.
+/// The installer rejects a missing WireGuard helper before provisioning can change
+/// identity material. Its install occurs in the privileged block, which dry runs skip.
 ///
 /// Mutation: delete the `tunel-wg-helper` pre-flight `-x` check. Under
 /// `DRY_RUN` the helper is never installed, so the run then succeeds and
@@ -2001,7 +1795,6 @@ fn dry_run_install_requires_the_tunel_wg_helper_sibling_before_provisioning() {
     let dir = installer_fixture::scratch().unwrap();
     let repo_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
-    // tunneld and a tunel-updated placeholder, but no tunel-wg-helper.
     let bin_dir = installer_fixture::scratch().unwrap();
     let tunneld = bin_dir.path().join("tunneld");
     std::fs::copy(env!("CARGO_BIN_EXE_tunneld"), &tunneld).unwrap();
@@ -2041,11 +1834,8 @@ fn dry_run_install_requires_the_tunel_wg_helper_sibling_before_provisioning() {
     );
 }
 
-// ------------------------------------------------------- the sandbox install
-
-/// The profile the installers put at `/etc/apparmor.d/tunel-sandbox`, byte for
-/// byte: it carries the one grant the sandbox needs, and a changed line is a
-/// changed grant.
+/// Compare the installed AppArmor profile byte for byte because its text defines the
+/// sandbox’s namespace grant.
 const SANDBOX_PROFILE: &str = "abi <abi/4.0>,
 include <tunables/global>
 profile tunel-sandbox /usr/local/bin/tunel-sandbox flags=(unconfined) {
@@ -2064,8 +1854,7 @@ fn current_group() -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-/// A directory holding an `apparmor_parser` that exits with `status`, to put
-/// first on `PATH`. The real one's answer depends on the host.
+/// Stub the parser’s exit status to avoid depending on the host’s AppArmor policy.
 fn parser_stub(status: i32) -> tempfile::TempDir {
     let dir = installer_fixture::scratch().unwrap();
     let stub = dir.path().join("apparmor_parser");
@@ -2078,8 +1867,8 @@ fn parser_stub(status: i32) -> tempfile::TempDir {
     dir
 }
 
-/// One accepting parser for every test that is not about the parser, so none
-/// of them depends on what the host's AppArmor makes of the profile.
+/// The helper reuses an accepting parser when parser behavior is not under test,
+/// isolating tests from host policy.
 fn passing_parser_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| parser_stub(0).keep())
@@ -2131,9 +1920,8 @@ fn dry_run_update_with_parser(
     cmd.output().expect("run update-deploy.sh")
 }
 
-/// Property: both installers render the profile exactly and say they would
-/// install the binary at mode 0750, owner root, group the operator's primary
-/// group.
+/// Both installers must preserve the exact AppArmor grant and announce root ownership, mode
+/// `0750` and the operator’s primary group.
 ///
 /// Mutation: change `0750` to `0755` in `scripts/install-sandbox.sh`'s dry-run
 /// line, or edit a line of `deploy/apparmor/tunel-sandbox`. Run: the mode
@@ -2182,9 +1970,8 @@ fn both_installers_render_the_sandbox_profile_and_its_mode_and_group() {
     }
 }
 
-/// Property: a parser that cannot load the profile ends each installer with a
-/// failure, and `update-deploy.sh` leaves its config edits and its restart
-/// step unreached.
+/// A failed profile check must stop both installers. The desk update must leave config
+/// edits and restarts unreached.
 ///
 /// Mutation: append `|| true` to the helper call in `update-deploy.sh` (or in
 /// `install.sh`). Run: that script exits 0 and, for the update, reaches the
@@ -2228,10 +2015,8 @@ fn a_parser_that_fails_stops_both_installers_before_any_restart() {
     );
 }
 
-/// Property: the sandbox helper compiles the new profile before it would
-/// replace anything. Its check is run, with the compile-only flags, and said
-/// before any install line; a check that fails ends the helper with no
-/// install line said at all.
+/// Compile-check the profile before announcing any replacement. A failing check must report
+/// no install step.
 ///
 /// Mutation: move the check below the `would run: install` lines in
 /// `scripts/install-sandbox.sh`'s dry run. Run: the order assertion fails,
@@ -2243,7 +2028,6 @@ fn the_sandbox_helper_checks_the_new_profile_before_replacing_anything() {
         "/../../scripts/install-sandbox.sh"
     );
     for status in [0, 1] {
-        // A parser that writes down how it was called, then answers `status`.
         let stub = installer_fixture::scratch().unwrap();
         let calls = stub.path().join("calls");
         let parser = stub.path().join("apparmor_parser");
@@ -2311,12 +2095,11 @@ fn the_sandbox_helper_checks_the_new_profile_before_replacing_anything() {
     }
 }
 
-/// Property: `update-deploy.sh` without an operator (none in the environment,
-/// no `SUDO_USER`) or with root refuses, and touches nothing.
+/// Refuse a missing operator or root without changing config.
 ///
 /// Mutation: the script's own two OPERATOR checks and the helper's duplicate
 /// of them each refuse on their own, so removing one set leaves this test
-/// green; removing the update script's checks and the helper's `root` check
+/// passing. Removing the update script's checks and the helper's `root` check
 /// together fails the root case.
 #[test]
 fn update_deploy_refuses_without_an_operator_or_with_root() {
@@ -2341,9 +2124,8 @@ fn update_deploy_refuses_without_an_operator_or_with_root() {
     }
 }
 
-/// Property: a successful `update-deploy.sh` dry run prints the skip line and
-/// stops there. It must never copy the app, change ownership or restart
-/// `tunneld`, which a gate run has no business trying.
+/// A dry run must stop after config edits and the skip message, before copying the app,
+/// changing ownership or restarting the daemon.
 ///
 /// Mutation: delete the DRY_RUN `exit 0` that follows the config edits. Run:
 /// the output reaches `== web app ==` and `== restarting tunneld ==`.
@@ -2366,11 +2148,9 @@ fn update_deploy_dry_run_stops_before_the_web_app_and_the_restart() {
     assert!(!stdout.contains("== restarting tunneld =="), "{stdout}");
 }
 
-/// Property: with no AppArmor in the kernel the profile is skipped, said so,
-/// and a broken parser is never consulted; with it, the profile source named
-/// in the environment is honoured only by a dry run, and a real run reads the
-/// shipped profile and writes the one AppArmor path whatever the caller's
-/// environment says.
+/// Without kernel AppArmor, skip the profile and never invoke even a failing parser. With
+/// AppArmor, environment overrides apply only under `DRY_RUN`. Real installs use the
+/// shipped profile and fixed destination.
 ///
 /// Mutations, each applied and each failing this test: treat
 /// `APPARMOR_KERNEL=0` as present (the failing stub is consulted); restore a
@@ -2411,8 +2191,8 @@ fn the_sandbox_helper_skips_a_kernel_without_apparmor_and_pins_its_real_paths() 
     assert!(String::from_utf8_lossy(&out.stdout).contains("this kernel has no AppArmor"));
 
     let text = std::fs::read_to_string(helper).unwrap();
-    // The fixed lines, exactly: a default taken from the environment outside
-    // the DRY_RUN branch would be a root caller choosing what gets installed.
+    // Real installs must not let the caller’s environment select the root-installed profile
+    // or destination.
     assert!(
         text.contains("\nPROFILE_SRC=\"$HERE/../deploy/apparmor/tunel-sandbox\"\n"),
         "the real profile source must be the one fixed line"
@@ -2430,7 +2210,6 @@ fn the_sandbox_helper_skips_a_kernel_without_apparmor_and_pins_its_real_paths() 
         !text.contains("APPARMOR_DIR"),
         "the destination must not be overridable"
     );
-    // Both overrides are read only inside a DRY_RUN guard.
     for (name, line) in [
         (
             "PROFILE_SRC_OVERRIDE",
@@ -2455,11 +2234,10 @@ fn the_sandbox_helper_skips_a_kernel_without_apparmor_and_pins_its_real_paths() 
     }
 }
 
-/// Property: the desk update tells the operator, last, that `tunel-cp` is a
-/// user unit this script does not restart and launches may be refused until
-/// it is. (The refusal itself, for a running control plane facing a sandbox of
-/// another interface, is `launcher.rs`'s test of a missing or older sandbox:
-/// it names the recognised sentence and never launches unconfined.)
+/// The desk update must end with the user-unit restart instruction. It does not restart
+/// `tunel-cp`, so a running control plane can refuse launches after a sandbox interface
+/// change. Tests in `launcher.rs` establish the fixed refusal message and absence of
+/// unconfined launches.
 ///
 /// Mutation: delete the closing lines of `update-deploy.sh`. Run: this fails.
 #[test]
@@ -2475,8 +2253,6 @@ fn update_deploy_ends_by_naming_the_control_plane_restart() {
         "{tail}"
     );
 }
-
-// ------------------------------------------------------ release installation
 
 fn copy_tree(source: &Path, destination: &Path) {
     std::fs::create_dir_all(destination).unwrap();
@@ -2957,7 +2733,6 @@ fn running_from_share_dir_skips_the_copy() {
     install.install();
     let before = tree_hash(&install.share);
     let command = install.command();
-    // A new command selects the installed entry point instead of the download.
     let mut installed = Command::new("/bin/bash");
     installed.arg(install.share.join("install.sh"));
     installed.env_clear();

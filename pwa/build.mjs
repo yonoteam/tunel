@@ -22,8 +22,8 @@ const outdir = 'dist';
 await rm(outdir, { recursive: true, force: true });
 await mkdir(outdir, { recursive: true });
 
-// Map bare @noble/* imports to the committed vendor copy so the shipped
-// bundle never depends on node_modules resolution or a network.
+// Resolve bare @noble/* imports to committed vendor code so the shipped
+// bundle does not depend on node_modules resolution or network access.
 const vendorNoble = {
   name: 'vendor-noble',
   setup(b) {
@@ -42,24 +42,19 @@ const common = {
   sourcemap: false,
 };
 
-// The app is built twice, and the reason is a circularity that cannot be
-// removed, only broken at a chosen place: the bundle has to state its own
-// build id, and the id is derived from the bundle's bytes. The first pass
-// carries a placeholder and is never shipped — it exists to be hashed. The id
-// is then derived from that pass, and the second pass is the bundle that ships,
-// identical to the first but for the id inside it.
-//
-// The invariant this has to preserve is the only one that matters: the name
-// moves whenever anything shipped changes. It does, because the second pass is
-// a pure function of the first — any source or asset change moves the first
-// pass, therefore the id, therefore the second. What it gives up is
-// recomputing the id from the shipped `app.js` alone, since those bytes now
-// contain the answer; the tests pin the fixed point from the other side, by
-// asserting the built worker and the built bundle name the same cache and that
-// a stylesheet-only change still moves it.
+// Build once with a placeholder id, hash that output with the other
+// precached assets, then build the shipped app with the resulting id. This
+// avoids deriving an id from bytes that already contain that id.
+// The shipped pass is a deterministic function of the placeholder pass, so
+// changes to shipped source or digested assets must change the id. The id
+// cannot be recomputed from shipped `app.js` alone. Tests compare the
+// worker's cache name with the app's id and check CSS-only invalidation.
 const UNBUILT = '"tunel-shell-unbuilt"';
+// `/editor.js` is loaded at run time, only when a file is edited, so
+// CodeMirror never lands in `app.js` (a build test checks it).
 const appPass = (define) => esbuild.build({
   ...common, entryPoints: ['src/app.ts'], outfile: `${outdir}/app.js`, splitting: false, define,
+  external: ['/editor.js'],
 });
 
 await appPass({ ...versionDefines, __BUILD_ID__: UNBUILT });
@@ -69,13 +64,33 @@ await esbuild.build({
   outfile: `${outdir}/dictation-worklet.js`,
   splitting: false,
 });
+await esbuild.build({
+  ...common,
+  entryPoints: ['src/editor/editor.ts'],
+  outfile: `${outdir}/editor.js`,
+  splitting: false,
+});
+// The PDF viewer runs in its own sandboxed frame and imports pdf.js at run
+// time from `/pdfjs/`, copied unchanged from the pinned `pdfjs-dist`. The legacy
+// build is the one shipped: the modern build calls built-ins that iOS 18's
+// Safari lacks unguarded (`Math.sumPrecise`, the `Uint8Array` base64 and hex
+// methods, `Float16Array`) and every PDF failed to open there. The legacy build
+// polyfills them. `Promise.withResolvers` is native from Safari 17.4.
+await esbuild.build({
+  ...common,
+  entryPoints: ['src/pdf-viewer/viewer.ts'],
+  outfile: `${outdir}/pdf-viewer.js`,
+  splitting: false,
+  external: ['/pdfjs/*'],
+});
+await mkdir(`${outdir}/pdfjs`, { recursive: true });
+for (const name of ['pdf.min.mjs', 'pdf.worker.min.mjs']) {
+  await cp(`node_modules/pdfjs-dist/legacy/build/${name}`, `${outdir}/pdfjs/${name}`);
+}
 
-// The worker is built against every asset it will actually serve — not only
-// the JS bundle — so its cache name moves when any of them does. A
-// hand-maintained name, or one derived from only one of several shipped
-// assets, pins every installed app to what it already has, because the
-// worker evicts only caches whose name differs. This is why a CSS-only change
-// once shipped invisibly: only `app.js` entered the digest.
+// Hash every precached asset so a change to any of them changes the cache
+// name. The worker evicts only differently named caches. Hashing `app.js`
+// alone left installed phones using stale CSS after stylesheet-only deploys.
 const digestInputs = [];
 for (const rel of Object.values(DIGESTED_ASSETS)) {
   digestInputs.push(await readFile(rel, 'utf8'));

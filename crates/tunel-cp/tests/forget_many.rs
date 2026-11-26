@@ -336,7 +336,7 @@ fn one_request_retires_a_stopped_tree_named_root_first_and_keeps_every_directory
         record_trace(&fixture, id);
     }
 
-    // Shallowest first: the order a phone selecting a tree would send.
+    // Send ancestors before their descendants to exercise server-side removal ordering.
     deliver_many(&fixture, vec!["root", "a", "leaf", "b"], "tree");
 
     let acks = ack_frames(&fixture);

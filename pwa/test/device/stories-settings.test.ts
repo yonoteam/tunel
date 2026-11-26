@@ -1,12 +1,8 @@
-// Settings → Weekly limits, measured in real WebKit at 390×844.
-//
-// Operator, verbatim: "Can we make tunel track the weekly session limits for
-// both harnesses in the settings page? With a similar circle that we use for
-// compaction?" Chosen from the phone: "Weekly ring + 5-hour line", checked
-// "When Settings opens", and the "Check again" button.
-//
-// jsdom measures nothing, so the button's 44px, the group staying inside the
-// phone's width, and how the rings sit beside the names are proven only here.
+// Settings tracks weekly limits for both harnesses with rings like the compaction
+// gauge and a five-hour line, checking on open and through Check again.
+// Measure weekly-limit rings, the 44px Check again target and group containment
+// in WebKit at 390×844. The requested display has a weekly ring, a five-hour
+// line, a check on opening Settings and a manual recheck. jsdom has no layout.
 // A pass is `confirmed in simulator (WebKit, iPhone metrics)`, not
 // `confirmed on device`.
 import { test, expect, afterEach } from 'vitest';
@@ -34,17 +30,14 @@ runIf('Weekly limits: both rings beside their names, and a 44px Check again', as
     await screen.assertNoOverflow();
     const button = await screen.box('[data-limits-check]');
     expect(button.height, 'Check again is a 44px target').toBeGreaterThanOrEqual(44);
-    // The ring sits level with its harness's name, left of it, as drawn in
-    // the design.
+    // Keep the ring to the left of its harness name.
     const ring = await screen.box('[data-limit="claude-code"] .limit-ring');
     const name = await screen.box('[data-limit="claude-code"] .setting-word');
     expect(ring.x + ring.width, 'the ring is left of the name').toBeLessThanOrEqual(name.x);
     expect(ring.width).toBeGreaterThanOrEqual(34);
-    // The answer arrives after the group is drawn, so each row's height is
-    // reserved for it: an answer that grew a row would move the deploy-key
-    // panel below it under the operator's finger. Both rows — one with two
-    // lines under its name, one with one — stand at exactly the reserved
-    // height, which is also the height of a row still checking.
+    // Reserve row height before the answer arrives so the deploy-key panel
+    // below does not move during interaction. Check both one- and two-line rows
+    // against the same reserved height as a pending row.
     const reserved = await screen.computed('[data-limit="claude-code"]', 'min-height');
     for (const h of ['claude-code', 'codex']) {
       const row = await screen.box(`[data-limit="${h}"]`);
@@ -54,13 +47,9 @@ runIf('Weekly limits: both rings beside their names, and a 44px Check again', as
   });
 }, 90_000);
 
-/* ---------------------------------------------------------------------------
- * The device list, at iPhone and iPad metrics: each row says what it is
- * (name, "This device" or when it last connected, then enrolment day and
- * fingerprint), Rename is on the device in hand only, and its field is the
- * column's width. A record with an address carries the slider; one without
- * carries nothing, and the desk note is not drawn.
- * ------------------------------------------------------------------------- */
+// Measure device identity rows and renaming at phone and iPad metrics.
+// Only this device offers Rename. A record with an address offers revoke,
+// while an addressless record has no slider or desk-command note.
 
 function seedTwo(registryPath: string): void {
   const hex = (seed: string) => seed.repeat(64).slice(0, 64);
@@ -100,15 +89,14 @@ for (const [label, suffix, device] of [
     expect(await screen.page.locator('[data-rename]').count()).toBe(1);
     const rename = await screen.box('[data-rename]');
     expect(rename.height, 'Rename is a finger target').toBeGreaterThanOrEqual(44);
-    // Drawn as the landing's Edit button.
+    // Use the same button style as Edit on the landing.
     expect(await screen.page.locator('[data-rename]').first().getAttribute('class')).toBe('home-edit-button');
-    // Closed until Rename is tapped, measured: an author `display` rule
-    // outranks `[hidden]`, which jsdom cannot see.
+    // An author display rule can override `[hidden]`. Check computed display
+    // in WebKit, which jsdom cannot establish.
     expect(await screen.computed('[data-rename-editor]', 'display')).toBe('none');
     await screen.assertNoOverflow();
     await screen.shot('device-list', { of: devices });
 
-    // Rename open: the name field is the column's width.
     await screen.page.locator('[data-rename]').first().tap();
     await screen.waitForSelector('[data-rename-input]');
     const widths = await screen.page.evaluate(() => {

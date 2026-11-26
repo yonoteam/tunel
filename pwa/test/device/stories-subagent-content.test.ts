@@ -1,19 +1,7 @@
-// Three lines, each on the real screen at the Home Screen app's size
-// (414×896, iPhone XR metrics) in real WebKit:
-//
-// - `Image (png, 1 KB) not shown.` where a sub-agent read a screenshot;
-// - `A record was too large to show.` where a server holds an old stored
-//   refusal;
-// - `Delivery unknown: "<words>"` under a message whose receipt never reached the app,
-//   as a quiet grey line, and the receipt arriving later taking it away;
-// - `Open native-<64 hex>`, a link to a child known only by its id, wrapped
-//   inside the phone's width.
-//
-// Each story asserts its line is wholly inside the phone and above the
-// composer, and that the header's controls and the composer are where the
-// session stories measure them: on the phone and finger-sized. Each saves the
-// full screen, which is the evidence a person looks at.
-//
+// Measure image placeholders, stored oversized-record refusals, unknown
+// chat delivery and long child links in WebKit at 414×896 Home Screen metrics.
+// Require each line between header and composer, with touch targets and full-screen
+// geometry preserved. Also check that a late receipt clears delivery unknown.
 // A pass is `confirmed in simulator (WebKit, iPhone metrics)`, not
 // `confirmed on device`.
 import { appendFileSync, readFileSync } from 'node:fs';
@@ -27,15 +15,14 @@ import { CHAT_RECEIPT_TIMEOUT_MS } from '../../src/model/chat.js';
 afterEach(async () => { await teardownLiveDeviceStory(); });
 const runIf = test.runIf(deviceCanRun(deviceReady(), process.env.TUNEL_REQUIRE_DEVICE === '1'));
 
-/** 414×896: the Home Screen app's size. */
+// Use the 414×896 Home Screen viewport.
 const DEVICE = 'iPhone XR';
 const PHONE = { width: 414, height: 896 };
 const FINGER = 44;
 const IMAGE_LINE = 'Image (png, 1 KB) not shown.';
 const REFUSAL_LINE = 'A record was too large to show.';
 const UNKNOWN_LINE = 'Delivery unknown: "are you there"';
-/** Room past the app's own receipt deadline for its timer to fire and the
- *  screen to redraw under load. */
+// Allow time after the app's receipt deadline for its timer and render under load.
 const RECEIPT_WAIT_MS = 15_000;
 
 interface ReceiptHold {
@@ -46,23 +33,14 @@ interface ReceiptHold {
 }
 declare global { interface Window { receiptHold: ReceiptHold } }
 
-/** Keeps the next `chat_ack` from the app, and hands it over later.
- *
- *  Installed before the app loads. Every server message is decrypted inside
- *  the socket's listener with a counter-based nonce, so a message cannot be
- *  held back on its own without holding everything behind it, which would
- *  starve the heartbeat and put the link-lost state on the screen. The seam is
- *  one step later, where the decrypted bytes become an object
- *  (`decodeServer`'s `JSON.parse`):
- *
- *  - while armed, the first `chat_ack` on `control` is kept, and the app is
- *    given the same frame under a type it does not act on, so its position in
- *    the channel is still accounted for and no gap is asked for;
- *  - on release, the next heartbeat on `control` carries the kept receipt's
- *    real body in its place, at the heartbeat's own position. One heartbeat
- *    of the many the link sends is the price.
- *
- *  Nothing is invented: the receipt the app finally reads is the server's. */
+// Install before app loading and withhold a receipt after decryption, at
+// `decodeServer`'s `JSON.parse`. Counter-based nonces require socket messages
+// to decrypt in order: holding one encrypted message would block subsequent
+// heartbeats and display link-lost.
+// Replace the first `control` `chat_ack` type with an unhandled type while
+// retaining its sequence to avoid a gap request. On release, substitute its
+// actual body and metadata into the next heartbeat, retaining that heartbeat's
+// sequence. The test loses one heartbeat but delivers the server's real receipt.
 function installReceiptHold(): void {
   const state: ReceiptHold = { armed: false, held: null, releasing: false, released: false };
   window.receiptHold = state;
@@ -87,8 +65,8 @@ function installReceiptHold(): void {
   } as typeof JSON.parse;
 }
 
-/** The store's file for a channel, by the same injective mapping as
- *  `file_for` in `crates/tunel-cp/src/store.rs`. */
+// Match the injective channel-to-filename mapping used by `file_for` in
+// `crates/tunel-cp/src/store.rs`.
 function channelFile(traceDir: string, channel: string): string {
   const flat = [...Buffer.from(channel)].map((b) => {
     const c = String.fromCharCode(b);
@@ -97,8 +75,7 @@ function channelFile(traceDir: string, channel: string): string {
   return path.join(traceDir, `${flat}.jsonl`);
 }
 
-/** Sends a message and waits for the resident's answer on the screen. A
- *  refused send fails here with the server's reason (`emitRecord`). */
+// The `emitRecord` helper fails with the server's reason if sending is refused.
 async function untilAnswered(stack: Stack, screen: Screen, modelId: string, text: string): Promise<void> {
   await stack.waitForResidentSession(modelId);
   await stack.emitRecord(modelId, text);
@@ -120,9 +97,8 @@ function expectOnPhone(what: string, box: Box): void {
   expect(box.y + box.height, `${what} sits below the bottom of the phone`).toBeLessThanOrEqual(PHONE.height + 0.5);
 }
 
-/** The header's controls and the composer, measured as the session stories
- *  measure them, and the line wholly on the phone, above the composer and
- *  below the header. */
+// Check the line within the header/composer reading area as well as the
+// viewport, since viewport containment alone could allow text behind either.
 async function expectScreenHolds(screen: Screen, line: string, lineBox: Box): Promise<void> {
   const page = screen.page;
   expect(page.viewportSize()).toEqual(PHONE);
@@ -140,9 +116,8 @@ async function expectScreenHolds(screen: Screen, line: string, lineBox: Box): Pr
   await screen.assertNoOverflow();
 }
 
-/** The drawn box of the element whose own text is `line`, once the tail has
- *  stopped scrolling. Fails if it is not visible: a line folded away inside a
- *  closed disclosure is not on the screen. */
+// Require the line to be visible after scrolling settles. Text inside a
+// closed disclosure is not displayed merely because its DOM node exists.
 async function lineBox(screen: Screen, line: string,
   locator = screen.page.getByText(line, { exact: true }).last()): Promise<Box> {
   await locator.waitFor({ state: 'visible' });
@@ -171,15 +146,14 @@ runIf('a sub-agent that read a screenshot shows one line for it', async () => {
     await page.locator(`[data-spawned-pane] [data-open-spawned-child="${child}"]`).tap();
     await screen.waitForSelector(`[data-session="${child}"] [data-tail]`);
     await screen.waitForText('words beside the child image');
-    // The read's result is a closed disclosure, and its row previews the
-    // result's text: the placeholder is what that row reads first.
+    // A closed tool-result disclosure previews its text, so its summary must
+    // show the image placeholder.
     const summary = page.locator(`[data-session="${child}"] details > summary`).filter({ hasText: IMAGE_LINE });
     const box = await lineBox(screen, IMAGE_LINE, summary);
     expect(await summary.innerText()).toContain(IMAGE_LINE);
     expect(await screen.text()).not.toContain('iVBORw0KGgo');
     await expectScreenHolds(screen, IMAGE_LINE, box);
     const shot = await screen.shot('subagent-image-line', { fullPage: false });
-    // Opened, the result reads the same line and the words beside it.
     await summary.tap();
     const opened = page.locator(`[data-session="${child}"] details[open] pre`).filter({ hasText: IMAGE_LINE });
     const openBox = await lineBox(screen, IMAGE_LINE, opened);
@@ -217,10 +191,9 @@ runIf('an old stored refusal reads as one line', async () => {
   }, {}, { device: DEVICE });
 }, 120_000);
 
-// The operator's report: `Open native-<64 hex>` ran off the phone. A link to a
-// child whose row this phone has not seen carries the child's id, and a
-// native id is one 71-character word. Stored as the record a parent's
-// delegation leaves, naming a child that is not in the activity map.
+// The operator reported overflowing `Open native-<64 hex>` links. A child
+// absent from the activity map is labelled with its 71-character id. Store
+// a parent delegation record for that case.
 runIf('a link to a child named only by its long id stays on the phone', async () => {
   await deviceStory('subagent-content-child-link', async (stack, screen) => {
     const ownerId = await stack.startResident('long-link');
@@ -249,7 +222,8 @@ runIf('a link to a child named only by its long id stays on the phone', async ()
     expect(await link.innerText().then((t) => t.replace(/\s+/g, ''))).toBe(label.replace(/\s+/g, ''));
     expect(box.height, 'the link is a finger target').toBeGreaterThanOrEqual(FINGER);
     expect(box.height, 'the label wrapped onto more than one line').toBeGreaterThan(FINGER);
-    // The button's own text is wholly inside the button: wrapped, not clipped.
+    // Check wrapping rather than clipping: a contained button can still have
+    // text wider than its client area.
     const spills = await link.evaluate((button) => button.scrollWidth > button.clientWidth + 0.5);
     expect(spills, 'the label spills out of its button').toBe(false);
     await expectScreenHolds(screen, label, box);
@@ -269,16 +243,15 @@ runIf('a message whose receipt is lost says delivery unknown, and the late recei
     await page.evaluate(() => { window.receiptHold.armed = true; });
     await page.locator('[data-chat]').fill('are you there');
     await screen.slide('[data-send]');
-    // The message did arrive: the resident answers it.
+    // The echo establishes delivery despite the withheld receipt.
     await screen.waitForText('echo: are you there', 15_000);
-    // The app's real deadline, waited once.
     await screen.waitForSelector('[data-chat-status="unknown"]', CHAT_RECEIPT_TIMEOUT_MS + RECEIPT_WAIT_MS);
     expect(await page.evaluate(() => window.receiptHold.held !== null), 'the receipt reached the app and was kept').toBe(true);
 
     const unknown = page.locator('[data-chat-status="unknown"]');
     expect(await unknown.innerText()).toBe(UNKNOWN_LINE);
-    // A quiet grey line: no second copy of the words, no red mark, and drawn
-    // in the muted grey rather than the halt colour.
+    // Delivery unknown must be a muted line without a second message bubble
+    // or the red failure style.
     expect(await unknown.locator('.tbubble, .chat-fail').count()).toBe(0);
     expect(await page.getByText('are you there', { exact: true }).count(), 'the words are shown once').toBe(1);
     const [grey, red, colour] = await page.evaluate(() => {
@@ -306,7 +279,6 @@ runIf('a message whose receipt is lost says delivery unknown, and the late recei
 
     await page.evaluate(() => { window.receiptHold.releasing = true; });
     await screen.waitFor(() => page.evaluate(() => window.receiptHold.released), 'the kept receipt is handed over');
-    // It said delivered, so the line goes.
     await screen.waitFor(async () => await screen.count('[data-chat-status]') === 0, 'the delivery unknown line goes');
     await screen.nextFrame();
     expect(await screen.text()).toContain('echo: are you there');

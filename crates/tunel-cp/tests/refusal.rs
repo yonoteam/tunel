@@ -1,12 +1,7 @@
-//! A command that was refused becomes a record in the trace.
-//!
-//! The trace is the account of a session's life, so a command refused *at* a
-//! session is something that happened to it — not a banner that fades, and not
-//! a server log nobody reads. These tests pin the mechanism that puts it there:
-//! the obligation is written under the registry file lock by whichever control
-//! plane process performed the refusal, and the daemon alone pays it into the
-//! trace. That is the same shape the lifecycle marks use, deliberately reusing
-//! the same queue rather than standing a second one beside it.
+//! Each refusing control-plane process queues a `MarkKind::Refused` under
+//! the registry file lock. Only the daemon appends those marks to the trace.
+//! Sharing the lifecycle-mark queue preserves ordering between refusals and
+//! lifecycle events.
 
 use proto::link::{RefusalReason, RefusedCommand};
 use proto::payload::ServerPayload as _;
@@ -20,8 +15,8 @@ use tunel_cp::testing::{register_resident_with_session as register_at, CpBuilder
 #[path = "../../proto/tests/common/signed_payloads.rs"]
 mod signed_payloads;
 
-/// Reports every unit gone, so nothing this file does can be undone by a
-/// reconciliation pass deciding a record's resident is still alive.
+/// The launcher reports all units gone so reconciliation cannot restore a live
+/// state during refusal tests.
 struct GoneLauncher;
 
 impl ResidentLauncher for GoneLauncher {
@@ -39,10 +34,7 @@ impl ResidentLauncher for GoneLauncher {
     }
 }
 
-/// Every `trace` frame the link carried, as `(channel, seq, body)`, oldest
-/// first. Sequences are read from the frames themselves rather than assumed,
-/// because where a refusal lands in the conversation is the whole point of
-/// writing it into the trace at all.
+/// Read actual frame sequences so tests can verify refusal order in the trace.
 fn trace_frames(link: &tunel_cp::testing::CollectedLink) -> Vec<(String, u64, serde_json::Value)> {
     link.sent()
         .into_iter()
@@ -57,9 +49,8 @@ fn trace_frames(link: &tunel_cp::testing::CollectedLink) -> Vec<(String, u64, se
         .collect()
 }
 
-/// Every frame the link carried on `control`, as `(kind, body)`, oldest first
-/// — for a failure message that says what *did* arrive rather than only that
-/// the expected thing did not.
+/// The helper includes all control frames in diagnostics to show unexpected
+/// deliveries.
 fn control_frames(link: &tunel_cp::testing::CollectedLink) -> Vec<(String, serde_json::Value)> {
     link.sent()
         .into_iter()
@@ -72,9 +63,8 @@ fn control_frames(link: &tunel_cp::testing::CollectedLink) -> Vec<(String, serde
         .collect()
 }
 
-/// The whole `refused` frames on `control`, envelope included: which channel a
-/// refusal travelled on, and whether it named a session, are the properties
-/// decision 9 turns on, and neither is in the body.
+/// The helper keeps the envelope to check the channel and absence of a session
+/// id, neither of which is represented in the body.
 fn control_refusal_frames(link: &tunel_cp::testing::CollectedLink) -> Vec<proto::frame::Frame> {
     link.sent()
         .into_iter()
@@ -89,7 +79,6 @@ fn control_refusal_frames(link: &tunel_cp::testing::CollectedLink) -> Vec<proto:
         .collect()
 }
 
-/// The bodies of those frames, oldest first.
 fn refusals_on_control(link: &tunel_cp::testing::CollectedLink) -> Vec<serde_json::Value> {
     control_refusal_frames(link)
         .into_iter()
@@ -97,19 +86,12 @@ fn refusals_on_control(link: &tunel_cp::testing::CollectedLink) -> Vec<serde_jso
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Freshness and single use, on this side of the link.
-//
-// `tunneld` runs the same two checks at the trust boundary. This is the second
-// enforcer and neither is optional: the link a frame arrives here on is a
-// loopback socket with no authentication of its own, so a control plane that
-// trusted what came across it would be one misconfigured listener away from
-// having no freshness check at all — which is the same reason the strict parse
-// is run twice.
-// ---------------------------------------------------------------------------
+// Both daemons enforce freshness, single use and strict parsing. The local
+// link does not authenticate individual commands, so the control plane must
+// not rely solely on boundary checks.
 
-/// A signed `compact` as the boundary forwards one — the body is what `tunneld`
-/// has already verified, which is why the signature here is a placeholder.
+/// The boundary has already verified the signature, so this fixture uses
+/// a placeholder signature.
 fn inbound_compact(model_id: &str, nonce: &str, issued_at: u64) -> proto::link::TunToCp {
     let payload = serde_json::json!({
         "action": "compact", "model_id": model_id, "nonce": nonce, "issued_at": issued_at,
@@ -157,12 +139,8 @@ fn a_signed_command_from_before_the_freshness_window_is_refused_and_recorded() {
     assert_eq!(records[0]["because"].as_str(), Some("stale"));
 }
 
-/// An app older than the field signs no `issued_at`, and the zero it leaves is
-/// a claim about time that cannot be checked at all. Refused here as well as at
-/// the boundary, and under the same word as a command signed too long ago —
-/// this end is not the one that could tell the operator anything more. It was
-/// carried for one release so that the server and the app could be deployed in
-/// either order; that release has shipped.
+/// A missing `issued_at` cannot establish freshness. Both enforcers refuse
+/// it as `stale`, the same reason used for an expired timestamp.
 #[test]
 fn a_signed_command_with_no_issued_at_is_refused_as_stale() {
     let dir = tempfile::tempdir().unwrap();
@@ -210,7 +188,6 @@ fn the_same_signed_command_delivered_twice_is_carried_out_once() {
         "the first delivery was refused, so the second proves nothing"
     );
 
-    // The identical bytes, as a capture of the first would be.
     tunel_cp::testing::deliver(&cp, inbound_compact("proj-aaaa", "n1", now)).unwrap();
     let records = link.records("refused");
     assert_eq!(
@@ -223,16 +200,10 @@ fn the_same_signed_command_delivered_twice_is_carried_out_once() {
     assert_eq!(records[0]["because"].as_str(), Some("replayed"));
 }
 
-/// The property an in-process set cannot have: a deploy restarts this daemon,
-/// and a payload captured before one must not become usable again after it.
-///
-/// The second control plane is opened over the **same store directory**, which
-/// is where the log lives, and it is what a restart preserves. It binds its own
-/// adapter and tunnel sockets rather than reusing the first's: a `Cp` handed to
-/// a worker thread outlives the handle a test holds, so the singleton guard on
-/// one path cannot be depended on to have been released by the time the next
-/// line runs — and what this is measuring is the log on disk, not the socket
-/// beside it.
+/// Replay protection must persist across deploy restarts. Reopen the same
+/// store with distinct adapter and tunnel sockets: workers may retain the
+/// first `Cp` and its singleton guard after the test drops its handle. Socket
+/// release is independent of the durable nonce log under test.
 #[test]
 fn a_command_replayed_after_a_restart_is_still_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -281,8 +252,6 @@ fn a_command_replayed_after_a_restart_is_still_refused() {
     assert_eq!(records[0]["because"].as_str(), Some("replayed"));
 }
 
-/// The decision this exists for: a refusal is drawn into the trace the way a
-/// lifecycle mark is, saying what was refused and why.
 #[test]
 fn a_refused_command_becomes_a_record_in_the_trace() {
     let dir = tempfile::tempdir().unwrap();
@@ -326,8 +295,6 @@ fn a_refused_command_becomes_a_record_in_the_trace() {
         "the record is stamped with a time the refusal did not happen at"
     );
 
-    // The refusal is filed against the session it was aimed at, so it reads in
-    // that conversation and not in some other one.
     let frames = trace_frames(&link);
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].0, "trace/proj-aaaa");
@@ -343,10 +310,8 @@ fn a_refused_command_becomes_a_record_in_the_trace() {
     );
 }
 
-/// Nothing a refused frame supplied may ride the record. The refusal's own
-/// vocabulary is closed at both ends — every word in the record parses back
-/// into the enums the boundary chose from — and the record carries no free-text
-/// field at all for anything else to hide in.
+/// Refusal records must contain only the server's closed command and reason
+/// vocabularies, with no field that can copy free text from the refused frame.
 #[test]
 fn a_refusal_record_carries_only_words_the_server_chose() {
     let dir = tempfile::tempdir().unwrap();
@@ -377,8 +342,6 @@ fn a_refusal_record_carries_only_words_the_server_chose() {
         "a refusal record grew a field; if it can hold text the refused frame \
          supplied, an unknown field's name is the sender's own bytes"
     );
-    // Every word round-trips into the closed set it came from, so nothing a
-    // sender chose can be sitting in either of them.
     assert_eq!(
         serde_json::from_value::<RefusedCommand>(body["command"].clone()).unwrap(),
         RefusedCommand::ApprovalResponse
@@ -389,9 +352,8 @@ fn a_refusal_record_carries_only_words_the_server_chose() {
     );
 }
 
-/// A refusal belongs where it happened in the conversation, so it is appended
-/// to the session's channel in its turn rather than filed at the end or at the
-/// front.
+/// Append refusals between the trace records that precede and follow them,
+/// so conversation order reflects the refused operation.
 #[test]
 fn a_refusal_lands_in_the_trace_after_what_it_followed() {
     let dir = tempfile::tempdir().unwrap();
@@ -438,14 +400,10 @@ fn a_refusal_lands_in_the_trace_after_what_it_followed() {
     );
 }
 
-/// The 14 August shape, driven at its own guarantee: the obligation is written
-/// under the registry file lock by whichever process refused, and **only** the
-/// daemon writes the trace. A one-shot control plane has no dial loop and its
-/// own per-process sequence cache, so a record written from one collides on
-/// sequence and is never delivered live.
-///
-/// The stamp is the part worth watching. The record must say when the refusal
-/// happened, not when somebody got round to writing it.
+/// Queue the refusal under the registry lock and let only the daemon append
+/// it. A one-shot process has a separate sequence cache and no dial loop, so
+/// its append could collide with daemon sequences and receive no live delivery.
+/// Preserve the refusal timestamp rather than substituting the drain time.
 #[test]
 fn a_refusal_from_a_process_that_cannot_write_the_trace_is_paid_by_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
@@ -455,9 +413,8 @@ fn a_refusal_from_a_process_that_cannot_write_the_trace_is_paid_by_the_daemon() 
     register_at(&registry_path, "proj-aaaa", ResidentState::Running);
 
     let refused_at = {
-        // `Cp::open`, exactly as every one-shot CLI command builds one: no
-        // singleton claim, no adapter listener, and therefore no business
-        // writing a trace channel the daemon also writes.
+        // A one-shot `Cp::open` holds no singleton claim or adapter listener,
+        // so it cannot safely append to the daemon's trace channel.
         let one_shot = builder.open();
         assert_eq!(
             one_shot.note_refusal(
@@ -473,8 +430,8 @@ fn a_refusal_from_a_process_that_cannot_write_the_trace_is_paid_by_the_daemon() 
         owed[0].state_since
     };
 
-    // A gap the drain's own clock cannot be mistaken for, and well inside the
-    // reconciliation settle window, so this record is not a sweep candidate.
+    // Separate refusal and drain timestamps while staying within the
+    // reconciliation settle window, so the record is not a sweep candidate.
     proto::testing::window(STAMP_GAP, "the drain's clock must move past the refusal's");
 
     let cp = builder.bind();
@@ -499,13 +456,10 @@ fn a_refusal_from_a_process_that_cannot_write_the_trace_is_paid_by_the_daemon() 
     );
 }
 
-/// How far apart the refusal and the drain that writes it are held.
 const STAMP_GAP: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// One queue, so one order. A refusal and a lifecycle mark owed by the same
-/// record are written in the order they were incurred — which is why the
-/// refusal rides the marks queue rather than a second one beside it, where the
-/// account of a session could come out of sequence with itself.
+/// The daemon uses the lifecycle-mark queue for refusals too, so a refusal and
+/// a later state transition are appended in their original order.
 #[test]
 fn a_refusal_and_a_lifecycle_mark_are_written_in_the_order_they_happened() {
     let dir = tempfile::tempdir().unwrap();
@@ -547,11 +501,9 @@ fn a_refusal_and_a_lifecycle_mark_are_written_in_the_order_they_happened() {
     );
 }
 
-/// A session id a device supplied is resolved against the registry and never
-/// trusted. Writing to `trace/<whatever arrived>` would let a malformed frame
-/// mint a channel — a durable file, on the operator's disk, named by whoever
-/// sent the frame that was refused. The refusal is still told, on `control`,
-/// which is a channel this server named.
+/// Validate the session id against the registry before selecting a trace
+/// channel. Otherwise a refused frame could create a durable file under an
+/// arbitrary id. Publish the refusal on server-selected `control` instead.
 #[test]
 fn a_refusal_naming_a_session_the_registry_does_not_hold_mints_no_channel() {
     let dir = tempfile::tempdir().unwrap();
@@ -570,9 +522,8 @@ fn a_refusal_naming_a_session_the_registry_does_not_hold_mints_no_channel() {
         RefusalOutcome::NoSuchSession,
     );
 
-    // The durable half first, and deliberately: a channel file is what
-    // survives, and a check on it that only ever runs after the delivery check
-    // has failed is a check nothing has ever exercised.
+    // Check durable files before delivery so an accidental channel creation
+    // is diagnosed even when the delivery assertion would also fail.
     let minted: Vec<String> = std::fs::read_dir(&store_dir)
         .map(|entries| {
             entries
@@ -591,8 +542,8 @@ fn a_refusal_naming_a_session_the_registry_does_not_hold_mints_no_channel() {
         "a refusal naming a session nothing holds was written into a trace anyway"
     );
 
-    // Homeless, not silent. The operator hears about it on the one channel
-    // every enrolled device is subscribed to.
+    // Report `NoSuchSession` refusals on `control`, which all enrolled
+    // devices subscribe to.
     let refusals = refusals_on_control(&link);
     assert_eq!(
         refusals.len(),
@@ -605,11 +556,8 @@ fn a_refusal_naming_a_session_the_registry_does_not_hold_mints_no_channel() {
     assert_eq!(refusals[0]["because"].as_str(), Some("missing_field"));
 }
 
-/// The decision this exists for: a refusal with no session to write into — a
-/// malformed `launch` is the ordinary case — is the one most worth seeing, and
-/// used to be the one nothing recorded. It has no trace channel to ride, so it
-/// rides `control`, which every enrolled device is subscribed to and which this
-/// server named rather than a sender.
+/// A malformed launch has no session trace. Publish its refusal on the
+/// server-selected `control` channel so enrolled devices can display it.
 #[test]
 fn a_refusal_that_names_no_session_is_published_on_control() {
     let dir = tempfile::tempdir().unwrap();
@@ -644,13 +592,11 @@ fn a_refusal_that_names_no_session_is_published_on_control() {
         "the published refusal does not say why the command was refused"
     );
 
-    // It is on `control`, and no trace channel was written or minted for it.
     assert!(trace_frames(&link).is_empty());
     let frame = control_refusal_frames(&link).remove(0);
     assert_eq!(frame.channel, "control");
-    // And it is the shape the app parses, read back the way a device reads it.
-    // The kind is the constant the type declares, so a refusal cannot be
-    // published under a spelling nothing on the phone listens for.
+    // Check the declared wire kind and round-trip the payload to prevent
+    // publishing a refusal under a spelling the app does not parse.
     assert_eq!(frame.kind, proto::payload::REFUSED);
     let refusal = proto::payload::Refused::from_frame(&frame)
         .unwrap_or_else(|err| panic!("a refusal the app cannot read: {err}"));
@@ -671,14 +617,9 @@ fn a_refusal_that_names_no_session_is_published_on_control() {
     );
 }
 
-/// The ordinary case, end to end through the link message it really arrives
-/// on: `tunneld` refuses a malformed `launch` at the boundary and reports it,
-/// and a launch names no session because it has none yet. The operator hears
-/// about it on `control`.
-///
-/// The device that sent it is dropped here as it is dropped from a trace
-/// record — the link message carries `device_id`, and a note says what happened
-/// to the session, not who did it.
+/// A boundary-refused launch has no session yet, so report it on `control`.
+/// Omit the link message's `device_id`: the refusal describes the operation,
+/// without identifying the sending device.
 #[test]
 fn a_refused_launch_reported_by_the_boundary_reaches_control() {
     let dir = tempfile::tempdir().unwrap();
@@ -718,10 +659,8 @@ fn a_refused_launch_reported_by_the_boundary_reaches_control() {
     );
 }
 
-/// Nothing a refused frame supplied may ride the published refusal either. A
-/// homeless refusal is the one whose session id is most likely to be a sender's
-/// invention — the id resolved against nothing — so the frame carries the two
-/// closed words and no field for that id to travel in.
+/// An unknown session id may be arbitrary sender text. A published refusal
+/// must contain only closed command and reason words, without copying that id.
 #[test]
 fn a_published_refusal_carries_only_words_the_server_chose() {
     let dir = tempfile::tempdir().unwrap();
@@ -757,8 +696,6 @@ fn a_published_refusal_carries_only_words_the_server_chose() {
             .contains("passwd"),
         "the session id a device supplied travelled to the phone on the refusal"
     );
-    // Every word round-trips into the closed set it came from, so nothing a
-    // sender chose can be sitting in either of them.
     assert_eq!(
         serde_json::from_value::<RefusedCommand>(body["command"].clone()).unwrap(),
         RefusedCommand::ApprovalResponse
@@ -769,12 +706,9 @@ fn a_published_refusal_carries_only_words_the_server_chose() {
     );
 }
 
-/// One writer per channel, and `control` is a channel the daemon writes on
-/// every heartbeat. A one-shot control plane holds its own per-process sequence
-/// cache and no dial loop, so a refusal published from one would collide on
-/// sequence with the daemon's own control frames and be delivered to nobody. It
-/// publishes nothing and says nothing was recorded, rather than appearing to
-/// have told the operator.
+/// Only the daemon may append to `control`. A one-shot process has a
+/// separate sequence cache and no dial loop, so its append could collide
+/// with heartbeat sequences and never reach a device. Return `NotRecorded`.
 #[test]
 fn a_one_shot_control_plane_publishes_no_refusal_on_control() {
     let dir = tempfile::tempdir().unwrap();
@@ -795,10 +729,10 @@ fn a_one_shot_control_plane_publishes_no_refusal_on_control() {
     );
 }
 
-/// The queue a refusal rides is bounded, and refusals are bounded by it. A
-/// device that sends malformed frames faster than the daemon drains them can
-/// cost the operator the oldest notes about that session; it cannot cost them
-/// the registry file, which is reparsed on every heartbeat tick.
+/// The registry bounds queued refusal marks so malformed traffic cannot grow the
+/// registry without limit and slow each heartbeat's registry parsing. It
+/// discards the oldest marks for that session so new refusals can still be
+/// recorded when the queue is full.
 #[test]
 fn refusals_cannot_grow_the_registry_without_bound() {
     let dir = tempfile::tempdir().unwrap();
@@ -829,9 +763,9 @@ fn refusals_cannot_grow_the_registry_without_bound() {
     );
 }
 
-/// The obligation is durable, so a control plane that dies between the refusal
-/// and the drain still owes the record — and a registry written by an older
-/// build, which knew nothing of refusals, still loads.
+/// Persist `MarkKind::Refused` so a crash before draining does not lose
+/// the pending trace record. Registries written before refusal marks were
+/// introduced must still load, including those without `marks_owed`.
 #[test]
 fn a_refusal_owed_survives_a_reload_of_the_registry() {
     let dir = tempfile::tempdir().unwrap();
@@ -862,11 +796,9 @@ fn a_refusal_owed_survives_a_reload_of_the_registry() {
     );
 }
 
-/// A refusal published on `control` names no session, so the phone holding an
-/// ask could not tell its own from another device's — unless it carries the
-/// nonce of the command that was refused. Both enforcers fill it: the boundary
-/// reports it on the link, and this side's own `signed_command` reads it from
-/// the payload it parsed.
+/// Control refusals name no session. Echo the request nonce so a device can
+/// correlate its own pending request. Both boundary reports and the control
+/// plane's `signed_command` path must supply it.
 #[test]
 fn a_refusal_published_on_control_carries_the_requests_nonce() {
     let dir = tempfile::tempdir().unwrap();
@@ -876,7 +808,6 @@ fn a_refusal_published_on_control_carries_the_requests_nonce() {
         .bind();
     let link = tunel_cp::testing::collect(cp.clone(), listener);
 
-    // The boundary's refusal, reported with the nonce it read.
     tunel_cp::testing::deliver(
         &cp,
         proto::link::TunToCp::Refused {
@@ -889,7 +820,7 @@ fn a_refusal_published_on_control_carries_the_requests_nonce() {
     )
     .unwrap();
 
-    // This side's own refusal: a stale signed command naming no session.
+    // The envelope names no session, forcing this stale refusal onto `control`.
     let six_minutes_ago = proto::frame::now_ms() - 6 * 60 * 1000;
     let mut msg = inbound_compact("proj-aaaa", "e5f60718", six_minutes_ago);
     if let proto::link::TunToCp::Inbound { frame, .. } = &mut msg {
@@ -919,9 +850,8 @@ fn a_refusal_published_on_control_carries_the_requests_nonce() {
     );
 }
 
-/// A signed command as the boundary forwards one, kinded `kind`, carrying
-/// `payload` — built like [`inbound_compact`], with no session named on the
-/// envelope so a refusal is published on `control` for every kind alike.
+/// Omit the envelope's session id so every kind publishes its refusal on
+/// `control`, using the placeholder-signature fixture from [`inbound_compact`].
 fn inbound_signed(kind: &str, payload: &serde_json::Value) -> proto::link::TunToCp {
     let mut msg = inbound_compact("proj-aaaa", "unused", 0);
     if let proto::link::TunToCp::Inbound { frame, .. } = &mut msg {
@@ -932,11 +862,9 @@ fn inbound_signed(kind: &str, payload: &serde_json::Value) -> proto::link::TunTo
     msg
 }
 
-/// How many acknowledgements of kind `ack` the link has carried so far.
-///
-/// Counted per kind rather than in total: a command carried out in an earlier
-/// iteration acknowledges from a worker, whenever that finishes, and its
-/// acknowledgement is a different kind from the one being asked about.
+/// The helper counts by acknowledgement kind because a previous command's
+/// worker can finish during a later iteration and emit an unrelated
+/// acknowledgement.
 fn acks_sent(link: &tunel_cp::testing::CollectedLink, ack: &str) -> usize {
     link.sent()
         .into_iter()
@@ -944,10 +872,9 @@ fn acks_sent(link: &tunel_cp::testing::CollectedLink, ack: &str) -> usize {
         .count()
 }
 
-/// The second enforcer refuses an empty nonce on its own, as the boundary
-/// does: the link a frame arrives on carries no authentication, so this side
-/// cannot rely on `tunneld` having refused it. Malformed, with no nonce on the
-/// refusal, and the command is not carried out.
+/// Enforce empty-nonce refusal in the control plane as well as at the
+/// boundary, because the local link does not authenticate commands. Require
+/// `malformed`, no echoed nonce and no acknowledgement of execution.
 #[test]
 fn the_control_plane_refuses_an_empty_nonce_for_every_kind_that_reaches_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -1008,12 +935,9 @@ fn the_control_plane_refuses_an_empty_nonce_for_every_kind_that_reaches_it() {
     }
 }
 
-/// A kind `tunneld` forwarded that this daemon has no handler for used to be
-/// dropped with no answer, no record and no log, leaving the phone waiting
-/// out its deadline. It is refused to the device that sent it, correlated by
-/// the nonce it carries: in the body for an unsigned command, and inside the
-/// signed payload for a signed one, which is where a signed command's nonce
-/// is.
+/// Refuse unknown forwarded kinds to the requesting device by nonce, so the
+/// app need not reach its deadline. Unsigned requests carry the nonce in the
+/// body, whereas signed requests carry it inside the signed payload.
 #[test]
 fn a_forwarded_kind_with_no_handler_is_refused_by_its_nonce() {
     let signed = proto::identity::signed_body(

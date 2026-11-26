@@ -1,24 +1,11 @@
-//! What a stop does to a phone that is holding a connection.
-//!
-//! Every deploy stops this daemon with a `systemctl restart`, which is a
-//! SIGTERM. What the operator must not get from one is a socket that simply
-//! goes away: an app that reads a reset has to time its own link out before it
-//! reconnects, while an app that reads a Close frame knows immediately. The
-//! difference is invisible in any test that only asks whether the process
-//! ended, so what is asserted here is the *shape* of the ending, on the wire.
-//!
-//! What this cannot see, because the runtime the test runs on outlives the
-//! daemon it started: a real process that exits while a handler is still
-//! writing kills the write, and in here that handler simply keeps running.
-//! That is why deleting the drain's wait on open connections leaves the
-//! end-to-end test green — measured, not assumed — and why the wait is pinned
-//! on the mechanism instead, in the last test below.
-//!
-//! The trigger is fired directly rather than by signalling the test binary:
-//! `serve` deliberately registers no handler (`main.rs` owns that, because a
-//! handler is a process-wide effect and several test files call `serve`
-//! in-process), and a test that killed its own process could assert nothing
-//! afterwards.
+//! Deploy restarts send SIGTERM. A WebSocket Close lets the phone reconnect immediately,
+//! while an abrupt reset can delay reconnection until its link timeout. Check the wire
+//! result as well as serving-task completion. The test runtime outlives the daemon task, so
+//! handlers can continue writing after that task ends. Removing the drain’s connection wait
+//! was measured to leave the end-to-end tests passing. Test the guard mechanism separately
+//! in `the_drain_waits_while_a_connection_holds_its_guard`. Trigger shutdown directly
+//! because `serve` installs no process-wide signal handler. Only `main.rs` does, allowing
+//! in-process tests without killing their test binary.
 
 use proto::identity::Keys;
 use proto::testing::WAIT;
@@ -26,17 +13,14 @@ use std::time::Duration;
 use tunneld::config::Config;
 use tunneld::registry::Registry;
 
-/// The whole stop, measured generously but well inside `DRAIN_DEADLINE` —
-/// which is the point. A daemon that only finished because the drain's own
-/// ceiling expired would be a daemon whose connections were dropped, and this
-/// bound is what tells the two apart.
+/// Keep this bound inside `DRAIN_DEADLINE` to distinguish normal connection closure from
+/// shutdown forced by the drain ceiling.
 const STOP_BOUND: Duration = Duration::from_secs(5);
 
 #[path = "common/tls.rs"]
 mod tls;
 use tls::provision_tls;
 
-/// A daemon on loopback ephemeral ports, backed by a tempdir.
 fn config_in(dir: &std::path::Path) -> Config {
     let (tls_cert_path, tls_key_path) = provision_tls(dir);
     let pwa_dir = dir.join("pwa");
@@ -77,7 +61,6 @@ fn config_in(dir: &std::path::Path) -> Config {
     }
 }
 
-/// An enrolled device holding an open session, exactly as a phone does.
 #[tokio::test]
 async fn a_stop_closes_an_open_connection_before_the_daemon_reports_itself_stopped() {
     let dir = tempfile::tempdir().unwrap();
@@ -96,10 +79,8 @@ async fn a_stop_closes_an_open_connection_before_the_daemon_reports_itself_stopp
 
     served.shutdown.trigger();
 
-    // The shape of the ending, which is the whole point: `client_core` reads a
-    // Close frame as `Ok(None)` and a socket that went away without one as an
-    // error. Without the stop arm in the WebSocket loop this arrives as an
-    // error, or does not arrive at all.
+    // The client returns `Ok(None)` for Close, but an error for abrupt socket loss.
+    // Removing the WebSocket stop arm causes an error or no response.
     match tokio::time::timeout(WAIT, client.recv()).await {
         Ok(Ok(None)) => {}
         Ok(Ok(Some(msg))) => panic!("expected the connection to be closed, got {msg:?}"),
@@ -107,17 +88,10 @@ async fn a_stop_closes_an_open_connection_before_the_daemon_reports_itself_stopp
         Err(_) => panic!("the connection was neither closed nor reset; nothing arrived"),
     }
 
-    // And then that the daemon actually ends. The serving task is what a
-    // `systemctl restart` waits on, so a stop that leaves it running is a
-    // restart that hangs until systemd loses patience. `STOP_BOUND` is well
-    // inside the drain's own ceiling, so reaching here means the connection
-    // ended rather than the ceiling expiring.
-    //
-    // What this does **not** prove is the ordering — that the task waits for
-    // the connection rather than merely outliving it. Deleting the drain's
-    // wait on open connections leaves all three tests here green, measured
-    // rather than assumed. The wait is pinned separately, on the mechanism
-    // itself, by `the_drain_waits_while_a_connection_holds_its_guard`.
+    // The serving task must finish inside `STOP_BOUND`, before the drain ceiling, so a
+    // restart does not wait for systemd’s stop timeout. This does not establish that task
+    // completion waits on connections: removing that wait was measured to leave the
+    // end-to-end tests passing. The guard test checks the ordering directly.
     tokio::time::timeout(STOP_BOUND, served.handle)
         .await
         .unwrap_or_else(|_| {
@@ -126,11 +100,8 @@ async fn a_stop_closes_an_open_connection_before_the_daemon_reports_itself_stopp
         .expect("the serving task panicked");
 }
 
-/// A stop that arrives before anything has begun watching for one is still a
-/// stop. The trigger is handed back by `serve` and fired from a signal, so
-/// nothing orders it against the serving task's first poll — and a `watch`
-/// send with no receiver yet attached stores nothing at all, which would leave
-/// the daemon waiting for ever on a trigger that had already been pulled.
+/// Shutdown may be triggered before the serving task first polls. A watch-channel send with
+/// no receiver stores no value, so the trigger must persist for future subscribers.
 #[tokio::test]
 async fn a_trigger_pulled_before_anything_is_watching_is_still_seen() {
     let shutdown = tunneld::app::Shutdown::new();
@@ -141,10 +112,8 @@ async fn a_trigger_pulled_before_anything_is_watching_is_still_seen() {
         .expect("a trigger fired before anything subscribed was lost");
 }
 
-/// The ordinary case — nobody is connected — must not be the one that hangs.
-/// The drain waits on the set of open connections, and an empty set is a set
-/// that is already done; a wait that only ends when a connection ends would
-/// hold every quiet restart open until systemd lost patience.
+/// An empty connection set is already drained. Waiting only for a connection-close event
+/// would hang shutdown when nobody connected.
 #[tokio::test]
 async fn a_stop_with_nothing_connected_ends_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
@@ -161,21 +130,15 @@ async fn a_stop_with_nothing_connected_ends_the_daemon() {
         .expect("the serving task panicked");
 }
 
-/// The drain waits for the connections, not merely for the listeners.
-///
-/// Hyper stops tracking a socket the moment it is upgraded — the task holding
-/// the WebSocket is spawned and nothing else in the process knows it exists —
-/// so a stop that waited only on the HTTP servers would report itself drained
-/// with every phone still attached and exit with the Close frames written into
-/// a buffer nobody flushed. That is the reset the whole path exists to avoid,
-/// and it is invisible to the end-to-end test above, which passes with this
-/// wait deleted. So the wait is pinned here, on the mechanism.
+/// Hyper stops tracking sockets after WebSocket upgrade. Waiting only for HTTP listeners
+/// could end the process before Close frames flush. The in-process end-to-end test passes
+/// with the connection wait removed, so test guard retention directly.
 #[tokio::test]
 async fn the_drain_waits_while_a_connection_holds_its_guard() {
     let shutdown = tunneld::app::Shutdown::new();
 
-    // Nothing attached: an empty set is already drained, or every quiet
-    // restart would hold open until systemd killed it.
+    // An empty set must drain immediately, or an unused daemon would wait until systemd
+    // killed it.
     tokio::time::timeout(WAIT, shutdown.connections_closed())
         .await
         .expect("a drain with nothing connected must not wait");
@@ -188,8 +151,8 @@ async fn the_drain_waits_while_a_connection_holds_its_guard() {
         "the drain finished while a connection was still holding its guard"
     );
 
-    // And it is the drop that releases it, which is what makes the guard the
-    // connection's own business rather than the listener's.
+    // Dropping the last connection guard must release the drain independently of listener
+    // lifetime.
     drop(guard);
     tokio::time::timeout(WAIT, shutdown.connections_closed())
         .await

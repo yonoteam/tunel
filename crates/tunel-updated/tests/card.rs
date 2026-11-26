@@ -1,8 +1,7 @@
-//! Integration tests for `card.sock` — `crates/tunel-updated/src/card.rs` —
-//! driven against a real `serve_card_with_config_and_gate` bound to a real Unix
-//! socket, backed by a real [`Store`] on a real temp directory. Each test's
-//! doc comment states the property it holds and the mutation that would
-//! break it, per this round's standing testing requirement.
+//! Integration tests for `card.sock` (`crates/tunel-updated/src/card.rs`),
+//! run against `serve_card_with_config_and_gate` bound to a Unix socket and
+//! backed by a [`Store`] in a temporary directory. Each test's doc comment
+//! states the property it checks and a mutation that breaks it.
 
 use proto::testing::{wait, window_async, WAIT};
 use std::path::{Path, PathBuf};
@@ -70,10 +69,9 @@ fn pin_signer(store: &Store, verifying_key_hex: &str) {
     store.promote_candidate(&fingerprint).unwrap();
 }
 
-/// Stages a plain, hand-built (non-tar-validated) bundle directly through
-/// `Store::record_stage` — sufficient for every test here that only needs a
-/// pending stage to exist and does not exercise the real install path (that
-/// path's own tests use [`stage_real_bundle`] instead, below).
+/// Stages bundle bytes that are not a valid tar through `Store::record_stage`,
+/// for tests that need a pending stage and do not run the install path. Tests
+/// of the install path use [`stage_real_bundle`].
 fn stage_meta(store: &Store, request_id: &str, sha256: &str, expires_at: u64) -> StagedMeta {
     let scratch = tempfile::tempdir().unwrap();
     let bundle_path = scratch.path().join("incoming.bundle");
@@ -92,10 +90,9 @@ fn stage_meta(store: &Store, request_id: &str, sha256: &str, expires_at: u64) ->
     meta
 }
 
-/// A real, tar-valid bundle — three binaries plus one pwa asset — staged for
-/// real through `Store::record_stage`, for the tests that exercise the whole
-/// verify -> mint -> consume -> install sequence [`crate::card::run_response`]
-/// actually runs.
+/// Stages a valid tar bundle (three binaries and two PWA files) through
+/// `Store::record_stage`, for tests that run the whole verify, mint, consume
+/// and install sequence of `card::run_response`.
 fn stage_real_bundle(store: &Store, seed: &str) -> StagedMeta {
     let mut builder = tar::Builder::new(Vec::new());
     let mut add = |path: &str, content: &[u8]| {
@@ -210,10 +207,10 @@ impl Client {
         self.recv_timeout(WAIT).await
     }
 
-    /// Reads one line and parses it as an `UpdaterToTun`, or `None` if
-    /// nothing arrives within `dur` or the connection closes. A `dur` other
-    /// than [`WAIT`] is a window in which nothing should arrive. Read and
-    /// decode errors fail explicitly rather than looking like silence.
+    /// Returns `None` if nothing arrives within `dur` or the connection
+    /// closes. A `dur` other than [`WAIT`] is a window in which no frame is
+    /// expected. Read and decode errors fail the test, so they cannot pass as
+    /// silence.
     async fn recv_timeout(&mut self, dur: Duration) -> Option<UpdaterToTun> {
         match self.receive(dur).await.expect("reading an updater frame") {
             ReceiveOutcome::Frame(frame) => Some(frame),
@@ -233,8 +230,8 @@ impl Client {
         }
     }
 
-    /// Whether the connection closed within [`WAIT`] (a clean EOF) — what a
-    /// client sees after this module refuses a malformed line.
+    /// Whether the connection reached a clean EOF within [`WAIT`]. The server
+    /// closes the connection this way after refusing a malformed line.
     async fn closed(&mut self) -> bool {
         let mut buf = [0u8; 1];
         use tokio::io::AsyncReadExt as _;
@@ -269,18 +266,14 @@ async fn client_reports_invalid_frame_as_error() {
     assert!(error.contains("key must be a string"), "{error}");
 }
 
-/// Spawns a real `serve_card_with_config_and_gate` on a fresh Unix socket inside its
-/// own temp directory, returning the connectable path. The server task is
-/// left running for the test's own runtime to tear down at teardown.
+/// Spawns `serve_card_with_config_and_gate` on a Unix socket in its own
+/// temporary directory and returns the socket path. The server task runs until
+/// the test's runtime shuts down.
 async fn spawn_server(store: std::sync::Arc<Store>, config: CardConfig) -> PathBuf {
-    // `serve_card_with_config` is `pub(crate)` (not reachable from an
-    // integration test, a separate crate) precisely so `main.rs` cannot
-    // accidentally rewire through it and lose the shared cross-socket gate
-    // — see that function's own doc comment. Every test using this helper
-    // wants a private, unshared gate anyway (nothing here also drives a
-    // real `stage.sock`), so this calls the `pub` `_and_gate` entry point
-    // directly with a fresh one, exactly what the private function itself
-    // would have done.
+    // `serve_card_with_config_and_gate` is the only entry point, with no
+    // wrapper that creates its own gate, so that `main.rs` cannot stop
+    // sharing the gate with `stage.sock`. No test using this helper also runs
+    // `stage.sock`, so it passes a fresh, unshared gate.
     spawn_server_with_gate(
         store,
         config,
@@ -289,10 +282,10 @@ async fn spawn_server(store: std::sync::Arc<Store>, config: CardConfig) -> PathB
     .await
 }
 
-/// Like [`spawn_server`], but takes an externally supplied cross-socket
-/// gate — for tests that need `card.sock` and `stage.sock` to genuinely
-/// share one, the way `main.rs` wires them in production
-/// (`serve_card_with_config_and_gate`/`stage::serve_stage_with_config_and_gate`).
+/// Like [`spawn_server`], with a caller-supplied cross-socket gate, for tests
+/// in which `card.sock` and `stage.sock` share one gate as `main.rs` wires them
+/// (`serve_card_with_config_and_gate` and
+/// `stage::serve_stage_with_config_and_gate`).
 async fn spawn_server_with_gate(
     store: std::sync::Arc<Store>,
     config: CardConfig,
@@ -311,7 +304,8 @@ async fn spawn_server_with_gate_and_handle(
     cross_socket_gate: std::sync::Arc<std::sync::Mutex<()>>,
 ) -> (PathBuf, tokio::task::JoinHandle<()>) {
     let dir = card_scratch_in("../../tmp").keep();
-    // Integration tests run from the crate; keep the bind path short in worktrees.
+    // Integration tests run in the crate directory. The relative path keeps
+    // the socket path within the `sun_path` length limit in deep worktrees.
     let path = Path::new("../../tmp")
         .join(dir.file_name().unwrap())
         .join("card.sock");
@@ -327,9 +321,9 @@ async fn spawn_server_with_gate_and_handle(
     (path, handle)
 }
 
-/// Spawns a real `stage.sock` server sharing `cross_socket_gate` with a
-/// `card.sock` server started via [`spawn_server_with_gate`] — the other
-/// half of `main.rs`'s production wiring.
+/// Spawns a `stage.sock` server that shares `cross_socket_gate` with a
+/// `card.sock` server from [`spawn_server_with_gate`], as `main.rs` wires the
+/// two servers.
 async fn spawn_stage_server_with_gate(
     store: std::sync::Arc<Store>,
     cross_socket_gate: std::sync::Arc<std::sync::Mutex<()>>,
@@ -348,9 +342,9 @@ async fn spawn_stage_server_with_gate(
     path
 }
 
-/// A root slot over `store` whose unit never reads active, for the deploy
-/// tests here: no root request is ever made, so no deploy is ever refused
-/// for one. Root requests have their own tests (`tests/root.rs`).
+/// A root slot whose unit never reads as active, so no deploy in these tests
+/// is refused for a running root command. Root requests are tested in
+/// `tests/root.rs`.
 fn idle_root_slot(store: &std::sync::Arc<Store>) -> tunel_updated::root::RootSlot {
     struct Idle;
     impl tunel_updated::root::RootRunner for Idle {
@@ -373,8 +367,8 @@ fn idle_root_slot(store: &std::sync::Arc<Store>) -> tunel_updated::root::RootSlo
     )
 }
 
-/// Stands in for `systemctl`: records each restart's label in order, and
-/// fails the labels named in `fail` (each once). Touches no unit.
+/// Replaces `systemctl`. It records each restart's label in order, fails each
+/// label named in `fail` once, and restarts no unit.
 #[derive(Default)]
 struct FakeRestarter {
     calls: Mutex<Vec<String>>,
@@ -448,24 +442,22 @@ fn config_with(
     }
 }
 
-// -------------------------------------------------------- required tests
-// (named directly by the task brief's own failing-state text)
+// ------------------------------------------- enrolment and first state
 
 /// Property: a `TunToUpdater::Enroll` produces exactly one
 /// `UpdaterToTun::Fingerprint`, addressed to the enrolling `device_id` and
-/// echoing its `nonce` — and no `Card`.
+/// echoing its `nonce`, and no `Card`.
 ///
 /// Mutation: in `card::handle_enroll`, after sending the `Fingerprint`, also
-/// send `current_publishable_state(&store)` if it is `Some` (simulating a
-/// bug where enrolling accidentally re-triggers a state resend). Run: with
-/// a stage pending, this test's `assert!(client.recv_timeout(..).await.
-/// is_none())` fails because a `Card` frame arrives where none should.
+/// send `current_publishable_state(&store)` when it is `Some`, as if enrolling
+/// re-sent the state. Run: with a stage pending, the final
+/// `recv_timeout(..).is_none()` assertion fails because a `Card` arrives.
 #[tokio::test]
 async fn enroll_produces_exactly_one_fingerprint_and_no_card() {
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
-    // A pending stage exists too, so a wrongly-sent extra frame would be a
-    // Card, not merely an absence of one to accidentally satisfy the test.
+    // With a stage pending, a wrongly sent extra frame is a `Card`, which the
+    // final assertion detects.
     stage_meta(&store, &fresh_id(), &hex::encode([0xab; 32]), far_future());
 
     let bin_dir = tempfile::tempdir().unwrap();
@@ -477,9 +469,9 @@ async fn enroll_produces_exactly_one_fingerprint_and_no_card() {
     .await;
 
     let mut client = Client::connect(&socket).await;
-    // The connection's own initial-state Card arrives first, unconditionally
-    // (see the "fresh connection" test below) — drain it before enrolling so
-    // it is not mistaken for a consequence of the Enroll frame itself.
+    // Every connection first receives the current state `Card` (see the
+    // fresh-connection test below). Reading it before enrolling keeps it from
+    // being counted as a reply to `Enroll`.
     let initial = client.recv().await;
     assert!(matches!(initial, Some(UpdaterToTun::Card(_))));
 
@@ -513,27 +505,25 @@ async fn enroll_produces_exactly_one_fingerprint_and_no_card() {
         other => panic!("expected Fingerprint, got {other:?}"),
     }
 
-    // And nothing else — in particular no Card — follows within a window
-    // comfortably longer than the poll interval.
+    // No further frame, in particular no `Card`, arrives within a window six
+    // times the poll interval.
     let extra = client.recv_timeout(Duration::from_millis(300)).await;
     assert!(extra.is_none(), "expected no further frame, got {extra:?}");
 }
 
-/// Property: a fresh connection is sent the pending `DeployCard` as the very
-/// first thing, before it sends anything itself — this is what makes
-/// `tunneld`'s own restart (the last step of a successful install) not lose
-/// the phone's view of a still-pending stage, since `tunneld` reconnects with
-/// no memory of anything. Modeled here as an actual restart: stage through
-/// one `Store` handle, drop it (releasing the store's exclusive lock, the
-/// same release a process exit performs), reopen a second `Store` on the
-/// same directory, and only then serve and connect.
+/// Property: a fresh connection receives the pending `DeployCard` first,
+/// before it sends anything. `tunneld` reconnects after its own restart (the
+/// last step of an install) with no state of its own, so without this frame
+/// the phone would stop showing a stage that is still pending. The test models
+/// an updater restart: it stages through one `Store`, drops it (releasing the
+/// store's exclusive lock as a process exit does), opens a second `Store` on
+/// the same directory, and only then serves and connects.
 ///
-/// Mutation (performed and reverted; see the task report): in
-/// `card::handle_connection`, delete the block that sends `initial` before
-/// starting the poller and the read loop. Run: this test's `initial` receive
-/// times out (`recv_timeout` returns `None`) instead of yielding the
-/// expected `Card` — exactly the "restart-loses-the-card defect" the brief
-/// names. Reverted after confirming the failure.
+/// Mutation (performed and reverted): in `card::handle_connection`, delete
+/// the block that sends `initial` before starting the poller and the read
+/// loop. Run: the initial receive times out (`recv_timeout` returns `None`)
+/// instead of yielding the expected `Card`.
+/// Reverted after confirming the failure.
 #[tokio::test]
 async fn a_fresh_connection_with_a_stage_pending_is_sent_the_card_first_surviving_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -542,12 +532,12 @@ async fn a_fresh_connection_with_a_stage_pending_is_sent_the_card_first_survivin
     {
         let store = Store::open(dir.path()).unwrap();
         stage_meta(&store, &request_id, &sha256, far_future());
-        // `store` drops here, releasing the whole-directory lock — the same
-        // release a process exit performs.
+        // Dropping `store` releases the whole-directory lock, as a process
+        // exit does.
     }
 
-    // A fresh `Store::open` on the same directory: what a restarted process
-    // does, with no memory of the pending stage beyond what is on disk.
+    // A restarted process opens the store again and has only what is on
+    // disk about the pending stage.
     let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
     let bin_dir = tempfile::tempdir().unwrap();
     let pwa_dir = tempfile::tempdir().unwrap();
@@ -573,29 +563,26 @@ async fn a_fresh_connection_with_a_stage_pending_is_sent_the_card_first_survivin
 
 // ------------------------------------------------------- adversarial tests
 
-/// Property: even a connection that reached `card.sock` (standing in for the
-/// misconfigured-permission case a resident's own process cannot reproduce
-/// here, since a test cannot create the real `tunneld` system group) cannot
-/// force an install without a validly signed `Response` — `verify_deploy`'s
-/// own signature check is what actually gates it, not the socket. A garbage
-/// payload is refused, the pending stage is untouched, and nothing is
-/// installed.
+/// Property: a process connected to `card.sock` cannot cause an install
+/// without a validly signed `Response`, because `verify_deploy` checks the
+/// signature, not the socket permission. The connection here stands in for a
+/// misconfigured socket permission, which a test cannot reproduce because it
+/// cannot create the real `tunneld` system group. A forged payload is refused,
+/// the pending stage stays, and nothing is installed.
 ///
-/// Mutation: in `card::run_response`, delete the `match verify::verify_deploy
-/// (store, &payload) { Ok(v) => v, Err(err) => { ...; return; } }` guard and
-/// fall through to installing unconditionally. Run: this test's assertion
-/// that `store.pending()` is still `Some` after the forged Response fails,
-/// since the (unverified) bundle would be consumed regardless.
+/// Mutation: in `card::run_response`, delete the
+/// `match verify::verify_deploy(..)` guard and install unconditionally. Run: the
+/// assertion that `store.pending()` is still `Some` fails, because the
+/// unverified bundle is consumed.
 ///
 /// The refusal also carries the outstanding failed-rollback flag. Mutation:
-/// in `card::refusal_shell`, set `outstanding_rollback_failure: false`. Run:
-/// that assertion fails.
+/// in `card::refusal_shell`, set `outstanding_rollback_failure: false`. Run: the
+/// flag assertion fails.
 #[tokio::test]
 async fn a_forged_response_cannot_install_without_a_valid_signature() {
     let dir = tempfile::tempdir().unwrap();
     let store_owned = Store::open(dir.path()).unwrap();
     let meta = stage_real_bundle(&store_owned, "forged");
-    // A failed rollback is outstanding: even a refusal must carry it.
     store_owned
         .write_rollback_failed_flag(&RollbackFailedFlag {
             request_id: "earlier".to_string(),
@@ -616,8 +603,7 @@ async fn a_forged_response_cannot_install_without_a_valid_signature() {
     let mut client = Client::connect(&socket).await;
     let _initial = client.recv().await; // the Card
 
-    // No pinned signer exists at all -- an unenrolled, un-promoted attacker
-    // key, or pure noise, either way nothing verifies.
+    // No signer is pinned, so a signature from any key fails verification.
     let forged_key = SigningKey::generate(&mut rand::rngs::OsRng);
     let payload = signed_payload(&meta, store.peek_next_serial().unwrap(), &forged_key);
     client
@@ -654,15 +640,13 @@ async fn a_forged_response_cannot_install_without_a_valid_signature() {
     );
 }
 
-/// Property: a line that does not parse as JSON ends the connection rather
-/// than being tolerated or crashing the server — and the server keeps
-/// serving other connections afterward.
+/// Property: a line that does not parse as JSON ends the connection, without
+/// being skipped and without stopping the server, which keeps serving other
+/// connections.
 ///
 /// Mutation: in `card::read_loop`, change the `Err(err) => { ...; return; }`
-/// arm of the `serde_json::from_str` match to `Err(_) => continue` (silently
-/// skip a bad line and keep reading). Run: `closed_within` below returns
-/// `false` instead of `true`, since the connection stays open waiting for
-/// more input instead of closing.
+/// arm of the `serde_json::from_str` match to `Err(_) => continue`. Run:
+/// `Client::closed` returns `false`, because the connection stays open.
 #[tokio::test]
 async fn a_malformed_frame_closes_the_connection_and_the_server_keeps_serving() {
     let dir = tempfile::tempdir().unwrap();
@@ -683,7 +667,7 @@ async fn a_malformed_frame_closes_the_connection_and_the_server_keeps_serving() 
         "a malformed frame must close the connection"
     );
 
-    // The server itself is unharmed: a fresh connection still works.
+    // A new connection is still served.
     let mut second = Client::connect(&socket).await;
     second
         .send(&TunToUpdater::Enroll {
@@ -704,13 +688,11 @@ async fn a_malformed_frame_closes_the_connection_and_the_server_keeps_serving() 
 }
 
 /// Property: a line longer than the configured cap, with no newline, closes
-/// the connection rather than buffering indefinitely.
+/// the connection instead of being buffered without bound.
 ///
 /// Mutation: in `card::read_loop`, change `.take(shared.config.max_line_bytes
-/// + 1)` to `.take(u64::MAX)` (an effectively unbounded read). Run: this
-/// test's oversized line (which never sends a newline) would then hang the
-/// connection open waiting for one that never arrives, and `closed_within`
-/// times out and returns `false`.
+/// + 1)` to `.take(u64::MAX)`. Run: the server then waits for a newline that never
+/// arrives, and `Client::closed` times out and returns `false`.
 #[tokio::test]
 async fn an_oversized_line_closes_the_connection() {
     let dir = tempfile::tempdir().unwrap();
@@ -732,17 +714,17 @@ async fn an_oversized_line_closes_the_connection() {
     );
 }
 
-/// Property: a `Response` arriving faster than `response_min_interval` is
-/// refused before `verify_deploy` (and its `log.jsonl` write) is ever
-/// reached — see the module doc's "Bounding what a connection can make
-/// this process log" section. Only one `Refused` entry
-/// lands in the log while monotonic time is held fixed across two
-/// `Response` frames. An enrollment reply proves the second was processed;
-/// advancing by the interval admits a third response and log entry.
+/// Property: a `Response` arriving sooner than `response_min_interval` after
+/// the previous one is dropped before `verify_deploy` and its `log.jsonl`
+/// write (`card.rs` module doc, "Bounding the log writes a connection can
+/// cause before a signature is checked"). With monotonic time held fixed
+/// across two `Response` frames, one `Refused` entry is logged. The reply to
+/// a following `Enroll` shows the second `Response` was read. Advancing time
+/// by the interval admits a third `Response` and a second log entry.
 ///
 /// Mutation: bypass `admit_response` in `card::handle_response`. The second
 /// response reaches `verify_deploy`, so a refusal arrives before the
-/// enrollment fingerprint and another `Refused` entry lands in the log.
+/// enrollment fingerprint and a second `Refused` entry is logged.
 #[tokio::test]
 async fn a_response_faster_than_the_minimum_interval_is_refused_before_touching_the_log() {
     let dir = tempfile::tempdir().unwrap();
@@ -790,8 +772,9 @@ async fn a_response_faster_than_the_minimum_interval_is_refused_before_touching_
             nonce: nonce.clone(),
         })
         .await;
-    // Re-enrolling this existing candidate adds no durable write. Its reply
-    // follows the second response on this connection without a silence window.
+    // Re-enrolling an existing candidate writes nothing to disk. Its reply
+    // is the next frame after any reply to the second response, so the test
+    // needs no silence window.
     match client.receive(WAIT).await.expect("enrollment barrier") {
         ReceiveOutcome::Frame(frame) => assert_eq!(
             frame,
@@ -833,10 +816,10 @@ async fn a_response_faster_than_the_minimum_interval_is_refused_before_touching_
     );
 }
 
-/// Property: a valid approval installs under the watchdog — the live build
-/// is copied aside, `tunel-cp` then `tunneld` restart, and only after both
-/// does the connection receive `awaiting_commit`, carrying the bundle's own
-/// build id. `Installed` is **not** in the log yet: that waits for a device.
+/// Property: a valid approval installs under the watchdog. The live build is
+/// copied aside, `tunel-cp` and then `tunneld` restart, and only after both
+/// does the connection receive `awaiting_commit` carrying the bundle's build
+/// id. The log has no `Installed` entry until a device commits.
 ///
 /// Mutation: in `Watchdog::install_holding_gate`, append `Installed` just
 /// before the phase moves to `awaiting`. Run: the "no Installed yet"
@@ -859,8 +842,8 @@ async fn a_valid_response_installs_restarts_in_order_then_publishes_awaiting_com
         pwa_dir.path().to_path_buf(),
         std::sync::Arc::clone(&restarter),
     );
-    // The poller would also publish `awaiting_commit` from the state file;
-    // a long interval makes a pass here mean the install path published it.
+    // The poller also publishes `awaiting_commit` from the state file. A long
+    // poll interval ensures the frame received came from the install path.
     config.poll_interval = Duration::from_secs(60);
     let socket = spawn_server(std::sync::Arc::clone(&store), config).await;
 
@@ -909,14 +892,8 @@ async fn a_valid_response_installs_restarts_in_order_then_publishes_awaiting_com
     assert_eq!(state.phase, WatchdogPhase::Awaiting);
 }
 
-/// A minimal smoke test for `serve_card_with_config_and_gate` itself
-/// (`spawn_server_with_gate`) — the production entry point `main.rs` uses to
-/// share one cross-socket gate with `stage.sock`. Every other `card.sock`
-/// test in this file uses the private-gate `serve_card_with_config`, so
-/// without this, the `_and_gate` variant would have no coverage of its own
-/// beyond compiling. Just proves the server still speaks the ordinary
-/// protocol correctly when constructed this way: `Enroll` -> exactly one
-/// `Fingerprint`.
+/// The server started with a caller-supplied gate, as `main.rs` starts it to
+/// share the gate with `stage.sock`, answers `Enroll` with a `Fingerprint`.
 #[tokio::test]
 async fn serve_card_with_config_and_gate_speaks_the_ordinary_protocol() {
     let dir = tempfile::tempdir().unwrap();
@@ -950,33 +927,24 @@ async fn serve_card_with_config_and_gate_speaks_the_ordinary_protocol() {
     );
 }
 
-/// The stage-side gate test above proves nothing about
-/// `card.sock`'s own half: mutating `serve_card_with_config_and_gate` to
-/// build a private, unshared gate instead of storing the one it was passed
-/// left the whole suite green, because no test actually started a real card
-/// server through that entry point and drove a `Response` far enough to
-/// acquire its gate. This test is the missing symmetric half — proof that
-/// `card::Shared::install_gate` really is the externally supplied `Arc`, not
-/// merely documented to be.
+/// Property: `card::Shared::install_gate` is the `Arc` passed to
+/// `serve_card_with_config_and_gate`, so a signed `Response` waits while
+/// another holder has the shared gate. The `stage.sock` side is tested by
+/// `cancel_is_blocked_by_the_cross_socket_gate_for_the_whole_install`, which
+/// does not detect a card server that builds its own gate. Without this test a
+/// mutation doing that passed the whole suite, because no test drove a
+/// `Response` through that entry point far enough to take the gate.
 ///
-/// A `spawn_blocking` closure holds `cross_socket_gate` directly (no
-/// subprocess, no timing-sensitive install duration to get right — the same
-/// choice the stage-side test above made and for the same reason: no
-/// dependency on a real install's own pace). A real, correctly signed
-/// `Response` is sent over a real `card.sock` connection built through
-/// `serve_card_with_config_and_gate`; the test asserts no reply arrives
-/// while the gate is held externally, then that one arrives promptly once
+/// A `spawn_blocking` closure holds `cross_socket_gate` directly, so the test
+/// does not depend on how long a real install takes. The test asserts that no
+/// reply arrives while the gate is held and that one arrives once it is
 /// released.
 ///
-/// Mutation (performed and reverted; see the task report): in
-/// `card::serve_card_with_config_and_gate`, replace the `install_gate:
-/// cross_socket_gate` field with `install_gate: Arc::new(std::sync::Mutex::
-/// new(()))` (silently building a private gate instead of storing the
-/// supplied one — exactly the "rewiring production through the wrong entry
-/// point" that leaves no test to catch it). Run: the
-/// Response is processed immediately despite this test's external holder
-/// still owning `cross_socket_gate`, so a reply arrives well inside the
-/// "must not reply yet" window and the first assertion fails.
+/// Mutation (performed and reverted): in `card::serve_card_with_config_and_gate`,
+/// replace the `install_gate: cross_socket_gate` field with
+/// `install_gate: Arc::new(std::sync::Mutex::new(()))`. Run: the `Response` is
+/// processed immediately while the external holder has `cross_socket_gate`,
+/// a reply arrives well inside the no-reply window, and the first assertion fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn card_response_is_blocked_by_the_cross_socket_gate_until_released() {
     let dir = tempfile::tempdir().unwrap();
@@ -990,7 +958,7 @@ async fn card_response_is_blocked_by_the_cross_socket_gate_until_released() {
     let bin_dir = tempfile::tempdir().unwrap();
     let pwa_dir = tempfile::tempdir().unwrap();
     let mut config = short_config(bin_dir.path().to_path_buf(), pwa_dir.path().to_path_buf());
-    config.poll_interval = Duration::from_secs(60); // isolate from the poller
+    config.poll_interval = Duration::from_secs(60); // no poller frame during the test
     let socket = spawn_server_with_gate(
         std::sync::Arc::clone(&store),
         config,
@@ -998,8 +966,8 @@ async fn card_response_is_blocked_by_the_cross_socket_gate_until_released() {
     )
     .await;
 
-    // Hold the gate externally, exactly as `stage.sock`'s `handle_cancel`
-    // or another in-flight `run_response` would.
+    // Holds the gate as `stage.sock`'s `handle_cancel` or another running
+    // `run_response` would.
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
     let held_gate = std::sync::Arc::clone(&cross_socket_gate);
@@ -1023,8 +991,7 @@ async fn card_response_is_blocked_by_the_cross_socket_gate_until_released() {
         })
         .await;
 
-    // No reply yet -- `run_response` cannot even have started while the
-    // gate is held externally.
+    // `run_response` cannot start while the gate is held, so no reply arrives.
     let reply = client.recv_timeout(Duration::from_millis(300)).await;
     assert!(
         reply.is_none(),
@@ -1045,43 +1012,32 @@ async fn card_response_is_blocked_by_the_cross_socket_gate_until_released() {
     );
 }
 
-/// Replaces an earlier, purely observational version of this test that a
-/// version that would have held under many
-/// broken implementations" — 15 probabilistic attempts rarely land inside
-/// the narrow internal window `Store::consume_pending`'s own doc comment
-/// names (between moving the bundle and removing its `.meta`), so a pass
-/// there proved little.
+/// Property: `stage.sock`'s `Shared::cross_socket_gate` is the lock
+/// `card.sock` holds as `Shared::install_gate`, so a `cancel` waits for the
+/// whole install. A `spawn_blocking` closure holds `cross_socket_gate` as
+/// `run_response` holds it for its verify, mint, consume and install sequence.
+/// A `cancel` naming the pending stage is sent on `stage.sock`. The test
+/// asserts the cancel has not completed while the gate is held and completes
+/// once it is released.
 ///
-/// **Also replaces this test's own first draft**, which raced a real
-/// `Response` (driving a real, subprocess-based install through a fake
-/// `systemctl`) against a real `cancel` and compared completion order by
-/// timestamp. That version was found flaky in this environment for a reason
-/// unrelated to the property under test: exec'ing a just-written script from
-/// a `tokio::task::spawn_blocking` thread intermittently raced a "No such
-/// file" from the shell's own shebang re-exec, well after the file was
-/// durably on disk (an identical write-chmod-exec sequence run 50 times in
-/// a tight bash loop, no tokio involved, never reproduced it — isolated to
-/// this crate's own heavily multi-threaded test harness). Chasing that
-/// exec-layer flake further would have tested this environment, not the
-/// gate.
+/// A test that made 15 attempts to land a `cancel` inside the window
+/// `Store::consume_pending`'s doc comment names (between moving the bundle
+/// and removing its `.meta`) rarely hit it, so it passed under many broken
+/// implementations. A test that raced a real `Response`, installing
+/// through a fake `systemctl` script, against a `cancel` and compared their
+/// completion times was flaky for a reason unrelated to the gate: executing
+/// the just-written script from a `spawn_blocking` thread intermittently
+/// failed with "No such file" from the shell's shebang re-exec, after the
+/// file was on disk. The same write, chmod and exec sequence run 50 times in
+/// a bash loop without Tokio never failed, so the failure is specific to this
+/// crate's multi-threaded test harness. Holding the gate directly needs no
+/// subprocess.
 ///
-/// This version proves the same property — `card.sock`'s `Shared::
-/// install_gate` and `stage.sock`'s `Shared::cross_socket_gate` are the same
-/// lock — deterministically and without a subprocess anywhere: a
-/// `spawn_blocking` closure holds `cross_socket_gate` directly (exactly the
-/// way `run_response` holds it for its whole verify -> mint -> consume ->
-/// install sequence), a real `cancel` is sent on a real `stage.sock` naming
-/// a real pending stage, and the test asserts the cancel's own task has
-/// *not* completed while the gate is held, then completes promptly once it
-/// is released.
-///
-/// Mutation (performed and reverted; see the task report): construct the
-/// `stage.sock` server with a *fresh*, unshared gate
+/// Mutation (performed and reverted): start the `stage.sock` server with a
+/// new, unshared gate
 /// (`spawn_stage_server_with_gate(store, Arc::new(Mutex::new(())))`) instead
-/// of the `cross_socket_gate` this test's holder task uses. Run: the `cancel`
-/// completes almost immediately (`cancel.is_finished()` is already `true`
-/// well before the gate is ever released), and the
-/// `assert!(!cancel.is_finished(), ...)` fails.
+/// of `cross_socket_gate`. Run: the `cancel` completes almost immediately,
+/// before the gate is released, and `assert!(!cancel.is_finished(), ...)` fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_is_blocked_by_the_cross_socket_gate_for_the_whole_install() {
     let dir = tempfile::tempdir().unwrap();
@@ -1102,19 +1058,15 @@ async fn cancel_is_blocked_by_the_cross_socket_gate_for_the_whole_install() {
     )
     .await;
 
-    // Hold the gate on a blocking-pool thread, exactly the shape
-    // `run_response` holds `Shared::install_gate` for its whole sequence —
-    // proving `handle_cancel` genuinely waits on the *same* lock, without
-    // depending on a real, timing-sensitive subprocess install to create the
-    // window (see this test's own doc comment for why that approach was
-    // replaced).
+    // Holds the gate on a blocking-pool thread, as `run_response` holds
+    // `Shared::install_gate` for its whole sequence.
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
     let held_gate = std::sync::Arc::clone(&cross_socket_gate);
     let holder = tokio::task::spawn_blocking(move || {
         let _guard = held_gate.lock().unwrap_or_else(|e| e.into_inner());
         acquired_tx.send(()).unwrap();
-        let _ = release_rx.recv(); // block here until the test lets go
+        let _ = release_rx.recv(); // blocks until the test sends the release
     });
     acquired_rx
         .recv_timeout(WAIT)
@@ -1134,8 +1086,7 @@ async fn cancel_is_blocked_by_the_cross_socket_gate_for_the_whole_install() {
         line
     });
 
-    // The cancel must not have completed yet — well after enough time for
-    // an unblocked cancel to have finished many times over.
+    // An unblocked cancel finishes well inside this window.
     window_async(
         Duration::from_millis(200),
         "an unblocked cancel would finish",
@@ -1146,7 +1097,6 @@ async fn cancel_is_blocked_by_the_cross_socket_gate_for_the_whole_install() {
         "the cancel completed while the cross-socket gate was still held — it must have been          blocked waiting for it"
     );
 
-    // Release the gate; the cancel must now complete promptly.
     release_tx.send(()).unwrap();
     holder.await.unwrap();
 
@@ -1228,35 +1178,29 @@ async fn a_cancelled_stage_is_withdrawn_from_a_connected_phone() {
     }
 }
 
-/// Property: once `run_response`'s `spawn_blocking` closure has actually
-/// started running, dropping the Tokio runtime it is running on — standing
-/// in for `main.rs`'s shutdown (see that module's own doc, "Shutdown") —
-/// blocks until that closure finishes, rather than truncating it partway.
+/// Property: once `run_response`'s `spawn_blocking` closure has started,
+/// dropping the Tokio runtime, as `main.rs` does at shutdown (its module doc,
+/// "Shutdown"), blocks until the closure finishes instead of stopping it
+/// partway.
 ///
-/// **This is a narrower guarantee than "any signal arriving mid-`Response`
-/// is safe", and a standalone probe (kept out of this crate; see the task
-/// report) proved the narrower line precisely**: an ordinary spawned async
-/// task that has *not yet* reached its own `spawn_blocking` call when the
-/// runtime is dropped is simply cancelled, never runs that call at all, and
-/// leaves no trace — only a `spawn_blocking` closure already executing on a
-/// blocking-pool thread is waited for. This test is deliberately built to
-/// hit the second case, not the first: it polls `store.log_entries()` until
-/// the `Approved` entry appears (written from deep inside `verify_deploy`,
-/// itself called from inside `run_response`'s `spawn_blocking` closure) —
-/// proof the closure has actually started — before dropping the runtime, so
-/// this test does not (and structurally cannot) claim anything about the
-/// narrower async-dispatch window before that point. See `main.rs`'s own
-/// "Shutdown" section, corrected to state the same narrower line.
+/// The guarantee does not cover a signal arriving at any point of a
+/// `Response`. A standalone probe outside this crate showed that a spawned
+/// async task that has not yet reached its `spawn_blocking` call when the
+/// runtime is dropped is cancelled and never makes that call, while a
+/// `spawn_blocking` closure already running on a blocking-pool thread is
+/// waited for. This test covers only the second case: it polls
+/// `store.log_entries()` until the `Approved` entry appears, which
+/// `verify_deploy` writes from inside the closure, and only then drops the
+/// runtime. It says nothing about the window before the closure starts, and
+/// `main.rs`'s "Shutdown" section states the same limit.
 ///
-/// Mutation: this test is itself the pin for a *Tokio* guarantee this crate
-/// depends on rather than a line inside `card.rs` — there is no single-line
-/// mutation inside this crate that would flip it. What was checked directly
-/// (the standalone probe, not this test): dropping a multi-thread `Runtime`
-/// while a `spawn_blocking` closure is already running lets it finish
-/// (marker file written); dropping one while an ordinary async task has not
-/// yet reached its own `spawn_blocking` call does not (no marker file) —
-/// the exact asymmetry this test relies on to poll for `Approved` first
-/// rather than dropping unconditionally right after sending.
+/// Mutation: no single line in this crate flips this test, because it checks
+/// a Tokio guarantee the crate depends on. The standalone probe checked that
+/// guarantee directly: dropping a multi-thread `Runtime` while a
+/// `spawn_blocking` closure was running let it finish and write a marker
+/// file, and dropping it while an async task had not yet reached its
+/// `spawn_blocking` call left no marker file. That difference is why the test
+/// waits for `Approved` before dropping the runtime.
 #[test]
 fn dropping_the_runtime_after_the_blocking_install_has_started_lets_it_finish() {
     let dir = tempfile::tempdir().unwrap();
@@ -1270,10 +1214,9 @@ fn dropping_the_runtime_after_the_blocking_install_has_started_lets_it_finish() 
 
     let bin_dir = tempfile::tempdir().unwrap();
     let pwa_dir = tempfile::tempdir().unwrap();
-    // The `tunneld` restart alone takes a while, so once `Approved` is
-    // observed (early in the same blocking closure, well before either
-    // restart) the closure still has real work left to do when this test
-    // drops the runtime a moment later.
+    // `Approved` is written early in the blocking closure, before either
+    // restart. The slow `tunneld` restart keeps the closure running when the
+    // test drops the runtime.
     let restarter = std::sync::Arc::new(FakeRestarter::slow("tunneld", Duration::from_millis(300)));
 
     {
@@ -1301,14 +1244,13 @@ fn dropping_the_runtime_after_the_blocking_install_has_started_lets_it_finish() 
                     payload,
                 })
                 .await;
-            // Do NOT wait for a reply -- the point of this test is to drop
-            // before the reply, not after.
+            // No reply is awaited: the runtime must be dropped before the
+            // install finishes.
         });
 
-        // Poll (plain sync `Store` reads; no runtime needed) until the
-        // blocking closure has demonstrably started -- see the doc comment
-        // above for why this is the deterministic way to land in the
-        // guaranteed case rather than the unguaranteed one.
+        // Synchronous `Store` reads, which need no runtime, show when the
+        // blocking closure has started. The test's doc comment says why the
+        // drop must come after that point.
         wait(
             "verify_deploy's Approved entry (the blocking closure started)",
             || {
@@ -1321,9 +1263,8 @@ fn dropping_the_runtime_after_the_blocking_install_has_started_lets_it_finish() 
         );
 
         // Dropping a multi-thread Tokio runtime blocks the calling thread
-        // until every `spawn_blocking` closure already running finishes on
-        // its own -- proven to be true right now, since `Approved` is
-        // already on record.
+        // until every running `spawn_blocking` closure finishes. The
+        // `Approved` entry shows the install closure is running.
         drop(rt);
     }
 
@@ -1338,20 +1279,18 @@ fn dropping_the_runtime_after_the_blocking_install_has_started_lets_it_finish() 
     assert_eq!(restarter.calls(), ["tunel-cp", "tunneld"]);
 }
 
-// ---------------------------------------------------------------- tests
-// (a failed restart rolls back; a half-installed machine must not replay as
-//  "nothing is happening")
+// ----------------------------------- failed restarts and replayed results
 
-/// Property: a `tunneld` restart that fails (or overruns its limit — the
-/// fake reports the overrun wording) after every file step succeeded leads
-/// straight to a rollback: the copy is put back, both daemons are restarted
-/// again in order, the connection is told `rolled_back` with reason
-/// `install_failed`, the log records `RolledBack`, and a fresh connection's
-/// replay says the same.
+/// Property: a `tunneld` restart that fails or overruns its limit (the fake
+/// returns the overrun error text) after every file step succeeded leads
+/// directly to a rollback. The copy is put back, both daemons are restarted
+/// again in order, the connection receives `rolled_back` with reason
+/// `install_failed`, the log records `RolledBack`, and a new connection
+/// receives the same result on replay.
 ///
-/// Mutation: in `Watchdog::install_holding_gate`, ignore a restart's
-/// result. Run: the reply is `awaiting_commit`, not `rolled_back`, and the
-/// outcome assertion fails.
+/// Mutation: in `Watchdog::install_holding_gate`, ignore a restart's result.
+/// Run: the reply is `awaiting_commit`, not `rolled_back`, and the outcome
+/// assertion fails.
 #[tokio::test]
 async fn a_restart_that_fails_or_overruns_leads_straight_to_a_rollback() {
     let dir = card_scratch_in("../../tmp");
@@ -1401,8 +1340,9 @@ async fn a_restart_that_fails_or_overruns_leads_straight_to_a_rollback() {
             } else {
                 None
             };
-            // These reads take no install gate. Do not wait for a producer:
-            // this is the state at the missing Result, not after it settles.
+            // These reads take no install gate and do not wait for a
+            // producer, so they record the state when the `Result` was
+            // missing, not a later one.
             let watchdog_state = store.watchdog_state();
             let rollback_failed_flag = store.rollback_failed_flag();
             let log_entries = store.log_entries();
@@ -1455,30 +1395,26 @@ async fn a_restart_that_fails_or_overruns_leads_straight_to_a_rollback() {
     }
 }
 
-/// A crash between `consume_pending` succeeding
-/// and the install plan finishing (`log.jsonl` holds `Approved, Installing`
-/// with no completion for that serial) must not replay as "nothing is
-/// happening" to a fresh connection — the machine may be half-installed
-/// right now, which is exactly the state `LogEvent::Installing` was
-/// introduced to make distinguishable.
+/// Property: after a crash between a successful `consume_pending` and the end
+/// of the install (`log.jsonl` holds `Approved` and `Installing` with no
+/// later entry for that serial, and there is no `watchdog.json`), a new
+/// connection receives a `Refused` result for that request instead of no
+/// frame. The binaries may be partly installed, and `LogEvent::Installing`
+/// exists to make that state visible.
 ///
-/// Mutation (performed and reverted; see the task report): in
-/// `current_publishable_state`, delete the `LogEvent::Installing => Some(..)`
-/// arm from the `find_map` closure (folding it into the `_ => None` catch-all
-/// the way an earlier version did). Run: this test's `recv_timeout` times
+/// Mutation (performed and reverted): in `current_publishable_state`, make
+/// the `LogEvent::Installing` arm return `None`. Run: the first receive times
 /// out (`None`) instead of yielding a `Result`, and the `expect(..)` panics.
 #[tokio::test]
 async fn a_trailing_installing_with_no_completion_replays_as_a_distinguishable_result() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
 
-    // Simulate exactly that crash: an `Approved` entry (a real
-    // verification happened) followed by `Installing` with nothing after it
-    // for the same serial -- `Store::append_log` is the real, durable write
-    // path `verify_deploy`/`install.rs` themselves use; this test drives it
-    // directly rather than re-running a whole real install and killing the
-    // process mid-flight, which is what `crate::install`'s own tests already
-    // cover for the *install* half of this story.
+    // Writes the log a crash leaves: `Approved` followed by `Installing`
+    // with nothing after it for the same serial. `Store::append_log` is the
+    // write path `verify_deploy` and `install.rs` use. The test calls it
+    // directly instead of killing a real install partway, which the
+    // `install` module's own tests cover.
     let request_id = fresh_id();
     let sha256 = hex::encode([0xef; 32]);
     store
@@ -1503,7 +1439,7 @@ async fn a_trailing_installing_with_no_completion_replays_as_a_distinguishable_r
             detail: None,
         })
         .unwrap();
-    // No pending stage either -- `consume_pending` already ran.
+    // `consume_pending` already ran, so no stage is pending.
     assert!(store.pending().is_none());
 
     let store = std::sync::Arc::new(store);
@@ -1529,13 +1465,13 @@ async fn a_trailing_installing_with_no_completion_replays_as_a_distinguishable_r
     }
 }
 
-/// The minimum inter-`Response` interval is
-/// process-wide, not per-connection — reconnecting must not reset the
-/// clock. Property: two `Response` frames sent on *separate* connections,
-/// with monotonic time held fixed, are rate-limited exactly the way two on
-/// the same connection would be: the second produces no reply and no new
-/// `log.jsonl` entry. An enrollment reply proves it was processed, then
-/// advancing by the interval admits a third response and log entry.
+/// Property: the minimum interval between `Response` frames applies to the
+/// whole process, not to each connection, so reconnecting does not reset it.
+/// With monotonic time held fixed, a `Response` on a second connection
+/// produces no reply and no new `log.jsonl` entry, as on one connection. The
+/// reply to a following `Enroll` shows the second `Response` was read.
+/// Advancing time by the interval admits a third `Response` and a second log
+/// entry.
 ///
 /// Mutation: reset `Shared::last_response_at` when a connection starts.
 /// The second connection's response is admitted, so a refusal arrives
@@ -1577,9 +1513,9 @@ async fn the_rate_limit_survives_a_reconnect() {
         .await;
     let first_reply = first_client.recv().await;
     assert!(matches!(first_reply, Some(UpdaterToTun::Result(_))));
-    drop(first_client); // disconnect entirely
+    drop(first_client);
 
-    // A brand-new connection at the same injected monotonic instant.
+    // A new connection at the same injected monotonic instant.
     let mut second_client = Client::connect(&socket).await;
     second_client
         .send(&TunToUpdater::Response {
@@ -1595,8 +1531,8 @@ async fn the_rate_limit_survives_a_reconnect() {
             nonce: nonce.clone(),
         })
         .await;
-    // The existing candidate needs no new durable write; the matching
-    // fingerprint proves the response ahead of it has been processed.
+    // Re-enrolling an existing candidate writes nothing to disk. The
+    // fingerprint reply shows the `Response` sent before it was read.
     match second_client
         .receive(WAIT)
         .await
@@ -1648,21 +1584,16 @@ async fn the_rate_limit_survives_a_reconnect() {
     );
 }
 
-/// The empty-replay-message fix (`result_frame` always
-/// supplying an explicit, non-empty message for `Installed`/`RolledBack`,
-/// rather than falling back to `entry.detail.unwrap_or_default()`) had no
-/// test of its own: every other test either checks the *live* push (whose
-/// message was never empty) or doesn't inspect the message field at all.
-/// This drives the replay path directly: a real `Installed` `LogEntry`,
-/// written the same durable way `install.rs` itself writes one, then a
-/// fresh connection's own reply is checked for a real, non-empty message.
+/// Property: a replayed `Installed` result whose log line has no `detail`
+/// carries the message `"installed"`, as the live result does. Other tests
+/// check the live result or do not read the message, so only this test
+/// covers the replay path's message.
 ///
-/// Mutation: in `card::current_publishable_state`, change the `LogEvent::
-/// Installed` arm's message argument from the literal `"installed"` back to
+/// Mutation: in `card::current_publishable_state`, change the
+/// `LogEvent::Installed` arm's message from `"installed"` to
 /// `entry.detail.clone().unwrap_or_default()`. Run: `RecordEvent` never sets
 /// `detail` for an `Installed` entry (`install.rs`'s own `execute_install`),
-/// so this test's `assert_eq!(result.message, "installed")` fails against an
-/// empty string.
+/// so the message is empty and the `"installed"` assertion fails.
 #[tokio::test]
 async fn a_replayed_installed_result_carries_a_real_non_empty_message() {
     let dir = tempfile::tempdir().unwrap();
@@ -1678,7 +1609,7 @@ async fn a_replayed_installed_result_carries_a_real_non_empty_message() {
             sha256,
             serial: Some(1),
             sig: None,
-            detail: None, // exactly what a real `RecordEvent { event: Installed, .. }` writes
+            detail: None,
         })
         .unwrap();
     assert!(store.pending().is_none());
@@ -1715,8 +1646,8 @@ async fn a_replayed_installed_result_carries_a_real_non_empty_message() {
 /// all. The main sentence already says what happened, and a placeholder here
 /// would be shown as a lowercase fragment beneath it.
 ///
-/// Mutation: put a fallback string back for either arm in
-/// `current_publishable_state`. Run: the message is no longer empty.
+/// Mutation: give either arm in `current_publishable_state` a fallback string
+/// for a missing detail. Run: the message is no longer empty.
 #[test]
 fn a_replayed_rollback_with_no_stored_detail_carries_no_cause_line() {
     for (event, outcome) in [
@@ -1759,15 +1690,15 @@ fn awaiting_state(request_id: &str, deadline_ms: u64) -> WatchdogState {
     }
 }
 
-/// Property: while an install awaits a commit, a fresh connection — a
-/// `tunneld` redialling after the install's own restart replaced it — is
-/// sent `awaiting_commit` first, carrying the candidate build. While the
-/// install is still `installing`, nothing is sent (not the log's trailing
-/// `Installing` line, which would read as a broken install).
+/// Property: while an install awaits a commit, a new connection receives
+/// `awaiting_commit` with the candidate build first. Such a connection is the
+/// `tunneld` that the install restarted, connecting again. While the
+/// watchdog phase is still `installing`, nothing is sent. Replaying the log's
+/// trailing `Installing` line then would show the install as broken.
 ///
-/// Mutation: in `current_publishable_state`, drop the
-/// `WatchdogPhase::Awaiting` arm's result (return `None`). Run: the first
-/// `recv` times out and the `expect` panics.
+/// Mutation: in `current_publishable_state`, make the
+/// `WatchdogPhase::Awaiting` arm return `None`. Run: the first `recv` times out
+/// and the `expect` panics.
 #[tokio::test]
 async fn a_redialling_tunneld_is_sent_awaiting_commit_while_one_is_pending() {
     let dir = tempfile::tempdir().unwrap();
@@ -1825,9 +1756,9 @@ async fn a_redialling_tunneld_is_sent_awaiting_commit_while_one_is_pending() {
 /// Property: a card carries `watchdog: true`, and carries the failed
 /// rollback flag exactly while `rollback-failed.json` exists.
 ///
-/// Mutation: in `card_from_meta`, set `watchdog: false`. Run: the first
-/// assertion fails. Second mutation: pass `false` for
-/// `previous_rollback_failed`. Run: the flagged card's assertion fails.
+/// Mutation: in `card_from_meta`, set `watchdog: false`. Run: the first assertion
+/// fails. Second mutation: pass `false` for `previous_rollback_failed`. Run: the
+/// flagged card's assertion fails.
 #[tokio::test]
 async fn the_card_carries_watchdog_and_the_failed_rollback_flag() {
     let dir = tempfile::tempdir().unwrap();
@@ -1873,12 +1804,12 @@ async fn the_card_carries_watchdog_and_the_failed_rollback_flag() {
     }
 }
 
-/// Property: the whole path over `card.sock` — approve, install, then a
-/// device's `deploy_commit` for the same request — ends in `installed` on
-/// the connection, `Installed` in the log, and no state file.
+/// Property: an approval, its install, and then a device's `deploy_commit`
+/// for the same request over `card.sock` end with `installed` on the
+/// connection, `Installed` in the log, and no `watchdog.json`.
 ///
-/// Mutation: in `card::handle_frame`, make the `Commit` arm do nothing.
-/// Run: no `installed` result arrives and the `expect` panics.
+/// Mutation: in `card::handle_frame`, make the `Commit` arm do nothing. Run: no
+/// `installed` result arrives and the `expect` panics.
 #[tokio::test]
 async fn a_commit_over_card_sock_confirms_the_install() {
     let dir = tempfile::tempdir().unwrap();
@@ -1930,12 +1861,13 @@ async fn a_commit_over_card_sock_confirms_the_install() {
 }
 
 /// Property: while `watchdog.json` exists, an approval is refused before
-/// it is verified — the stage stays pending, no serial is minted, nothing
-/// is logged — so the same approval can be sent again once it has settled.
+/// verification. The stage stays pending, no serial is minted and nothing is
+/// logged, so the same approval can be sent again after the guarded deploy
+/// is committed or rolled back.
 ///
 /// Mutation: delete the `watchdog_state_exists()` check at the top of
-/// `card::run_response`. Run: the approval verifies and is consumed, and
-/// the "still pending" assertion fails.
+/// `card::run_response`. Run: the approval verifies and is consumed, and the
+/// "still pending" assertion fails.
 #[tokio::test]
 async fn an_approval_while_a_deploy_is_guarded_is_refused_without_consuming_anything() {
     let dir = tempfile::tempdir().unwrap();
@@ -1943,7 +1875,8 @@ async fn an_approval_while_a_deploy_is_guarded_is_refused_without_consuming_anyt
     let key = SigningKey::generate(&mut rand::rngs::OsRng);
     pin_signer(&store_owned, &hex::encode(key.verifying_key().as_bytes()));
     let meta = stage_real_bundle(&store_owned, "guarded");
-    // Only possible by hand: `record_stage` refuses while the file exists.
+    // Written after staging, because `record_stage` refuses while
+    // `watchdog.json` exists.
     store_owned
         .write_watchdog_state(&awaiting_state("other", far_future()))
         .unwrap();

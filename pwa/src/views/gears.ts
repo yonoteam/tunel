@@ -1,18 +1,9 @@
-/** The thinking gears: two gears that turn while the model thinks, drawn just
- *  above the message box at its right.
- *
- *  They mesh. Both gears are cut with one tooth size (`MODULE_PX`), so a pitch
- *  radius is half the module times the tooth count, the centres sit exactly
- *  the sum of the two pitch radii apart, and each turns at the speed that keeps
- *  the teeth rolling on one another: the big gear's 8 teeth to the small one's
- *  6 is one turn every 2.4 s to one every 1.8 s. The small gear starts half a
- *  tooth round, so a tooth of one faces a gap of the other along the line of
- *  centres and the two never pass through each other. A test turns them
- *  through a whole cycle and checks exactly that (`test/views/gears.test.ts`).
- *
- *  The turning itself is CSS (`.thinking-gears`, app.css), rotating each svg
- *  about its own centre; this file decides only where things are, so the
- *  geometry and the drawing cannot disagree. */
+/** The gear module keeps geometry and drawing together. Both gears use `MODULE_PX` for
+ *  tooth size, with pitch radius equal to half the module times the tooth count.
+ *  Separate centres by the sum of pitch radii and use periods proportional to
+ *  tooth counts. Offset the small gear by half a tooth so teeth face gaps.
+ *  The cycle test in `test/views/gears.test.ts` checks for intersections.
+ *  CSS in `.thinking-gears` rotates each SVG about its own centre. */
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -23,22 +14,19 @@ export interface GearSpec {
   readonly teeth: number;
   /** Seconds per turn. */
   readonly periodS: number;
-  /** +1 turns clockwise on screen, -1 anticlockwise. */
+  /** Positive one turns clockwise on screen, negative one anticlockwise. */
   readonly direction: 1 | -1;
 }
 
 export const BIG_GEAR: GearSpec = { teeth: 8, periodS: 2.4, direction: 1 };
 export const SMALL_GEAR: GearSpec = { teeth: 6, periodS: 1.8, direction: -1 };
 
-/** Tooth height above and below the pitch circle, as fractions of the module.
- *  The dedendum is deeper than the addendum, so a tip never touches the
- *  bottom of the gap it turns through. */
+/** Tooth heights as fractions of the module. A deeper dedendum leaves clearance
+ *  between each tooth tip and the bottom of the opposite gap. */
 const ADDENDUM = 0.6;
 const DEDENDUM = 0.85;
-/** Half a tooth's angular width at its root and at its tip, as fractions of
- *  one tooth's pitch angle. At the pitch circle a tooth is a little under half
- *  a pitch wide, which leaves the gap a little wider than the tooth that turns
- *  through it. */
+/** Half-widths at root and tip, as fractions of the tooth pitch angle. Keep
+ *  teeth narrower than gaps at the pitch circle to provide clearance. */
 const ROOT_HALF = 0.31;
 const TIP_HALF = 0.17;
 
@@ -52,8 +40,6 @@ const rootRadius = (g: GearSpec): number => pitchRadius(g) - DEDENDUM * MODULE_P
 
 export interface Point { x: number; y: number }
 
-/** Where each gear's centre is inside the indicator's box, and how big the box
- *  is. Centres are `pitchRadius(big) + pitchRadius(small)` apart. */
 export function gearLayout(): { big: Point; small: Point; width: number; height: number } {
   const distance = pitchRadius(BIG_GEAR) + pitchRadius(SMALL_GEAR);
   const rBig = tipRadius(BIG_GEAR);
@@ -71,15 +57,13 @@ export function gearLayout(): { big: Point; small: Point; width: number; height:
   };
 }
 
-/** The angle, in radians, at which tooth 0 is centred before any turning.
- *  The big gear points a tooth along the line of centres; the small gear,
- *  looking back along it, points a gap: half a tooth round from a tooth. */
+/** Initial angle of tooth 0 in radians. Align a big-gear tooth with a small-gear
+ *  gap along the line of centres to avoid intersection. */
 export function startAngle(g: GearSpec): number {
   if (g === BIG_GEAR) return LINE_OF_CENTRES;
   return LINE_OF_CENTRES + Math.PI + Math.PI / g.teeth;
 }
 
-/** A gear's outline about its own centre, turned to its start angle. */
 export function gearOutline(g: GearSpec): Point[] {
   const pitch = (2 * Math.PI) / g.teeth;
   const r = rootRadius(g);
@@ -106,8 +90,7 @@ function gearSvg(g: GearSpec, className: string, centre: Point): SVGSVGElement {
   svg.setAttribute('height', String(2 * R));
   svg.style.cssText = `position:absolute;left:${(centre.x - R).toFixed(2)}px;top:${(centre.y - R).toFixed(2)}px;`
     + `width:${(2 * R).toFixed(2)}px;height:${(2 * R).toFixed(2)}px;`;
-  // One path, the outline and the axle hole, filled even-odd: the hole is a
-  // real hole and shows whatever is behind it, in either theme.
+  // Even-odd fill keeps the axle hole transparent in either theme.
   const h = (rootRadius(g) * 0.42).toFixed(3);
   const outline = gearOutline(g).map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(3)},${p.y.toFixed(3)}`).join('');
   const path = document.createElementNS(SVG_NS, 'path');
@@ -117,11 +100,9 @@ function gearSvg(g: GearSpec, className: string, centre: Point): SVGSVGElement {
   return svg;
 }
 
-/** The indicator, hidden: shown while the model thinks (`refreshThinking`,
- *  session.ts). A status region labelled "Thinking", on the assumption that a
- *  screen reader announces the label when the region appears rather than
- *  describing two pictures. That is unmeasured: no screen reader has been run
- *  against it. */
+/** The session's `refreshThinking` shows this initially hidden indicator.
+ *  Label the status region instead of describing two pictures. Announcement
+ *  of the label when shown has not been measured with a screen reader. */
 export function thinkingGears(): HTMLElement {
   const layout = gearLayout();
   const wrap = document.createElement('div');

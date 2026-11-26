@@ -18,28 +18,22 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 RestrictRealtime=true
 LockPersonality=true
-# AF_NETLINK is how `wg` talks to the kernel; AF_UNIX is this helper's own
-# socket. Nothing here needs to reach the network itself.
+# The command `wg` uses AF_NETLINK to configure the kernel. The helper uses
+# AF_UNIX for its socket and needs no IP network access.
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
-# CAP_NET_ADMIN changes the interface. The other two are both about one
-# file: this helper's own socket, which is created inside /etc/tunel/state --
-# a directory owned by `tunneld` at mode 0710, so root is neither its owner
-# nor in its group and the ordinary permission bits do not let it write there.
+# The capability CAP_NET_ADMIN permits interface changes. CAP_DAC_OVERRIDE
+# permits socket creation in `/etc/tunel/state`, owned by tunneld at 0710:
+# root is neither the owner nor a group member, so ordinary mode bits deny
+# creation. CAP_DAC_READ_SEARCH permits only reading and traversal, and
+# caused UnixListener::bind to return EACCES at the first real install.
+# CAP_DAC_OVERRIDE also permits reading tunneld's 0600 registry.
+# CAP_CHOWN permits the next bind_socket operation: assigning the socket's
+# group to tunneld.
 #
-# CAP_DAC_READ_SEARCH is not enough, and was what this unit shipped with: it
-# grants read and traverse, never write, so `UnixListener::bind` returned
-# EACCES and the unit failed on every start of the first real install.
-# CAP_DAC_OVERRIDE is what allows the create, and it also covers reading
-# tunneld's 0600 registry, which is why CAP_DAC_READ_SEARCH is no longer
-# listed beside it. CAP_CHOWN is the next syscall in `bind_socket`: handing
-# the socket to group tunneld, which root cannot do without it either.
-#
-# The reach of CAP_DAC_OVERRIDE is bounded above DAC rather than by it -- a
-# read-only bind mount is not something a capability can override -- so
-# ProtectSystem=strict holds the writable set to exactly the two paths below.
+# Capabilities cannot bypass read-only bind mounts. ProtectSystem=strict
+# therefore restricts writes to the two ReadWritePaths entries below.
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN
 AmbientCapabilities=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN
-# ProtectSystem=strict makes everything read-only except these two.
 ReadWritePaths=/etc/wireguard /etc/tunel/state
 
 [Install]

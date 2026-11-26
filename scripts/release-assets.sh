@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package the checkout-shaped desk install and the closed phone bundle.
+# Package a desk install with the checkout layout and an allowlisted phone bundle.
 # Usage: scripts/release-assets.sh VERSION OUTDIR
 set -euo pipefail
 
@@ -49,7 +49,7 @@ fi
 source "$REPO_ROOT/deploy/desk-parts.env"
 COMMIT=${COMMIT-$(git -C "$REPO_ROOT" describe --always --dirty)}
 
-# Publish only complete assets. The one mktemp directory is owned by this run.
+# Publish assets only after assembly completes. Clean up only this run's scratch.
 parent=$(dirname "$OUTDIR")
 mkdir -p "$parent"
 SCRATCH=$(mktemp -d "$parent/.tunel-release.XXXXXX")

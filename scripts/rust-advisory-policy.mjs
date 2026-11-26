@@ -1,4 +1,4 @@
-// All dependency findings fail the gate; no severity threshold or exceptions.
+// Reject every dependency finding regardless of severity, without exceptions.
 export function evaluateRustAdvisoryPolicy(audit) {
   const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
   if (!object(audit) || !object(audit.vulnerabilities) || !object(audit.warnings)) {

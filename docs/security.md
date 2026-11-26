@@ -351,8 +351,8 @@ code that server chose to send. This is open and not addressed.
 A PDF in a resident's working directory can be shown on the phone. It is
 served as its own HTTP response at `/preview/<token>` — a bearer capability
 minted per ask, redeemable inside a short window — under a policy of its own
-(`PREVIEW_CSP_PDF` in `crates/tunneld/src/app.rs`), and the phone hands it to
-the engine's own PDF viewer as a top-level document.
+(`PREVIEW_CSP_PDF` in `crates/tunneld/src/app.rs`), and the app fetches those bytes
+and draws them in its own sandboxed viewer frame.
 
 **A PDF is the only thing a preview serves.** `tunel-cp` decides from the
 file's first bytes, not its name, and mints nothing for a file that does not
@@ -363,13 +363,28 @@ naming any other kind, and the response is labelled `application/pdf` with
 served from the origin that holds this device's enrolment key. A page is opened
 as an app instead, on an origin of its own (see *Apps*).
 
-The policy grants nothing a viewer does not need: `default-src 'none'`,
-`form-action 'none'`, `base-uri 'none'`, and `frame-ancestors 'self'`. It
-carries no `sandbox`, because a CSP sandbox on a top-level document disables
-the viewer that draws it.
+The phone draws that PDF itself, in an in-app viewer: a frame with
+`sandbox="allow-scripts"` (an opaque origin, with no storage and no `/ws`)
+whose page also carries `sandbox allow-scripts` in its own CSP
+(`VIEWER_CSP`), `script-src 'self'`, and `frame-ancestors 'self'`. Four fixed
+files are served for it and nothing else. The app fetches the bytes from
+`/preview/<token>` and posts them to the frame, so bytes a resident wrote are
+parsed by pdf.js with no access to the app's origin. The `/preview/` response's
+own policy is `default-src 'none'`, `form-action 'none'`, `base-uri 'none'`
+and `frame-ancestors 'self'`, with no `sandbox`.
 
 The signed `preview` action still accepts a `scripts` field, which an installed
 app from before this change may send. It is read and ignored.
+
+## Saving a text file from the phone
+
+An enrolled device may write any text file in a resident's working directory
+(`write_file`, signed). It writes only an existing regular file the operator's
+account can write and never creates one. The path goes through the same
+resolver as a read, so it cannot leave the working directory by `..`. The file
+is replaced only if it still has the hash the phone loaded, under one write
+lock, and the size is bounded by `EDIT_MAX_BYTES`. This is part of the
+capability set that revoking a device takes back, with the rest.
 
 ## The sandbox: `tunel-sandbox`
 

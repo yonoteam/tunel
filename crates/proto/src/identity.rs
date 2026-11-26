@@ -49,10 +49,10 @@ impl Keys {
                 .write(true)
                 .create(true)
                 .truncate(true)
-                .mode(0o600) // applies at creation: never world-readable
+                .mode(0o600) // applies only when the file is created
                 .open(path)?;
             f.write_all(&data)?;
-            // a pre-existing file keeps its old mode despite mode(): tighten it
+            // An existing file keeps its old mode, so set 0600 explicitly.
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
         #[cfg(not(unix))]
@@ -73,7 +73,7 @@ impl Keys {
     }
 }
 
-/// {"payload": "<exact json string>", "sig": "<b64 ed25519 over those bytes>"}
+/// Returns `{"payload": "<exact JSON string>", "sig": "<base64 ed25519 signature over those bytes>"}`.
 pub fn signed_body(keys: &Keys, payload: &serde_json::Value) -> serde_json::Value {
     let s = payload.to_string();
     let sig = keys.sign.sign(s.as_bytes());

@@ -1,20 +1,10 @@
-// Renders the actual list/browse views against the actual app.css in a real
-// (headless) browser and fails if any button or input is under the project's
-// 44px touch-target minimum.
-//
-// Why not jsdom: jsdom's layout engine returns 0 for every
-// getBoundingClientRect(), so a unit test asserting on measured height can
-// never fail no matter what the CSS says or doesn't say — which is exactly
-// how four controls shipped at 24px while every jsdom-based test stayed
-// green. This script is the check that catches that class of defect: it
-// bundles the real view modules as an IIFE (a file:// page cannot load ES
-// modules, and localhost HTTP is unavailable in this environment — bundling
-// and inlining sidesteps both), inlines the real stylesheet, and measures
-// real layout in real Chromium.
-//
-// Run it explicitly with `npm run check:targets` from pwa/. It is not part of
-// `npm test`: it depends on a Chromium binary being present on disk, which
-// the rest of the suite does not require.
+// Measure real views and app.css in Chromium against the 44px minimum.
+// jsdom returns zero geometry, so it cannot validate layout: four 24px
+// controls shipped while jsdom tests passed. Bundle the views as an IIFE
+// and inline the stylesheet to avoid file-page ES module restrictions and
+// the need for localhost HTTP in this environment.
+// Run `npm run check:targets` from pwa/. It requires an installed Chromium
+// binary and is separate from `npm test`.
 import * as esbuild from 'esbuild';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -27,24 +17,19 @@ import { headlessShellCandidates } from './chrome-candidates.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pwaRoot = path.resolve(here, '..');
-// Kept under the project's own tmp/ directory (git-ignored) rather than a
-// system temp path,
-// and overwritten in place on every run rather than deleted — nothing in
-// this script ever calls rm.
+// Keep evidence under the project's ignored tmp directory and overwrite
+// it on each run, avoiding system temporary paths and deletion.
 const scratchDir = path.resolve(pwaRoot, '..', 'tmp', 'target-check');
 const scheme = process.env.TARGET_CHECK_COLOR_SCHEME === 'dark' ? 'dark' : 'light';
 const modeDir = path.join(scratchDir, scheme);
 
 const CHROME_CANDIDATES = [
   process.env.CHROME_PATH,
-  // The dedicated headless binary, which is what --dump-dom exists for. The
-  // full browser under --headless=new starts, populates a profile, and then
-  // never returns a DOM — it sits in Google Cloud Messaging registration
-  // retries that no --disable-background-networking suppresses. That hang
-  // read for a whole stage as "the gate has not been run", and the 44px rule
-  // went unmeasured across every control added in it.
+  // Prefer the dedicated headless binary. The full browser with
+  // `--headless=new --dump-dom` hung in Google Cloud Messaging retries
+  // despite disabled background networking, producing no DOM and leaving
+  // touch targets unmeasured.
   ...headlessShellCandidates(os.homedir()),
-  path.join(os.homedir(), '.cache/ms-playwright/chromium-1232/chrome-linux64/chrome'),
 ].filter(Boolean);
 
 function findChrome() {
@@ -57,12 +42,10 @@ function findChrome() {
   );
 }
 
-// Only the full browser binary accepts --headless=new; the dedicated headless
-// shell errors out on it. Keyed on the binary's own basename rather than the
-// Playwright cache directory it happens to live in — a CHROME_PATH pointing
-// at a distro package, a symlink, or a renamed copy would still sit outside
-// any "chromium_headless_shell" *directory*, but both binaries are named for
-// what they are, so the basename is true of the binary wherever it lives.
+// Only the full browser accepts `--headless=new`. Detect the headless
+// shell by binary basename rather than Playwright cache directory, so
+// distro packages, symlinks and copies outside that directory are classified
+// by their executable name.
 function isFullBrowser(chromePath) {
   return path.basename(chromePath) !== 'chrome-headless-shell';
 }
@@ -97,19 +80,17 @@ async function main() {
 
   const chrome = findChrome();
   const args = [
-    // The headless shell (the preferred candidate) does not accept
-    // --headless=new — it is headless-only already. Only the full browser
-    // fallback needs telling.
+    // The headless shell rejects `--headless=new` because it is already
+    // headless. Add the flag only for the full-browser fallback.
     ...(isFullBrowser(chrome) ? ['--headless=new'] : []),
     ...(scheme === 'dark' ? ['--force-dark-mode'] : []),
     '--disable-gpu', '--no-sandbox', '--dump-dom',
-    // Belt and suspenders against the full-browser fallback's startup
-    // network/profile chatter; harmless no-ops on the headless shell.
+    // Suppress startup network and profile activity in the full-browser
+    // fallback. These flags are harmless on the headless shell.
     '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--disable-sync', '--disable-crash-reporter',
-    // Its own profile, under the project's scratch directory. Left to itself
-    // Chromium wants a unique directory under the system temp path, and
-    // refuses to start at all where it cannot have one.
+    // Use a project-local profile. Chromium otherwise requires a unique
+    // system temporary directory and fails to start where none is available.
     `--user-data-dir=${path.join(modeDir, 'chrome-profile')}`,
     `file://${htmlPath}`,
   ];
@@ -119,18 +100,19 @@ async function main() {
     dumped = execFileSync(chrome, args, {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      // A gate that hangs is worse than one that fails: a failure is
-      // diagnosable and a hang was read for a whole stage as "not run yet".
+      // Bound browser execution so a hang produces a diagnosable gate failure.
       timeout: 90_000,
       killSignal: 'SIGKILL',
+      // The dump carries the inlined harness script, which bundles the
+      // editor. Past the default 1 MiB, Node kills the browser with this same
+      // signal and the failure reads as a hang.
+      maxBuffer: 64 * 1024 * 1024,
     });
   } catch (err) {
     const stderr = err.stderr ? String(err.stderr).trim() : '';
-    // execFileSync kills with `killSignal` (SIGKILL, above) only when the
-    // 90s timeout actually fires. Any other failure — e.g. an unsupported
-    // flag on the chosen binary — exits immediately with no signal, and
-    // reporting it as a timeout would send the next reader chasing a hang
-    // that never happened.
+    // The timeout kills with SIGKILL. Other failures, such as unsupported
+    // flags, can exit immediately without a signal. Report those separately
+    // so an early exit is not misdiagnosed as a hang.
     const summary = err.signal === 'SIGKILL'
       ? 'the browser did not produce a DOM within 90s'
       : 'the browser exited before producing a DOM';
@@ -140,8 +122,7 @@ async function main() {
     );
   }
 
-  // Kept beside the page it came from: when the page produces nothing, what it
-  // did produce is the only evidence there is, and it is otherwise discarded.
+  // Save the DOM dump beside the page for diagnosing empty results.
   const dumpPath = path.join(modeDir, 'dump.html');
   await writeFile(dumpPath, dumped, 'utf8');
 
@@ -173,8 +154,7 @@ async function main() {
   console.log(`\nevery screen passes: ${scheme} touch targets, and where the composer draws its focus ring`);
 }
 
-// `--print-browser`: which browser the check would use, and nothing else, so
-// a preflight can ask in a moment without building or launching anything.
+// Let preflight report the selected browser without building or launching it.
 if (process.argv[2] === '--print-browser') {
   try {
     console.log(findChrome());

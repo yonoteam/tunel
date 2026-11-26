@@ -29,10 +29,8 @@ pub fn generate_ca(host: &str) -> anyhow::Result<CaMaterial> {
         );
         dn
     };
-    // Constrained to this host, and measured to be necessary: iOS grants a
-    // user-installed CA full trust, so an unconstrained one could vouch for
-    // any site the phone visits. This bounds the damage of the private key
-    // beside it to the single name this daemon serves.
+    // Limit the CA to this host. iOS grants full trust to a user-installed
+    // CA, so an unconstrained stolen CA key could authenticate unrelated sites.
     params.name_constraints = Some(rcgen::NameConstraints {
         permitted_subtrees: vec![subtree(host)],
         excluded_subtrees: vec![],
@@ -78,8 +76,8 @@ pub fn generate_vapid_pem() -> anyhow::Result<Vec<u8>> {
     Ok(sk.to_pkcs8_pem(Default::default())?.as_bytes().to_vec())
 }
 
-/// Derive the VAPID application server key (uncompressed P-256 public point,
-/// base64url no-pad) the browser passes to `pushManager.subscribe`.
+/// Encode the uncompressed P-256 public point as unpadded base64url for
+/// the browser's `pushManager.subscribe` application server key.
 pub fn vapid_public_key_b64url(vapid_pem: &[u8]) -> anyhow::Result<String> {
     use p256::elliptic_curve::sec1::ToSec1Point;
     use p256::pkcs8::DecodePrivateKey;

@@ -1,15 +1,14 @@
-// The pairing screens, in real WebKit at iPhone metrics, against a real
-// `tunneld`. A device opened for the first time shows a code. The desk side
-// of `sudo tunneld add-device` is driven here through the daemon's own
-// `admin.sock`, exactly the two requests the command sends: open a pairing
-// step for the device's tunnel address, then approve the code typed.
+// Exercise pairing in WebKit at iPhone metrics against real `tunneld`. Send
+// the same two `admin.sock` requests as the desk `sudo tunneld add-device`
+// command: open pairing for the tunnel address, then approve the displayed
+// code.
 //
-// The operator's layout rules for the fallback (verbatim, 9 November): "It
+// The operator's layout rules for the fallback (verbatim): "It
 // should be the width of the screen with some margins and 3 lines of
 // characters tall at least. The name text box should probably go before the
 // key textbox."
 //
-// A pass here is `confirmed in simulator (WebKit, iPhone metrics)`.
+// A pass is confirmed in simulator (WebKit, iPhone metrics).
 import { test, expect, afterEach } from 'vitest';
 import net from 'node:net';
 import path from 'node:path';
@@ -26,7 +25,6 @@ afterEach(async () => {
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
-/** One request on the daemon's `admin.sock`, one answer line. */
 function admin(dir: string, request: unknown): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const sock = net.createConnection(path.join(dir, 'admin.sock'));
@@ -45,7 +43,6 @@ function enrolledNames(dir: string): string[] {
   return (reg.devices ?? []).map((d) => d.name);
 }
 
-/** Every listed box sits inside the column with a margin on each side. */
 async function inMargins(screen: Screen, selectors: string[]): Promise<void> {
   const width = await screen.page.evaluate(() => document.documentElement.clientWidth);
   for (const sel of selectors) {
@@ -71,8 +68,9 @@ runIf('a new device shows a code, and the code typed at the computer pairs it', 
     const opened = await admin(stack.dir, { open_pairing: { peer_ip: '10.7.0.5', name: 'iPad', ttl_ms: 15 * 60_000 } });
     const session = opened['session'] as string;
     expect(session, JSON.stringify(opened)).toBeTruthy();
-    // The phone asked before the step opened and was told so. It asks again
-    // within its longest wait, still showing the same code.
+    // The first phone request preceded the pairing step and was refused. Let the
+    // phone retry within its maximum retry interval while preserving its displayed
+    // code.
     const answer = await until('the computer approves the code the phone shows', async () => {
       const code = await screen.page.locator('[data-pair-code]').getAttribute('data-pair-code');
       const a = await admin(stack.dir, { approve_pairing: { session, code } });
@@ -86,8 +84,8 @@ runIf('a new device shows a code, and the code typed at the computer pairs it', 
   }, { fakeTunnelAddresses: true });
 }, 120_000);
 
-// P0, with the engine's own answer: a WebKit tab is not the app opened from
-// the Home Screen, so it says where to open it and asks nothing.
+// Use WebKit’s own non-standalone value to reproduce a Safari tab: pairing
+// gives Home Screen instructions without requesting a code.
 runIf('a Safari tab shows P0, asks for no code, and the paste route is still there', async () => {
   await deviceStory('pairing-safari-tab', async (_stack, screen) => {
     await screen.open({ unpaired: true, standalone: false });

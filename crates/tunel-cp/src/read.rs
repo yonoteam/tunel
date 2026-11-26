@@ -1,37 +1,36 @@
-//! Reading what is inside one resident's own working directory.
+//! Lists and reads files inside one resident's own working directory.
 //!
-//! The launch picker answers `browse`; this answers `read`, and the two have
-//! different jobs. `browse` offers directories under `browse_root` so somebody
-//! can choose a place to start work. This offers every name under **one
-//! resident's own working directory**, so the operator can look at what that
-//! resident is doing to — and the file explorer on the phone is inside a
-//! conversation for exactly that reason.
+//! The launch picker answers `browse`, and this module answers `read`.
+//! `browse` lists directories under `browse_root` so the operator can choose
+//! where to start work. This module lists every name under **one resident's
+//! own working directory**, so the operator can inspect the files that
+//! resident is changing. That is why the phone's file explorer is opened from
+//! a conversation.
 //!
-//! Three things about it are load bearing.
+//! Three properties are load-bearing.
 //!
-//! **The path boundary does not move.** [`crate::browse::resolve_within`]
-//! remains the single interpreter of any device-supplied path, and nothing here
-//! reads one itself. What changes is the root it is called with. A device's
-//! path is *relative* to the session root and `resolve_within` refuses a
-//! non-absolute path outright, so the root is prepended and the whole absolute
-//! string handed over: its `..`, `.` and control-character refusals then apply
-//! unchanged. Making that function accept a relative path instead would put a
-//! second reading of "where does this path point" into the one place this
-//! system checks anything.
+//! **Containment has one implementation.** [`crate::browse::resolve_within`]
+//! remains the single interpreter of any device-supplied path, and this module
+//! interprets none itself. Only the root differs. A device's path is
+//! *relative* to the session root and `resolve_within` refuses a non-absolute
+//! path, so the root is prepended and the whole absolute string passed to it.
+//! Its `..`, `.` and control-character refusals then apply unchanged. Making
+//! that function accept a relative path would add a second interpretation of a
+//! path inside the system's only containment check.
 //!
-//! **A window is a byte range, never a range of lines.** One minified line of
+//! **A window is a byte range, never a range of lines.** A minified line of
 //! several megabytes is routine in a resident's directory, and a window that
-//! must both begin and end on a line boundary cannot advance past one: the
-//! window is empty, so the next window starts where the last did, and the rail
-//! on the phone is stuck there forever. Ranges are snapped outward to a UTF-8
-//! character boundary instead, which is a property of the bytes and not of
-//! anything the file's content can defeat.
+//! must begin and end on a line boundary cannot advance past one: the window
+//! is empty, the next window starts at the same offset, and the phone's reader
+//! cannot move past it. Ranges are snapped outward to a UTF-8 character
+//! boundary instead, which every valid UTF-8 file provides within three bytes.
 //!
-//! **What is text is decided by content.** An extension is a claim a file makes
-//! about itself, and a resident's directory is full of files a model wrote.
+//! **Whether a file is text is decided by its content.** The extension is a
+//! claim the file makes about itself and is not trusted: it is only part of
+//! the name, and a resident's directory holds files a model wrote and named.
 //!
-//! Nothing here is a daemon: these are pure functions over a root path, so the
-//! things worth testing about them are a directory and a call.
+//! These are pure functions over a root path, not daemon code, so a test needs
+//! only a directory and a call.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -43,94 +42,91 @@ use proto::payload::{FileEntry, FileListing, FileWindow, ServerPayload, FILE_WIN
 use crate::browse::resolve_within;
 use crate::store::MAX_DELIVER_BYTES;
 
-/// How much file text one window aims to carry, before it is measured against
-/// what a frame will hold.
+/// The file text one window reads before it is cut to fit a frame.
 ///
-/// This ceiling is the **reader's**, and it is about the link and the phone: a
-/// window is one frame, and a frame's payload limit is [`MAX_DELIVER_BYTES`].
-/// It is deliberately well below that limit rather than at it, because the same
-/// text can serialize to six times its own length (see [`fits_in_a_frame`]) and
-/// a target set at the ceiling would spend every read shrinking back from it.
-/// [`PREVIEW_MAX_BYTES`] is a different number for a different reason — that
-/// one is about what a phone will hold in an iframe — and the two must not be
-/// reconciled.
+/// This limit belongs to the **reader** and exists for the link: a window is
+/// one frame, and a frame's limit is [`MAX_DELIVER_BYTES`]. It is deliberately
+/// well below that limit, because text can serialize to six times its length
+/// (see [`fits_in_a_frame`]), and a target at the limit would make most reads
+/// search for a shorter cut. [`PREVIEW_MAX_BYTES`] is a different number for a
+/// different reason (the size of one document handed to a phone), and the two
+/// must not be made equal.
 pub const WINDOW_TARGET_BYTES: usize = 24 * 1024;
 
-/// The largest file that will be handed to a phone as a preview — the
-/// iframe's ceiling, and the fifth of the five here.
+/// The largest file handed to a phone as a preview, one document served as
+/// its own HTTP response.
 ///
-/// Defined in [`proto::preview`] rather than beside the other four, because it
-/// is the only one of them that **both daemons** enforce: the sender refuses a
-/// file above it, and the receiver refuses a header claiming one, since the
-/// handoff socket is group-reachable and "the sender checked" describes only
-/// the sender that meant to. Re-exported here so it still reads as one of this
-/// module's ceilings, and so there is still exactly one number.
+/// Defined in [`proto::preview`] rather than beside this module's other
+/// limits, because it is the only one that **both daemons** enforce: the sender
+/// refuses a file above it, and the receiver refuses a header claiming one.
+/// The handoff socket is reachable by its group, so a sender that skipped the
+/// check could reach the receiver. Re-exported here so it is listed with this
+/// module's limits while remaining one constant.
 pub use proto::preview::PREVIEW_MAX_BYTES;
 
-/// How many names one listing carries.
+/// The most names one listing carries.
 ///
-/// This ceiling is the **listing's**, and its reason is delivery, not display:
-/// a `node_modules` with tens of thousands of entries serializes past
+/// This limit belongs to the **listing**, and exists for delivery, not
+/// display: a `node_modules` with tens of thousands of entries serializes past
 /// [`crate::store::MAX_CHUNKED_BYTES`], where `publish` replaces the whole
-/// record with the oversize marker — so the phone would be told "this record is
-/// too large to send" and could never see that directory at all. Five hundred
-/// names is more than anyone reads on a phone and far enough below the marker's
-/// threshold that a directory of long names cannot reach it.
+/// record with the oversize marker, and the phone could never list that
+/// directory. Five hundred names is more than anyone reads on a phone and far
+/// enough below the marker's threshold that a directory of long names cannot
+/// reach it.
 pub const MAX_LISTING_ENTRIES: usize = 500;
 
 /// The largest file whose lines are counted.
 ///
-/// This ceiling is the **line count's** alone. Finding which line a window
-/// starts on means reading the file from its beginning, so the cost is paid per
-/// window and grows with the offset; past this the number is simply not
+/// This limit belongs to the **line count** alone. Finding a window's first
+/// line means reading the file from its beginning, so the cost is paid per
+/// window and grows with the offset. For a larger file no line number is
 /// reported and the reader shows a percentage instead. It bounds work, not
-/// delivery: a file far larger than this is still windowed, and still read.
+/// delivery: a larger file is still read in windows.
 pub const LINE_COUNT_CEILING: u64 = 4 * 1024 * 1024;
 
-/// How much of a file's head decides whether it is text at all.
+/// The length of a file's head that decides whether it is text.
 ///
-/// This ceiling is the **text probe's**: enough to catch the header of every
-/// binary format anyone keeps in a working directory, and small enough to pay
-/// on every read of every file.
+/// This limit belongs to the **text probe**: long enough to include the header
+/// of the binary formats a working directory commonly holds, and short enough
+/// to read on every request for every file.
 const TEXT_PROBE_BYTES: usize = 8 * 1024;
 
-/// The widest correlation token and resident id a caller may stamp onto a
+/// The widest correlation token and resident id a caller may set on a
 /// finished window.
 ///
-/// A window is cut to fit *before* the handler fills in `model_id` and echoes
-/// the device's `nonce`, so the fitting measures a payload wider than any the
-/// handler can produce. One width covers both stamped fields because both are
-/// held to it before they reach here: the nonce by `tunneld`'s boundary at
-/// [`proto::payload::MAX_NONCE_BYTES`], and the resident id by `tunneld`'s
+/// A window is cut to fit *before* the handler sets `model_id` and echoes the
+/// device's `nonce`, so the fit is measured with both fields at this width,
+/// at least as wide as any the handler can set. One width covers both fields
+/// because `tunneld` limits both before they reach here: the nonce to
+/// [`proto::payload::MAX_NONCE_BYTES`], and the resident id to `tunneld`'s
 /// `MAX_MODEL_ID_LEN`, which `tunneld` asserts at compile time is the same
-/// number. A caller that echoes a longer nonce than this has widened the frame
-/// after it was measured and must refuse or trim it at the boundary instead.
+/// number. A caller that echoed a longer nonce would widen the frame after it
+/// was measured, so it must refuse or trim the nonce at the boundary.
 pub const MAX_STAMPED_BYTES: usize = proto::payload::MAX_NONCE_BYTES;
 
-/// The file is there and readable but is not text — the reader shows a
-/// statement rather than bytes.
+/// The refusal word for a readable file that is not text. The reader shows a
+/// sentence instead of the bytes.
 pub const NOT_TEXT: &str = "not_text";
 
-/// Nothing at that path could be read: it is absent, it is not a regular file,
-/// it is outside the session root, or the filesystem refused it. The distinction
-/// between those goes to the operator's log and not to the device, exactly as
-/// `browse` decides it: "you may not look here" and "there is nothing here" are
-/// different readings of the filesystem and a device gets neither.
+/// The refusal word for a path that could not be read: it is absent, it is not
+/// a regular file, it is outside the session root, or the filesystem refused
+/// it. Which of these applied goes to the operator's log and not to the device,
+/// as in `browse`: whether a path is forbidden or absent describes the
+/// operator's filesystem, and the device is told neither.
 pub const UNREADABLE: &str = "unreadable";
 
 /// Resolves the directory a session's explorer is rooted at.
 ///
-/// Takes a directory, not a registry: what a resident's working directory *is*
-/// belongs to the caller that holds the registry lock, and the answer must leave
-/// that lock before any filesystem work begins — a slow read under the gate
-/// blocks every other `with` caller, including the stop path, which writes its
-/// intent to the registry before the kill.
+/// Takes a directory, not a registry: the caller reads the resident's working
+/// directory under the registry lock and must release that lock before any
+/// filesystem work begins. A slow read under the lock would block every other
+/// registry caller, including the stop path, which writes its intent to the
+/// registry before the kill.
 ///
-/// The result is canonical, so the containment checks below compare resolved
-/// paths against a resolved root. A root that is not a directory is refused
-/// rather than reported empty: a session whose directory has been replaced by a
-/// file is a fact the operator should be told, not one to render as a folder
-/// with nothing in it.
+/// The result is canonical, so the containment checks compare resolved paths
+/// against a resolved root. A root that is not a directory is refused rather
+/// than listed as empty: the operator should be told that a session's
+/// directory has been replaced by a file, not shown an empty folder.
 pub fn session_root(dir: &Path) -> anyhow::Result<PathBuf> {
     let root = dir.canonicalize().with_context(|| {
         format!(
@@ -145,8 +141,9 @@ pub fn session_root(dir: &Path) -> anyhow::Result<PathBuf> {
         );
     }
     // Every request is resolved by prepending this root as text, so a root that
-    // is not valid UTF-8 cannot be joined to one. Refused here, once, rather
-    // than left to fail per request in a way that reads as the request's fault.
+    // is not valid UTF-8 cannot be joined to one. It is refused here, once,
+    // rather than failing on every request with an error that blames the
+    // request.
     if root.to_str().is_none() {
         anyhow::bail!(
             "the session directory {} is not valid UTF-8",
@@ -156,20 +153,20 @@ pub fn session_root(dir: &Path) -> anyhow::Result<PathBuf> {
     Ok(root)
 }
 
-/// One directory inside a session root, as the phone reads it.
+/// The listing of one directory inside a session root.
 ///
-/// `model_id` and `nonce` are left for the caller to stamp: this module is not
-/// the thing that knows which session asked or what it correlated against.
+/// `model_id` and `nonce` are left empty for the caller to set: this module is
+/// not given the requesting session or its correlation token.
 ///
-/// Never fails as a `Result` — a refusal is an answer with `error` set, because
-/// a device that asked and heard nothing has a spinner that never stops.
+/// Returns no `Result`: a refusal is a listing with `error` set, because a
+/// device that receives no answer shows a spinner that never stops.
 pub fn listing(root: &Path, requested: &str) -> FileListing {
     let dir = match resolve(root, requested) {
         Ok(dir) => dir,
         Err(err) => {
-            // The resolver's own message names where the path *resolved to*,
-            // which is more than a device may be told; the operator sees it in
-            // the log and the device hears about the path it asked for.
+            // The resolver's message names where the path *resolved to*, which
+            // the device must not be told. It goes to the operator's log, and
+            // the device's answer names only the requested path.
             tracing::warn!(requested, error = %err, "a device asked to list a path it may not reach");
             return refused_listing(
                 requested,
@@ -188,9 +185,9 @@ pub fn listing(root: &Path, requested: &str) -> FileListing {
     let mut entries: Vec<FileEntry> = Vec::new();
     for entry in read {
         let Ok(entry) = entry else { continue };
-        // A name that is not valid UTF-8 is left out: sent lossily it would not
-        // come back the same, so asking for it would miss the real file. A name
-        // the device cannot name is worse than one it never sees.
+        // A name that is not valid UTF-8 is omitted: sent lossily, it would not
+        // round-trip, and a request for it would miss the real file. An entry
+        // the device cannot request is worse than an omitted one.
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
@@ -198,16 +195,16 @@ pub fn listing(root: &Path, requested: &str) -> FileListing {
         let Some(candidate) = path.to_str() else {
             continue;
         };
-        // Containment decided by the same function that will decide it when the
-        // name is asked for, so a listing cannot offer a row that refuses on
-        // tap. This drops a symlink pointing out of the session root, and a
-        // dangling one — which cannot be canonicalised and so cannot be shown
-        // to be contained at all.
+        // Containment is decided by the same function that decides it when the
+        // name is requested, so a listing cannot offer a row that is refused
+        // when tapped. This drops a symlink pointing out of the session root,
+        // and a dangling one, which cannot be canonicalised and so cannot be
+        // shown to be contained.
         if resolve_within(root, candidate).is_err() {
             continue;
         }
-        // Follows the link, unlike `DirEntry::metadata`: a link to a directory
-        // is a directory to somebody tapping it.
+        // Follows the link, unlike `DirEntry::metadata`, so a link to a
+        // directory is listed and opened as a directory.
         let md = std::fs::metadata(&path).ok();
         let is_dir = md.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         entries.push(FileEntry {
@@ -218,10 +215,10 @@ pub fn listing(root: &Path, requested: &str) -> FileListing {
         });
     }
 
-    // Folders first, then files, each alphabetically — the order the explorer
-    // is drawn in. Sorted here rather than on the phone because the cap below
-    // is applied to this order: a listing cut before it was ordered would drop
-    // an arbitrary half of the directory instead of its tail.
+    // Folders first, then files, each alphabetically, the order the explorer
+    // draws. Sorted here rather than on the phone because the cap below is
+    // applied in this order: a listing cut before sorting would drop arbitrary
+    // entries instead of the tail.
     entries.sort_by(|a, b| (a.kind != "dir", &a.name).cmp(&(b.kind != "dir", &b.name)));
 
     let found = entries.len();
@@ -245,13 +242,12 @@ pub fn listing(root: &Path, requested: &str) -> FileListing {
 
 /// A window of one file's text, starting at or just after `offset`.
 ///
-/// The window is a byte range: `offset + length` is where the next one starts,
-/// and that holds whatever the file contains — a run of newlines or a single
-/// three-megabyte line. `offset` beyond the end of the file is not an error but
-/// the end of the walk: an empty window at the end, which is also what a file of
-/// no bytes answers.
+/// The window is a byte range: the next one starts at `offset + length`,
+/// whatever the file contains, a run of newlines or a single three-megabyte
+/// line. An `offset` beyond the end of the file is not an error: the answer is
+/// an empty window at the end, the same answer an empty file receives.
 ///
-/// `model_id` and `nonce` are left for the caller to stamp, as they are on a
+/// `model_id` and `nonce` are left empty for the caller to set, as on a
 /// listing.
 pub fn window(root: &Path, requested: &str, offset: u64) -> FileWindow {
     let path = match resolve(root, requested) {
@@ -268,8 +264,8 @@ pub fn window(root: &Path, requested: &str, offset: u64) -> FileWindow {
             return refused_window(requested, offset, 0, UNREADABLE);
         }
     };
-    // A directory, a socket or a device node is not something the reader can
-    // show, and reading one is not always even bounded.
+    // The reader cannot show a directory, a socket or a device node, and a
+    // read from some of them never reaches an end.
     if !md.is_file() {
         return refused_window(requested, offset, 0, UNREADABLE);
     }
@@ -292,8 +288,8 @@ pub fn window(root: &Path, requested: &str, offset: u64) -> FileWindow {
         }
     }
 
-    // Past the end is the end, not a refusal: the rail arrives here after its
-    // last step and needs an answer it can stop on.
+    // An offset past the end is clamped, not refused: the reader requests
+    // that offset after its last window and needs an answer to stop on.
     let offset = offset.min(total);
     let raw = match read_at(&mut file, offset) {
         Ok(raw) => raw,
@@ -303,9 +299,9 @@ pub fn window(root: &Path, requested: &str, offset: u64) -> FileWindow {
         }
     };
 
-    // An offset landing inside a character is snapped forward to the next one.
-    // The app walks by `offset + length` and never produces one, but a device
-    // may send any number at all, and half a character is not text.
+    // An offset inside a character is moved forward to the next character.
+    // The app advances by `offset + length` and never sends such an offset, but
+    // a device may send any number, and part of a character is not text.
     let skipped = raw
         .iter()
         .take_while(|b| is_continuation(**b))
@@ -314,13 +310,13 @@ pub fn window(root: &Path, requested: &str, offset: u64) -> FileWindow {
     let offset = offset + skipped as u64;
     let text = match longest_text_prefix(&raw[skipped..]) {
         Some(text) => text,
-        // Valid in its first 8 KiB and not valid here: the file is binary
-        // further in than the probe could see.
+        // The probe found text in the first `TEXT_PROBE_BYTES` but this window
+        // is not text: the file becomes binary past the probe.
         None => return refused_window(requested, offset, total, NOT_TEXT),
     };
     if text.is_empty() && offset < total {
-        // Nothing to send and more file left is a rail that cannot advance,
-        // which is the one answer this function must never give.
+        // An empty window before the end of the file would leave the reader
+        // requesting the same offset forever, so it is refused instead.
         return refused_window(requested, offset, total, NOT_TEXT);
     }
 
@@ -331,8 +327,8 @@ pub fn window(root: &Path, requested: &str, offset: u64) -> FileWindow {
         total,
         offset,
         length: 0,
-        // Counted before the text is cut, since it describes where the window
-        // starts and not how much of it survived the fitting below.
+        // Counted before the text is cut, since it depends only on where the
+        // window starts.
         first_line: first_line(&mut file, total, offset),
         text: String::new(),
         refused: None,
@@ -346,26 +342,23 @@ pub fn window(root: &Path, requested: &str, offset: u64) -> FileWindow {
 
 /// Whether a device's path names a regular file inside this session root.
 ///
-/// The operator has one path field and it does both jobs: a path naming a file
-/// opens the reader, a path naming a directory lists it. Nothing on the phone
-/// can tell those apart — an extension or a trailing slash is a guess about a
-/// filesystem it cannot see — so the server is the party that decides, and this
-/// is the question it asks to decide it.
+/// The operator's single path field opens the reader for a file and lists a
+/// directory. The phone cannot tell the two apart, since an extension or a
+/// trailing slash is a guess about a filesystem it cannot inspect, so the
+/// server decides with this function.
 ///
-/// It lives here rather than in the handler because deciding it means resolving
-/// a device-supplied path, and [`resolve`] is how that is done: the same
-/// interpreter, with the same refusals, that will decide containment again when
-/// the file is actually read. A handler joining the root to the request itself
-/// would be a second reading of "where does this path point", which is the one
-/// thing this module's boundary exists to prevent.
+/// It is defined here rather than in the handler because the decision
+/// resolves a device-supplied path, through [`resolve`]: the same interpreter,
+/// with the same refusals, that checks containment again when the file is
+/// read. A handler joining the root to the request itself would add a second
+/// interpretation of the path, which this module's boundary exists to prevent.
 ///
-/// Everything that is not a readable regular file inside the root answers
-/// `false` — a directory, an absent path, a path climbing out, a socket, a
-/// filesystem that will not say. Nothing is refused here: `false` only means
-/// the caller asks the directory question, and [`listing`] then refuses it in
-/// the vocabulary it already has. Symlinks are followed, as [`listing`] follows
-/// them when it decides what to draw as a folder, so a link to a file inside
-/// the root is a file to whoever typed its name.
+/// Every path that is not a regular file inside the root returns `false`: a
+/// directory, an absent path, a path leaving the root, a socket, a path whose
+/// metadata cannot be read. Nothing is refused here. `false` makes the caller
+/// request a listing, and [`listing`] then refuses with its own messages.
+/// Symlinks are followed, as [`listing`] follows them when it marks a folder,
+/// so a link to a file inside the root counts as a file.
 pub fn names_a_regular_file(root: &Path, requested: &str) -> bool {
     let Ok(path) = resolve(root, requested) else {
         return false;
@@ -379,16 +372,15 @@ pub fn names_a_regular_file(root: &Path, requested: &str) -> bool {
 /// one function that interprets device-supplied paths.
 ///
 /// The root is prepended as text rather than by `Path::join`, which would let an
-/// absolute request replace the root outright. What is handed over is the whole
-/// absolute string, so `resolve_within`'s refusals — `..`, `.`, control
-/// characters — apply to the request unchanged, and its normalisation collapses
-/// the doubled separator a request beginning with `/` leaves behind.
+/// absolute request replace the root. The whole absolute string is passed on,
+/// so `resolve_within`'s refusals (`..`, `.`, control characters) apply to the
+/// request unchanged, and its normalisation collapses the doubled separator
+/// left by a request beginning with `/`.
 ///
-/// Public because [`crate::preview`] resolves the same kind of path — a name
-/// relative to one resident's working directory — and a second copy of this
-/// join would be a second reading of "where does this path point", which is
-/// the one thing this module's boundary exists to prevent. A copy is also
-/// where `Path::join` gets reintroduced by somebody tidying it.
+/// Public because [`crate::preview`] resolves the same kind of path, a name
+/// relative to one resident's working directory. A second copy of this join
+/// would be a second interpretation of the path, which this module's boundary
+/// exists to prevent, and a copy could be rewritten with `Path::join`.
 pub fn resolve(root: &Path, requested: &str) -> anyhow::Result<PathBuf> {
     let root_str = root
         .to_str()
@@ -396,14 +388,13 @@ pub fn resolve(root: &Path, requested: &str) -> anyhow::Result<PathBuf> {
     resolve_within(root, &format!("{root_str}/{requested}"))
 }
 
-/// A resolved path as the device is told it: relative to the session root, with
+/// A resolved path as sent to the device: relative to the session root, with
 /// `""` meaning the root itself.
 ///
-/// An absolute path here would put a directory the phone may not reach into the
-/// bytes it holds. Where the resolved path cannot be expressed relative to the
-/// root — which is what a symlink resolving elsewhere inside the same tree does
-/// not do, and nothing else should — what the device asked for is echoed back
-/// instead of a path invented for it.
+/// An absolute path would send the device the name of a directory outside its
+/// reach. A path that passed containment always has the root as a prefix, a
+/// symlink resolving elsewhere inside the root included. If it does not, the
+/// requested path is echoed back rather than a constructed one.
 fn relative(root: &Path, resolved: &Path, requested: &str) -> String {
     match resolved.strip_prefix(root).ok().and_then(Path::to_str) {
         Some(rel) => rel.to_string(),
@@ -415,7 +406,7 @@ fn refused_listing(requested: &str, error: &str) -> FileListing {
     FileListing {
         model_id: String::new(),
         native: None,
-        // The request as asked for, since nothing resolved it.
+        // The requested path, since it did not resolve.
         path: requested.to_string(),
         entries: Vec::new(),
         truncated: None,
@@ -424,11 +415,10 @@ fn refused_listing(requested: &str, error: &str) -> FileListing {
     }
 }
 
-/// A window that carries a machine word instead of text.
+/// A window that carries a refusal word instead of text.
 ///
-/// `total` is carried where it was learned and zero where it was not, so a
-/// refusal that knows how big the file is can say so — and one that never got
-/// as far as looking does not invent a size.
+/// `total` is the file size when it was read before the refusal and zero when
+/// it was not, so a refusal reports a size only when it measured one.
 fn refused_window(requested: &str, offset: u64, total: u64, word: &str) -> FileWindow {
     FileWindow {
         model_id: String::new(),
@@ -444,9 +434,9 @@ fn refused_window(requested: &str, offset: u64, total: u64, word: &str) -> FileW
     }
 }
 
-/// What a device is told about a directory it could not read. Two readings only
-/// — absent, or unreadable — because everything finer is a fact about the
-/// operator's filesystem that a listing is built to withhold.
+/// The sentence a device receives for a directory that could not be read.
+/// There are only two, absent or unreadable, because any finer distinction
+/// describes the operator's filesystem, which a listing withholds.
 fn sentence_for(err: &std::io::Error) -> &'static str {
     match err.kind() {
         std::io::ErrorKind::NotFound => "there is nothing at that path",
@@ -462,12 +452,11 @@ fn modified_ms(md: &std::fs::Metadata) -> Option<u64> {
         .map(|d| d.as_millis() as u64)
 }
 
-/// Whether a file's head reads as text.
+/// Whether a file's head is text, judged by content, never by the name.
 ///
-/// Content, never the name. A NUL is the thing no text file contains and every
-/// binary format does; invalid UTF-8 is the rest of it. A multi-byte character
-/// straddling the end of the probe is not invalid — it is a character the probe
-/// stopped inside — so it is not held against the file.
+/// A NUL byte marks binary: text files do not contain one and common binary
+/// formats do. Invalid UTF-8 also marks binary. A multi-byte character cut by
+/// the end of the probe is not invalid, so it does not mark the file binary.
 fn reads_as_text(file: &mut std::fs::File) -> std::io::Result<bool> {
     file.rewind()?;
     let mut probe = vec![0u8; TEXT_PROBE_BYTES];
@@ -482,8 +471,8 @@ fn reads_as_text(file: &mut std::fs::File) -> std::io::Result<bool> {
     })
 }
 
-/// The window's raw bytes: a little over the target, since the cut at the end
-/// falls back to the last whole character.
+/// The window's raw bytes, slightly more than the target, since the end is
+/// later cut back to the last whole character.
 fn read_at(file: &mut std::fs::File, offset: u64) -> std::io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(offset))?;
     // Three spare bytes so that snapping a mid-character offset forward cannot
@@ -494,9 +483,9 @@ fn read_at(file: &mut std::fs::File, offset: u64) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Reads until the buffer is full or the file ends. A single `read` is allowed
-/// to return less than it was asked for, and a short read here would look like
-/// the end of the file.
+/// Reads until the buffer is full or the file ends. A single `read` may return
+/// fewer bytes than requested, and a short read would look like the end of the
+/// file.
 fn fill(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
@@ -512,11 +501,11 @@ fn is_continuation(b: u8) -> bool {
     (b & 0b1100_0000) == 0b1000_0000
 }
 
-/// The longest prefix of `raw` that is text, or `None` if it does not begin
-/// with any.
+/// The longest prefix of `raw` that is text, or `None` when `raw` contains a
+/// NUL or invalid UTF-8.
 ///
-/// A character cut in half by the end of the buffer is dropped rather than
-/// refused: the next window begins where this one ends, so it is delivered
+/// A character cut by the end of the buffer is dropped rather than refused:
+/// the next window begins where this one ends, so the character is delivered
 /// whole there.
 fn longest_text_prefix(raw: &[u8]) -> Option<&str> {
     if raw.contains(&0) {
@@ -531,10 +520,11 @@ fn longest_text_prefix(raw: &[u8]) -> Option<&str> {
     }
 }
 
-/// Which line the window starts on, 1-based, or `None` above the ceiling.
+/// The 1-based line the window starts on, or `None` for a file above
+/// [`LINE_COUNT_CEILING`].
 ///
-/// Absent rather than zero: a 1-based number has no value meaning "unknown",
-/// and a reader handed one would draw the middle of a file as its opening line.
+/// `None` rather than zero: a 1-based number has no value meaning "unknown",
+/// and a reader given a number would label the middle of a file as its start.
 fn first_line(file: &mut std::fs::File, total: u64, offset: u64) -> Option<u64> {
     if total > LINE_COUNT_CEILING {
         return None;
@@ -555,20 +545,19 @@ fn first_line(file: &mut std::fs::File, total: u64, offset: u64) -> Option<u64> 
     Some(newlines + 1)
 }
 
-/// The longest prefix of `text`, cut at a character boundary, whose window
-/// still fits a frame.
+/// The length of the longest prefix of `text`, cut at a character boundary,
+/// whose window still fits a frame.
 ///
-/// A sibling of `store.rs`'s `largest_fitting_prefix` rather than a reuse of
-/// it: that one is private, and it cuts a *record's* serialized body into
-/// pieces that rejoin, which is a different quantity measured against a
-/// different shape. What is borrowed is the technique — measure the serialized
-/// result, not the raw bytes, and measure it against placeholders at least as
-/// wide as the fields a later hand will stamp.
+/// Similar to `largest_fitting_prefix` in `store.rs` but not shared with it:
+/// that one is private, and it cuts a *record's* serialized body into pieces
+/// that rejoin, measured against a different frame shape. Both use the same
+/// method: measure the serialized result rather than the raw bytes, with
+/// placeholders at least as wide as the fields set later.
 ///
-/// A window only grows as its text grows, so whether it fits is `true` up to
-/// some prefix and `false` after: a find-the-boundary binary search over the
-/// valid cut points, rather than a shrink-until-it-fits loop with no bound on
-/// how many times it runs.
+/// A window's size grows with its text, so the fit test is `true` up to some
+/// prefix and `false` after it. A binary search over the valid cut points
+/// finds that boundary in a bounded number of steps, unlike a
+/// shrink-until-it-fits loop.
 fn largest_fitting_text(answer: &FileWindow, text: &str) -> usize {
     if text.is_empty() {
         return 0;
@@ -589,10 +578,10 @@ fn largest_fitting_text(answer: &FileWindow, text: &str) -> usize {
 
     let first = boundaries[0];
     if !fits(first) {
-        // A single character wider than the whole budget has no valid cut at
-        // all. The budget is tens of kilobytes and even a fully escaped
-        // character is six bytes, so this is unreachable; send it rather than
-        // send a window of nothing, which is a rail that cannot advance.
+        // A single character wider than the whole budget has no valid cut. The
+        // budget is tens of kilobytes and a fully escaped character is six
+        // bytes, so this does not occur. The character is sent anyway, because
+        // an empty window would leave the reader unable to advance.
         return first;
     }
 
@@ -608,19 +597,18 @@ fn largest_fitting_text(answer: &FileWindow, text: &str) -> usize {
     boundaries[lo]
 }
 
-/// Whether the frame this window will travel in fits under the delivery
-/// ceiling.
+/// Whether the frame carrying this window fits under [`MAX_DELIVER_BYTES`].
 ///
-/// Measured **serialized**, because JSON escaping is not size-preserving: a
-/// control character becomes six bytes, and a raw-byte budget overruns on
-/// exactly the text a resident's working directory is full of.
+/// Measured **serialized**, because JSON escaping changes the size: a control
+/// character becomes six bytes, and a raw-byte budget would overrun on text
+/// that contains many of them.
 ///
-/// Measured against **placeholders at least as wide as what is stamped later**,
-/// for the reason `store.rs` measures a piece against `u32::MAX`: the sequence
-/// is stamped in `Outbox::publish` after this module has finished, and a frame
-/// measured at exactly the ceiling with `seq: 0` exceeds it the moment a real
-/// sequence lands. The same holds for the resident id, the channel it goes out
-/// on and the nonce echoed back — none of which this module is told.
+/// Measured with **placeholders at least as wide as the fields set later**,
+/// for the reason `store.rs` measures a piece with `u32::MAX`: the sequence is
+/// set in `Outbox::publish` after this module returns, and a frame measured at
+/// exactly the limit with `seq: 0` would exceed it once a real sequence is
+/// set. The same holds for the resident id, the channel and the echoed nonce,
+/// none of which this module is given.
 fn fits_in_a_frame(answer: &FileWindow) -> bool {
     let mut stamped = answer.clone();
     let widest = "m".repeat(MAX_STAMPED_BYTES);
@@ -630,10 +618,9 @@ fn fits_in_a_frame(answer: &FileWindow) -> bool {
         v: PROTO_V,
         channel: format!("trace/{widest}"),
         model_id: Some(widest),
-        // The widest a `u64` field can serialize to, not the widest one that is
-        // plausible: the point of a placeholder is that no later stamping can
-        // make a measured frame bigger, and twenty digits costs ten bytes of a
-        // fifty-six kilobyte budget.
+        // The widest a `u64` can serialize to, not the widest plausible value,
+        // so no value set later can make the measured frame larger. Twenty
+        // digits cost about ten bytes more of a fifty-six kilobyte budget.
         seq: u64::MAX,
         ts: u64::MAX,
         kind: FILE_WINDOW.to_string(),

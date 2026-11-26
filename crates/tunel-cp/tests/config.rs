@@ -1,16 +1,10 @@
-//! What the control plane accepts as a configuration file.
-//!
-//! Every subcommand of `tunel-cp` — the daemon's `serve` and each one-shot
-//! operator command — builds its `Cp` from this one decode, so a value that
-//! gets through here is a value the whole control plane runs on. Three of the
-//! fields decide something that fails silently rather than loudly when it is
-//! wrong: the heartbeat is the phone's only evidence that the kill switch is
-//! reachable, `claude_bin` is the binary a resident actually becomes, and
-//! `browse_root` is what gates browsing and launching from a phone.
+//! Daemon and one-shot commands share this config decoder. Heartbeat validation protects the
+//! phone's kill-switch status, harness paths select the launched binary, and `browse_root`
+//! enables phone browsing and launching.
 
 use tunel_cp::daemon::{CpConfig, HEARTBEAT_MAX_MS, HEARTBEAT_MIN_MS};
 
-/// The five fields with no default, spelled absolutely.
+/// Required paths use absolute spellings.
 const REQUIRED: [(&str, &str); 5] = [
     ("registry_path", "/srv/tunel/registry.json"),
     ("store_dir", "/srv/tunel/traces"),
@@ -19,9 +13,8 @@ const REQUIRED: [(&str, &str); 5] = [
     ("resident_bin", "/usr/local/bin/tunel-resident"),
 ];
 
-/// A valid file, with whatever extra lines a case needs appended. Written as a
-/// helper because every case below is about one field and would otherwise bury
-/// it in five lines of scaffolding.
+/// The helper supplies the required fields so each validation case specifies only the field it
+/// tests.
 fn config_with(extra: &str) -> String {
     let mut text = String::new();
     for (key, value) in REQUIRED {
@@ -32,8 +25,8 @@ fn config_with(extra: &str) -> String {
     text
 }
 
-/// The same file with one line written differently — a duplicate key is a TOML
-/// error, so a case about a required field cannot simply append its own.
+/// Replace required fields rather than appending duplicate keys, which TOML rejects before
+/// validation.
 fn config_replacing(field: &str, line: &str) -> String {
     let mut text = String::new();
     let mut replaced = false;
@@ -53,16 +46,9 @@ fn config_replacing(field: &str, line: &str) -> String {
     text
 }
 
-/// Renders `deploy/cp.toml.example` the way `install.sh` does: the same
-/// substitutions, in the same order. The example is a template, so pinning its
-/// literal bytes would pin something nothing ever runs; what has to parse is
-/// what the installer writes out of it.
-///
-/// `__PREVIEW_SOCKET__` is a placeholder rather than a `__PREFIX__`-derived
-/// literal because `install.sh` holds that path in one shell variable and
-/// substitutes it into `tunneld.toml` too — the daemon that binds the socket
-/// and the one that dials it cannot be allowed to drift apart. Rendered here
-/// with the value that installer chooses.
+/// The helper applies the installer's substitutions in their original order. The template itself is not
+/// valid deployed configuration. The shared `__PREVIEW_SOCKET__` substitution keeps the
+/// binding and dialling daemons on the same path.
 fn render_example(prefix: &str, claude_bin: &str, browse_root: Option<&str>) -> String {
     let text = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -96,11 +82,9 @@ fn err(text: &str) -> String {
     }
 }
 
-/// A negative `heartbeat_ms` used to pass an `as_integer()` check and then be
-/// cast to `u64`, wrapping to about 1.8e19 milliseconds — some six hundred
-/// million years between beats. The phone reports the kill switch may be down
-/// after eight seconds of silence, so the symptom is a permanent warning
-/// misattributing a config typo to an unreachable control plane.
+/// Casting a negative TOML integer to `u64` would wrap to an interval of about 1.8e19
+/// milliseconds, roughly six hundred million years. The phone would continuously warn that the
+/// kill switch may be down rather than identify the config error.
 #[test]
 fn a_negative_heartbeat_is_refused_rather_than_wrapping_to_never() {
     let msg = err(&config_with("heartbeat_ms = -1"));
@@ -110,11 +94,8 @@ fn a_negative_heartbeat_is_refused_rather_than_wrapping_to_never() {
     );
 }
 
-/// Zero is worse than negative. `beat()` publishes a heartbeat frame
-/// unconditionally at the top of its loop and parks afterwards, and every
-/// published frame is appended to the store — so a zero interval is a loop
-/// that stores frames as fast as the thread can run, in a channel nothing
-/// rotates.
+/// A zero interval makes `beat()` publish and store heartbeats without pausing, consuming CPU
+/// and disk writes even though trace eviction bounds the channel.
 #[test]
 fn a_zero_heartbeat_is_refused_rather_than_spinning_the_store() {
     let msg = err(&config_with("heartbeat_ms = 0"));
@@ -124,10 +105,8 @@ fn a_zero_heartbeat_is_refused_rather_than_spinning_the_store() {
     );
 }
 
-/// The phone declares "kill switch may be down" after eight seconds without a
-/// beat. An interval at or beyond that is a warning that is on more often than
-/// off, saying the one thing about the control plane that must never be said
-/// wrongly.
+/// The heartbeat interval must stay below the phone's silence threshold to avoid false
+/// kill-switch warnings.
 #[test]
 fn a_heartbeat_longer_than_the_phone_waits_is_refused() {
     let msg = err(&config_with(&format!(
@@ -140,8 +119,8 @@ fn a_heartbeat_longer_than_the_phone_waits_is_refused() {
     );
 }
 
-/// A beat faster than the floor buys no evidence the phone can use and costs a
-/// stored frame each time.
+/// Faster heartbeats than the minimum add stored frames without improving the phone's
+/// reachability evidence.
 #[test]
 fn a_heartbeat_faster_than_the_floor_is_refused() {
     let msg = err(&config_with(&format!(
@@ -154,8 +133,6 @@ fn a_heartbeat_faster_than_the_floor_is_refused() {
     );
 }
 
-/// Both bounds are inclusive, and this is what says so — without it, a range
-/// narrowed by one at either end would go unnoticed.
 #[test]
 fn both_ends_of_the_heartbeat_range_are_themselves_accepted() {
     for ms in [HEARTBEAT_MIN_MS, HEARTBEAT_MAX_MS] {
@@ -165,11 +142,8 @@ fn both_ends_of_the_heartbeat_range_are_themselves_accepted() {
     }
 }
 
-/// The walkthrough and the pairing integration test both write
-/// `heartbeat_ms = 200` so a story does not wait seconds for a tick, and
-/// `smoke-resident.sh` writes 500. The floor sits below all three on purpose:
-/// a validation that rewrites what the repository's own harnesses chose would
-/// be discovered as a broken suite, not as a validation.
+/// The configuration accepts the intervals written by the walkthrough, pairing integration test and resident
+/// smoke script without rewriting their configured values.
 #[test]
 fn the_intervals_this_repositorys_own_harnesses_write_are_accepted() {
     for ms in [200, 500, 5_000] {
@@ -179,10 +153,8 @@ fn the_intervals_this_repositorys_own_harnesses_write_are_accepted() {
     }
 }
 
-/// A wrong-typed `claude_bin` was swallowed by `unwrap_or_else` and silently
-/// replaced with the bare name `claude`, which does not resolve inside a
-/// systemd user unit — so the launch succeeds and the resident dies at once,
-/// with nothing anywhere naming the config as the cause.
+/// Replacing a wrong-typed `claude_bin` with the bare default `claude` can defer failure until
+/// the transient unit starts, where the config error is no longer apparent.
 #[test]
 fn a_wrong_typed_claude_bin_is_refused_rather_than_silently_replaced() {
     let msg = err(&config_with("claude_bin = 42"));
@@ -192,18 +164,15 @@ fn a_wrong_typed_claude_bin_is_refused_rather_than_silently_replaced() {
     );
 }
 
-/// Absence is a different thing from a wrong type, and it keeps its default —
-/// declared here rather than buried in an error the old decode discarded. The
-/// installer rewrites this to an absolute path; the shipped example leaves the
-/// bare name.
+/// The installer substitutes an absolute harness path, while the shipped example uses a bare
+/// name. Absence must select that declared default without accepting a wrong type.
 #[test]
 fn an_absent_claude_bin_keeps_its_declared_default() {
     let cfg = CpConfig::from_toml_str(&config_with("")).expect("claude_bin is optional");
     assert_eq!(cfg.claude_bin, "claude");
 }
 
-/// An empty harness name is a launch that fails inside a transient unit, where
-/// the only account of it is a resident that was there for a moment.
+/// The daemon rejects an empty harness name at config load instead of after starting a transient unit.
 #[test]
 fn an_empty_claude_bin_is_refused() {
     let msg = err(&config_with("claude_bin = \"  \""));
@@ -213,10 +182,8 @@ fn an_empty_claude_bin_is_refused() {
     );
 }
 
-/// The same three rules `claude_bin` is held to, for the second harness. A
-/// deployment that has never named a Codex binary is the ordinary one, so the
-/// default has to be declared; the other two are the failures the declaration
-/// would otherwise hide.
+/// Codex must have a default for installations that omit the key, while rejecting wrong types
+/// and empty names.
 #[test]
 fn a_wrong_typed_codex_bin_is_refused_rather_than_silently_replaced() {
     let msg = err(&config_with("codex_bin = 42"));
@@ -232,11 +199,8 @@ fn an_absent_codex_bin_keeps_its_declared_default() {
     assert_eq!(cfg.codex_bin, "codex");
 }
 
-/// A server that has never heard of ceilings still launches residents under
-/// them. The values are generous on purpose — the sizing case is a release
-/// build and a large `npm install`, not a hello-world — so the default has to
-/// be declared somewhere a test can read it, or a deployment silently gets
-/// whichever number the last edit left in the struct.
+/// The daemon applies default resource ceilings even when the config omits them. The defaults accommodate
+/// release builds and large dependency installs.
 #[test]
 fn an_absent_set_of_ceilings_keeps_the_declared_defaults() {
     let cfg = CpConfig::from_toml_str(&config_with("")).expect("the ceilings are optional");
@@ -245,9 +209,8 @@ fn an_absent_set_of_ceilings_keeps_the_declared_defaults() {
     assert_eq!(cfg.cpu_weight, 50);
 }
 
-/// And a file that names them is obeyed: this is the only way a deployment can
-/// hold a resident to something tighter than the shipped numbers, and the
-/// smoke script drives the whole ceiling path through exactly this key.
+/// The resident smoke script sets `memory_max` to exercise a lower ceiling through the
+/// deployed config path.
 #[test]
 fn a_configured_ceiling_wins_over_the_default() {
     let cfg = CpConfig::from_toml_str(&config_with(
@@ -259,9 +222,8 @@ fn a_configured_ceiling_wins_over_the_default() {
     assert_eq!(cfg.cpu_weight, 10);
 }
 
-/// A blank binary name is a resident that cannot start, discovered at launch
-/// instead of at load — and a Codex launch is asked for from a phone, where
-/// the account of why nothing happened is whatever the trace says.
+/// The daemon rejects a blank Codex binary at load so a phone launch does not fail inside a transient
+/// unit.
 #[test]
 fn an_empty_codex_bin_is_refused() {
     let msg = err(&config_with("codex_bin = \"  \""));
@@ -271,9 +233,8 @@ fn an_empty_codex_bin_is_refused() {
     );
 }
 
-/// `browse_root` decides whether a phone may browse or launch at all. A
-/// wrong-typed value became `None`, which reads as "no root chosen" — so a
-/// typo turned the feature off rather than failing.
+/// A wrong-typed `browse_root` must not become `None`, which disables phone browsing and
+/// launch without identifying the typo.
 #[test]
 fn a_wrong_typed_browse_root_is_refused_rather_than_disabling_launch() {
     let msg = err(&config_with("browse_root = true"));
@@ -283,9 +244,8 @@ fn a_wrong_typed_browse_root_is_refused_rather_than_disabling_launch() {
     );
 }
 
-/// The other half of the same property, and a security one: with no value at
-/// all, both the `browse` and `launch` frame kinds refuse. Absence must stay
-/// absence — never a default root.
+/// Without an explicit `browse_root`, refuse phone browse and launch requests rather than
+/// selecting a default directory.
 #[test]
 fn an_absent_browse_root_is_still_no_root_at_all() {
     let cfg = CpConfig::from_toml_str(&config_with("")).expect("browse_root is optional");
@@ -307,11 +267,8 @@ fn an_absent_allowed_tools_is_still_none() {
     assert_eq!(cfg.allowed_tools, None);
 }
 
-/// A relative path in this file means different files to different readers:
-/// the daemon runs as a systemd user unit from one working directory and the
-/// operator's one-shot commands run from wherever a terminal happens to be, so
-/// `store_dir = "traces"` would give the two processes separate stores while
-/// both believed they shared one.
+/// The daemon and one-shot commands can have different working directories. A relative
+/// `store_dir` would select separate stores for processes intended to share one.
 #[test]
 fn a_relative_path_is_refused_because_two_processes_read_this_file() {
     let msg = err(&config_replacing("store_dir", "store_dir = \"traces\""));
@@ -321,7 +278,6 @@ fn a_relative_path_is_refused_because_two_processes_read_this_file() {
     );
 }
 
-/// Every path field, not merely the one a case happened to pick.
 #[test]
 fn each_path_field_is_required_to_be_absolute() {
     for field in [
@@ -343,9 +299,8 @@ fn each_path_field_is_required_to_be_absolute() {
     }
 }
 
-/// One run of the daemon reports everything wrong with the file, rather than
-/// one fault per restart. An operator fixing a config over a phone link does
-/// not get to iterate cheaply.
+/// Configuration loading reports all validation failures together to avoid requiring a separate restart for each
+/// config correction over a phone link.
 #[test]
 fn every_validation_failure_is_reported_at_once() {
     let text = config_replacing("store_dir", "store_dir = \"traces\"").replace(
@@ -361,8 +316,6 @@ fn every_validation_failure_is_reported_at_once() {
     }
 }
 
-/// A missing required field names itself, which the hand decode did do and is
-/// the one part of it that behaved.
 #[test]
 fn a_missing_required_field_names_itself() {
     let msg = err(&config_replacing("registry_path", ""));
@@ -372,8 +325,7 @@ fn a_missing_required_field_names_itself() {
     );
 }
 
-/// The config the docs recommend and `install.sh` writes. A shipped example
-/// the binary rejects is worse than no example at all.
+/// Validate the rendered example because `install.sh` writes it as deployed configuration.
 #[test]
 fn the_shipped_example_config_parses_as_the_installer_renders_it() {
     let cfg = CpConfig::from_toml_str(&render_example("/etc/tunel", "/usr/bin/claude", None))
@@ -383,16 +335,9 @@ fn the_shipped_example_config_parses_as_the_installer_renders_it() {
         std::path::PathBuf::from("/etc/tunel/state-cp/registry-residents.json")
     );
     assert_eq!(cfg.claude_bin, "/usr/bin/claude");
-    // The preview handoff socket the installer substitutes. It names tunneld's
-    // own state/ because tunneld binds it and that is the only directory
-    // tunneld.service may write.
-    //
-    // Asserted on the rendered text as well as on the parse, and the text is
-    // the load-bearing half: an absent key now derives the sibling of
-    // `tunnel_socket`, which for this example is byte-identical to the value
-    // being substituted. So the parse alone would hold for an installer that
-    // had quietly stopped writing the key at all — the same trap `codex_bin`
-    // below already documents, arrived at from the other direction.
+    // The installer places preview under `state/`, the directory `tunneld.service` can write.
+    // Check both text and parsed value: omitting `preview_socket` derives the same path, so
+    // parsing alone cannot prove the installer writes the key.
     assert!(
         render_example("/etc/tunel", "/usr/bin/claude", None)
             .lines()
@@ -404,10 +349,8 @@ fn the_shipped_example_config_parses_as_the_installer_renders_it() {
         cfg.preview_socket,
         Some(std::path::PathBuf::from("/etc/tunel/state/preview.sock"))
     );
-    // A key the daemon accepts but the shipped example never mentions is a key
-    // nobody discovers. Asserted on the rendered text as well as on the parse:
-    // `codex_bin` defaults to exactly this string, so the parsed value alone
-    // would hold for an example that never named the key at all.
+    // Check the rendered text too: the parsed default equals `codex`, so a value assertion
+    // alone cannot detect an example that omits the key.
     assert!(
         render_example("/etc/tunel", "/usr/bin/claude", None)
             .lines()
@@ -416,13 +359,11 @@ fn the_shipped_example_config_parses_as_the_installer_renders_it() {
     );
     assert_eq!(cfg.codex_bin, "codex");
     assert_eq!(cfg.heartbeat_ms, 5_000);
-    // The example's `browse_root` ships commented out, and that default is
-    // itself the property: an installation that has not chosen a root cannot
-    // be launched into from a phone.
+    // Keep browsing and phone launch disabled until the operator chooses a root.
     assert_eq!(cfg.browse_root, None);
 }
 
-/// `install.sh` uncomments the same line when `BROWSE_ROOT` is set.
+/// The installer uncomments `browse_root` when `BROWSE_ROOT` is set.
 #[test]
 fn the_example_carries_a_browse_root_when_the_installer_sets_one() {
     let cfg = CpConfig::from_toml_str(&render_example(
@@ -437,9 +378,7 @@ fn the_example_carries_a_browse_root_when_the_installer_sets_one() {
     );
 }
 
-/// An in-place update appends `browse_root` to an existing deployed file rather
-/// than editing the commented line, so the deployed shape is the rendered
-/// example with one key on the end.
+/// A code update appends `browse_root` instead of editing the commented template line.
 #[test]
 fn the_shape_a_code_update_appends_still_loads() {
     let text = format!(
@@ -453,9 +392,8 @@ fn the_shape_a_code_update_appends_still_loads() {
     );
 }
 
-/// An operator may temporarily rewrite the deployed config's `claude_bin`
-/// line, leaving a trailing comment behind the value. This tests the TOML
-/// shape without depending on any particular operator-only harness script.
+/// Configuration loading accepts a trailing TOML comment when an operator substitutes a test harness for
+/// `claude_bin`, without depending on an operator-only script.
 #[test]
 fn the_synthetic_session_fixtures_rewritten_config_still_loads() {
     let deployed = render_example("/etc/tunel", "/usr/bin/claude", Some("/home/op/Programs"));
@@ -475,12 +413,9 @@ fn the_synthetic_session_fixtures_rewritten_config_still_loads() {
     assert_eq!(cfg.claude_bin, "/opt/tunel-test/phone-test-harness.sh");
 }
 
-/// An unrecognised key is most often a misspelling of a recognised one, and
-/// the field it would most quietly break is `browse_root`, whose absence turns
-/// browsing and launching off. It is reported, and it is not fatal: this file
-/// is deployed and cannot be read from a development checkout, so a refusal
-/// here would be a control plane that will not start over a key nothing can
-/// inspect.
+/// Configuration loading reports unknown keys because a misspelled `browse_root` disables browse and launch. Keep
+/// them nonfatal: the deployed config may not be readable from a development checkout,
+/// preventing repair of a daemon that refuses to start.
 #[test]
 fn an_unrecognised_key_is_reported_without_refusing_the_file() {
     let text = config_with("browse_roots = \"/home/op/Programs\"");
@@ -492,9 +427,7 @@ fn an_unrecognised_key_is_reported_without_refusing_the_file() {
     );
 }
 
-/// The complement, and the assertion that actually has teeth: nothing the
-/// config really carries is reported as unrecognised. A list built from a
-/// stale set of field names would say the file is full of typos.
+/// Recognised fields must not be reported as typos by an outdated key list.
 #[test]
 fn no_field_the_example_carries_is_reported_as_unrecognised() {
     let text = render_example("/etc/tunel", "/usr/bin/claude", Some("/home/op/Programs"));
@@ -503,9 +436,7 @@ fn no_field_the_example_carries_is_reported_as_unrecognised() {
         unknown.is_empty(),
         "the shipped example's own keys were called unrecognised: {unknown:?}"
     );
-    // Every field, including the two the example leaves out of its rendered
-    // form, so the set is checked against the struct rather than against one
-    // sample file.
+    // Check all struct fields, including fields absent from the rendered example.
     let all = config_with(
         "claude_bin = \"claude\"\ncodex_bin = \"codex\"\nallowed_tools = \"Bash\"\nheartbeat_ms = 5000\nbrowse_root = \"/tmp\"\npreview_socket = \"/run/tunel/preview.sock\"\nmemory_max = \"8G\"\ntasks_max = 4096\ncpu_weight = 50",
     );
@@ -516,21 +447,11 @@ fn no_field_the_example_carries_is_reported_as_unrecognised() {
     );
 }
 
-/// A config that names no `preview_socket` gets one beside the control-plane
-/// socket it already names, rather than leaving the preview off.
-///
-/// This is what makes the feature reachable from a phone. A deploy bundle
-/// carries binaries and static assets and deliberately can never carry a
-/// config file, so an operator who deploys from their phone would otherwise
-/// receive every preview binary and never the one key that switches them on —
-/// and the symptom is a ten-second silence, because a refused preview says
-/// nothing on the wire.
-///
-/// Derived from `tunnel_socket` and from nothing else. That is the path this
-/// daemon and `tunneld` must already agree on or neither is talking to the
-/// other, so it is the one directory both know without being told.
-/// `adapter_socket` is a different socket in a different directory and would
-/// name a path `tunneld.service` may not even write.
+/// Derive the preview path beside `tunnel_socket` so phone deploys, whose bundles exclude
+/// config files, can enable preview. Both daemons already share that socket path. Deriving
+/// from `adapter_socket` can select a directory `tunneld.service` cannot write. Check the
+/// installer's split-directory layout because the flat fixture would also pass with the wrong
+/// source path.
 ///
 /// Mutation: derive it from `adapter_socket` — `/srv/tunel/preview.sock` is
 /// still produced here only because this fixture flattens both into one
@@ -545,9 +466,8 @@ fn a_config_naming_no_preview_socket_gets_one_beside_the_tunnel_socket() {
         "an absent preview_socket must default beside tunnel_socket, not stay None"
     );
 
-    // The installer's real layout, where the two sockets are in different
-    // directories on purpose: state-cp/ is the operator's, state/ is the
-    // daemon's and is the only one `tunneld.service` may write.
+    // Use the installer's split layout: `state-cp/` belongs to the operator, while `state/` is
+    // writable by `tunneld.service`.
     let split = config_replacing(
         "adapter_socket",
         "adapter_socket = \"/etc/tunel/state-cp/adapter.sock\"",
@@ -564,8 +484,6 @@ fn a_config_naming_no_preview_socket_gets_one_beside_the_tunnel_socket() {
     );
 }
 
-/// The key is an override, not a suggestion. An operator who has moved the
-/// socket keeps it where they put it.
 #[test]
 fn a_configured_preview_socket_wins_over_the_default() {
     let cfg = CpConfig::from_toml_str(&config_with(

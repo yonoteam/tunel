@@ -1,11 +1,7 @@
-//! `tunneld add-device`, driven through a scripted terminal and a recording
-//! host.
-//!
-//! The expected words are the approved wording table's rows, copied here as
-//! the table writes them (one line per row). What the command prints breaks a
-//! row into lines at its title, sentences and numbered actions; joining those
-//! lines with spaces must give the row back exactly, so a reworded sentence
-//! fails here even though the printed layout differs from the table's.
+//! The command `tunneld add-device` runs against a scripted terminal and host. Expected
+//! text copies the approved wording table verbatim. Joining printed titles, sentences and
+//! actions with spaces must reproduce each table row, so wording changes fail independently
+//! of layout.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -49,10 +45,8 @@ fn list_with(candidates: &[&str]) -> String {
     out
 }
 
-/// A terminal that answers from a script and records what was said.
-///
-/// `pause` succeeds until `stop_at_pause` is reached, which stands for Ctrl-C
-/// pressed while the command waits; an exhausted script reads as end of input.
+/// The terminal returns `Input::Stop` at `stop_at_pause` to simulate Ctrl-C while waiting.
+/// An exhausted input script also returns `Input::Stop`.
 struct FakePrompt {
     said: Vec<String>,
     /// What a terminal would show: every `say`, and the blank line the
@@ -61,8 +55,8 @@ struct FakePrompt {
     lines: VecDeque<Input>,
     pauses: usize,
     stop_at_pause: Option<usize>,
-    /// Set by the host to stand for Ctrl-C pressed while it was busy: the
-    /// next question reads it as a stop.
+    /// The host sets this during a request to simulate Ctrl-C. The next question returns
+    /// `Input::Stop`.
     stop_pending: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
@@ -87,12 +81,11 @@ impl FakePrompt {
         }
     }
 
-    /// Everything said, one entry per `say`, with each multi-line entry
-    /// joined by spaces as the table writes it, and the QR drawing replaced
-    /// by the table's placeholder.
+    /// Whitespace and the QR drawing are normalized to the approved table rows. Layout is
+    /// checked through `screen`.
     fn transcript(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        // A blank line is layout; `screen` is where it is checked.
+        // Blank lines are checked through `screen`, separately from wording.
         for s in self.said.iter().filter(|s| !s.is_empty()) {
             if s == &add_device::qr(CLIENT_CONFIG).unwrap() {
                 out.push("[QR code]".into());
@@ -100,7 +93,7 @@ impl FakePrompt {
                 out.push(s.lines().collect::<Vec<_>>().join(" "));
             }
         }
-        // The QR sits inside G2: fold the three pieces into the one row.
+        // The approved `G2` row includes the text before and after the QR placeholder.
         let mut folded = Vec::new();
         let mut i = 0;
         while i < out.len() {
@@ -140,7 +133,7 @@ impl Prompt for FakePrompt {
     }
 }
 
-/// The machine, scripted, recording every call in order.
+/// The host records calls in order so tests can check cleanup ordering.
 struct FakeHost {
     calls: RefCell<Vec<String>>,
     handshakes: RefCell<VecDeque<u64>>,
@@ -149,7 +142,6 @@ struct FakeHost {
     lists: RefCell<VecDeque<Result<String, String>>>,
     trusts: RefCell<VecDeque<Result<(), String>>>,
     remove_fails: bool,
-    /// How many handshake polls fail before they answer.
     handshake_errors: std::cell::Cell<usize>,
     /// When set, Ctrl-C is pressed while the approve request is in flight.
     stop_during_approve: Option<std::rc::Rc<std::cell::Cell<bool>>>,
@@ -279,7 +271,7 @@ fn paired(noted: bool) -> serde_json::Value {
 fn wrong(left: u64) -> serde_json::Value {
     serde_json::json!({ "refused": "wrong_code", "tries_left": left })
 }
-/// Stands for an admin request whose answer never came back.
+/// The host interprets this sentinel as a failed admin socket request.
 fn lost() -> serde_json::Value {
     serde_json::json!({ "lost": true })
 }
@@ -295,7 +287,6 @@ fn happy_host() -> FakeHost {
         .lists(&[Ok(list_with(&[])), Ok(list_with(&[FINGERPRINT]))])
 }
 
-/// The whole walkthrough, word for word, and what the machine was asked.
 #[test]
 fn the_happy_path_says_every_step_and_ends_done() {
     let mut io = FakePrompt::new(&["iPad", "", "", "482 913", "yes", FINGERPRINT]);
@@ -321,8 +312,7 @@ fn the_happy_path_says_every_step_and_ends_done() {
     );
 }
 
-/// Ctrl-C while the name is asked: nothing was made, so nothing is removed,
-/// and the sentence does not claim a WireGuard entry was.
+/// Stopping before peer creation must not print a claim that a WireGuard entry was removed.
 #[test]
 fn a_stop_at_the_name_touches_nothing() {
     let mut io = FakePrompt::new(&["^C"]);
@@ -332,7 +322,6 @@ fn a_stop_at_the_name_touches_nothing() {
     assert!(env.calls().is_empty(), "{:?}", env.calls());
 }
 
-/// Ctrl-C while waiting for the handshake removes the peer by its key.
 #[test]
 fn a_stop_while_waiting_for_the_handshake_removes_the_peer() {
     let mut io = FakePrompt::new(&["iPad"]);
@@ -345,7 +334,6 @@ fn a_stop_while_waiting_for_the_handshake_removes_the_peer() {
     assert_eq!(env.called("admin"), 0, "no session was ever opened");
 }
 
-/// Ctrl-C at the certificate and at the app steps.
 #[test]
 fn a_stop_at_steps_3_and_4_removes_the_peer() {
     for (lines, said) in [
@@ -360,8 +348,8 @@ fn a_stop_at_steps_3_and_4_removes_the_peer() {
     }
 }
 
-/// Ctrl-C at the code: the session is closed *before* the peer goes, so an
-/// approval cannot land on a device whose tunnel is being taken away.
+/// Close the pairing session before removing the peer to prevent approval during tunnel
+/// removal.
 #[test]
 fn a_stop_at_the_code_closes_the_session_then_removes_the_peer() {
     let mut io = FakePrompt::new(&["iPad", "", "", "^C"]);
@@ -380,8 +368,8 @@ fn a_stop_at_the_code_closes_the_session_then_removes_the_peer() {
     assert!(close < remove, "{calls:?}");
 }
 
-/// A close that answers `already_paired`: the approval won, so the tunnel is
-/// kept and the walkthrough goes on as paired.
+/// The response `already_paired` confirms approval completed before the close. Preserve the
+/// peer and continue after pairing.
 #[test]
 fn a_stop_that_lost_to_an_approval_keeps_the_tunnel_and_goes_on() {
     let mut io = FakePrompt::new(&["iPad", "", "", "^C", "no"]);
@@ -402,7 +390,6 @@ fn a_stop_that_lost_to_an_approval_keeps_the_tunnel_and_goes_on() {
     );
 }
 
-/// Ctrl-C at step 6: after pairing the tunnel is kept.
 #[test]
 fn a_stop_at_the_deploy_key_keeps_the_tunnel() {
     let mut io = FakePrompt::new(&["iPad", "", "", "482913", "^C"]);
@@ -412,7 +399,6 @@ fn a_stop_at_the_deploy_key_keeps_the_tunnel() {
     assert_eq!(io.transcript().last().unwrap(), "Stopped.");
 }
 
-/// A removal that fails prints the command that finishes it, naming the key.
 #[test]
 fn a_failed_removal_prints_the_finishing_command() {
     let mut io = FakePrompt::new(&["iPad", "^C"]);
@@ -427,8 +413,6 @@ fn a_failed_removal_prints_the_finishing_command() {
     );
 }
 
-/// Three wrong codes: two sentences counting down, then the step ends, the
-/// session is closed and the peer removed.
 #[test]
 fn three_wrong_codes_end_pairing_and_remove_the_peer() {
     let mut io = FakePrompt::new(&["iPad", "", "", "111111", "222222", "333333"]);
@@ -456,8 +440,8 @@ fn three_wrong_codes_end_pairing_and_remove_the_peer() {
     assert_eq!(env.called("admin {\"approve_pairing\""), 3);
 }
 
-/// Any other refusal, from open or approve, is G9 and a clean end.
-/// (`no_request` is not one: see `no_request_asks_for_the_code_again`.)
+/// Open and approve refusals end pairing and remove the peer. The exception is
+/// `no_request`, tested by `no_request_asks_for_the_code_again`.
 #[test]
 fn any_other_refusal_is_g9_and_removes_the_peer() {
     for answers in [
@@ -467,8 +451,7 @@ fn any_other_refusal_is_g9_and_removes_the_peer() {
             serde_json::json!({ "refused": "enrol_failed", "error": "x" }),
             cancelled(),
         ],
-        // A session that is over (expired, used, out of tries) is not
-        // waited on: the code loop ends.
+        // The response `no_session` ends retries for expired, used or exhausted sessions.
         vec![
             session(),
             serde_json::json!({ "refused": "no_session" }),
@@ -484,8 +467,8 @@ fn any_other_refusal_is_g9_and_removes_the_peer() {
     }
 }
 
-/// `address_noted: false`: G10 while the record is read again, and done once
-/// the address is there.
+/// The response `address_noted: false` requires polling the registry before reporting
+/// completion.
 #[test]
 fn a_missing_address_is_waited_for() {
     let mut io = FakePrompt::new(&["iPad", "", "", "482913", "no"]);
@@ -501,8 +484,7 @@ fn a_missing_address_is_waited_for() {
     assert_eq!(env.called("address dev-9"), 3);
 }
 
-/// The wait for the address is bounded; at its end G10 again, a failing exit,
-/// and nothing removed.
+/// Address polling is bounded. Expiry fails without removing the paired peer.
 #[test]
 fn an_address_that_never_comes_ends_without_removing_anything() {
     let mut io = FakePrompt::new(&["iPad", "", "", "482913"]);
@@ -518,7 +500,6 @@ fn an_address_that_never_comes_ends_without_removing_anything() {
     assert_eq!(env.called("address dev-9"), polls + 1);
 }
 
-/// A wrong fingerprint names no waiting candidate: G6d, then the right one.
 #[test]
 fn a_wrong_fingerprint_then_the_right_one() {
     let mut io = FakePrompt::new(&["yes", "ffffffff", FINGERPRINT]);
@@ -533,8 +514,6 @@ fn a_wrong_fingerprint_then_the_right_one() {
     assert_eq!(env.called(&format!("updater trust {FINGERPRINT}")), 1);
 }
 
-/// The updater refusing `trust` is shown in its own words, and the operator
-/// may type again.
 #[test]
 fn a_refused_trust_shows_the_updaters_words_and_retries() {
     let mut io = FakePrompt::new(&["yes", FINGERPRINT, FINGERPRINT]);
@@ -552,8 +531,6 @@ fn a_refused_trust_shows_the_updaters_words_and_retries() {
     );
 }
 
-/// An updater that does not answer is said so, in its own words, and the
-/// device is still added, without a key.
 #[test]
 fn an_unreachable_updater_is_said_and_the_device_is_still_added() {
     let mut io = FakePrompt::new(&["iPad", "", "", "482913"]);
@@ -573,7 +550,6 @@ fn an_unreachable_updater_is_said_and_the_device_is_still_added() {
     assert_eq!(env.called("updater trust"), 0);
 }
 
-/// `--key-only` is step 6 and nothing else: no peer, no pairing.
 #[test]
 fn key_only_runs_step_6_alone() {
     let mut io = FakePrompt::new(&["yes", FINGERPRINT]);
@@ -597,8 +573,7 @@ fn key_only_runs_step_6_alone() {
     assert_eq!(io.transcript(), vec!["no updater"]);
 }
 
-/// The handshake wait is bounded; at its end the operator is asked, and
-/// Enter waits again.
+/// After `HANDSHAKE_WAIT`, Enter starts another bounded handshake wait.
 #[test]
 fn a_slow_handshake_offers_to_keep_waiting() {
     let polls =
@@ -608,7 +583,7 @@ fn a_slow_handshake_offers_to_keep_waiting() {
     {
         let mut h = env.handshakes.borrow_mut();
         h.clear();
-        // Nothing for the first wait and its closing look, then a handshake.
+        // Include the final poll at the first deadline before reporting a handshake.
         h.extend(std::iter::repeat_n(0, polls + 1));
         h.push_back(1_700_000_000);
     }
@@ -627,8 +602,7 @@ fn a_slow_handshake_offers_to_keep_waiting() {
     );
 }
 
-/// A blank or too long name is asked for again, with the rename screen's
-/// sentences.
+/// Invalid names use the rename screen’s validation messages.
 #[test]
 fn a_name_must_be_one_the_registry_takes() {
     let long = "x".repeat(33);
@@ -642,7 +616,6 @@ fn a_name_must_be_one_the_registry_takes() {
     assert_eq!(env.calls()[0], "add_peer iPad");
 }
 
-/// `tunel-updated list` read for its candidates only.
 #[test]
 fn candidates_are_read_from_their_own_heading() {
     let text = "pinned signers:\n  11111111\n\ncandidates awaiting `trust`:\n  ab12cd34\n  deadbeef\n\npending stage:\n  request_id      22222222\n";
@@ -653,7 +626,6 @@ fn candidates_are_read_from_their_own_heading() {
     assert!(add_device::listed_candidates(&list_with(&[])).is_empty());
 }
 
-/// `wg show <iface> latest-handshakes` read for one key exactly.
 #[test]
 fn the_handshake_is_read_for_the_exact_key() {
     let table = format!("OTHER=\t1700000001\n{KEY}\t0\n");
@@ -663,9 +635,8 @@ fn the_handshake_is_read_for_the_exact_key() {
     assert_eq!(add_device::handshake_of("", KEY), 0);
 }
 
-/// An approve whose answer was lost, and a close that cannot be confirmed:
-/// the device may have paired, so its tunnel is left in place and the
-/// command that removes it is printed instead.
+/// If both approve and close responses are lost, pairing may have completed. Preserve the
+/// peer and print the explicit removal command.
 #[test]
 fn an_approval_in_doubt_is_never_followed_by_a_removal() {
     let mut io = FakePrompt::new(&["iPad", "", "", "482913"]);
@@ -689,8 +660,8 @@ fn an_approval_in_doubt_is_never_followed_by_a_removal() {
     );
 }
 
-/// The same lost answer, but the close positively says `cancelled`: nothing
-/// paired, so the peer goes as on any other stop.
+/// The close response `cancelled` rules out pairing despite the lost approve response, so
+/// removing the peer is safe.
 #[test]
 fn an_approval_in_doubt_ruled_out_by_the_close_still_removes() {
     let mut io = FakePrompt::new(&["iPad", "", "", "482913"]);
@@ -701,7 +672,6 @@ fn an_approval_in_doubt_ruled_out_by_the_close_still_removes() {
     assert_eq!(said[said.len() - 2..], [G9, G8]);
 }
 
-/// `already_paired` keeps the tunnel even when it names no device.
 #[test]
 fn already_paired_without_a_device_id_keeps_the_tunnel() {
     let mut io = FakePrompt::new(&["iPad", "", "", "^C"]);
@@ -712,8 +682,8 @@ fn already_paired_without_a_device_id_keeps_the_tunnel() {
     assert_eq!(io.transcript().last().unwrap(), "Stopped.");
 }
 
-/// `no_request`: the phone has not submitted yet. The code is asked for
-/// again, no try is spent and nothing is torn down.
+/// The response `no_request` means the phone has not submitted a request. Retry without
+/// consuming a try or removing the peer.
 #[test]
 fn no_request_asks_for_the_code_again() {
     let mut io = FakePrompt::new(&["iPad", "", "", "111111", "482913", "no"]);
@@ -738,8 +708,8 @@ fn no_request_asks_for_the_code_again() {
     assert_eq!(env.called(r#"admin {"close_pairing""#), 0);
 }
 
-/// A failed `wg show` is "not yet": the wait goes on and the next poll's
-/// handshake ends the step.
+/// A failed `wg show` poll does not end the handshake wait. A subsequent successful poll
+/// can complete it.
 #[test]
 fn a_failed_handshake_poll_is_not_yet() {
     let mut io = FakePrompt::new(&["iPad", "^C"]);
@@ -750,9 +720,8 @@ fn a_failed_handshake_poll_is_not_yet() {
     assert_eq!(env.called(&format!("handshake {KEY}")), 3);
 }
 
-/// Ctrl-C pressed while the approve request is in flight, and the approve
-/// pairs: the stop is honoured at the next question, after pairing, so the
-/// tunnel is kept.
+/// A stop received during successful approval is processed at the next question. Pairing
+/// has completed, so preserve the peer.
 #[test]
 fn a_stop_during_an_approve_that_pairs_keeps_the_tunnel() {
     let mut io = FakePrompt::new(&["iPad", "", "", "482913", "yes"]);
@@ -764,9 +733,8 @@ fn a_stop_during_an_approve_that_pairs_keeps_the_tunnel() {
     assert_eq!(said[said.len() - 3..], [G5B, G6, "Stopped."]);
 }
 
-/// On a terminal every step after the first opens on one blank line: the Enter
-/// after the last answer leaves it, and step 6 follows output with no answer
-/// between, so the walkthrough has to say it.
+/// Enter supplies the blank line before most steps. Step 6 follows output without an
+/// intervening answer, so the command must print that blank line itself.
 #[test]
 fn every_step_after_the_first_is_preceded_by_exactly_one_blank_line() {
     let mut io = FakePrompt::new(&["iPad", "", "", "482 913", "yes", FINGERPRINT]);

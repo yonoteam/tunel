@@ -1,71 +1,59 @@
 import type { ConnEvent } from '../conn.js';
 import { DISK_RESIDENT_EMERGENCY_SENTENCE, DISK_RESIDENT_UNAVAILABLE_SENTENCE, SANDBOX_UNAVAILABLE_SENTENCE } from './refusals.js';
 
-// What a `launch` event means for the app, given what it currently knows.
-// A decision function, not a fan-out: it reads context and returns what the
-// event says. `model/app-model.ts` is what acts on the answer, reaching the
-// four slices a launch touches. Kept beside the other owners rather than
-// inside the composition point, so the router holds routing and every
-// decision lives in a module that owns it.
+// Derive launch decisions here without changing slices.
+// The router in `model/app-model.ts` applies them across the four affected
+// slices, keeping policy separate from event routing.
 
-/** The `launch` arm of `ConnEvent`, reused rather than redeclared so this
- *  module cannot drift from what the connection actually emits. */
+/** The launch event type reuses the connection’s event type so launch handling cannot
+ * drift from emitted events. */
 export type LaunchEvent = Extract<ConnEvent, { kind: 'launch' }>;
 
-/** What the app knows when a launch outcome arrives. */
 export interface LaunchContext {
-  /** The browser screen is open. */
+
   browsing: boolean;
-  /** The nonce of the launch this user most recently asked for, if any. */
+  /** The nonce matches only this device’s most recently requested launch. */
   pendingNonce: string | null;
-  /** The name that launch goes by: the one typed, or the one predicted for an
-   *  empty field (`model/default-name.ts`). `null` where neither is known. */
+  /** The name is the typed name or the prediction from `model/default-name.ts`.
+   * Null means neither is available. */
   pendingName?: string | null;
 }
 
-/** What the app should do about it. Any of these fields may be set. */
+/** Several actions may be returned for one event. */
 export interface LaunchAction {
-  /** Open this model's chat. Absent means do not navigate. */
+  /** Open this resident’s chat only when supplied. */
   openModel?: string;
-  /** Show this sentence to the user. Absent means say nothing. */
+
   notice?: string;
-  /** Retire whatever the last attempt said. Set where this attempt has a
-   *  newer answer than that line and nothing of its own to say. */
+  /** This flag clears the previous attempt’s feedback when superseded without
+   * a new notice. */
   clearsNotice?: boolean;
-  /** A progress word for the browse screen the launch was asked from, and
-   *  only there: the landing carries no line for a launch under way. */
+  /** Display progress only in the browser the launch started from.
+   * The landing has no pending-launch line. */
   progress?: string;
-  /** This event settles the launch it names: the app's pending nonce should
-   *  be cleared so a later event cannot match it again. Only ever true when
-   *  the event's nonce was the pending one — a mismatched nonce settles
-   *  nothing, because it is not this launch to settle (it may belong to a
-   *  newer launch that has since superseded it). */
+  /** This flag clears the pending nonce only after a matching terminal outcome
+   * so stale or other-device events cannot settle the current launch. */
   terminal?: boolean;
 }
 
-/** A server error chain is written for a log, not a phone: it stacks context
- *  clauses and names absolute paths. The first clause is the part a person
- *  needs, and the rest is what runs off the screen. */
+/** Log error chains contain absolute paths and repeated context.
+ * Display the first clause within the phone’s text limit. */
 export function phoneSized(reason: string): string {
   const first = (reason.split(':')[0] || '').trim();
   return first.length > 0 && first.length <= 120 ? first : reason.slice(0, 120);
 }
 
-/** The busy refusal, said on its own: there is nothing about the resident in
- *  it, and asking again in a moment is the whole answer. */
+/** Busy means no resident action was attempted and retrying is possible. */
 export const LAUNCH_BUSY = 'Busy — try again.';
-/** The browse screen's word while a launch it asked for is under way. */
+
 export const LAUNCH_STARTING = 'starting…';
-/** No answer arrived, so nothing is known either way. */
+/** A missing acknowledgement establishes neither success nor refusal. */
 export const LAUNCH_UNANSWERED = 'No answer. Check the list before retrying.';
 
-/** The sentence for each closed word a launch is refused with
- *  (`proto::payload::LaunchRefusal`). Shown whole, never as a clause after
- *  "not started:", like the disk sentences. The conformance vectors hold this
- *  table against the words the server mints, in both directions.
- *
- *  Operator (second card, 11 November): "That model is no longer available.
- *  Pick another." */
+/** An unavailable model refusal tells the user to pick another model.
+ * Show launch-refusal sentences whole, like disk refusals, rather
+ * than after a "not started:" prefix. Conformance vectors check both
+ * missing and extra words against `proto::payload::LaunchRefusal`. */
 export const LAUNCH_REFUSAL_SENTENCE: Record<'model_not_offered', string> = {
   model_not_offered: 'That model is no longer available. Pick another.',
 };
@@ -73,8 +61,8 @@ export const LAUNCH_REFUSAL_SENTENCE: Record<'model_not_offered', string> = {
 const isLaunchRefusalWord = (reason: string): reason is keyof typeof LAUNCH_REFUSAL_SENTENCE =>
   Object.prototype.hasOwnProperty.call(LAUNCH_REFUSAL_SENTENCE, reason);
 
-/** A server clause made to read after "<name> not started: ": first letter
- *  lower-cased unless it opens an acronym, closing period dropped. */
+/** For a clause after "<name> not started: ", lowercase its first
+ * letter unless it starts an acronym, and omit its final period. */
 function asClause(reason: string): string {
   const text = reason.trim().replace(/\.$/, '');
   const [first = '', second = ''] = [...text];
@@ -82,7 +70,6 @@ function asClause(reason: string): string {
   return acronym ? text : first.toLowerCase() + text.slice(first.length);
 }
 
-/** The line a refused launch reads as. */
 function refusalLine(name: string | null | undefined, reason: string | undefined): string {
   if (reason === DISK_RESIDENT_EMERGENCY_SENTENCE || reason === DISK_RESIDENT_UNAVAILABLE_SENTENCE
     || reason === SANDBOX_UNAVAILABLE_SENTENCE) return reason;
@@ -93,40 +80,30 @@ function refusalLine(name: string | null | undefined, reason: string | undefined
   return said === '' ? `${who}.` : `${who}: ${asClause(said)}`;
 }
 
-/**
- * Decides what a `launch` event means for the app, given what it currently
- * knows. Pure: no DOM, no connection — so the two ways this used to go wrong
- * (a late success yanking the user out of an unrelated chat, a refusal or
- * timeout vanishing because the browser had been closed) can be pinned down
- * with plain unit tests instead of only discovered by using the app.
- */
+/** The launch policy is pure so tests can check late success without
+ * unrelated navigation, and refusals or timeouts after the browser closes. */
 export function launchOutcome(ctx: LaunchContext, e: LaunchEvent): LaunchAction {
-  // Not this user's current launch — another device's, or a stale one whose
-  // nonce has already been superseded. Nothing to say about it.
+  // Ignore superseded launches and launches from other devices.
   if (e.nonce !== ctx.pendingNonce) return {};
 
-  // Under way: whatever the last attempt said is no longer the news. The
-  // browse screen, where the tap happened, says it is starting; the landing
-  // says nothing.
+  // Replace earlier feedback with browser progress. The landing
+  // remains without a pending-launch line.
   if (e.state === 'pending') return { clearsNotice: true, progress: LAUNCH_STARTING };
 
   if (e.state === 'acknowledged' && e.result === 'started' && e.modelId) {
-    // A success says nothing: the new session is on the list, and opening it
-    // is the answer. Navigating is only safe while the browser the user
-    // launched from is still the screen they're on.
+    // The new session’s list row and opened conversation provide success
+    // feedback. Navigate only while the launching browser remains open.
     const action: LaunchAction = { clearsNotice: true, terminal: true };
     if (ctx.browsing) action.openModel = e.modelId;
     return action;
   }
 
   if (e.state === 'acknowledged') {
-    // A refusal names the resident and gives the server's reason, cut to its
-    // first clause: server errors are written for logs and stack context with
-    // absolute paths, and the rest runs off the phone screen.
+    // Limit log-oriented error chains to the first clause so paths
+    // and stacked context do not overflow the phone.
     return { notice: refusalLine(ctx.pendingName, e.reason), terminal: true };
   }
 
-  // Unacknowledged: genuinely unknown. Must not read as either a success or a
-  // refusal.
+  // Report an unacknowledged launch as unknown, never success or refusal.
   return { notice: LAUNCH_UNANSWERED, terminal: true };
 }

@@ -7,35 +7,27 @@ import { shellCacheName, DIGESTED_ASSETS } from '../src/build-id.mjs';
 
 const pwa = path.resolve(__dirname, '..');
 
-// The same bundle must always name the same cache, or every build would
-// invalidate every installed app for no reason.
+// Keep cache naming deterministic so rebuilding identical assets does not invalidate
+// installed apps.
 test('the same bundle always names the same cache', () => {
   expect(shellCacheName('abc')).toBe(shellCacheName('abc'));
 });
 
-// And a changed bundle must name a different one, which is the whole point:
-// the service worker evicts only caches whose name differs, so a new build
-// under an unchanged name is never fetched by an installed app.
+// A changed cache name triggers service-worker cache replacement. Reusing a name for
+// changed assets would leave installed apps serving old bytes.
 test('a changed bundle names a different cache', () => {
   expect(shellCacheName('abc')).not.toBe(shellCacheName('abd'));
 });
 
-// Cache names end up in the Cache Storage API and in logs; keep them boring.
+// Use a plain identifier compatible with Cache Storage names and readable in logs.
 test('the cache name is a plain identifier', () => {
   expect(shellCacheName('abc')).toMatch(/^tunel-shell-[0-9a-f]{8,}$/);
 });
 
-// The end of the chain: what the build actually emits has to agree with what
-// the bundle hashes to. A helper that is correct but wired up wrongly would
-// leave the original defect exactly in place.
-//
-// The shipped bundle now states its own id, so hashing it as it lies on disk
-// would be hashing the answer. What is hashed is the pass before the id was
-// substituted, and that pass is recoverable exactly: the two differ in nothing
-// but that one string literal, so putting the placeholder back reconstructs
-// the bytes that went into the digest. This still fails if the worker is named
-// from anything other than every digested asset — which is the defect it was
-// written for.
+// Verify build wiring, not only the naming helper. The shipped bundle embeds its id, so
+// hashing it directly would include the digest result. Replacing that literal with the
+// build placeholder reconstructs the exact pre-substitution inputs. Include every
+// digested asset to catch a worker named from only part of the bundle.
 test('the built service worker names the cache after every digested asset, not only the bundle', () => {
   execFileSync('node', ['build.mjs'], { cwd: pwa, stdio: 'pipe' });
   const sw = readFileSync(path.join(pwa, 'dist/sw.js'), 'utf8');
@@ -48,13 +40,10 @@ test('the built service worker names the cache after every digested asset, not o
   expect(shellCacheName(...inputs)).toBe(name);
 });
 
-// The header's build id is what tells "a fix that did not work" from "a fix
-// that never arrived", and reading it from `caches.keys()` names a cache that
-// *exists* — which is not the same as the bundle that is *executing*. The
-// worker fills the new cache during `install`, before any page has reloaded
-// onto it. So the bundle has to carry its own identity in its own bytes, and
-// it has to be the same identity the worker shipped alongside it, or the
-// header names one build while the cache holds another.
+// Embed identity in the executing bundle and match the adjacent worker. Reading
+// `caches.keys()` could display a newly installed cache before the page reloads onto
+// that build, misidentifying which code is running.
+// The header id distinguishes a fix that did not work from a build that never arrived.
 test('the built bundle carries the same build id as the worker it ships with', () => {
   execFileSync('node', ['build.mjs'], { cwd: pwa, stdio: 'pipe' });
   const sw = readFileSync(path.join(pwa, 'dist/sw.js'), 'utf8');
@@ -80,21 +69,17 @@ test('the production build emits and digests a standalone dictation worklet', ()
   expect(shellCacheName(...changed)).not.toBe(shellCacheName(...inputs));
 });
 
-// A hand-maintained version string is what this replaces. If one comes back,
-// it will silently take precedence over the derived name and the defect
-// returns with it.
+// A manual version string could override the derived name and prevent cache
+// invalidation for changed assets.
 test('no hand-maintained version string survives in the built worker', () => {
   execFileSync('node', ['build.mjs'], { cwd: pwa, stdio: 'pipe' });
   const sw = readFileSync(path.join(pwa, 'dist/sw.js'), 'utf8');
   expect(sw).not.toMatch(/tunel-shell-v\d+/);
 });
 
-// The whole point of hashing more than one file: an asset the worker precaches
-// but nobody added to the digest is exactly how a CSS-only deploy shipped
-// invisibly before this fix — the cache name never moved, so an installed
-// phone never re-fetched anything. This walks sw.ts's own ASSETS array so a
-// future asset added there without a matching DIGESTED_ASSETS entry fails
-// here rather than shipping silently.
+// Compare the worker's `ASSETS` with `DIGESTED_ASSETS`. A precached asset omitted from
+// the digest can change without invalidating the installed cache, as a stylesheet-only
+// deploy demonstrated.
 test('every asset the service worker precaches is covered by the digest', () => {
   const swSrc = readFileSync(path.join(pwa, 'src/sw.ts'), 'utf8');
   const match = swSrc.match(/const ASSETS = \[([^\]]*)\]/);
@@ -111,19 +96,13 @@ test('every asset the service worker precaches is covered by the digest', () => 
   }
 });
 
-// Pins the actual invariant: a stylesheet-only change — no JS change at all —
-// must move the built cache name, because the service worker serves its cache
-// cache-first and only reinstalls when the name changes. A build hashing only
-// dist/app.js would leave two such builds' sw.js byte-identical, so an
-// installed phone would never re-fetch the new CSS.
+// A stylesheet-only change must alter the cache name. Hashing only JavaScript would
+// leave the worker unchanged and its cache-first fetch path serving old CSS.
 //
-// In memory, over the real stylesheet's bytes. Proving it by writing to
-// `public/app.css`, building twice and restoring in a `finally` is how this was
-// done first: it leaves a tracked file modified for the length of two builds —
-// a file this suite's own parallel workers read — and an interrupt or an OOM
-// kill leaves it that way, with `dist/` built from it. Nothing is lost by not
-// touching it. The test above pins the built name to exactly these inputs;
-// this one pins the stylesheet's bytes being among them.
+// Change real stylesheet bytes in memory. Editing the tracked stylesheet for two builds
+// would affect parallel test readers and could leave modified input and output after
+// interruption or an OOM kill. The build-output test verifies the digest inputs, and
+// this test verifies CSS affects that digest.
 test('a change to app.css alone moves the built cache name', () => {
   const assets = Object.keys(DIGESTED_ASSETS as Record<string, string>);
   const inputs = Object.values(DIGESTED_ASSETS as Record<string, string>)
@@ -136,4 +115,45 @@ test('a change to app.css alone moves the built cache name', () => {
   );
 
   expect(shellCacheName(...withOneMoreRule)).not.toBe(shellCacheName(...inputs));
+});
+
+// The editor is a separate module the app loads only when a file is edited.
+// It must be precached and digested like the app, or an installed phone keeps
+// an old editor after a deploy, and CodeMirror must stay out of `app.js`.
+test('the build emits the editor as its own digested module and keeps CodeMirror out of the app', () => {
+  execFileSync('node', ['build.mjs'], { cwd: pwa, stdio: 'pipe' });
+  expect(DIGESTED_ASSETS['/editor.js']).toBe('dist/editor.js');
+  const editor = readFileSync(path.join(pwa, 'dist/editor.js'), 'utf8');
+  const app = readFileSync(path.join(pwa, 'dist/app.js'), 'utf8');
+  // The probe can see CodeMirror where it is bundled.
+  expect(editor).toContain('@codemirror');
+  expect(editor).toMatch(/export\s*\{[^}]*\bmountEditor\b/);
+  expect(app).not.toContain('@codemirror');
+});
+
+// The PDF viewer page, its script and pdf.js are served from the bundle at the
+// paths the server allows. pdf.js is loaded at run time, never bundled into
+// the viewer script.
+test('the build emits the PDF viewer and copies the pinned legacy pdf.js beside it', () => {
+  execFileSync('node', ['build.mjs'], { cwd: pwa, stdio: 'pipe' });
+  const pkg = JSON.parse(readFileSync(path.join(pwa, 'package.json'), 'utf8'));
+  expect(pkg.devDependencies['pdfjs-dist']).toMatch(/^\d+\.\d+\.\d+$/);
+  for (const name of ['pdf.min.mjs', 'pdf.worker.min.mjs']) {
+    const shipped = readFileSync(path.join(pwa, 'dist/pdfjs', name));
+    // The legacy build, never the modern one: the modern build calls
+    // built-ins unguarded (`Math.sumPrecise`, `Promise.withResolvers`) that
+    // the operator's iOS 18 phone lacks, and every PDF failed to open there.
+    // The legacy build bundles polyfills for them.
+    const legacy = readFileSync(path.join(pwa, 'node_modules/pdfjs-dist/legacy/build', name));
+    const modern = readFileSync(path.join(pwa, 'node_modules/pdfjs-dist/build', name));
+    expect(shipped.equals(legacy), `${name} is the legacy build`).toBe(true);
+    expect(shipped.equals(modern), `${name} is not the modern build`).toBe(false);
+  }
+  const html = readFileSync(path.join(pwa, 'dist/pdf-viewer.html'), 'utf8');
+  expect(html).toContain('<script type="module" src="/pdf-viewer.js"></script>');
+  // The viewer page's CSP allows no inline script.
+  expect(html.replace('<script type="module" src="/pdf-viewer.js"></script>', '')).not.toMatch(/<script/i);
+  const viewer = readFileSync(path.join(pwa, 'dist/pdf-viewer.js'), 'utf8');
+  expect(viewer).toContain('/pdfjs/pdf.min.mjs');
+  expect(viewer).not.toContain('pdfjs-dist');
 });

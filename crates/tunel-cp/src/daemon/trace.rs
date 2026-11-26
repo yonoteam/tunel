@@ -1,13 +1,14 @@
 //! The trace-activity map, kept apart from the rest of `Cp`.
 //!
-//! `activity` is what a resident produced since the last heartbeat registry
-//! write; `last_models` is the last activity map actually published, kept so
-//! a duplicate body does not cause the phone to redraw. Both are this type's
-//! alone. Like `Outbox` and `RegistryGate`, this type holds none of its
-//! collaborators — the outbox, the store, the registry gate, the launcher —
-//! as fields; each is a parameter on the call that needs it, so this type
-//! cannot grow to reach state a later owner (the pending-approvals map,
-//! owned by the approvals component) is meant to keep exclusively.
+//! `activity` holds each resident's output since the last heartbeat registry
+//! write. `last_models` is the last activity map actually published, kept so
+//! that an identical body is not published again and the phone does not
+//! redraw. Only this type accesses either. Like `Outbox` and `RegistryGate`,
+//! this type holds none of its collaborators (the outbox, the store, the
+//! registry gate, the launcher) as fields. Each is a parameter of the call
+//! that needs it, so this type cannot be extended to reach state that another
+//! component owns exclusively, such as the pending-approvals map of the
+//! approvals component.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -15,6 +16,7 @@ use std::sync::Mutex;
 use proto::frame::now_ms;
 use proto::link::CpToTun;
 use proto::payload::{Activity, ServerPayload as _, MODELS};
+use proto::push::PushKind;
 
 use crate::found::FoundProcess;
 use crate::registry::Registry;
@@ -24,112 +26,113 @@ use super::outbox::Outbox;
 use super::registry_gate::RegistryGate;
 
 pub(crate) struct Trace {
-    /// Activity batched between heartbeat registry writes.
+    /// Each resident's latest trace time and disk bytes, collected between
+    /// heartbeat registry writes.
     activity: Mutex<HashMap<String, (u64, u64)>>,
-    /// Last published activity map, used to suppress redraw-causing duplicates.
+    /// The last published activity map, compared against so an identical map
+    /// is not published again and does not cause a redraw.
     last_models: Mutex<Option<Activity>>,
     disk_warnings: Mutex<Vec<proto::payload::DiskWarning>>,
-    /// The last thing each shim said about how full its harness's context is.
+    /// Each shim's latest report of how full its harness's context is.
     ///
-    /// Held here rather than in the registry, and in memory rather than on
-    /// disk, for two separate reasons. The registry is rewritten whenever it
-    /// changes and this number moves every turn — that file is what the stop
-    /// path needs to be able to load, and rewriting it that often is a risk
-    /// taken for a gauge. And a reading that survived a restart would be a
-    /// stale number presented as current: after a restart nothing has reported
-    /// yet, and "not reported" is the true answer.
+    /// It is held here rather than in the registry, and in memory rather than
+    /// on disk, for two separate reasons. The registry file is rewritten on
+    /// every change, and this number changes every turn. The stop path must
+    /// be able to load that file, and rewriting it that often is a risk to
+    /// take for a gauge. And a reading kept across a restart would be a stale
+    /// number shown as current: after a restart no shim has reported yet, and
+    /// "not reported" is the true answer.
     ///
-    /// It lives on `Trace` specifically because
-    /// [`Trace::publish_models_if_changed`] is the one funnel *both* map
-    /// composition sites pass through — the heartbeat's and
-    /// [`Trace::publish_models_now`]'s. Merging anywhere else would leave one
-    /// path publishing rows without the reading, and since publication compares
-    /// bytes, an approval landing would flip every gauge to a dash and the next
-    /// tick would flip it back.
+    /// It is on `Trace` because [`Trace::publish_models_if_changed`] is the
+    /// one function that *both* places composing the map call: the heartbeat
+    /// and [`Trace::publish_models_now`]. Merging the reading anywhere else
+    /// would leave one path publishing rows without it, and because
+    /// publication compares maps, each approval arriving would switch every
+    /// gauge to a dash and the next tick would switch it back.
     context: Mutex<HashMap<String, ContextReading>>,
-    /// The last thing each shim said about which model its harness is running
-    /// and which it offers.
+    /// Each shim's latest report of the model its harness is running and the
+    /// models it offers.
     ///
-    /// **The reported model, which is not the chosen one.** What the operator
-    /// picked is durable and lives on the resident's registry record, because
-    /// it has to survive a stop and be re-applied on every relaunch. This is
-    /// the harness's own account of itself, and it is held here for the reasons
-    /// [`Trace::context`] is held here: it moves without the registry moving,
-    /// and a value that survived a restart would be a stale name presented as
-    /// current when the true answer is that nothing has reported yet. A shim
-    /// re-states it after every reconnect, so the gap closes by itself.
+    /// **This is the reported model, not the chosen one.** The operator's
+    /// choice is durable and stored on the resident's registry record, because
+    /// it must persist across a stop and be applied again on every relaunch.
+    /// This is the harness's own report, held here for the same reasons as
+    /// [`Trace::context`]: it changes without the registry changing, and a
+    /// value kept across a restart would be a stale name shown as current
+    /// when the true answer is that no shim has reported yet. A shim reports
+    /// again after every reconnect, so the value is restored without action.
     ///
-    /// On `Trace` for the same reason again: [`Trace::publish_models_if_changed`]
-    /// is the one funnel both map composition sites pass through, and a merge
-    /// at either site instead would leave the other publishing rows with no
-    /// model at all.
+    /// It is on `Trace` for the same reason as [`Trace::context`]:
+    /// [`Trace::publish_models_if_changed`] is the one function both places
+    /// composing the map call, and a merge at either place instead would
+    /// leave the other publishing rows with no model.
     harness_models: Mutex<HashMap<String, HarnessModelReport>>,
-    /// Residents this process has ordered a kill for and not yet seen through.
+    /// Residents for which this process has ordered a kill that has not yet
+    /// finished.
     ///
-    /// **Not a lifecycle state, and it must never become one.** The states are
-    /// what the record on disk says, and the one thing a record must not claim
-    /// is that a resident is on its way down: nothing could take that claim
-    /// back if the process holding the kill died inside it, and a row stuck
-    /// mid-kill is refused by every control the phone has. This is a fact
-    /// about *this process* — it is written here, it is read on the way to the
-    /// wire, and it disappears with the process, which is exactly the lifetime
-    /// the claim is good for.
+    /// **This is not a lifecycle state, and it must never become one.** The
+    /// states are what the record on disk says, and a record must never claim
+    /// that a resident is being stopped: if the process running the kill died
+    /// during it, nothing would clear that claim, and every control on the
+    /// phone refuses a row stuck in the middle of a kill. This set describes
+    /// *this process*. It is written here, read when the map is published,
+    /// and lost when the process exits, which is exactly how long the claim
+    /// is true.
     ///
-    /// On `Trace` for the reason [`Trace::context`] is: the merge happens
-    /// inside [`Trace::publish_models_if_changed`], the one funnel both map
-    /// composition sites pass through, so neither site can publish a row that
-    /// forgot to say a kill was running.
+    /// It is on `Trace` for the same reason as [`Trace::context`]: the merge
+    /// happens inside [`Trace::publish_models_if_changed`], the one function
+    /// both places composing the map call, so neither can publish a row that
+    /// omits a running kill.
     kills_in_flight: Mutex<HashSet<String>>,
-    /// What is holding a stop up, for the residents where this side has
-    /// positively seen something holding one up.
+    /// The operator-facing reason a stop is delayed, for residents where the
+    /// sweep has observed a delay.
     ///
-    /// Written by the sweep, which is the only thing that looks: a unit still
-    /// `deactivating` long after the signal is a unit whose processes are
-    /// still there. Never written from the mere fact that a stop was asked
-    /// for — almost every stop is over in well under a second, and a sentence
-    /// on every one of them is a sentence nobody reads.
+    /// Only the sweep writes it, because only the sweep checks: a unit still
+    /// `deactivating` long after the signal still has processes running. It
+    /// is never written merely because a stop was requested. Almost every
+    /// stop finishes in well under a second, and a sentence on every one of
+    /// them would be ignored.
     settling: Mutex<HashMap<String, String>>,
     /// The Claude Code processes the last scan found in each running
     /// resident's unit, by owner.
     ///
-    /// In memory and nowhere else: a found process is not a resident, and the
-    /// registry refuses to hold one. Rebuilt whole by every scan, so a process
-    /// that exited is gone from here at the next one.
+    /// It is held only in memory, because a found process is not a resident
+    /// and the registry refuses to hold one. Every scan rebuilds it whole, so
+    /// a process that exited is removed at the next scan.
     ///
-    /// On `Trace` for the reason [`Trace::context`] is: the rows are folded in
-    /// inside [`Trace::publish_models_if_changed`], the one funnel both map
-    /// composition sites pass through, so neither can publish a map that
-    /// forgot them — an approval landing would otherwise remove every found
-    /// row and the next tick put them back.
+    /// It is on `Trace` for the same reason as [`Trace::context`]: the rows
+    /// are added inside [`Trace::publish_models_if_changed`], the one function
+    /// both places composing the map call, so neither can publish a map
+    /// without them. Otherwise each approval arriving would remove every found
+    /// row and the next tick would add them back.
     found: Mutex<BTreeMap<String, Vec<FoundProcess>>>,
 }
 
-/// What a shim last reported about its harness's model.
+/// A shim's latest report about its harness's model.
 ///
-/// The two facts arrive together and are kept together, because neither is
-/// useful alone: a picker cannot draw a row per model from a value carrying
-/// only the current one, and a current model with nothing to change it to is a
-/// name and no choice.
+/// The two fields arrive together and are kept together, because neither is
+/// useful alone. A picker cannot draw a row per model from the current model
+/// alone, and a current model with no alternatives offers no choice.
 ///
-/// `harness_model` is `None` where the harness has not named one. That stays
-/// distinguishable from any name, because the screen explains it in its own
-/// sentence — the same distinction a context reading with no window draws.
+/// `harness_model` is `None` when the harness has not named a model. That
+/// stays distinct from every name, because the screen explains it with its
+/// own sentence, as it does for a context reading with no window size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HarnessModelReport {
     pub(crate) harness_model: Option<String>,
-    /// In the harness's own vocabulary, unmapped. Empty and absent mean the
-    /// same thing to everything downstream — there is nothing to offer — so an
-    /// empty list never reaches a row, and the control plane refuses a switch
-    /// against it exactly as it refuses one against no report at all.
+    /// Model names in the harness's own vocabulary, not translated. Every
+    /// consumer treats an empty list as absent (nothing to offer), so an empty
+    /// list never reaches a row, and the control plane refuses a switch
+    /// against it exactly as it refuses one with no report.
     pub(crate) available: Vec<String>,
 }
 
-/// What a shim last reported about its harness's context.
+/// A shim's latest report about its harness's context.
 ///
-/// `window` and `pct` are optional together: a harness can say what it has used
-/// without saying how large its window is, and there is then no percentage.
-/// That has to stay distinguishable from a resident that never reported at all,
-/// because the two are explained to the operator with different sentences.
+/// `window` and `pct` are both present or both absent. A harness can report
+/// what it has used without reporting its window size, and then there is no
+/// percentage. That case must stay distinct from a resident that never
+/// reported, because the operator is shown a different sentence for each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ContextReading {
     pub(crate) used: u64,
@@ -152,7 +155,8 @@ impl Trace {
         }
     }
 
-    /// Records that a model is producing output, without touching the file.
+    /// Records that a resident produced output, without writing the registry
+    /// file. `fold_activity` writes it later.
     fn note_activity(&self, model_id: &str, ts: u64, disk_bytes: u64) {
         self.activity
             .lock()
@@ -160,49 +164,57 @@ impl Trace {
             .insert(model_id.to_string(), (ts, disk_bytes));
     }
 
-    /// Queues a capped push notification. `Some(model_id)` targets devices
-    /// opted into that session; `None` reports a server-wide failure to all.
-    pub(crate) fn notify(&self, outbox: &Outbox, model_id: Option<&str>, kind: &str) {
+    /// Queues a push notification in the capped outbox, where a push is a
+    /// must-keep message.
+    /// `Some(model_id)` targets the devices opted into that session, and
+    /// `None` reports a server-wide failure to every device.
+    pub(crate) fn notify(&self, outbox: &Outbox, model_id: Option<&str>, kind: PushKind) {
         outbox.queue(CpToTun::Notify {
             device_id: None,
             model_id: model_id.map(|s| s.to_string()),
-            kind: kind.to_string(),
+            kind: kind.into(),
         });
     }
 
-    /// Persists one harness record. Failure enters a best-effort stop path
-    /// because the resident must not continue acting without durable trace;
-    /// registry lookup or stop failure can still leave it live.
-    pub(crate) fn record_trace(
+    /// Persists one harness record. On failure it calls `on_store_failure`,
+    /// a best-effort stop, because the resident must not continue acting
+    /// without a durable trace. A failed registry lookup or stop can still
+    /// leave the resident running. The stop's result is returned beside the
+    /// store's error, so a caller with more work to do can distinguish a
+    /// confirmed stop from an unconfirmed one.
+    pub(crate) fn record_trace<R>(
         &self,
         outbox: &Outbox,
         store: &TraceStore,
         model_id: &str,
         record: serde_json::Value,
-        on_store_failure: impl FnOnce(),
-    ) -> anyhow::Result<()> {
+        on_store_failure: impl FnOnce() -> R,
+    ) -> Result<(), (anyhow::Error, R)> {
         let channel = format!("trace/{model_id}");
         if let Err(e) = outbox.publish(
             store,
             super::frame(&channel, Some(model_id), "trace", record),
         ) {
-            // A confirmed kill is what the machine is told; it decides what the
-            // record becomes. An unconfirmed one says nothing about liveness
-            // and moves nothing. The store-failure alert still fires.
+            // A confirmed kill is applied to the lifecycle and decides the
+            // record's next state. An unconfirmed kill proves nothing about
+            // liveness and changes no state. The store-failure notification
+            // is sent either way.
             //
-            // The mark that kill owes the trace is left for the reconciliation
-            // pass rather than drained here. This branch is reached only
-            // because the store just refused a write, so writing the mark now
-            // would almost certainly fail too — and by the time the pass comes
-            // round, either the store is working and the mark lands, or it is
-            // not and nothing was going to help.
-            on_store_failure();
-            // The store is shared, so failure is server-wide rather than
-            // scoped to this session's notification opt-ins.
-            self.notify(outbox, None, "trace_store_failed");
-            return Err(e);
+            // The kill's pending trace mark is left for the reconciliation pass
+            // rather than drained here. This branch runs only because the
+            // store just refused a write, so writing the mark now would almost
+            // certainly fail too. By the time the pass runs, either the store
+            // works and the mark is appended, or it does not and an earlier
+            // attempt would not have succeeded either.
+            let stopped = on_store_failure();
+            // The store is shared, so the failure is server-wide and the
+            // notification goes to every device, not only those opted into
+            // this session.
+            self.notify(outbox, None, PushKind::TraceStoreFailed);
+            return Err((e, stopped));
         }
-        // Only durable trace counts as activity; failure takes the stop path above.
+        // Only a durably stored record counts as activity. A failed write
+        // takes the stop path above.
         self.note_activity(model_id, now_ms(), store.disk_bytes(&channel));
         Ok(())
     }
@@ -211,21 +223,20 @@ impl Trace {
     /// store and outbox `record_trace` uses, but without its escalation to a
     /// kill on failure.
     ///
-    /// That escalation exists for the harness's own output: a resident that
-    /// cannot be traced must not go on acting unwatched. A marker saying what
-    /// happened to the *session* — the lifecycle marks a transition owed the
-    /// trace, drained from the registry by `Cp::drain_owed` — is not that: the
-    /// harness whose safety `record_trace` protects did not produce it, and
-    /// nothing about how closely it is watched depends on whether this footnote
-    /// about it exists. A pick-up's mark in particular is written the moment a
-    /// *just-relaunched* resident's shim first speaks; killing that resident
-    /// because a footnote about its own relaunch could not be written would be
-    /// a strictly worse outcome than the footnote's absence.
+    /// The kill applies to the harness's own output: a resident whose output
+    /// cannot be recorded must not continue acting unobserved. A marker about
+    /// the *session* (a lifecycle mark recorded by a transition and appended
+    /// from the registry by `Cp::drain_owed`) is different. The harness did
+    /// not produce it, and whether the harness is observed does not depend on
+    /// it. A pick-up's mark in particular is written when a *just-relaunched*
+    /// resident's shim sends its first message. Killing that resident because
+    /// a note about its own relaunch could not be written would be strictly
+    /// worse than the note's absence.
     ///
-    /// Still notifies on failure. The store is shared, so an operator
-    /// watching any session deserves to know it is in trouble — the same
-    /// alert `record_trace` raises, on the same condition, just without the
-    /// half of its response that only makes sense for a harness's own words.
+    /// It still notifies on failure. The store is shared, so an operator
+    /// watching any session needs to know the store is failing. It is the
+    /// same notification `record_trace` sends on the same condition, without
+    /// the kill, which applies only to a harness's own output.
     pub(crate) fn record_marker(
         &self,
         outbox: &Outbox,
@@ -243,27 +254,19 @@ impl Trace {
                 error = %e,
                 "a handoff-boundary marker could not be recorded in the trace"
             );
-            self.notify(outbox, None, "trace_store_failed");
+            self.notify(outbox, None, PushKind::TraceStoreFailed);
             return Err(e);
         }
         self.note_activity(model_id, now_ms(), store.disk_bytes(&channel));
         Ok(())
     }
 
-    /// Publishes only changed activity maps. The durable last map still serves
-    /// later subscribers, while duplicate frames would cause needless redraws.
+    /// Records a shim's report of how full its harness's context is.
     ///
-    /// The comparison is on the map rather than on its bytes, which says the
-    /// same thing: [`Activity`] serializes as a function of its own fields, so
-    /// two equal maps write equal bytes and two different ones cannot write
-    /// the same. What it no longer permits is a caller handing this a body
-    /// that is not an activity map at all.
-    /// Records what a shim said about how full its harness's context is.
-    ///
-    /// Folded and never published from here. At least one harness emits its
-    /// notification several times inside a single turn, and a publish apiece
-    /// would put a control frame on the wire for every model request a resident
-    /// makes. The heartbeat that already publishes the map picks this up.
+    /// The reading is stored and never published from here. At least one
+    /// harness sends its notification several times in a single turn, and a
+    /// publish for each would send a control frame for every model request a
+    /// resident makes. The next heartbeat publishes the map with the reading.
     pub(crate) fn note_context_usage(&self, model_id: &str, reading: ContextReading) {
         self.context
             .lock()
@@ -271,8 +274,8 @@ impl Trace {
             .insert(model_id.to_string(), reading);
     }
 
-    /// Drops a resident's reading, so an id reused after a removal cannot
-    /// inherit the number the previous occupant left behind.
+    /// Drops a resident's reading, so an id reused after a removal does not
+    /// show the reading of the previous resident with that id.
     pub(crate) fn forget_context_usage(&self, model_id: &str) {
         self.context
             .lock()
@@ -280,17 +283,16 @@ impl Trace {
             .remove(model_id);
     }
 
-    /// Records what a shim said about which model its harness runs, and says
-    /// whether that changed anything.
+    /// Records a shim's report of the model its harness runs, and returns
+    /// whether the report changed anything.
     ///
-    /// The answer is what decides whether the map is published. Unlike a
-    /// context reading, which is folded and left for the next heartbeat, this
-    /// one is on screen twice over — the session's own banner and the row in
-    /// the list — so the operator would otherwise watch a switch they asked for
-    /// take up to a whole heartbeat interval to appear. And unlike a context
-    /// reading, it does not move every turn: one harness re-reports the same
-    /// name on each of them, so the common report changes nothing and this
-    /// answers `false`.
+    /// The return value decides whether the map is published at once. Unlike
+    /// a context reading, which waits for the next heartbeat, this report is
+    /// shown in two places (the session's banner and its row in the list), so
+    /// otherwise a switch the operator requested could take up to a whole
+    /// heartbeat interval to appear. Also unlike a context reading, it does
+    /// not change every turn: one harness reports the same name every turn,
+    /// so the usual report changes nothing and this returns `false`.
     pub(crate) fn note_harness_model(&self, model_id: &str, report: HarnessModelReport) -> bool {
         let mut held = self.harness_models.lock().expect("harness models");
         if held.get(model_id) == Some(&report) {
@@ -300,14 +302,14 @@ impl Trace {
         true
     }
 
-    /// Which models a resident said it offers, or `None` where it has said
-    /// nothing.
+    /// Returns the models a resident reported it offers, or `None` when it has
+    /// reported none.
     ///
-    /// The two are a single answer here on purpose: a resident that reported an
-    /// empty list is offering nothing to switch to, which is the same fact for
-    /// a caller as a resident that has not reported. Both refuse, and the
-    /// operator is told the session has not said which models it offers —
-    /// which is true of either.
+    /// An empty list and no report give the same `None` on purpose. A
+    /// resident that reported an empty list offers nothing to switch to, which
+    /// for a caller is the same fact as no report. A switch is refused in both
+    /// cases, and the operator is told the session has not reported which
+    /// models it offers, which is true of either.
     pub(crate) fn offered_harness_models(&self, model_id: &str) -> Option<Vec<String>> {
         self.harness_models
             .lock()
@@ -317,11 +319,11 @@ impl Trace {
             .map(|r| r.available.clone())
     }
 
-    /// Drops a resident's reported model, for the reason
-    /// [`Trace::forget_context_usage`] drops its reading: ids are derived from
-    /// the folder, so a session started again in the same place takes the same
-    /// id, and a name left behind would be the previous occupant's model shown
-    /// against a conversation that has not reported one.
+    /// Drops a resident's reported model, for the same reason
+    /// [`Trace::forget_context_usage`] drops its reading. Ids are derived from
+    /// the folder, so a session started again in the same folder gets the
+    /// same id, and a stale name would show the previous resident's model on
+    /// a conversation that has not reported one.
     pub(crate) fn forget_harness_model(&self, model_id: &str) {
         self.harness_models
             .lock()
@@ -329,19 +331,19 @@ impl Trace {
             .remove(model_id);
     }
 
-    /// Puts the reported models onto rows the registry built without them.
+    /// Adds the reported models to rows the registry built without them.
     ///
-    /// Applied inside the publish funnel, for the reason
-    /// [`Trace::with_context_readings`] is: at either composition site instead,
-    /// whichever site was forgotten would publish rows naming no model, and
-    /// since publication compares bytes an approval landing would empty every
-    /// banner and the next tick would fill it back in.
+    /// It runs inside `publish_models_if_changed`, for the same reason as
+    /// [`Trace::with_context_readings`]. At the two places composing the map
+    /// instead, whichever place lacked it would publish rows naming no model,
+    /// and because publication compares maps, each approval arriving would
+    /// empty every banner and the next tick would fill it again.
     ///
-    /// An empty offered list is left off the row rather than sent as an empty
-    /// one. Absent is what the phone reads as "not reported", and a sheet drawn
-    /// from an empty list is a picker with nothing in it and no sentence saying
-    /// why — the same screen an old shim produces, reached by a different route
-    /// and explained by the same words.
+    /// An empty offered list is omitted from the row rather than sent empty.
+    /// The phone reads an absent list as "not reported", while a sheet drawn
+    /// from an empty list is a picker with no entries and no explanation.
+    /// Omitting it gives the same screen and sentence as a shim too old to
+    /// report models.
     fn with_harness_models(&self, mut map: Activity) -> Activity {
         let reported = self.harness_models.lock().expect("harness models");
         for row in &mut map.models {
@@ -356,9 +358,9 @@ impl Trace {
         map
     }
 
-    /// Notes that a kill for this resident has been ordered and not yet
-    /// settled. Paired with [`Trace::kill_finished`] by a guard, so a caller
-    /// cannot leave the mark behind on an early return.
+    /// Records that a kill for this resident has been ordered and has not yet
+    /// finished. A guard pairs it with [`Trace::kill_finished`], so a caller
+    /// cannot leave the mark set on an early return.
     pub(crate) fn kill_started(&self, model_id: &str) {
         self.kills_in_flight
             .lock()
@@ -366,10 +368,10 @@ impl Trace {
             .insert(model_id.to_string());
     }
 
-    /// Strikes the mark off, whatever the kill's outcome was. Both a confirmed
-    /// death and a failure end the *stop*, and the row then says what the
-    /// record says: a failure that went on drawing `Stopping…` would leave the
-    /// operator waiting on something that is no longer happening.
+    /// Clears the mark, whatever the kill's outcome. Both a confirmed end and a
+    /// failure end the *stop*, and the row then shows the record's state. A
+    /// failure that kept showing `Stopping…` would leave the operator waiting
+    /// for something that is no longer happening.
     pub(crate) fn kill_finished(&self, model_id: &str) {
         self.kills_in_flight
             .lock()
@@ -377,8 +379,8 @@ impl Trace {
             .remove(model_id);
     }
 
-    /// Records that this resident's unit is taking its time to die, in the
-    /// words the operator is shown.
+    /// Records that this resident's unit is slow to stop, as the sentence the
+    /// operator is shown.
     pub(crate) fn note_settling(&self, model_id: &str, note: &str) {
         self.settling
             .lock()
@@ -386,29 +388,27 @@ impl Trace {
             .insert(model_id.to_string(), note.to_string());
     }
 
-    /// Drops the note, for a unit that has finished dying or a record that is
-    /// no longer there. Ids are derived from the folder, so a session started
-    /// again in the same place takes the same id, and a note left behind would
-    /// be the previous occupant's difficulty shown against a resident that is
-    /// coming up.
+    /// Drops the note, for a unit that has finished stopping or a record that
+    /// no longer exists. Ids are derived from the folder, so a session started
+    /// again in the same folder gets the same id, and a stale note would show
+    /// the previous resident's delay on a resident that is starting.
     pub(crate) fn clear_settling(&self, model_id: &str) {
         self.settling.lock().expect("settling").remove(model_id);
     }
 
-    /// Puts the stop marks onto rows the registry built without them.
+    /// Adds the stop marks to rows the registry built without them.
     ///
-    /// Applied inside the publish funnel for the reason
-    /// [`Trace::with_context_readings`] is, and with one more of its own: the
-    /// two composition sites are the heartbeat's and
-    /// [`Trace::publish_models_now`]'s, and the second is what an approval
-    /// landing goes through — so a merge at the call sites would flip every
-    /// row's `Stopping…` off and on again as unrelated news arrived.
+    /// It runs inside `publish_models_if_changed` for the same reason as
+    /// [`Trace::with_context_readings`]. The two places composing the map are
+    /// the heartbeat and [`Trace::publish_models_now`], and an arriving
+    /// approval goes through the second, so a merge at the call sites would
+    /// switch every row's `Stopping…` off and on again on unrelated updates.
     ///
-    /// A resident the sweep found settling is `stopping` too, even where this
-    /// process ordered no kill. The sweep watched the unit go `deactivating`,
-    /// which is first-hand evidence that something is stopping it; a note
-    /// under a `Running` pill would be a sentence about a stop beside a label
-    /// saying there is not one.
+    /// A resident the sweep found slow to stop is also marked `stopping`, even
+    /// when this process ordered no kill. The sweep observed the unit in
+    /// `deactivating`, which directly shows that something is stopping it. A
+    /// delay note under a `Running` label would describe a stop beside a label
+    /// stating there is none.
     fn with_stop_marks(&self, mut map: Activity) -> Activity {
         let killing = self.kills_in_flight.lock().expect("kills in flight");
         let settling = self.settling.lock().expect("settling");
@@ -420,10 +420,11 @@ impl Trace {
         map
     }
 
-    /// Puts the readings onto rows the registry built without them.
+    /// Adds the context readings to rows the registry built without them.
     ///
-    /// Applied inside the publish funnel rather than at either composition
-    /// site, so neither can forget it — see the field's own comment.
+    /// It runs inside `publish_models_if_changed` rather than at either place
+    /// composing the map, so neither can omit it (see the `context` field's
+    /// doc comment).
     fn with_context_readings(&self, mut map: Activity) -> Activity {
         let readings = self.context.lock().expect("context readings");
         for row in &mut map.models {
@@ -437,9 +438,9 @@ impl Trace {
         map
     }
 
-    /// Replaces the found-process list with what a scan just saw, and says
-    /// whether that changed anything. Owners with nothing found are not kept,
-    /// so "nothing found" has one spelling.
+    /// Replaces the found-process list with a scan's result, and returns
+    /// whether that changed anything. Owners with no found process are not
+    /// kept, so "nothing found" has one representation.
     pub(crate) fn note_found(&self, mut owner_lists: BTreeMap<String, Vec<FoundProcess>>) -> bool {
         owner_lists.retain(|_, list| !list.is_empty());
         let mut held = self.found.lock().expect("found processes");
@@ -450,8 +451,8 @@ impl Trace {
         true
     }
 
-    /// What the last scan read for one found process, named by its owner, pid
-    /// and start time together.
+    /// Returns what the last scan read for one found process, identified by
+    /// its owner, pid and start time together.
     pub(crate) fn found_entry(
         &self,
         owner: &str,
@@ -470,10 +471,11 @@ impl Trace {
     /// Adds a row for each found process, under its owner's row, for owners
     /// whose row says `running`.
     ///
-    /// The owner filter is here and not only in the scan: the list can be a
-    /// whole sweep old, and a resident stopped since must not go on showing a
-    /// process its own stop killed. Applied inside the publish funnel, for the
-    /// reason [`Trace::with_context_readings`] is.
+    /// The owner filter is applied here as well as in the scan, because the
+    /// list can be a whole sweep interval old, and a resident stopped since
+    /// must not keep showing a process its own stop killed. It runs inside
+    /// `publish_models_if_changed`, for the same reason as
+    /// [`Trace::with_context_readings`].
     fn with_found_processes(&self, mut map: Activity) -> Activity {
         let found = self.found.lock().expect("found processes");
         let mut rows = Vec::new();
@@ -492,6 +494,11 @@ impl Trace {
         map
     }
 
+    // Publishes the map only when it differs from the last published one.
+    // The last map stays in the store for later subscribers, and an identical
+    // frame would only cause a redraw. The comparison is on the `Activity`
+    // value rather than its bytes, which is equivalent because `Activity`
+    // serializes as a function of its fields alone.
     pub(crate) fn publish_models_if_changed(
         &self,
         outbox: &Outbox,
@@ -506,7 +513,8 @@ impl Trace {
             return Ok(false);
         }
         outbox.publish(store, super::frame("control", None, MODELS, map.to_body()))?;
-        // Remember only successful publication so failure retries next tick.
+        // Only a successful publication is remembered, so a failed one is
+        // retried on the next tick.
         *self.last_models.lock().expect("last models") = Some(map);
         Ok(true)
     }
@@ -515,22 +523,23 @@ impl Trace {
         *self.disk_warnings.lock().expect("disk warnings") = warnings;
     }
 
-    /// Forces the next map onto a fresh link, whose tunnel has no prior state.
+    /// Makes the next map publish even if unchanged, for a new link whose
+    /// `tunneld` holds no earlier map.
     pub(crate) fn forget_published_models(&self) {
         *self.last_models.lock().expect("last models") = None;
     }
 
-    /// Folds in how many requests each resident is blocked on, so a session
-    /// waiting fifteen minutes on a person is not indistinguishable on the map
-    /// from one that is only thinking. Omitted per row rather than sent as
-    /// zero — the overwhelmingly common case — so an unrelated change to any
-    /// other resident does not touch every other row's body and defeat
+    /// Adds the number of requests each resident is blocked on, so the map
+    /// distinguishes a session waiting a long time for the operator from one
+    /// that is working. The field is omitted on a row with no requests rather
+    /// than sent as zero, which is by far the most common case, so a change to
+    /// one resident does not change every other row and defeat
     /// `publish_models_if_changed`'s comparison.
     ///
-    /// Takes the counts already tallied rather than the pending-approvals map
-    /// itself: that map belongs to a different owner, and this type learning
-    /// its shape is exactly what the collaborators-as-parameters discipline
-    /// above is meant to prevent.
+    /// It takes the counts already computed rather than the pending-approvals
+    /// map itself, because that map belongs to another component, and this
+    /// type depending on its structure is what passing collaborators as
+    /// parameters (see the module doc) is meant to prevent.
     pub(crate) fn with_pending_approval_counts(
         &self,
         mut map: Activity,
@@ -545,9 +554,9 @@ impl Trace {
         map
     }
 
-    /// Publishes the activity map right away rather than waiting for the next
-    /// heartbeat tick, for a change the phone should not sit on for up to a
-    /// whole interval: a request landing on a resident's row, or leaving it.
+    /// Publishes the activity map at once rather than at the next heartbeat
+    /// tick, for a change the phone should not wait up to a whole interval
+    /// for: a request added to or removed from a resident's row.
     pub(crate) fn publish_models_now(
         &self,
         outbox: &Outbox,
@@ -571,11 +580,11 @@ impl Trace {
         }
     }
 
-    /// Persists observed activity and clears only observations successfully
-    /// saved. Takes `&mut Registry` rather than running the transaction
-    /// itself: both call sites already run inside one, opened over a hoisted
+    /// Persists the collected activity and clears only the entries that were
+    /// saved. It takes `&mut Registry` rather than opening the transaction,
+    /// because both callers already run inside one, opened after binding
     /// `let trace = &self.trace;` so the closure they pass to
-    /// `RegistryGate::with`/`try_with` never has to name `self`.
+    /// `RegistryGate::with` or `try_with` never names `self`.
     pub(crate) fn fold_activity(&self, registry: &mut Registry) -> anyhow::Result<()> {
         let seen: Vec<(String, u64, u64)> = {
             let map = self.activity.lock().expect("activity");
@@ -589,8 +598,8 @@ impl Trace {
         registry.apply_activity(&seen)?;
         let mut map = self.activity.lock().expect("activity");
         for (id, ts, bytes) in seen {
-            // A trace that landed while the save was in flight leaves a newer
-            // value behind; only what was actually written is cleared.
+            // A record stored during the save leaves a newer value in the map.
+            // Only the values that were written are cleared.
             if map.get(&id) == Some(&(ts, bytes)) {
                 map.remove(&id);
             }
@@ -604,9 +613,8 @@ mod tests {
     use super::*;
     use crate::registry::{ResidentRecord, ResidentState};
 
-    /// A record with every field an observation-folding test does not care
-    /// about set to an obviously-inert value, the way `tests/registry.rs`'s
-    /// own `rec` helper does for the same reason.
+    /// A record with every field the activity-folding tests do not check set
+    /// to an inert value, as the `rec` helper in `tests/registry.rs` does.
     fn rec(model_id: &str) -> ResidentRecord {
         ResidentRecord {
             model_id: model_id.to_string(),
@@ -639,15 +647,14 @@ mod tests {
         }
     }
 
-    /// Mutation coverage for `fold_activity`'s registry write. `last_trace_ts`
-    /// and `disk_bytes` are what the rest of this codebase uses to tell an
-    /// abandoned resident from a working one, and this fold is the only place
-    /// either is ever written — `apply_activity` on `Registry` is exercised
-    /// directly by `tests/registry.rs`, but nothing there goes through
-    /// `Trace`, and nothing that does goes through `Trace` ever reads these
+    /// Checks `fold_activity`'s registry write. The rest of the code uses
+    /// `last_trace_ts` and `disk_bytes` to tell an abandoned resident from a
+    /// working one, and this fold is the only writer of either.
+    /// `tests/registry.rs` calls `Registry::apply_activity` directly but never
+    /// goes through `Trace`, and no test that goes through `Trace` reads these
     /// two fields back. A version of this function that skips
     /// `registry.apply_activity(&seen)` still returns `Ok(())`, still clears
-    /// its in-memory batch as though the save had landed, and previously left
+    /// its in-memory batch as though the save had succeeded, and previously left
     /// every test in this crate green.
     #[test]
     fn fold_activity_writes_last_trace_ts_and_disk_bytes_to_the_registry() {
@@ -673,13 +680,12 @@ mod tests {
     /// The count is folded into the map's own type, on the row it belongs to,
     /// and onto no other row.
     ///
-    /// Both halves matter and the second is the one that has to be checked
-    /// here rather than in an integration test: the field is omitted where
-    /// there is nothing to say — sending a zero everywhere would make an
-    /// unrelated change to any one resident rewrite every other row's bytes,
-    /// and the map is published only when its bytes change. A row that grew a
-    /// zero would publish a map on every tick, which on the phone is a redraw
-    /// under the operator's fingers.
+    /// Both halves matter, and the second must be checked here rather than in
+    /// an integration test. The field is omitted on rows with no requests,
+    /// because sending a zero everywhere would make a change to one resident
+    /// change every other row, and the map is published only when it changes.
+    /// Rows that carried a zero would cause a publish on every tick, which on
+    /// the phone is a redraw while the operator is touching the screen.
     #[test]
     fn a_pending_request_is_counted_onto_its_own_row_and_no_other() {
         use proto::payload::{Activity, ModelRow, ServerPayload as _};

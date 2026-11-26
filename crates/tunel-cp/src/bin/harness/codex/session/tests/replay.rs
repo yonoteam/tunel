@@ -1,14 +1,14 @@
-//! the replay matrix: captured app-server events through the real Session
+//! The replay matrix: captured app-server events run through the real `Session`.
 
 use super::*;
 //
-// Each fixture is Codex's own notifications for one Step 1 case
-// (`tests/fixtures/subagents/codex/`): unsuffixed names were captured on
-// 0.162.1, `-0.163.0` names on 0.163.0. Both stay, because stored records
-// were written by the older version. `large-child` is a 0.163.0 child whose
-// edits and command output exceed the frame size, cut to the records the
-// tests below use. The expected children are read out
-// of the same records by a separate, simpler reading than the shim's.
+// Each fixture in `tests/fixtures/subagents/codex/` holds the notifications
+// Codex emitted for one sub-agent scenario. Unsuffixed names were captured on
+// 0.162.1 and `-0.163.0` names on 0.163.0. Both versions are kept because
+// stored records were written by the older version. The capture `large-child` is a
+// 0.163.0 child whose edits and command output exceed the frame size, cut to
+// the records these tests use. The expected children are computed from the
+// same records by `announced`, a simpler reading independent of the shim's.
 
 fn codex_fixture(name: &str) -> Vec<Value> {
     let path = format!(
@@ -31,30 +31,86 @@ fn owner_thread(records: &[Value]) -> String {
         .to_owned()
 }
 
-/// Each announced child, its spawner (`None` the owner) and its last kind.
+/// Returns the state of the daemon's row for a child after `reported`
+/// arrives. The first report creates the row, with `Discovered` stored as
+/// `Running` as `bind_child` does. A `Discovered` report leaves an existing row
+/// unchanged, `Running` reopens a settled row, and a settling or `Unknown`
+/// report applies only to an unsettled row. Both `announced` and the replay
+/// fold their states through this function, so the test compares final rows
+/// rather than the last message emitted.
+fn row_after(current: Option<&str>, reported: &str) -> String {
+    let Some(current) = current else {
+        return if reported == "Discovered" {
+            "Running"
+        } else {
+            reported
+        }
+        .into();
+    };
+    let settled = matches!(
+        current,
+        "Completed" | "Cancelled" | "Failed" | "Detached" | "Unknown"
+    );
+    match reported {
+        "Running" => "Running".into(),
+        "Completed" | "Cancelled" | "Failed" | "Unknown" if !settled => reported.into(),
+        _ => current.into(),
+    }
+}
+
+/// Maps each announced child to its spawner (`None` for the owner) and the
+/// state its row ends in. The reading uses the owner's or a parent's
+/// `subAgentActivity` items, and an announced child's own turn and
+/// `notLoaded` status events.
 fn announced(records: &[Value], owner: &str) -> BTreeMap<String, (Option<String>, String)> {
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, (Option<String>, String)> = BTreeMap::new();
     for r in records {
         let item = &r["params"]["item"];
-        if !matches!(
+        let (child, spawner, reported) = if matches!(
             r["method"].as_str(),
             Some("item/started" | "item/completed")
-        ) || item["type"] != "subAgentActivity"
+        ) && item["type"] == "subAgentActivity"
         {
-            continue;
-        }
-        let child = item["agentThreadId"].as_str().unwrap().to_owned();
-        let spawner = r["params"]["threadId"]
-            .as_str()
-            .filter(|t| *t != owner)
-            .map(str::to_owned);
-        let state = match item["kind"].as_str() {
-            Some("completed") => "Completed",
-            Some("interrupted") => "Cancelled",
-            _ => "Running",
+            let spawner = r["params"]["threadId"]
+                .as_str()
+                .filter(|t| *t != owner)
+                .map(str::to_owned);
+            let reported = match item["kind"].as_str() {
+                Some("started") => "Running",
+                Some("completed") => "Completed",
+                Some("interrupted") => "Cancelled",
+                _ => "Discovered",
+            };
+            (
+                item["agentThreadId"].as_str().unwrap().to_owned(),
+                spawner,
+                reported,
+            )
+        } else {
+            let Some(thread) = r["params"]["threadId"].as_str() else {
+                continue;
+            };
+            let reported = match r["method"].as_str() {
+                Some("turn/started") => "Running",
+                Some("turn/completed") => match r["params"]["turn"]["status"].as_str() {
+                    Some("completed") => "Completed",
+                    Some("interrupted") => "Cancelled",
+                    Some("failed") => "Failed",
+                    _ => "Unknown",
+                },
+                Some("thread/status/changed") if r["params"]["status"]["type"] == "notLoaded" => {
+                    "Unknown"
+                }
+                _ => continue,
+            };
+            // Events from a thread not yet announced have no row to update.
+            if !out.contains_key(thread) {
+                continue;
+            }
+            (thread.to_owned(), None, reported)
         };
         let entry = out.entry(child).or_insert((spawner, String::new()));
-        entry.1 = state.into();
+        entry.1 = row_after((!entry.1.is_empty()).then_some(entry.1.as_str()), reported);
     }
     out
 }
@@ -85,8 +141,14 @@ fn codex_replay(records: &[Value], owner: &str) -> CodexReplay {
             ShimToCp::Trace { record, .. } => out.traced.push(record),
             ShimToCp::NativeEvent { envelope, .. } => match envelope.event {
                 tunel_cp::native::NativeEventKind::Child { parent, state, .. } => {
-                    out.children
-                        .insert(envelope.native_agent_id, (parent, format!("{state:?}")));
+                    let reported = format!("{state:?}");
+                    let row = row_after(
+                        out.children
+                            .get(&envelope.native_agent_id)
+                            .map(|(_, state)| state.as_str()),
+                        &reported,
+                    );
+                    out.children.insert(envelope.native_agent_id, (parent, row));
                 }
                 tunel_cp::native::NativeEventKind::Record { .. } => {
                     *out.records.entry(envelope.native_agent_id).or_default() += 1;
@@ -98,7 +160,8 @@ fn codex_replay(records: &[Value], owner: &str) -> CodexReplay {
     out
 }
 
-/// Every native record the shim emits for a capture, with the agent it went to.
+/// Returns every native record the shim emits for a capture, paired with the
+/// agent id it was addressed to.
 fn codex_child_records(records: &[Value], owner: &str) -> Vec<(String, Value)> {
     let s = a_session_with_no_running_turn(owner);
     for r in records {
@@ -123,7 +186,9 @@ fn codex_child_records(records: &[Value], owner: &str) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// Messages only a child's thread carried, which must never reach the owner.
+/// Returns item text that appears only on child threads, longer than 8 bytes
+/// and absent from the owner's records. None of it may reach the owner's
+/// trace.
 fn codex_child_words(records: &[Value], owner: &str) -> Vec<String> {
     let owner_text: String = records
         .iter()
@@ -200,8 +265,8 @@ fn every_captured_codex_case_keys_each_child_where_the_harness_said_and_nothing_
             );
         }
     }
-    // The one case with no child at all: the model the parent named does
-    // not exist, and the harness says so in the parent's own words.
+    // In the failing-child captures no child starts: the model the parent
+    // named does not exist, and Codex reports that on the parent's thread.
     for name in ["failing-child", "failing-child-0.163.0"] {
         assert!(
             announced(&codex_fixture(name), &owner_thread(&codex_fixture(name))).is_empty(),
@@ -282,7 +347,6 @@ fn a_child_event_seen_before_its_announcement_is_unidentified_not_the_owners() {
 
 const LARGE_CHILD: &str = "large-child";
 
-/// Whose thread a captured notification belongs to.
 fn notification_thread(r: &Value) -> Option<&str> {
     r["params"]["threadId"].as_str()
 }

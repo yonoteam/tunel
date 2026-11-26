@@ -1,5 +1,4 @@
-//! Shared by e2e and serve; each target declares only the helper files it
-//! uses.
+//! Each integration target declares only the shared helpers it uses.
 
 use proto::testing::WAIT;
 use proto::wire::ServerMsg;

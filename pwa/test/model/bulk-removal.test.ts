@@ -73,8 +73,8 @@ describe('bulk-removal selection', () => {
     }));
     const picked = selectAllBulkSelection(enterBulkSelection(initialBulkRemoval, { kind: 'all' }), rows);
     expect(picked.selected.size).toBe(rows.length);
-    // Reading ancestry is linear in the input plus the selection,
-    // not one whole-map eligibility scan per candidate resident.
+    // Ancestry reads must scale with input plus selection size. A whole-map
+    // eligibility scan per candidate would exceed this bound.
     expect(parentReads).toBeLessThan(rows.length * 10);
   });
 
@@ -110,9 +110,8 @@ describe('bulk-removal selection', () => {
       resident('native-top', 'completed', { execution_kind: 'native', origin: 'native', native_state: 'completed' }),
     ];
     const armed = enterBulkSelection(initialBulkRemoval, landingScope);
-    // The landing's one Edit spans every workspace, so another workspace's
-    // stopped row is taken too. A stopped root is taken with every terminal
-    // descendant beneath it.
+    // Landing Edit covers every workspace. Select stopped roots with all their
+    // terminal descendants, including roots in another workspace.
     expect(selectAllBulkSelection(armed, models).selected)
       .toEqual(new Set(['eligible', 'parent', 'child', 'other-workspace']));
   });
@@ -186,24 +185,21 @@ describe('bulk-removal selection', () => {
     expect(left.selected).toEqual(new Set());
     expect(left.confirming).toBe(false);
     expect(left.request).toEqual({ nonce: 'bulk-1', modelIds: ['one', 'two'], state: 'pending' });
-    // The answer arrives after the selection is gone and still settles it.
     const settled = settleBulkRequest(left, 'bulk-1', 'acknowledged', [
       { model_id: 'one', result: 'forgotten' }, { model_id: 'two', result: 'running' },
     ]);
     expect(settled.request?.state).toBe('acknowledged');
     expect([...settled.outcomes]).toEqual([['one', 'forgotten'], ['two', 'running']]);
     expect(settled.active).toBe(false);
-    // Silence after leaving is reported the same way.
     expect(settleBulkRequest(left, 'bulk-1', 'unacknowledged').request?.state).toBe('unacknowledged');
-    // Leaving again keeps the settled outcome; a new selection starts clean.
     expect(leaveBulkSelection(settled).outcomes).toBe(settled.outcomes);
     const fresh = enterBulkSelection(leaveBulkSelection(settled), { kind: 'all' });
     expect(fresh.request).toBeUndefined();
     expect(fresh.outcomes.size).toBe(0);
   });
 
-  // Tapping Edit again before the answer arrived used to drop the request, so
-  // its refusal or silence was never reported.
+  // Dropping a pending request when Edit is reopened would suppress its
+  // refusal or unanswered outcome.
   it('a still-pending landing request survives a new selection, and its outcome is kept on leaving', () => {
     const rows = [resident('one', 'stopped'), resident('two', 'stopped')];
     let state = selectAllBulkSelection(enterBulkSelection(initialBulkRemoval, { kind: 'all' }), rows);
@@ -219,11 +215,10 @@ describe('bulk-removal selection', () => {
     expect(left.active).toBe(false);
     expect(left.request?.state).toBe('acknowledged');
     expect(left.outcomes.get('two')).toBe('running');
-    // Silence is kept the same way.
     const silent = leaveBulkSelection(settleBulkRequest(again, 'bulk-k', 'unacknowledged'));
     expect(silent.request?.state).toBe('unacknowledged');
-    // A settled request is not carried into a new selection, and a Spawned
-    // pane, which reports only in place, never inherits one.
+    // Spawned selections report results in place, so they must not inherit a
+    // landing request.
     expect(enterBulkSelection(left, { kind: 'all' }).request).toBeUndefined();
     expect(enterBulkSelection(state, childScope).request).toBeUndefined();
   });
@@ -336,8 +331,8 @@ describe('bulk-removal selection', () => {
       { model_id: 'one', result: 'forgotten' },
     ]);
     expect([...settled.outcomes]).toEqual([['two', 'running'], ['one', 'forgotten']]);
-    // `running` is a positively ineligible state-race result; no stale row
-    // stays checked while the activity projection catches up.
+    // A `running` response establishes ineligibility before the activity
+    // projection catches up. Do not leave the stale row selected.
     expect(settled.selected).toEqual(new Set());
     expect(settleBulkRequest(settled, 'bulk-1', 'acknowledged', [
       { model_id: 'two', result: 'forgotten' },
@@ -407,8 +402,8 @@ describe('bulk-removal selection', () => {
   });
 });
 
-// Operator, verbatim: "why 1 per workspace and not 1 for all as it was
-// before?" The landing's one Edit covers every workspace at once.
+// Per-workspace Edit controls split selection that should cover the whole landing.
+// Landing Edit must cover all workspaces in a single selection.
 describe('bulk-removal across all workspaces', () => {
   const allScope: BulkRemovalScope = { kind: 'all' };
   it('selects stopped top-level residents from every workspace, each with its terminal subtree', () => {
@@ -422,8 +417,8 @@ describe('bulk-removal across all workspaces', () => {
     ];
     const state = selectAllBulkSelection(enterBulkSelection(initialBulkRemoval, allScope), rows);
     expect(state.selected).toEqual(new Set(['a-stopped', 'b-stopped', 'parent', 'child']));
-    // A descendant is never a unit of selection on the landing: it travels
-    // with its root, and its own tap changes nothing.
+    // Landing selection operates on roots and their entire subtrees. A
+    // descendant cannot be toggled independently.
     expect(toggleBulkSelection(state, 'child', rows)).toBe(state);
     expect(toggleBulkSelection(state, 'parent', rows).selected).toEqual(new Set(['a-stopped', 'b-stopped']));
   });
@@ -447,7 +442,6 @@ describe('bulk-removal across all workspaces', () => {
     expect(picked.selected).toEqual(new Set(['root', 'kid', 'grandkid', 'done', 'gone', 'halted', 'broke']));
     expect(toggleBulkSelection(picked, 'grandkid', rows)).toBe(picked);
     expect(toggleBulkSelection(picked, 'root', rows).selected).toEqual(new Set());
-    // The request carries every exact id, never only the root.
     const sent = beginBulkRequest(confirmBulkSelection(picked), 'closure-1');
     expect(new Set(sent.request!.modelIds)).toEqual(picked.selected);
   });
@@ -494,13 +488,12 @@ describe('bulk-removal across all workspaces', () => {
     const ordered = deepestFirst([...picked.selected], big);
     expect(ordered[0]).toBe('grand');
     expect(ordered.at(-1)).toBe('big');
-    // Every descendant precedes its ancestor, so cutting the list anywhere
-    // never puts a parent in an earlier batch than one of its children.
+    // Descendants must precede ancestors so no batch boundary sends a
+    // parent for removal before its children.
     const at = new Map(ordered.map((id, index) => [id, index]));
     for (const row of big) {
       if (row.parent_id !== undefined) expect(at.get(row.id)!).toBeLessThan(at.get(row.parent_id)!);
     }
-    // Ties keep their given order, and an unknown id counts as top level.
     expect(deepestFirst(['x', 'big-2', 'y', 'big-1'], big)).toEqual(['big-2', 'big-1', 'x', 'y']);
   });
 

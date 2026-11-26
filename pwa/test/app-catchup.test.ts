@@ -1,20 +1,11 @@
 // @vitest-environment jsdom
+// Apply `models` and `notify_state` only from live frames. History fetched for a gap
+// precedes the live sequence that exposed the gap. Applying those snapshots could
+// restore a removed session or re-enable a disabled notification. The activity map is
+// published only on changes, so another snapshot may not correct the stale display.
 //
-// `models` and `notify_state` are only ever applied from a frame arriving
-// live — never from a gap's catch-up (`'history'`). `cache.ts` states why:
-// a catch-up frame's seq is always lower than whatever the live frame was
-// that triggered the gap being noticed in the first place, so any
-// `models`/`notify_state` frame reaching the app through `'history'` is
-// guaranteed to describe a moment *before* whatever is already on screen.
-// Applying it anyway would let a stale snapshot silently overwrite a newer,
-// deliberate one once the gap it belonged to finally got filled in — a
-// forgotten session reappearing, or a bell the user just turned off
-// re-lighting, and neither retracted afterwards, since the activity map is
-// only published when it changes.
-//
-// `Conn` is mocked so both the live and catch-up paths can be driven
-// directly; `renderModelList` is mocked so what the app decided to show can
-// be read off the call, the same pattern `app-notify.test.ts` uses.
+// Mock the connection to deliver both paths directly and inspect `renderWorkspaces`
+// calls.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
@@ -33,7 +24,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../src/conn.js', () => ({
   Conn: class {
-    // What the cache pushed off a channel's front; nothing here tracks gaps.
+    // Gap tracking is outside this connection mock.
     noteEvicted(): void {}
     on(cb: (e: ConnEvent) => void): void { mocks.onCb = cb; }
     resume(): Promise<void> { return Promise.resolve(); }
@@ -57,14 +48,12 @@ vi.mock('../src/views/workspaces.js', () => ({ renderWorkspaces: mocks.renderWor
 beforeEach(() => {
   mocks.onCb = undefined;
   mocks.renderWorkspaces.mockClear();
-  // app.ts coalesces a `frame` event's render onto a scheduled tick (see
-  // render-schedule.ts) — faking the clock is how a test gets past that.
+  // Use the fake clock to execute the render scheduled by `render-schedule.ts`.
   vi.useFakeTimers();
 });
 
 afterEach(() => { vi.useRealTimers(); });
 
-// Every app a test opens is stopped after it (see the helper).
 const opened = stopsAppsAfterEach();
 
 function modelsFrame(seq: number, ids: string[]): Frame {
@@ -82,16 +71,15 @@ function notifyStateFrame(models: string[]): Frame {
   };
 }
 
-/** A frame arriving live, the way most of the control channel does. */
 function deliverLive(cache: TraceCache, frame: Frame): void {
   cache.append(frame);
   mocks.onCb!({ kind: 'frame', frame });
   vi.runAllTimers();
 }
 
-/** A frame arriving as part of a gap's catch-up instead — driven directly,
- *  the way the connection would deliver it once a missed span is fetched
- *  back, rather than by reproducing a real reconnect. */
+/** Deliver a history event directly to test the gap catch-up path without a real
+ * reconnect.
+ */
 function deliverAsCatchUp(frame: Frame): void {
   mocks.onCb!({ kind: 'history', channel: frame.channel, frames: [frame] });
   vi.runAllTimers();
@@ -118,29 +106,21 @@ async function openApp(): Promise<{ cache: TraceCache }> {
   return { cache };
 }
 
-// The concrete scenario: a session is forgotten (the live activity map no
-// longer carries it), and a brief reconnect around the same moment opens a
-// gap. The catch-up then delivers an earlier `models` frame — from before
-// the removal — still carrying the forgotten session. It must not reappear.
+// A reconnect during removal can fetch a `models` snapshot from before the removal.
+// That snapshot must not restore the removed session.
 test('a stale models frame delivered through catch-up does not undo a removal', async () => {
   const { cache } = await openApp();
   deliverLive(cache, modelsFrame(1, ['iota', 'kappa']));
   expect(lastList().modelIds.sort()).toEqual(['iota', 'kappa']);
 
-  // The server confirms the removal: a fresh, live activity map without it.
   deliverLive(cache, modelsFrame(2, ['kappa']));
   expect(lastList().modelIds).toEqual(['kappa']);
 
-  // A gap closes and hands back the *earlier* snapshot — seq 1, from before
-  // the removal — the way a reconnect that briefly missed the live update
-  // would. `cache.ts`'s invariant is exactly this: a catch-up frame's seq
-  // never exceeds what has already been applied live.
+  // Gap history has no sequence newer than the live update already applied.
   deliverAsCatchUp(modelsFrame(1, ['iota', 'kappa']));
   expect(lastList().modelIds).toEqual(['kappa']);
 });
 
-// The same mechanism, for the other piece of state a stale catch-up frame
-// could silently revive: a bell the user has since turned off.
 test('a stale notify_state frame delivered through catch-up does not relight a bell', async () => {
   const { cache } = await openApp();
   deliverLive(cache, notifyStateFrame(['iota']));

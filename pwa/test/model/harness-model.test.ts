@@ -1,12 +1,6 @@
-/**
- * What the app remembers about a model switch.
- *
- * The rule under test is the one the design review said an implementer writes
- * wrong first: what makes the pending arrow clear is the *reported* model
- * changing, and the value it changes against is the one captured at the moment
- * of the tap. Nothing here can be got right by comparing what was asked for
- * against what comes back — on one harness those two strings are never equal.
- */
+/** The pending switch indicator clears only when the reported model changes
+ * from the value captured at tap time. Requested and reported model names
+ * differ on one harness, so comparing those strings cannot confirm a switch. */
 import { test, expect, describe } from 'vitest';
 import { initialState, apply } from '../../src/model/app-model.js';
 import { harnessModelEvent, initialLifecycle } from '../../src/model/lifecycle.js';
@@ -21,7 +15,6 @@ function ev(
   return { kind: 'harness-model', modelId: 'm1', nonce: 'n1', harnessModel: 'sonnet', state, ...over };
 }
 
-/** An activity map holding one Claude resident, reported as running `model`. */
 function withRow(s: AppState, model?: string): AppState {
   return apply(s, {
     kind: 'frame',
@@ -47,9 +40,9 @@ describe('remembering a switch', () => {
   });
 
   test('the captured value survives the acknowledgement rather than being read again', () => {
-    // By the time the ack lands the harness may already have moved. Re-reading
-    // here would clear the arrow on the ack instead of on the change, which is
-    // the same claim the phone is forbidden from making: that its tap worked.
+    // The reported model can change before acknowledgement. Capturing that
+    // new value on acknowledgement would make the current report equal the
+    // baseline and leave the switch arrow pending despite the change.
     let s = apply(withRow(initialState, 'claude-opus-5'), ev('pending')).state;
     s = withRow(s, 'claude-sonnet-5');
     s = apply(s, ev('acknowledged', { result: 'accepted' })).state;
@@ -57,8 +50,8 @@ describe('remembering a switch', () => {
   });
 
   test('the row answers first, and the Claude init capture is only a fallback', () => {
-    // A resident whose shim predates the row field is the one case the capture
-    // exists for — and it is what an absent row value looks like.
+    // Older shims omit the model field from activity rows. Use the Claude
+    // init capture as fallback when the row lacks that value.
     let s = apply(withRow(initialState), {
       kind: 'frame',
       frame: {

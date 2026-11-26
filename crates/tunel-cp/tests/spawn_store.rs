@@ -725,7 +725,8 @@ fn pending_refusal_facts_replay_same_id_until_durably_acknowledged() {
     assert_eq!(store.pending_bound_refusal_events(), expected);
     drop(store);
 
-    // Simulate a child launch having appended the stable id but crashing before ack.
+    // Simulate a crash after trace append of a bound-refusal event but
+    // before its stable event id is acknowledged.
     let mut replayed = SpawnStore::open(&dir).unwrap();
     assert_eq!(replayed.pending_bound_refusal_events(), expected);
     assert!(replayed

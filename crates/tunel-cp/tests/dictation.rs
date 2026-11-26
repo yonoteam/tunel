@@ -189,8 +189,8 @@ fn start(id: &str, device: &str, nonce: &str) -> DictationIngress {
 }
 
 fn eof(stream: &mut UnixStream) {
-    // Cancel may already have reached the service; EOF, not that optional
-    // notification, proves CP closed all its descriptors before Terminal.
+    // The optional Cancel notification may arrive first. Only EOF proves CP closed every
+    // descriptor before Terminal.
     let mut bytes = Vec::new();
     stream.read_to_end(&mut bytes).unwrap();
 }
@@ -637,8 +637,8 @@ fn signed_identity_is_checked_and_nonce_is_independently_spent_without_trace_ref
             frame, request_id, ..
         } = &mut command
         {
-            // A real envelope resident makes any accidental trace-refusal
-            // path visible in the store snapshot.
+            // Use a real envelope resident so an accidental trace refusal changes the store
+            // snapshot.
             frame.model_id = Some("other".into());
             let mut payload: serde_json::Value =
                 serde_json::from_str(frame.body.as_ref().unwrap()["payload"].as_str().unwrap())
@@ -1086,8 +1086,8 @@ fn shutdown_acknowledges_every_active_request_before_closing_the_relay() {
 fn ordinary_stop_completes_while_the_asr_writer_remains_stalled() {
     let mut rig = Rig::new();
     let mut service = rig.begin("stalled", "phone", "overlap-begin");
-    // Below writer capacity and the PCM ceiling; enough audio to fill the
-    // Unix send buffer while the fake consumes no Append packets.
+    // Stay below writer capacity and the PCM ceiling, but fill the Unix send buffer while the
+    // fake reads no Append packets.
     for seq in 0..32 {
         rig.send(
             DictationIngress::Chunk {
@@ -1330,8 +1330,8 @@ fn missing_service_and_global_capacity_are_bounded_admission_failures() {
 fn a_stalled_service_writer_fails_busy_without_stalling_stop_or_retaining_pcm() {
     let mut rig = Rig::new();
     let mut service = rig.begin("stalled", "phone", "stalled");
-    // One MiB is below the audio ceiling and above the Unix send buffer plus
-    // the 64-packet writer. The fake deliberately reads no Append.
+    // One MiB fits below the audio ceiling but exceeds the Unix send buffer plus the 64-packet
+    // writer. The fake reads no Append packets.
     for seq in 0..128 {
         rig.send(
             DictationIngress::Chunk {

@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
 //
-// History across a deploy: a conversation a person opens while the tunnel is
-// restarting. See `stories.test.ts`'s header for what a walkthrough story is
-// and why one is allowed to be slow.
+// Open a conversation during tunnel restart to exercise history resubscription
+// through the real app and daemons.
 import { test, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -14,27 +13,15 @@ import { walkthroughCanRun } from './prerequisites.js';
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
 
-/** How long the fake harness may take to say all of `say-a-lot` — the same
- *  allowance the long-conversation story gives it. */
+/** The wait allows the same `say-a-lot` completion bound as the long-conversation story. */
 const SAY_A_LOT_MS = 60000;
-/** How long a phone may take to come back after the tunnel does: the app's
- *  own reconnect backoff plus the control plane's redial, as the
- *  long-conversation story allows for a listing after a restart. */
+/** The wait allows the app reconnect backoff plus the control-plane redial delay. */
 const RECONNECT_MS = 20000;
 
-// "I cannot load the previous conversations from any of the residents that
-// were there before the deploy" … "It seems they were all taking some time to
-// load"
-//
-// Quantity: the opened conversation showing its newest record, `record-600`,
-// and exactly one `.gapmark` offering `[data-expand-some]` — with the
-// conversation opened once and never reopened.
-//
-// The conversation is opened in the stretch where the old `tunneld` has gone
-// and the new one is not up yet, which is what a deploy does to a phone
-// already showing the list. The ring is empty after the restart, so the only
-// place that history can come from is the control plane's store, and only a
-// tail asked for again once the link is back brings it.
+// A phone opened old conversations slowly or without history after deploy.
+// Open during the actual tunnel outage, then require `record-600` and one
+// expandable gap without reopening. The replacement tunnel has an empty
+// ring, so only a renewed store-backed tail request can supply the history.
 runIf('a quiet conversation opened while the tunnel restarts shows its history', async () => {
   await story('history-across-restart', async (stack) => {
     const first = new Phone(stack);
@@ -51,21 +38,21 @@ runIf('a quiet conversation opened while the tunnel restarts shows its history',
     first.tap('[data-back]');
     await first.until('the first phone is back on the list', () => !first.$('[data-chat]'));
 
-    // A fresh phone: its own cache, holding none of this conversation.
+    // Use an empty cache so previously delivered frames cannot satisfy replay checks.
     const second = new Phone(stack);
     await second.open();
     await second.until('the session is listed on the second phone',
       () => second.$(`[data-model="${modelId}"]`), 10000);
 
-    // The first phone's own open was answered with a tail too, before any of
-    // this, so only what the log gains from here on is about the second.
+    // Count only log entries after this point because the first phone also
+    // requested a tail before the restart.
     const logPath = path.join(stack.dir, 'server.log');
     let logBefore = 0;
     let opens = 0;
     await stack.restartTunnel(async () => {
       logBefore = readFileSync(logPath).length;
-      // A positive signal that the link is gone, never a fixed interval: the
-      // open must land while there is no link, not merely soon after a kill.
+      // Require a non-live connection before opening, rather than assuming
+      // that a recent kill has already reached the phone.
       await second.until('the second phone has seen its link go',
         () => second.connectionState() !== undefined && second.connectionState() !== 'live');
       second.openResident(modelId);
@@ -79,8 +66,8 @@ runIf('a quiet conversation opened while the tunnel restarts shows its history',
     expect(second.all('.gapmark').length, 'one marker accounts for what the tail left behind').toBe(1);
     expect(second.$('[data-expand-some]'), 'the marker offers an earlier page').toBeTruthy();
 
-    // The server's own account of where the tail went, after the restart.
-    // Read once the screen shows it, so the line is already written.
+    // Read the relay log after screen delivery establishes that its line
+    // has been written.
     const log = readFileSync(logPath).subarray(logBefore).toString('utf8');
     const relayed = log.split('\n').filter((line) =>
       line.includes('tail answer relayed') && line.includes(`trace/${modelId}`));

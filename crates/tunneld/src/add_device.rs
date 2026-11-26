@@ -1,55 +1,41 @@
-//! `tunneld add-device`: one command at the computer that walks the operator
-//! through adding a device, step by step.
+//! Device setup waits for three observable events: a handshake from the
+//! generated peer, pairing approved by a code typed at the terminal, and trust
+//! of a deploy-key candidate whose fingerprint the operator types. It cannot
+//! verify app installation, certificate trust or Home Screen installation.
 //!
-//! The computer cannot see the WireGuard app being installed, the certificate
-//! being trusted, or the app being added to the Home Screen. It can see three
-//! things, and this command waits on each of them: a handshake from the exact
-//! peer it created, a pairing approved by the code the operator types, and a
-//! deploy-key candidate whose fingerprint the operator types.
+//! Before pairing, cancellation, refusal or failure closes the pairing session
+//! before removing the generated peer. This prevents a late approval during
+//! cleanup. Remove by the exact generated key, never by address, from both the
+//! interface and `wg0.conf`. Failed cleanup prints the finishing command.
+//! After pairing, keep the working tunnel. The operator can set up its deploy
+//! key with `--key-only` later.
 //!
-//! **Nothing is left half set up before pairing.** A stop, an error or a
-//! refusal before the device is paired first closes the pairing session (so
-//! an approval cannot land after the decision to cancel), then removes the
-//! peer this run created, by the exact public key it generated and never by
-//! address, from the live interface and from `wg0.conf`. If that removal
-//! fails, the command that finishes it is printed. After pairing the tunnel is
-//! kept: the device works, and the deploy key can be set up later with
-//! `--key-only`.
-//!
-//! The flow is written against two traits so that it can be tested whole:
-//! [`Prompt`] is the terminal and [`Host`] is everything the command touches.
-//! [`TerminalPrompt`] and [`DeskHost`] are the real ones.
+//! The [`Prompt`] and [`Host`] traits allow tests of the full sequence.
+//! The [`TerminalPrompt`] and [`DeskHost`] types provide terminal and host I/O.
 
 use anyhow::Context;
 use std::time::Duration;
 
-/// How often the handshake is asked about while waiting for the device to
-/// connect.
 pub const HANDSHAKE_POLL: Duration = Duration::from_secs(2);
 
-/// How long the handshake is waited for before the operator is asked whether
-/// to keep waiting. Installing an app and scanning a code takes minutes.
+/// Ask whether to continue after this wait. App installation and QR scanning
+/// can take minutes.
 pub const HANDSHAKE_WAIT: Duration = Duration::from_secs(180);
 
-/// How often the device's record is read while waiting for its address.
 pub const ADDRESS_POLL: Duration = Duration::from_secs(2);
 
-/// How long a paired device's address is waited for. The address is stamped
-/// on the device's next connection, which an open app makes within moments.
+/// The device's next connection records its address. Allow time for an open
+/// app to reconnect before reporting that setup is incomplete.
 pub const ADDRESS_WAIT: Duration = Duration::from_secs(120);
 
-/// How long the pairing session stays open at the daemon. Bounds how long a
-/// code typed here can mean anything, and is far longer than typing one takes.
+/// The time limit for a code typed at the terminal to approve pairing. Allow
+/// more time than ordinarily needed to enter a code.
 pub const PAIRING_TTL: Duration = Duration::from_secs(15 * 60);
 
-/// The ceiling on any one command this runs (`wg show`, `tunel-updated`).
 pub const COMMAND_DEADLINE: Duration = Duration::from_secs(20);
 
-// ---------------------------------------------------------------------------
-// The words. Each is a row of the approved wording table, broken into lines
-// at its title, its sentences and its numbered actions, never reworded.
-// ---------------------------------------------------------------------------
-
+// Preserve the approved terminal wording. Line breaks separate titles,
+// sentences and numbered actions.
 pub const G0: &str = "Add a device to Tunel. This takes about five minutes. Press Ctrl-C at any time to stop. Nothing is left half set up.";
 pub const G1: &str = "Step 1 of 6. Name.\nWhat should this device be called? (for example iPad)";
 pub const G2_BEFORE_QR: &str = "Step 2 of 6. WireGuard.\n\
@@ -61,7 +47,6 @@ WireGuard is a VPN app. It gives this device a private, encrypted connection to 
 5. Turn the tunnel on.";
 pub const G2_AFTER_QR: &str = "Waiting for the device to connect…";
 pub const G2B: &str = "Connected.";
-/// The spec's own sentence for the end of a bounded handshake wait.
 pub const KEEP_WAITING: &str = "Press Enter to keep waiting, or Ctrl-C to stop.";
 pub const G5: &str = "Step 5 of 6. Pairing.\nType the code shown in your device's Tunel app:";
 pub const G5_ASK: &str = "Type the code shown in your device's Tunel app:";
@@ -69,21 +54,21 @@ pub const G6: &str = "Step 6 of 6. Deploy key.\n\
 A deploy key approves Tunel updates from the device.\n\
 Set one up now? (yes/no)";
 pub const G6_ASK: &str = "Set one up now? (yes/no)";
-/// Said once, after a yes, so the operator knows where the fingerprint comes from.
+/// The prompt appears once after acceptance to identify where the operator
+/// obtains the fingerprint.
 pub const G6A: &str = "On the device, open Settings and tap Set up deploy key.";
 pub const G6B: &str = "Type the fingerprint shown on the device:";
 pub const G6C: &str = "Trusted.";
 pub const G6D: &str =
     "No key with that fingerprint has arrived. Check the device and type it again.";
 pub const G8: &str = "Stopped. The WireGuard entry for this device was removed.";
-/// G8's first sentence alone: a stop when there is no WireGuard entry to
-/// speak of, before step 2 made one or after pairing kept it.
+/// Print when stopped before peer creation or after pairing, when the working
+/// tunnel must remain. This is the first sentence of `G8`.
 pub const STOPPED: &str = "Stopped.";
 pub const G9: &str = "Pairing could not start. Run sudo tunneld add-device again.";
-/// G9 in place, after the last wrong code: the session ran out of tries.
 pub const G9B: &str = "No tries left. Run sudo tunneld add-device again.";
 pub const G10: &str = "Open Tunel on the device once more to finish.";
-/// The rename screen's two refusals, reused for the name typed here.
+/// The setup name uses the rename validation messages.
 pub const NAME_EMPTY: &str = "Enter a name.";
 pub const NAME_TOO_LONG: &str = "Use at most 32 characters.";
 
@@ -125,7 +110,6 @@ pub fn g7(name: &str, deploy_key: bool) -> String {
     }
 }
 
-/// The terminal QR of `text`, as `wg-enroll` has always drawn it.
 pub fn qr(text: &str) -> anyhow::Result<String> {
     let code = qrcode::QrCode::new(text.as_bytes())?;
     Ok(code
@@ -134,27 +118,21 @@ pub fn qr(text: &str) -> anyhow::Result<String> {
         .build())
 }
 
-// ---------------------------------------------------------------------------
-// The two seams.
-// ---------------------------------------------------------------------------
-
-/// What one read from the terminal produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
     Line(String),
-    /// Ctrl-C, or the end of input: either way nobody will answer.
+    /// Ctrl-C or end of input means no further answer is available.
     Stop,
 }
 
-/// The terminal.
 pub trait Prompt {
     fn say(&mut self, text: &str);
     fn ask(&mut self) -> Input;
-    /// Waits `interval`, or less if the operator stops. `false` means stopped.
+    /// Return `false` on stop, interrupting the requested pause.
     fn pause(&mut self, interval: Duration) -> bool;
 }
 
-/// A peer this run added.
+/// Only the peer generated by this run is eligible for cancellation cleanup.
 #[derive(Debug, Clone)]
 pub struct NewPeer {
     pub public_key: String,
@@ -162,64 +140,57 @@ pub struct NewPeer {
     pub client_config: String,
 }
 
-/// What `tunel-updated` answered, in its own words when it refused.
+/// The result preserves updater refusal text for terminal display.
 pub type UpdaterAnswer<T> = Result<T, String>;
 
-/// Everything the command touches.
 pub trait Host {
-    /// Where the phone downloads the certificate.
     fn ca_url(&self) -> String;
-    /// The app's address.
     fn app_url(&self) -> String;
     fn add_peer(&self, label: &str) -> anyhow::Result<NewPeer>;
-    /// Removes exactly this key, from the interface and from the config.
+    /// Remove by exact key from both live interface and config.
     fn remove_peer(&self, public_key: &str) -> anyhow::Result<()>;
-    /// The command that finishes a removal that failed.
+    /// Return a command the operator can run to finish failed removal.
     fn finishing_command(&self, public_key: &str) -> String;
-    /// The latest handshake for this key, in seconds since the epoch; 0 is
-    /// none yet.
+    /// The method reports seconds since the epoch, or zero when no handshake
+    /// exists.
     fn latest_handshake(&self, public_key: &str) -> anyhow::Result<u64>;
-    /// One request to the daemon's `admin.sock`, one answer.
+    /// Send one request on a new admin socket connection and read one answer.
     fn admin(&self, request: &serde_json::Value) -> anyhow::Result<serde_json::Value>;
-    /// The tunnel address the device's record carries, if any.
     fn device_address(&self, device_id: &str) -> anyhow::Result<Option<String>>;
-    /// `tunel-updated list`'s output.
     fn updater_list(&self) -> UpdaterAnswer<String>;
-    /// `tunel-updated trust <fingerprint>`.
     fn updater_trust(&self, fingerprint: &str) -> UpdaterAnswer<()>;
 }
 
-/// How a run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// G7 was printed.
+    /// Setup can finish without a deploy key when declined or unavailable.
     Done { deploy_key: bool },
-    /// `--key-only`: G6c was printed.
+    /// The key-only run printed the trusted-key confirmation.
     KeyTrusted,
-    /// `--key-only`: the operator answered no.
+    /// The key-only run ended after the operator declined key setup.
     KeyDeclined,
-    /// The updater did not answer; its words were printed.
+    /// The updater failed to answer. Its error text was printed.
     UpdaterUnavailable,
-    /// Stopped before pairing, and the peer was removed (G8).
+    /// Stopped before pairing. Cleanup removed any peer created by this run.
     Stopped,
-    /// Stopped before pairing, and removing the peer failed; the finishing
-    /// command was printed.
+    /// Cleanup failed to remove the unpaired peer and printed the finishing command.
     RemovalFailed,
-    /// Pairing was refused (G9), and the peer was removed.
+    /// Pairing failed. Cleanup removed the peer and printed the pairing refusal.
     PairingRefused,
-    /// An approval may have landed and could not be ruled out, so the peer
-    /// was left in place and the command that removes it was printed.
+    /// Setup keeps the peer when an approval may have succeeded and prints the
+    /// manual removal command.
     PeerKept,
-    /// Paired, and stopped after; the tunnel is kept.
+    /// Setup keeps the working tunnel when stopped after pairing.
     StoppedAfterPairing,
-    /// Paired, and the record never gained an address (G10 twice).
+    /// Pairing succeeded, but the record still lacks an address after the wait.
+    /// The address wait printed `G10` before waiting and again on expiry.
     AddressMissing,
-    /// Something failed before a peer existed; nothing to undo.
+    /// Failure preceded peer creation, so no cleanup is needed.
     Failed,
 }
 
 impl Outcome {
-    /// Whether the process exits zero.
+    /// Only completed setup or an explicit key-setup decline exits successfully.
     pub fn success(self) -> bool {
         matches!(
             self,
@@ -228,22 +199,15 @@ impl Outcome {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The flow.
-// ---------------------------------------------------------------------------
-
-/// The whole walkthrough, steps 1 to 6.
 pub fn run(io: &mut dyn Prompt, env: &dyn Host) -> Outcome {
     io.say(G0);
 
-    // Step 1.
     io.say(G1);
     let Some(name) = ask_name(io) else {
         io.say(STOPPED);
         return Outcome::Stopped;
     };
 
-    // Step 2.
     let peer = match env.add_peer(&name) {
         Ok(peer) => peer,
         Err(err) => {
@@ -267,8 +231,8 @@ pub fn run(io: &mut dyn Prompt, env: &dyn Host) -> Outcome {
         return undo(io, env, &peer, None, false, Outcome::Stopped).outcome();
     }
 
-    // Steps 3 and 4. Nothing is typed between "Connected." and step 3, so
-    // the blank line the Enter would have left is said here.
+    // No terminal input separates the connected message from step 3. Print
+    // the blank line an Enter would otherwise leave.
     io.say("");
     io.say(&g3(&env.ca_url()));
     if !enter(io) {
@@ -279,7 +243,6 @@ pub fn run(io: &mut dyn Prompt, env: &dyn Host) -> Outcome {
         return undo(io, env, &peer, None, false, Outcome::Stopped).outcome();
     }
 
-    // Step 5.
     let device_id = match pair(io, env, &peer, &name) {
         Undone::Paired(device_id) => device_id,
         Undone::Ended(outcome) => return outcome,
@@ -294,9 +257,8 @@ pub fn run(io: &mut dyn Prompt, env: &dyn Host) -> Outcome {
         }
     }
 
-    // Step 6. The operator's Enter after each earlier answer leaves a blank
-    // line on the terminal; nothing is typed between the address wait and
-    // this step, so the line is said here.
+    // Earlier steps get a blank line from the operator's Enter. Print one
+    // here because no input separates the address wait from deploy-key setup.
     io.say("");
     match deploy_key(io, env) {
         Key::Trusted => {
@@ -314,7 +276,7 @@ pub fn run(io: &mut dyn Prompt, env: &dyn Host) -> Outcome {
     }
 }
 
-/// `--key-only`: step 6 alone, for a device already paired.
+/// Run deploy-key setup for an already paired device.
 pub fn run_key_only(io: &mut dyn Prompt, env: &dyn Host) -> Outcome {
     match deploy_key(io, env) {
         Key::Trusted => Outcome::KeyTrusted,
@@ -327,8 +289,6 @@ pub fn run_key_only(io: &mut dyn Prompt, env: &dyn Host) -> Outcome {
     }
 }
 
-/// A name the registry will take: trimmed, not blank, at most
-/// `DEVICE_NAME_MAX` characters. Asked again until it is one.
 fn ask_name(io: &mut dyn Prompt) -> Option<String> {
     loop {
         let Input::Line(line) = io.ask() else {
@@ -349,8 +309,8 @@ fn enter(io: &mut dyn Prompt) -> bool {
     matches!(io.ask(), Input::Line(_))
 }
 
-/// `Ok(true)` once the peer has shaken hands, `Ok(false)` if the operator
-/// stopped. A bounded wait, then the operator says whether to wait again.
+/// Return `true` after a handshake and `false` on stop. After each bounded
+/// wait, ask whether the operator wants to continue.
 fn wait_for_handshake(io: &mut dyn Prompt, env: &dyn Host, peer: &NewPeer) -> bool {
     let polls = (HANDSHAKE_WAIT.as_millis() / HANDSHAKE_POLL.as_millis()).max(1);
     loop {
@@ -372,9 +332,8 @@ fn wait_for_handshake(io: &mut dyn Prompt, env: &dyn Host, peer: &NewPeer) -> bo
     }
 }
 
-/// One look at the handshake. A `wg show` that fails is "not yet", not the
-/// end of the step: the wait is bounded anyway, and one failed poll among
-/// many should not take down a tunnel the device is about to bring up.
+/// The function treats a failed `wg show` poll as no handshake yet. The bounded
+/// wait allows a transient query failure while the device brings up its tunnel.
 fn shook_hands(env: &dyn Host, peer: &NewPeer) -> bool {
     match env.latest_handshake(&peer.public_key) {
         Ok(at) => at > 0,
@@ -385,21 +344,20 @@ fn shook_hands(env: &dyn Host, peer: &NewPeer) -> bool {
     }
 }
 
-/// The code typed at the terminal: what the phone shows, with the space it
-/// shows between the two halves taken out.
+/// The function accepts the phone's two-part code with or without its displayed
+/// space.
 fn typed_code(line: &str) -> String {
     line.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// Either the device is paired, or the run has ended with this outcome.
 enum Undone {
     Paired(String),
     Ended(Outcome),
 }
 
 impl Undone {
-    /// A stop that turned out to have been paired already still ends the run
-    /// at the caller: the steps before pairing have nothing to go on with.
+    /// A cancellation that finds pairing already completed still ends the run:
+    /// the caller is unwinding an earlier setup step.
     fn outcome(self) -> Outcome {
         match self {
             Undone::Paired(_) => Outcome::StoppedAfterPairing,
@@ -408,7 +366,6 @@ impl Undone {
     }
 }
 
-/// Step 5: open the session, read codes, approve.
 fn pair(io: &mut dyn Prompt, env: &dyn Host, peer: &NewPeer, name: &str) -> Undone {
     let opened = env.admin(&serde_json::json!({
         "open_pairing": {
@@ -448,8 +405,7 @@ fn pair(io: &mut dyn Prompt, env: &dyn Host, peer: &NewPeer, name: &str) -> Undo
         let answer = match answer {
             Ok(answer) => answer,
             Err(err) => {
-                // The request may have reached the daemon and paired the
-                // device before the answer was lost.
+                // The daemon may have paired the device before its reply was lost.
                 eprintln!("{err:#}");
                 io.say(G9);
                 return undo(io, env, peer, Some(&session), true, Outcome::PairingRefused);
@@ -465,10 +421,10 @@ fn pair(io: &mut dyn Prompt, env: &dyn Host, peer: &NewPeer, name: &str) -> Undo
                 io.say(&g5c(left));
                 io.say(G5_ASK);
             }
-            // The phone has not submitted its request yet (it retries with a
-            // new code until the session is open). Nothing was spent.
+            // The phone may still be retrying requests sent before the session opened.
+            // Retries reuse the screen's code. Asking again spends no code attempt.
             (Some("no_request"), _) => io.say(G5_ASK),
-            // The last try was spent and the daemon closed the session.
+            // The final wrong code closes the session, so cleanup can proceed.
             (Some("wrong_code"), Some(0)) => {
                 io.say(G9B);
                 return undo(
@@ -480,8 +436,8 @@ fn pair(io: &mut dyn Prompt, env: &dyn Host, peer: &NewPeer, name: &str) -> Undo
                     Outcome::PairingRefused,
                 );
             }
-            // `no_session` lands here too: the session expired, was used or
-            // ran out of tries, so asking again can never succeed.
+            // The `no_session` reply also reaches this arm after expiry, consumption
+            // or exhausted tries. Retrying approval in that session cannot succeed.
             _ => {
                 io.say(G9);
                 return undo(
@@ -497,18 +453,16 @@ fn pair(io: &mut dyn Prompt, env: &dyn Host, peer: &NewPeer, name: &str) -> Undo
     }
 }
 
-/// Undoes this run's peer: closes the session first, so an approval cannot
-/// land after this decision, then removes the peer by its exact key.
+/// Close the pairing session before removing the generated peer by exact
+/// key, preventing an approval after cleanup begins.
 ///
-/// A close that answers `already_paired` means an approval won the race: the
-/// device is enrolled, so its tunnel is kept, and with the device's id the
-/// caller goes on as paired.
+/// An `already_paired` reply means approval completed before cancellation.
+/// Keep the tunnel and return the paired device id so the caller can continue.
 ///
-/// `approval_in_doubt` is an approve request whose answer never came. It may
-/// have paired the device. Unless the close then positively says
-/// `cancelled`, the peer is left in place and the command that removes it is
-/// printed: removing the tunnel of a device that did pair would leave it
-/// enrolled and unreachable, with nothing to say so.
+/// When `approval_in_doubt` is true, the approval reply was lost and pairing
+/// may have succeeded. Remove the peer only after a positive `cancelled`
+/// reply. Otherwise keep it and print the manual removal command, since
+/// removal could leave an enrolled device unreachable.
 fn undo(
     io: &mut dyn Prompt,
     env: &dyn Host,
@@ -542,9 +496,8 @@ fn undo(
                 };
             }
             Some("cancelled") => {}
-            // Unconfirmed. Without an approve in doubt, nothing can have
-            // paired: the only approvals are the ones this run asked for, and
-            // each of those was answered.
+            // Without a `cancelled` reply, keep the peer if an approval reply was
+            // lost. Otherwise all approval requests were answered, ruling out pairing.
             _ if approval_in_doubt => {
                 io.say(&env.finishing_command(&peer.public_key));
                 return Undone::Ended(Outcome::PeerKept);
@@ -571,9 +524,8 @@ enum Address {
     Stopped,
 }
 
-/// Completion waits for the device's record to carry its tunnel address,
-/// because the slider that removes a device from a phone needs it. The
-/// address is stamped on the device's next connection.
+/// Wait for the recorded tunnel address because phone revocation requires
+/// it. The device's next connection records the address.
 fn wait_for_address(io: &mut dyn Prompt, env: &dyn Host, device_id: &str) -> Address {
     let present = |env: &dyn Host| matches!(env.device_address(device_id), Ok(Some(_)));
     if present(env) {
@@ -600,7 +552,6 @@ enum Key {
     Stopped,
 }
 
-/// The fingerprints `tunel-updated list` prints under its candidates heading.
 pub fn listed_candidates(list: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut inside = false;
@@ -623,7 +574,7 @@ pub fn listed_candidates(list: &str) -> Vec<String> {
     out
 }
 
-/// Step 6: the deploy key, trusted only by the fingerprint the operator types.
+/// Trust only the candidate matching the fingerprint typed by the operator.
 fn deploy_key(io: &mut dyn Prompt, env: &dyn Host) -> Key {
     if let Err(words) = env.updater_list() {
         io.say(&words);
@@ -651,8 +602,8 @@ fn deploy_key(io: &mut dyn Prompt, env: &dyn Host) -> Key {
             io.say(G6B);
             continue;
         }
-        // Arrival order identifies nothing: a candidate is trusted only when
-        // one with exactly the typed fingerprint is waiting.
+        // Candidate arrival order does not establish identity. Require the exact
+        // typed fingerprint before trusting a key.
         match env.updater_list() {
             Ok(list) if listed_candidates(&list).contains(&typed) => {}
             Ok(_) => {
@@ -678,11 +629,6 @@ fn deploy_key(io: &mut dyn Prompt, env: &dyn Host) -> Key {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The real host.
-// ---------------------------------------------------------------------------
-
-/// The machine this runs on, as root.
 pub struct DeskHost {
     pub cfg: crate::config::Config,
     pub config_path: std::path::PathBuf,
@@ -701,8 +647,8 @@ impl DeskHost {
         }
     }
 
-    /// `host:port` for a listen address, with an unspecified host replaced by
-    /// the server's own tunnel address, which is what the phone dials.
+    /// Replace an unspecified listen host with the tunnel address the phone
+    /// can reach.
     fn reachable(&self, listen: &str) -> String {
         match listen.parse::<std::net::SocketAddr>() {
             Ok(addr) if addr.ip().is_unspecified() => {
@@ -828,12 +774,10 @@ impl Host for DeskHost {
     }
 }
 
-/// Where `wg0.conf` lives unless a flag says otherwise.
 pub const DEFAULT_WG_CONF: &str = "/etc/wireguard/wg0.conf";
 
-/// The latest handshake `wg show <iface> latest-handshakes` reports for
-/// `public_key`: one `<key>\t<seconds>` line per peer. A key it does not list
-/// has not shaken hands.
+/// Parse the output of `wg show <iface> latest-handshakes`, with one
+/// `<key>\t<seconds>` line per peer. An unlisted key has no reported handshake.
 pub fn handshake_of(table: &str, public_key: &str) -> u64 {
     table
         .lines()
@@ -843,9 +787,8 @@ pub fn handshake_of(table: &str, public_key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Runs `cmd` to completion or kills it at `deadline`, collecting both
-/// streams on their own threads so a large output cannot fill a pipe and
-/// stall the child.
+/// Drain stdout and stderr on separate threads so full output pipes cannot
+/// stall the child while waiting for completion or the command deadline.
 pub fn run_bounded(
     mut cmd: std::process::Command,
     deadline: Duration,
@@ -853,9 +796,8 @@ pub fn run_bounded(
     use std::io::Read as _;
     use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
-    // A process group of its own: a Ctrl-C at the terminal is delivered to
-    // the whole foreground group, and a child it killed would read as that
-    // command failing, not as the operator stopping.
+    // Give the child a separate process group. Otherwise terminal Ctrl-C
+    // would kill it and appear as command failure instead of operator stop.
     let mut child = cmd
         .process_group(0)
         .stdin(Stdio::null())
@@ -894,16 +836,11 @@ pub fn run_bounded(
     })
 }
 
-// ---------------------------------------------------------------------------
-// The real terminal.
-// ---------------------------------------------------------------------------
-
-/// The writing end of the pipe Ctrl-C is delivered on, or `-1`.
+/// The self-pipe write descriptor, or `-1` before initialization.
 static STOP_WRITE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-/// The whole of what runs in signal context: one `write`, which is
-/// async-signal-safe. Everything that answers the stop happens on the
-/// ordinary thread that reads the pipe.
+/// Load the descriptor atomically and use an async-signal-safe `write` in
+/// signal context. The ordinary thread reads the pipe and processes the stop.
 extern "C" fn on_stop_signal(_sig: libc::c_int) {
     let fd = STOP_WRITE_FD.load(std::sync::atomic::Ordering::SeqCst);
     if fd < 0 {
@@ -913,13 +850,9 @@ extern "C" fn on_stop_signal(_sig: libc::c_int) {
     unsafe { libc::write(fd, byte.as_ptr() as *const libc::c_void, 1) };
 }
 
-/// Standard input and output, with Ctrl-C read off a self-pipe.
-///
-/// The handler stays installed for the whole run, deliberately without
-/// `SA_RESETHAND`: the work a stop starts (closing the session, removing the
-/// peer) is bounded, and a second Ctrl-C that killed the process halfway
-/// through it would leave exactly the half-set-up state this command promises
-/// not to.
+/// Read Ctrl-C through a self-pipe. Keep the handler installed without
+/// `SA_RESETHAND` during bounded cleanup: a second Ctrl-C must not kill the
+/// process between closing the pairing session and removing the peer.
 pub struct TerminalPrompt {
     stop_read: libc::c_int,
 }
@@ -945,7 +878,7 @@ impl TerminalPrompt {
         Ok(TerminalPrompt { stop_read: fds[0] })
     }
 
-    /// Empties the pipe, so one Ctrl-C answers one question.
+    /// Consume pending signal bytes so one Ctrl-C ends only one prompt.
     fn drain(&self) {
         let mut buf = [0u8; 64];
         while unsafe {
@@ -958,8 +891,8 @@ impl TerminalPrompt {
         {}
     }
 
-    /// Polls the pipe, and standard input when `with_stdin`, for up to
-    /// `timeout_ms` (`-1` is for ever). Answers (stopped, stdin readable).
+    /// Return `(stopped, stdin_readable)`. A timeout of `-1` waits indefinitely.
+    /// Include standard input only when `with_stdin` is true.
     fn poll(&self, with_stdin: bool, timeout_ms: libc::c_int) -> (bool, bool) {
         let mut fds = [
             libc::pollfd {

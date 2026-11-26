@@ -416,10 +416,9 @@ fn a_listing_reports_the_root_it_resolved_against() {
     assert_eq!(listing.root, root.canonicalize().unwrap());
 }
 
-/// A resident already running *in* the directory being listed — not in one
-/// of its children, which `sessions` on each entry already covers — has to
-/// be visible before the operator taps "Launch here" and finds out the hard
-/// way.
+/// A resident running in the listed directory must be visible before another launch is
+/// attempted there. The `sessions` field on child entries reports residents in those
+/// children, so the listing must also report residents in the directory itself.
 #[test]
 fn a_listing_reports_how_many_residents_are_in_the_directory_itself() {
     let tmp = tempfile::tempdir().unwrap();
@@ -460,11 +459,10 @@ fn a_directory_below_the_root_reports_its_parent() {
 
 /// A resident registered under a symlinked child's real directory must show
 /// up on the linked row, not only once the device descends into it and the
-/// path gets canonicalised on the way in. `here_sessions` already compares
-/// against a canonical path; the per-entry count used to join a name onto the
-/// listed directory as a string and never resolved the link, so the same
-/// resident read as 0 on the row and 1 one tap later — two answers for one
-/// fact.
+/// path gets canonicalised on the way in. `here_sessions` compares against a
+/// canonical path. A per-entry count that joined the name onto the listed
+/// directory as a string, without resolving the link, would show the same
+/// resident as 0 on the row and 1 one tap later.
 #[test]
 fn a_session_under_a_symlinked_child_is_counted_on_that_child_s_row() {
     let tmp = tempfile::tempdir().unwrap();
@@ -510,8 +508,8 @@ fn a_directory_a_live_resident_owns_is_marked_occupied() {
 }
 
 /// A folder row that says only its name gives the operator nothing to choose
-/// on. `occupied` could not say how many residents were in a directory, only
-/// that at least one was.
+/// on. The row carries how many residents are in the directory, not only
+/// whether at least one is.
 #[test]
 fn a_listing_entry_carries_its_mtime_and_how_many_residents_are_in_it() {
     let tmp = tempfile::tempdir().unwrap();
@@ -559,10 +557,9 @@ fn listing_a_file_rather_than_a_directory_is_refused() {
 /// `read_dir_names` skips an entry whose own *name* is not UTF-8, but a
 /// UTF-8-named symlink pointing at a non-UTF-8 directory is listed — and
 /// canonicalising it, which `resolve_within` does to decide containment,
-/// resolves to the non-UTF-8 target. `serve_browse` used to build the wire
-/// body with `serde_json::json!`, which panics turning a non-UTF-8 `PathBuf`
-/// into JSON. This is the failing test for refusing such a path with an
-/// error instead.
+/// resolves to the non-UTF-8 target. Building the wire body with
+/// `serde_json::json!` panics on a non-UTF-8 `PathBuf`, so such a path must be
+/// refused with an error.
 #[test]
 fn listing_a_symlink_to_a_non_utf8_directory_is_refused_rather_than_panicking() {
     use std::os::unix::ffi::OsStrExt;
@@ -585,11 +582,10 @@ fn listing_a_symlink_to_a_non_utf8_directory_is_refused_rather_than_panicking() 
 }
 
 /// The same case end to end: a `browse` frame lands on a symlink whose target
-/// is not valid UTF-8. Before the fix this panicked the worker thread inside
-/// `serve_browse` and the device got no `listing` at all — the worker-slot
-/// guard released on unwind so the daemon itself survived, but the browse
-/// screen would sit with no answer forever. After the fix a `listing`
-/// carrying an `error` is published like any other refused browse.
+/// is not valid UTF-8. A panic inside `serve_browse` would end the worker
+/// thread with no `listing` sent: the worker-slot guard releases on unwind, so
+/// the daemon survives, but the browse screen waits for an answer forever. A
+/// `listing` carrying an `error` is published like any other refused browse.
 #[test]
 fn a_browse_frame_onto_a_non_utf8_symlink_target_gets_an_error_listing_not_silence() {
     use std::os::unix::ffi::OsStrExt;
@@ -656,13 +652,13 @@ fn a_listing_echoes_the_token_the_browse_carried() {
     let listings = link.bodies("listing");
     assert_eq!(listings.len(), 1, "{listings:?}");
     assert_eq!(listings[0]["nonce"], "b-1", "{listings:?}");
-    // The echo rides a real listing, not a stub: the entries are still there.
+    // The token is echoed on a real listing, not a stub: the entries are
+    // still there.
     assert_eq!(listings[0]["entries"][0]["name"], "proj", "{listings:?}");
 }
 
-/// The refusal is the reply this defect is actually about — a sentence about
-/// a folder, shown against whichever folder the screen is on — so it has to
-/// carry the token as much as a successful listing does.
+/// A refusal is a sentence about a folder, shown against whichever folder the
+/// screen is on, so it must carry the token as a successful listing does.
 #[test]
 fn a_refused_browse_echoes_the_token_too() {
     let tmp = tempfile::tempdir().unwrap();
@@ -709,7 +705,7 @@ fn a_browse_that_carries_no_token_is_answered_without_one() {
 }
 
 /// A browse the way the phone sends one: unsigned, on the control channel,
-/// carrying the path and — since this round — the token its reply must echo.
+/// carrying the path and the token its reply must echo.
 fn browse_frame(path: &str, nonce: Option<&str>) -> proto::frame::Frame {
     let mut body = serde_json::json!({ "path": path });
     if let Some(n) = nonce {
@@ -903,25 +899,21 @@ fn a_launch_frame_whose_signed_payload_asks_for_something_else_starts_nothing() 
 }
 
 /// The one field that says how much of the filesystem a resident is being handed
-/// must not have a default. Absent, it used to mean the browsable root itself —
+/// must not have a default. An absent `path` read as the browsable root would be
 /// the widest grant this server can make, from a field nobody filled in.
 ///
-/// It is now refused a stage earlier, and that changes the answer this test
-/// reads. A payload with no `path` is not a launch this server can read at all,
-/// so it never reaches the path interpreter that used to name the fault; it is
-/// turned away where a payload signed for another action is turned away, and
-/// with the same silence — see
+/// A payload with no `path` is not a launch this server can read at all, so it
+/// never reaches the path interpreter. It is turned away where a payload signed
+/// for another action is turned away, with the same silence: see
 /// `a_launch_frame_whose_signed_payload_asks_for_something_else_starts_nothing`
-/// just above, which has always ended this way.
+/// just above.
 ///
-/// What that costs is worth stating, because it is a screen and not only a
-/// test: an ack is what clears the phone's spinner, so a launch refused here is
-/// resolved by the app's own unacknowledged deadline rather than by a reason it
-/// can show. It costs nothing to any client this repository ships — every
-/// launch the app sends carries `path` — and a refusal reaching the operator by
-/// its own route is the work the round's later waves do. The neighbouring case
-/// below, an *empty* path, still reads as a path and is still refused with a
-/// reason.
+/// The cost shows on screen: an ack is what clears the phone's spinner, so a
+/// launch refused here is resolved by the app's own unacknowledged deadline
+/// rather than by a reason it can show. No client this repository ships is
+/// affected, because every launch the app sends carries `path`. The
+/// neighbouring case below, an *empty* path, still reads as a path and is still
+/// refused with a reason.
 #[test]
 fn a_launch_whose_signed_payload_omits_the_path_is_refused_and_starts_nothing() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1085,9 +1077,8 @@ fn a_containment_refusal_does_not_tell_the_device_where_the_link_pointed() {
 
 // The acks, as the bytes a phone actually parses.
 //
-// Every builder below `dispatch` used to write its body with `json!`, which
-// says what one call site sends and nothing about what the kind *is*. The
-// bodies these assert on are the contract the app's own validators are written
+// A body written with `json!` at a call site states what that site sends and
+// nothing about what the kind *is*. The bodies these assert on are the contract the app's own validators are written
 // against, so each test names the whole shape — which fields are there, which
 // are deliberately absent, and which are present carrying `null` — rather than
 // probing the one field the test happens to care about. A field that quietly
@@ -1531,7 +1522,7 @@ fn a_chat_ack_that_could_not_be_delivered_says_so_and_why() {
 /// The delivered half still carries `reason`, as an explicit `null`. The app
 /// reads it only when `delivered` is not `true`, so the value is never shown —
 /// but the field is part of the shape the validators are written against, and
-/// dropping it is a wire change dressed as tidying.
+/// dropping it would be a wire change.
 #[test]
 fn a_delivered_chat_ack_still_carries_the_reason_field_holding_null() {
     let tmp = tempfile::tempdir().unwrap();

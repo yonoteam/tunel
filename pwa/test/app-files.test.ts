@@ -1,15 +1,8 @@
 // @vitest-environment jsdom
-//
-// The way into a session's files, driven through `run()`'s own handlers and
-// drawn with the real views.
-//
-// Nothing here is mocked except the connection. That is the point: the folder
-// button in the session header is drawn *only* where `onOpenFiles` is wired
-// (it is optional on `Handlers`, and `renderSession` draws nothing without
-// it), so a build that forgot the wiring has no way into the explorer at all
-// and every view test still passes. A test that handed `renderSession` a
-// handlers object of its own would prove nothing about the app; this one asks
-// the app what it drew.
+// Exercise `run()` handlers with real views and only the connection mocked. The session
+// folder control requires the optional `onOpenFiles` handler. A view test that supplies
+// its own handler cannot detect missing app wiring, which would remove access to files
+// entirely.
 import { test, expect, vi, beforeEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import { testWindow } from './helpers/test-window.js';
@@ -21,7 +14,6 @@ import { modelsFrame } from './helpers/app-frames.js';
 import type { ModelRow } from '../src/views/types.js';
 import { loadExplorerLocation, saveExplorerLocation } from '../src/store.js';
 
-// Every app a test opens is stopped after it (see the helper).
 const opened = stopsAppsAfterEach();
 
 document.body.innerHTML = '<div id="app"></div>';
@@ -49,9 +41,7 @@ vi.mock('../src/conn.js', () => ({
       return 'r1';
     }
     sendPreview(modelId: string, path: string, ...extra: unknown[]): string {
-      // `extra` is everything past the file's name. A preview asks for a file
-      // and nothing else, so anything recorded here is an option that came
-      // back.
+      // Record extra preview arguments to catch the reintroduction of preview options.
       mocks.previews.push({ modelId, path, extra });
       return 'p1';
     }
@@ -72,8 +62,6 @@ const ROW: ModelRow = {
   harness: 'claude-code',
 };
 
-/** A running app with one session open, and the element everything is drawn
- *  into. */
 async function openSession(): Promise<HTMLElement> {
   const { run, initialStartup } = await import('../src/app.js');
   await initialStartup;
@@ -82,17 +70,15 @@ async function openSession(): Promise<HTMLElement> {
   const state = { serverPubHex: 'ab'.repeat(32), deviceId: keys.deviceId, wsUrl: 'wss://10.7.0.1/ws' };
   opened(await run(state, keys, new TraceCache(512), root));
   mocks.onCb!({ kind: 'frame', frame: modelsFrame([ROW]) });
-  // Frames coalesce into one paint, so the list is not on screen the instant
-  // the map arrives.
+  // Wait for the scheduled, coalesced render before querying the list.
   await vi.waitFor(() => expect(root.querySelector('[data-resident-open="m1"]')).not.toBeNull());
-  // A single-resident workspace opens its conversation directly from the
-  // actual resident control on the workspace landing.
   (root.querySelector('[data-resident-open="m1"]') as HTMLElement).click();
   return root;
 }
 
-/** Taps the folder button and waits for the explorer, which opens only once
- *  the store has said where it was last. */
+/** The explorer opens after its stored location has loaded, so wait for that screen
+ * before proceeding.
+ */
 async function tapFiles(root: HTMLElement): Promise<void> {
   const btn = root.querySelector('[data-open-files="m1"]') as HTMLElement | null;
   expect(btn, 'the session header has no way into its files').not.toBeNull();
@@ -103,8 +89,8 @@ async function tapFiles(root: HTMLElement): Promise<void> {
 test('a session offers a way into its files, and it opens the explorer', async () => {
   const root = await openSession();
   await tapFiles(root);
-  // Not "the handler fired": the screen changed. A control present, tappable
-  // and inert is the defect this repository has paid for more than once.
+  // Verify navigation in the DOM so an inert control cannot pass by merely invoking a
+  // handler.
   expect(root.querySelector('[data-files-shell]')).not.toBeNull();
   expect(root.querySelector('[data-files-path]')).not.toBeNull();
 });
@@ -120,7 +106,8 @@ test('opening the explorer goes back to where that session was left', async () =
   const root = await openSession();
   await tapFiles(root);
   expect(mocks.reads).toEqual([{ modelId: 'm1', path: 'src/daemon', offset: undefined }]);
-  // And nowhere else's: a location is per session, and a phone holds several.
+  // Remember explorer locations per session so browsing one cannot change another's
+  // starting folder.
   expect(await loadExplorerLocation('m2')).toBeNull();
 });
 
@@ -132,7 +119,6 @@ test('leaving the explorer and coming back returns to the folder it was on', asy
     entries: [{ name: 'read.rs', kind: 'file', size: 9, modified: 1 }],
   });
   expect(root.querySelector('[data-entry="read.rs"]')).not.toBeNull();
-  // Out to the conversation, and back in.
   (root.querySelector('[data-files-back]') as HTMLElement).click();
   expect(root.querySelector('[data-files-shell]')).toBeNull();
   mocks.reads = [];
@@ -181,9 +167,8 @@ test('forgetting a session takes its remembered location with it', async () => {
 });
 
 test('a removal that removed nothing leaves the location alone', async () => {
-  // `running` is the daemon declining to remove a live resident. Dropping the
-  // location on that would send the operator back to the root of a session
-  // that is still there, for a removal that did not happen.
+  // The `running` result refuses removal of a live resident. Retain its stored location
+  // so a refused removal cannot reset the explorer to the root.
   await saveExplorerLocation('m1', 'src/daemon');
   await openSession();
   mocks.onCb!({ kind: 'forget', modelId: 'm1', nonce: 'n1', state: 'acknowledged', result: 'running' });
@@ -192,9 +177,8 @@ test('a removal that removed nothing leaves the location alone', async () => {
 });
 
 test('a tap the operator moves on from does not open the explorer over where they went', async () => {
-  // Where the explorer was last is read from IndexedDB, which answers a beat
-  // later. Leaving the conversation inside that beat is a real sequence on a
-  // phone, and an explorer that opened anyway would sit over the session list.
+  // IndexedDB returns the explorer location asynchronously. Leaving the conversation
+  // before it returns must prevent a late explorer open over the landing.
   const root = await openSession();
   (root.querySelector('[data-open-files="m1"]') as HTMLElement).click();
   (root.querySelector('[data-back]') as HTMLElement).click();
@@ -203,22 +187,15 @@ test('a tap the operator moves on from does not open the explorer over where the
   expect(mocks.reads).toEqual([]);
 });
 
-/* ---------------------------------------------------------------------------
- * The preview, through the app's own handlers: a document tapped in the
- * listing, the answer that says where it can be fetched, and the silence that
- * is the only other thing the wire can produce.
- *
- * A preview is a PDF and nothing else: the control plane decides from the
- * file's first bytes (`preview::verify`) and answers only for a PDF, which the
- * app hands to the engine's own viewer.
- * ------------------------------------------------------------------------- */
+/* The control plane verifies PDF bytes in `preview::verify` before returning a preview
+ * token. The app draws the PDF in its own sandboxed viewer frame. Exercise success,
+ * a viewer failure and unanswered-preview status through app handlers.
+ */
 
-/** Where the app sent this view, and a way to make the engine refuse.
- *
- *  jsdom declares `Location.assign` non-configurable, so the whole `location`
- *  is replaced on the window with a plain object for the length of one test —
- *  the walkthrough's `Phone` does the same, for the same reason. */
-function standInLocation(opts: { refuse?: boolean } = {}): { assigned: string[]; restore(): void } {
+/** Replace the whole location object because jsdom makes `Location.assign`
+ * non-configurable. The walkthrough's `Phone` uses the same approach.
+ */
+function standInLocation(): { assigned: string[]; restore(): void } {
   const real = window.location;
   const assigned: string[] = [];
   const stand = {
@@ -227,10 +204,7 @@ function standInLocation(opts: { refuse?: boolean } = {}): { assigned: string[];
     search: real.search, hash: real.hash, toString: () => real.href,
     replace: () => { throw new Error('the app must never replace its own history entry'); },
     reload: () => {},
-    assign: (u: string) => {
-      if (opts.refuse === true) throw new Error('this engine will not navigate');
-      assigned.push(u);
-    },
+    assign: (u: string) => { assigned.push(u); },
   };
   Object.defineProperty(window, 'location', { configurable: true, value: stand });
   return {
@@ -239,7 +213,6 @@ function standInLocation(opts: { refuse?: boolean } = {}): { assigned: string[];
   };
 }
 
-/** The explorer open on a folder holding a document and a source file. */
 async function standingOnAPage(): Promise<HTMLElement> {
   const root = await openSession();
   await tapFiles(root);
@@ -258,60 +231,61 @@ test('tapping a document asks for a preview and puts the operator on the screen 
   const root = await standingOnAPage();
   (root.querySelector('[data-entry="state-of-play.pdf"] .rowhit') as HTMLElement).click();
 
-  // A preview and not a read: the two are different asks, and only one of them
-  // is signed.
+  // Preview is signed and read is unsigned. Verify the tap requests only preview.
   expect(mocks.previews).toEqual([{ modelId: 'm1', path: 'state-of-play.pdf', extra: [] }]);
   expect(mocks.reads).toEqual([]);
-  // The screen changed, rather than a handler having fired: the explorer is
-  // gone and the preview says it is opening.
   expect(root.querySelector('[data-files-shell]')).toBeNull();
   expect(root.querySelector('[data-preview-status]')?.textContent).toMatch(/opening/i);
 });
 
-test('the answer sends this view to the document and leaves the folder behind', async () => {
+test('the answer draws the document in the app, and the view never leaves it', async () => {
   const root = await standingOnAPage();
+  // In the document, as the app's root is: a frame off the page is let go.
+  document.body.appendChild(root);
   const location = standInLocation();
   try {
     (root.querySelector('[data-entry="state-of-play.pdf"] .rowhit') as HTMLElement).click();
     mocks.onCb!({ kind: 'preview-ready', modelId: 'm1', token: 'tok-1', previewKind: 'pdf' });
 
-    expect(location.assigned).toEqual(['/preview/tok-1']);
-    // Closed before the view left, so the folder is what the way back lands
-    // on. Nothing is framed, and nothing asks for the file a second time.
-    expect(root.querySelector('[data-preview-shell]')).toBeNull();
-    expect(root.querySelector('[data-entry="state-of-play.pdf"]')).not.toBeNull();
-    expect(root.querySelector('iframe')).toBeNull();
+    expect(location.assigned, 'no hand-off to the phone\u2019s own viewer').toEqual([]);
+    expect(root.querySelector('[data-preview-shell]')).not.toBeNull();
+    const frame = root.querySelector('iframe[data-pdf-frame]') as HTMLIFrameElement;
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
+    // The bar carries the way back and nothing else.
+    expect(Array.from(root.querySelectorAll('.filesnav button, .filesnav input, .filesnav a'))
+      .map((c) => c.getAttribute('data-preview-back') !== null)).toEqual([true]);
+    expect(root.querySelector('[data-scripts-switch]')).toBeNull();
     expect(mocks.previews).toHaveLength(1);
     expect(mocks.reads).toEqual([]);
+
+    // Further events redraw the screen, never the viewer.
+    mocks.onCb!({ kind: 'status', state: 'live' } as ConnEvent);
+    expect(root.querySelector('iframe[data-pdf-frame]')).toBe(frame);
   } finally {
     location.restore();
+    root.remove();
   }
 });
 
-test('an engine that will not navigate leaves Open, and no switch or source control', async () => {
+test('a viewer that cannot show the document says nothing came back', async () => {
   const root = await standingOnAPage();
-  const location = standInLocation({ refuse: true });
+  // In the document, so the frame has a window of its own to answer from.
+  document.body.appendChild(root);
   try {
     (root.querySelector('[data-entry="state-of-play.pdf"] .rowhit') as HTMLElement).click();
     mocks.onCb!({ kind: 'preview-ready', modelId: 'm1', token: 'tok-1', previewKind: 'pdf' });
-
-    const out = root.querySelector('[data-preview-open]') as HTMLAnchorElement;
-    expect(out.getAttribute('href')).toBe('/preview/tok-1');
-    expect(out.textContent).toBe('Open');
+    const frame = root.querySelector('iframe[data-pdf-frame]') as HTMLIFrameElement;
+    expect(frame.contentWindow).not.toBeNull();
+    window.dispatchEvent(new MessageEvent('message', { data: { t: 'fatal' }, source: frame.contentWindow }));
     expect(root.querySelector('iframe')).toBeNull();
-    expect(root.querySelector('[data-scripts-switch]')).toBeNull();
-    expect(root.querySelector('[data-preview-source]')).toBeNull();
-    // The bar holds the way back and nothing else.
-    expect(Array.from(root.querySelectorAll('.filesnav button, .filesnav input, .filesnav a'))
-      .map((c) => c.getAttribute('data-preview-back') !== null)).toEqual([true]);
+    expect(root.querySelector('[data-preview-status]')?.getAttribute('data-preview-state')).toBe('unanswered');
   } finally {
-    location.restore();
+    root.remove();
   }
 });
 
-// The whole of what four server-side failures produce. Nothing arrives on the
-// wire for any of them, so this is the only thing between the operator and a
-// screen that says "Opening…" forever.
+// Server-side preview failures can leave no preview answer. The unanswered event must
+// end the opening status so the operator is not left waiting indefinitely.
 test('a preview nobody answered says so on the screen that is waiting', async () => {
   const root = await standingOnAPage();
   (root.querySelector('[data-entry="state-of-play.pdf"] .rowhit') as HTMLElement).click();
@@ -324,8 +298,6 @@ test('a preview nobody answered says so on the screen that is waiting', async ()
 test('going back from a preview returns to the folder without asking for it again', async () => {
   const root = await standingOnAPage();
   (root.querySelector('[data-entry="state-of-play.pdf"] .rowhit') as HTMLElement).click();
-  // Before any answer, and after the deadline has spoken: the two states the
-  // way back is tapped from.
   mocks.onCb!({ kind: 'preview-unanswered', modelId: 'm1', path: 'state-of-play.pdf' });
 
   (root.querySelector('[data-preview-back]') as HTMLElement).click();

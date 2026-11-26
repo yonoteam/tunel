@@ -1,9 +1,7 @@
 // @vitest-environment jsdom
-//
-// The root card's node discipline: the same card keeps its node (and with it
-// a half-typed PIN), and any change of command or folder under the same
-// request builds a fresh, disarmed node, so a control armed against one
-// command can never approve another.
+// Preserve the PIN for an unchanged card, but rebuild and disarm when
+// its command or directory changes, even under the same request id.
+// Approval armed for one command must not apply to another.
 import { test, expect } from 'vitest';
 import { renderRootCard, renderRootResult } from '../../src/views/root-card.js';
 import type { RootCard, RootCommand } from '../../src/model/root.js';
@@ -15,8 +13,8 @@ function handlers(approved: RootCommand[]): Handlers {
   return { onRootApprove: (c: RootCommand) => { approved.push(c); } } as unknown as Handlers;
 }
 
-// Mutation: key the card by request id alone — the swapped card reuses the
-// armed node and its approve hands over the snapshot of the first command.
+// Mutation: key only by request id, reusing the armed node and its
+// captured command after the displayed command changes.
 test('a changed command under the same request rebuilds the card and disarms it', () => {
   const approved: RootCommand[] = [];
   const h = handlers(approved);
@@ -31,7 +29,7 @@ test('a changed command under the same request rebuilds the card and disarms it'
   expect((second.querySelector('[data-root-pin]') as HTMLInputElement).disabled).toBe(true);
   expect(renderRootCard({ ...CARD, cwd: '/root' }, { card: CARD }, h, first)).not.toBe(first);
 
-  // What each node approves is the command it shows.
+  // Each node must submit the command it displays.
   for (const [node, card] of [[first, CARD], [second, swapped]] as const) {
     const section = node.querySelector('[data-root-approve-section]')!;
     section.setAttribute('data-armed', 'true');
@@ -45,11 +43,10 @@ test('a changed command under the same request rebuilds the card and disarms it'
   expect(Object.isFrozen(approved[0])).toBe(true);
 });
 
-// Property: putting a red root line away with its × tells the shell which
-// request it was, so the line is remembered and not drawn again on a reload.
-// A grey running line has no × at all.
-// Mutation: drop the listener `renderRootResult` adds to the × — the handler
-// is never called.
+// Report the dismissed request so the shell can persist dismissal
+// across reloads. Running results must have no dismiss control.
+// Mutation: omit the dismiss listener in `renderRootResult`.
+// The handler receives no request id, failing the dismissed-array assertion.
 test('the × on a red root line reports which request was put away', () => {
   const dismissed: string[] = [];
   const h = { onRootResultDismissed: (id: string) => { dismissed.push(id); } } as unknown as Handlers;

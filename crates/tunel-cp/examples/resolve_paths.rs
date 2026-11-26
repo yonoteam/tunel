@@ -1,4 +1,4 @@
-//! JSON-lines adapter for the path-form precision harness; not a daemon.
+//! JSON-lines adapter for the path-form precision harness. It is not a daemon.
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 

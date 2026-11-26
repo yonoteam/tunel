@@ -1,7 +1,6 @@
-//! The real binary, started the way `tunel-cp` starts it: as the command of a
-//! `systemd-run --user` unit, in front of a target. Each test's target is a
-//! shell that tries the operations the view must allow or refuse and prints
-//! one `name: result` line per operation; the test reads those lines.
+//! Most tests start the real binary in a `systemd-run --user` unit as the
+//! control plane does. Shell targets try operations the mounts must allow or
+//! refuse and print one `name: result` line per operation for the test to check.
 //!
 //! Run from `target/`, not from the AppArmor profile's path, so these tests
 //! need a host that lets an unprivileged program create a user namespace.
@@ -18,8 +17,8 @@ fn sandbox() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tunel-sandbox"))
 }
 
-/// Fails at once, with the reason, on a host where an unprivileged program
-/// cannot create a user namespace: every other failure here would be that.
+/// Fail before mount checks when the host's AppArmor sysctl would prevent
+/// namespace creation by the unprofiled test binary.
 fn require_userns() {
     if let Ok(v) = fs::read_to_string(RESTRICT) {
         assert_eq!(
@@ -33,8 +32,8 @@ fn require_userns() {
     }
 }
 
-/// A scratch directory under the checkout's `tmp/`, never under `/tmp`: a
-/// policy path under `/tmp` beside `private-tmp` is refused by design.
+/// The fixture keeps scratch under the checkout's `tmp/`: policy paths under
+/// `/tmp` are refused when `private-tmp` would cover them.
 struct Fx {
     dir: tempfile::TempDir,
     name: String,
@@ -47,7 +46,7 @@ impl Fx {
         require_userns();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/tunel-sandbox-tests");
         fs::create_dir_all(&root).expect("create tmp/tunel-sandbox-tests");
-        // Policy paths and WorkingDirectory= are refused with `..` in them.
+        // Policy paths and `WorkingDirectory=` reject `..` components.
         let root = root
             .canonicalize()
             .expect("canonical tmp/tunel-sandbox-tests");
@@ -77,7 +76,6 @@ impl Fx {
         self.path(rel).display().to_string()
     }
 
-    /// The required lines, with this fixture's own credential tree, then `body`.
     fn policy(&self, body: &str) -> String {
         format!(
             "tunel-sandbox-policy 1\nready resident\ncredentials-hide {}\n{body}",
@@ -85,9 +83,8 @@ impl Fx {
         )
     }
 
-    /// Runs `sh -c script sh args…` under the sandbox with `policy` as one
-    /// `systemd-run --user --wait --pipe` unit. `--wait` returns when the unit
-    /// has ended, with its exit status.
+    /// The fixture uses `--wait` to collect the target's output and exit status
+    /// after the unit ends, rather than after its start job completes.
     fn run(&self, policy: &str, script: &str, args: &[String]) -> Run {
         let file = self.path("policy");
         fs::write(&file, policy).unwrap();
@@ -123,7 +120,6 @@ struct Run {
 }
 
 impl Run {
-    /// The result the target printed for `name`.
     #[track_caller]
     fn get(&self, name: &str) -> &str {
         let prefix = format!("{name}: ");
@@ -157,8 +153,7 @@ impl Run {
     }
 }
 
-/// `try NAME CMD…` prints `NAME: ok` and the command's output, or
-/// `NAME: <its error>`.
+/// Prefix each operation's output with its name and `ok` only on success.
 const TRY: &str = r#"try() { n=$1; shift; if out=$("$@" 2>&1); then echo "$n: ok $out"; else echo "$n: $out"; fi; }
 echo "TARGET RAN"
 "#;
@@ -326,8 +321,8 @@ fn the_target_reads_its_own_credential_by_path_and_nothing_else() {
         fs::create_dir(fx.path(&format!("creds/{unit}"))).unwrap();
         fs::write(fx.path(&format!("creds/{unit}/prompt")), text).unwrap();
     }
-    // The tree sits inside a writable path here, so the own directory's
-    // read-only bind is the sandbox's doing and not the read-only pass's.
+    // Make the tree writable so a successful read-only check depends on the
+    // unit credential bind rather than the initial read-only remounts.
     let policy = fx.policy(&format!(
         "rw {}\ncredentials-own {}\n",
         fx.s("creds"),
@@ -414,7 +409,7 @@ fn a_target_that_does_not_resolve_in_the_view_refuses() {
     let fx = Fx::new("resolve");
     fs::write(fx.path("prog"), "#!/bin/sh\necho TARGET RAN\n").unwrap();
     fs::set_permissions(fx.path("prog"), fs::Permissions::from_mode(0o755)).unwrap();
-    // Hidden in the view, so it does not resolve there although it does on the host.
+    // Hiding the target must prevent execution even though it exists on the host.
     let file = fx.path("policy");
     fs::write(&file, fx.policy(&format!("hide {}\n", fx.s("prog")))).unwrap();
     let out = Command::new("systemd-run")
@@ -442,7 +437,7 @@ fn a_target_that_does_not_resolve_in_the_view_refuses() {
     );
 }
 
-/// Stops a unit left running by a test, whatever the test's outcome.
+/// Stop a running unit even if an assertion panics.
 struct StopOnDrop(String);
 
 impl Drop for StopOnDrop {
@@ -466,9 +461,8 @@ fn the_resident_shape_forks_nothing_and_passes_the_notify_socket_on() {
     let fx = Fx::new("resident");
     let file = fx.path("policy");
     fs::write(&file, fx.policy("")).unwrap();
-    // Type=notify as tunel-cp runs a resident. The target never sends
-    // READY=1, so the start fails once it exits; what it printed first is
-    // what is checked.
+    // Match resident `Type=notify`. The target never sends `READY=1`, so
+    // starting fails on exit. Check its output from before that exit.
     let out = Command::new("systemd-run")
         .args(["--user", "--wait", "--pipe", "--collect", "--quiet", "--expand-environment=no"])
         .args(["--property=Type=notify", "--property=NotifyAccess=main"])
@@ -522,8 +516,8 @@ fn the_app_shape_is_acknowledged_only_after_the_target_runs() {
     fs::set_permissions(fx.path("broken"), fs::Permissions::from_mode(0o755)).unwrap();
     let file = fx.path("policy");
     fs::write(&file, fx.policy("").replace("ready resident", "ready app")).unwrap();
-    // Without --wait, systemd-run returns once the start job is done: for
-    // Type=notify, when READY=1 arrives, or when the unit fails first.
+    // Omit `--wait` so returning proves the start job completed: a notify unit
+    // must have sent `READY=1` or failed, rather than merely exited.
     let start = |unit: &str, target: &[&Path]| {
         Command::new("systemd-run")
             .args(["--user", "--collect", "--quiet"])
@@ -542,7 +536,7 @@ fn the_app_shape_is_acknowledged_only_after_the_target_runs() {
 
     let unit = format!("{}-ok", fx.name);
     let _stop = StopOnDrop(format!("{unit}.service"));
-    // The target blocks opening the fifo until the unit is stopped.
+    // Opening the fifo blocks, keeping the target alive for readiness checks.
     let read = format!("read x < '{}'", fifo.display());
     let out = start(&unit, &[Path::new("sh"), Path::new("-c"), Path::new(&read)]);
     assert!(
@@ -550,8 +544,8 @@ fn the_app_shape_is_acknowledged_only_after_the_target_runs() {
         "a running target is acknowledged: {out:?}"
     );
     let pid = show_main_pid(&format!("{unit}.service"));
-    // Its exe link is not readable from outside its user namespace; its
-    // command line is, and is the sandbox's own until the execve.
+    // The exe link is unreadable outside the user namespace, but the command
+    // line remains readable and changes from the sandbox's only on execve.
     let cmdline = fs::read(format!("/proc/{pid}/cmdline")).expect("the main process exists");
     assert!(
         cmdline.starts_with(b"sh\0-c\0read x"),
@@ -566,9 +560,9 @@ fn the_app_shape_is_acknowledged_only_after_the_target_runs() {
     );
 }
 
-/// A pin reached through a symlink is ordered by where it really is, so it
-/// stays read-only inside the writable tree whatever the literal depths and
-/// whatever order the lines come in; and at one path, `ro` wins over `rw`.
+/// Order read-only binds by canonical depth so symlink depth and directive
+/// order cannot make them writable inside a writable tree. At one path,
+/// apply `ro` after `rw`.
 #[test]
 fn a_pin_reached_through_a_symlink_holds_inside_a_writable_tree() {
     let fx = Fx::new("ropin");
@@ -578,9 +572,9 @@ fn a_pin_reached_through_a_symlink_holds_inside_a_writable_tree() {
         fs::write(proj.join(f), "pinned").unwrap();
     }
     fs::create_dir_all(fx.path("p/q/r")).unwrap();
-    // Shallower literal path than the writable tree.
+    // The shallower symlink must not cause the read-only bind to precede its parent.
     std::os::unix::fs::symlink(proj.join("shallow"), fx.path("link")).unwrap();
-    // The same literal depth as the writable tree.
+    // Equal literal depth must not cause the bind to precede its parent either.
     std::os::unix::fs::symlink(proj.join("equal"), fx.path("p/q/r/link")).unwrap();
     let pins = format!(
         "ro {}\nro {}\nro {}/same\n",
@@ -626,7 +620,8 @@ fn a_restriction_that_resolves_under_tmp_beside_private_tmp_is_refused() {
         fs::create_dir(fx.path(d)).unwrap();
         fs::set_permissions(fx.path(d), fs::Permissions::from_mode(0o1777)).unwrap();
     }
-    // The policy's own check reads the literal path, which is not under /tmp.
+    // The literal policy path passes validation, so the sandbox must resolve
+    // its symlink before checking for private tmp overlap.
     std::os::unix::fs::symlink("/tmp", fx.path("tmplink")).unwrap();
     let policy = fx.policy(&format!(
         "rw {}\nprivate-tmp {} {}\n",
@@ -645,9 +640,9 @@ fn a_restriction_that_resolves_under_tmp_beside_private_tmp_is_refused() {
     );
 }
 
-/// A private-tmp source is bound onto /tmp recursively and made writable
-/// there, so a pin inside it would be copied writable. Reached through a
-/// symlink, the policy's textual check cannot see it; the sandbox refuses.
+/// A recursive private tmp bind would copy a read-only bind inside its source
+/// and remount it writable at `/tmp`. The sandbox must resolve symlinks to
+/// refuse source overlap that literal policy validation cannot detect.
 #[test]
 fn a_pin_inside_a_private_tmp_source_is_refused() {
     let fx = Fx::new("srcpin");
@@ -679,8 +674,8 @@ fn a_pin_inside_a_private_tmp_source_is_refused() {
     assert_eq!(fs::read_to_string(fx.path("t/pinned")).unwrap(), "pinned");
 }
 
-/// The direct helper shares the test's mount namespace before unshare, so
-/// these host-/tmp sources are the same paths on both sides of the boundary.
+/// A directly launched sandbox shares the test's mount namespace before
+/// unshare, so `/tmp` sources refer to the same directories in both processes.
 #[test]
 fn host_tmp_sources_keep_their_marker_correspondence() {
     let fx = Fx::new("host-tmp");

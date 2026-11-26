@@ -2,12 +2,12 @@ use super::*;
 
 // ---------- the replay matrix: captured stdout through the real Source ----------
 //
-// Each fixture is Claude Code's own stdout for one Step 1 case
-// (`tests/fixtures/subagents/claude/`): unsuffixed names were captured on
-// 2.1.296, `-2.1.304` names on 2.1.304. Both stay, because stored records
-// were written by the older version. The expected children are read
-// out of the same records by a separate, simpler reading than the
-// shim's, so the test is not the code agreeing with itself.
+// Each fixture is Claude Code's own stdout for one captured case
+// (`tests/fixtures/subagents/claude/`). Unsuffixed names were captured on
+// 2.1.296 and `-2.1.304` names on 2.1.304. Both are kept, because stored
+// records were written by the older version. The expected children are
+// derived from the same records by a separate, simpler parser than the
+// shim's, so the test does not compare the shim's code with itself.
 
 fn fixture(name: &str) -> Vec<serde_json::Value> {
     let path = format!(
@@ -21,8 +21,8 @@ fn fixture(name: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// What the records say: each agent task, its parent (`None` the owner)
-/// and how it last ended, if it did.
+/// Each agent task the records report, with its parent (`None` for the
+/// owner) and its last final status, if any.
 fn stated(records: &[serde_json::Value]) -> BTreeMap<String, (Option<String>, Option<String>)> {
     let mut by_call = BTreeMap::new();
     for r in records {
@@ -42,7 +42,7 @@ fn stated(records: &[serde_json::Value]) -> BTreeMap<String, (Option<String>, Op
                 .get(r["tool_use_id"].as_str().unwrap())
                 .cloned()
                 .flatten();
-            // A second start is a follow-up: running again, under the same parent.
+            // A second start is a follow-up: running again under the same parent.
             out.entry(r["task_id"].as_str().unwrap().to_owned())
                 .and_modify(|entry: &mut (Option<String>, Option<String>)| entry.1 = None)
                 .or_insert((parent, None));
@@ -109,9 +109,9 @@ fn replay(records: &[serde_json::Value]) -> Replayed {
     out
 }
 
-/// The words only a child wrote, which must never reach the owner. Words
-/// the owner itself also wrote (its own prompt to the child, say) are the
-/// owner's to show and are left out.
+/// Text only a child wrote, which must never reach the owner. Text the owner
+/// also wrote, such as its own prompt to the child, belongs in the owner's
+/// conversation and is excluded.
 fn child_words(records: &[serde_json::Value]) -> Vec<String> {
     let owner_text: String = records
         .iter()
@@ -159,8 +159,8 @@ fn owner_calls(records: &[serde_json::Value]) -> Vec<String> {
 fn assert_kept_apart(name: &str, records: &[serde_json::Value], r: &Replayed) {
     let owner_calls = owner_calls(records);
     for record in &r.traced {
-        // A heartbeat names the call it reports on; one for a call the
-        // owner made is the owner's own.
+        // A heartbeat names the call it reports on, and one for a call the
+        // owner made is the owner's record.
         let owners_heartbeat = record["type"] == "tool_progress"
             && record["parent_tool_use_id"]
                 .as_str()
@@ -210,14 +210,13 @@ const CLAUDE_CASES: [&str; 15] = [
     "tool-progress-child",
 ];
 
-/// The cases that state no child, which the child-keying test cannot hold.
+/// Captured cases with no child, which the child-keying test cannot use.
 const OWNER_ONLY_CASES: [&str; 1] = ["tool-progress-owner"];
 
-// Operator, 2026-10-27: "Current Petunio shows an “unidentified sub-agent”."
-// Quantity: where each captured `tool_progress` line lands. The owner's Bash
-// heartbeats land in the owner's conversation, exactly the fixture's; the
-// heartbeats seen while a child runs land on that child's channel. Neither
-// fixture puts anything on the unidentified row.
+// An owner's long tool calls drew an unidentified sub-agent row. The owner's Bash
+// heartbeats must be routed to the owner's conversation, exactly as many as the fixture
+// contains. Heartbeats captured while a child runs must be routed to that child's
+// channel. Neither fixture may produce a record on the unidentified row.
 #[test]
 fn a_captured_heartbeat_lands_with_whoever_made_the_call() {
     let progress = |records: &[serde_json::Value]| -> Vec<serde_json::Value> {
@@ -366,9 +365,9 @@ fn a_removed_field_degrades_to_the_unidentified_never_to_the_owner() {
                 }
             }
             let r = replay(&narrowed);
-            // Without `agent_id` and `parent_tool_use_id` a child's line is
-            // no longer marked at all; that is the harness not saying, and
-            // the one case the owner may receive it.
+            // Removing `agent_id` or `parent_tool_use_id` removes a mark that
+            // identifies a child's line. Those two removals are the only
+            // cases in which the owner may receive a child's line.
             if field != "agent_id" && field != "parent_tool_use_id" {
                 assert_kept_apart(&format!("{name} without {field}"), &records, &r);
             }

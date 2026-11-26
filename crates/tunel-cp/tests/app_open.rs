@@ -575,7 +575,8 @@ fn a_reopen_from_a_new_connection_moves_the_opener() {
     let h = harness(2);
     h.open_and_answer(1, "app-a", "s1");
     assert_eq!(h.open_and_answer(2, "app-a", "s2"), ready(h.base, false, 2));
-    // The first connection is no longer the opener: its going starts nothing.
+    // The first connection is no longer the opener, so its closing starts no
+    // disconnect grace.
     h.deliver(TunToCp::ConnectionGone { conn: 1 });
     h.clock.advance(APP_DISCONNECT_GRACE * 2);
     tick_apps(&h.cp);
@@ -584,7 +585,7 @@ fn a_reopen_from_a_new_connection_moves_the_opener() {
         ready(h.base, false, 2),
         "the old connection's going stopped an app another connection opened"
     );
-    // The new one is.
+    // The new connection is the opener, so its closing stops the app.
     h.deliver(TunToCp::ConnectionGone { conn: 2 });
     h.clock.advance(APP_DISCONNECT_GRACE * 2);
     tick_apps(&h.cp);

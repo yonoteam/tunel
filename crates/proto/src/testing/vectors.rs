@@ -67,8 +67,9 @@ pub fn with_surplus(root: &Value, object: &str, field: &str) -> Value {
 /// The canonical wrong type for a value: one substitution per JSON type, so
 /// that "a field of the wrong type" is derived rather than chosen per field.
 ///
-/// A string where a boolean was required is the exact shape of the defect this
-/// round exists for — `"false"` read through a default and acted on.
+/// A boolean becomes the string `"false"`, the defect the strict parse
+/// prevents: a lenient parse read that string through a default and acted on
+/// the result.
 pub fn wrong_type(value: &Value) -> Value {
     match value {
         Value::String(_) => json!(7),

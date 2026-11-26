@@ -1,13 +1,9 @@
 // @vitest-environment jsdom
-//
-// The Conversation group on the settings screen.
-//
-// Operator, verbatim: "There should be a toggle in the settings page that
-// enables a user to see the messages nicely formatted (as intended) or
-// plainly"; "There should be another toggle in the settings page that enables
-// us to change those messages to a little animation of two engines rotating";
-// "the text for the settings page is verbose"; "the toggles in the settings
-// will need their '?' icons for users who want to understand that".
+// Settings needs separate toggles for rendered Markdown versus plain text and for
+// replacing content-free thinking messages with two rotating gears. The screen was
+// too verbose, so each toggle needs a ? help control for optional explanations.
+// Keep display preferences in two switches with optional help text,
+// so explanations do not lengthen the settings screen by default.
 import { test, expect, vi } from 'vitest';
 import { renderSettings, type SettingsHandlers, type SettingsView } from '../../src/views/settings.js';
 import { DEFAULT_DISPLAY_PREFS, type DisplayPrefs } from '../../src/store.js';
@@ -42,7 +38,7 @@ test('each switch is checked from the view, and a tap only asks', () => {
   f.checked = true;
   f.dispatchEvent(new Event('change'));
   expect(onSetDisplayPref).toHaveBeenCalledWith('formatMessages', true);
-  // Put back until the app redraws with the stored answer.
+  // Revert the local toggle until the model provides the stored value.
   expect(f.checked).toBe(false);
 });
 
@@ -92,17 +88,14 @@ test('a build with no handler wired still draws the switches but asking does not
   expect(f.checked).toBe(true);
 });
 
-// ---------------------------------------------------------------- Weekly limits
-//
-// Operator, verbatim: "Can we make tunel track the weekly session limits for
-// both harnesses in the settings page? With a similar circle that we use for
-// compaction?" Chosen from the phone: "Weekly ring + 5-hour line", checked
-// "When Settings opens", and the "Check again" button.
+// Settings tracks weekly limits for both harnesses with rings like the compaction
+// gauge and a five-hour line, checking on open and through Check again.
+// Show weekly limits as rings and five-hour limits as text, checking
+// on entry to Settings or when the operator requests another check.
 
-/** The phone's own zone, fixed so "Resets Wed 21 Oct, 18:59" is a fact about
- *  the formatter rather than about the machine running the test. Madrid is
- *  UTC+2 on the 21st and UTC+1 again from the 25th, so the two readings below
- *  also prove the zone is applied per date. */
+// Fix the zone to Madrid so reset wording is independent of the host.
+// Madrid is UTC+2 on 21 October 2026 and UTC+1 on 30 October 2026,
+// so the readings also check that offsets are calculated per date.
 function inMadrid(body: () => void): void {
   const was = process.env.TZ;
   process.env.TZ = 'Europe/Madrid';
@@ -150,7 +143,7 @@ test('an answer draws the week as a ring, when it resets in the phone\'s zone, a
     const codex = limitRow(root, 'codex');
     expect(claude.querySelector('[data-limit-pct]')!.getAttribute('data-limit-pct')).toBe('86');
     expect(codex.querySelector('[data-limit-pct]')!.getAttribute('data-limit-pct')).toBe('4');
-    // The compaction ring's own drawing, numeral inside.
+    // Reuse the compaction ring presentation with the percentage inside.
     expect(claude.querySelector('svg text')?.textContent).toBe('86');
     expect(claude.querySelector('svg [stroke-dasharray]')).not.toBeNull();
     expect(claude.querySelector('.setting-word')?.textContent).toBe('Claude Code');
@@ -173,7 +166,7 @@ test('while checking, both rings are dashed and the button says Checking…', ()
     expect(row.querySelector('[data-limit-pct]')!.getAttribute('data-limit-pct')).toBe('none');
     expect(row.querySelector('svg circle')!.getAttribute('stroke-dasharray')).toBe('3 4');
     expect(row.querySelector('svg text')?.textContent).toBe('–');
-    // No sentence about a reading, because there is none yet.
+    // Hide reset and usage details until a reading exists.
     expect((row.querySelector('[data-limit-resets]') as HTMLElement).hidden).toBe(true);
     expect((row.querySelector('[data-limit-five-hour]') as HTMLElement).hidden).toBe(true);
   }
@@ -193,7 +186,7 @@ test('a harness that gave no number draws a dash, never a zero, and the server\'
   expect(err.hidden).toBe(false);
   expect(err.textContent).toBe("Codex isn't installed.");
   expect((codex.querySelector('[data-limit-resets]') as HTMLElement).hidden).toBe(true);
-  // The other row is untouched by its neighbour's failure.
+  // A failure for one harness must not suppress the other's reading.
   expect(limitRow(root, 'claude-code').querySelector('[data-limit-pct]')!.getAttribute('data-limit-pct')).toBe('86');
 });
 
@@ -216,7 +209,7 @@ test('nothing came back: dashes, no number, and Check again', () => {
   for (const h of ['claude-code', 'codex']) {
     expect(limitRow(root, h).querySelector('[data-limit-pct]')!.getAttribute('data-limit-pct')).toBe('none');
   }
-  // Said on the button's own line, so silence adds no line to the screen.
+  // Use the existing button line for unanswered status, without another line.
   expect(checkButton(root).textContent).toBe('No answer came back. Check again');
   expect(checkButton(root).disabled).toBe(false);
 });
@@ -258,7 +251,7 @@ test('a refused check draws the refusal sentence in the group, and Check again s
   expect(checkButton(root).disabled).toBe(false);
   checkButton(root).click();
   expect(onCheckLimits).toHaveBeenCalledTimes(1);
-  // Asking again puts the line away.
+  // A new check clears the refusal line.
   renderSettings(root, withLimits({ state: 'checking' }), noop);
   expect(line.hidden).toBe(true);
 });

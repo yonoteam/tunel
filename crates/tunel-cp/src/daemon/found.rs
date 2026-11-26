@@ -1,26 +1,25 @@
-//! Claude Code processes a resident started with a shell command: listing
-//! them on the activity map, and answering for their conversations.
+//! Claude Code processes that a resident started with a shell command: listing
+//! them on the activity map, and serving their conversations.
 //!
 //! **Display only, end to end.** A found row is never a registry record (the
-//! registry refuses the origin outright), carries no control, and is rebuilt
-//! from `/proc` on every sweep: the list lives in memory on `Trace`, folded
-//! into the map on the way to the wire like a context reading, and a restart
-//! simply forgets it until the next sweep finds the processes again.
+//! registry refuses that origin), carries no control, and is rebuilt from
+//! `/proc` on every sweep. The list is held in memory on `Trace` and merged
+//! into the map when the map is sent, like a context reading. After a restart
+//! the list is empty until the next sweep finds the processes again.
 //!
-//! **A transcript answer re-checks identity at the moment it is asked**, not
-//! from the cached list. The list can be a whole `RECONCILE_INTERVAL` old, and
-//! in that time the process may have exited and its pid been handed to
-//! something else, or its resident may have stopped. So the owner's record
-//! must still be running, the pid must still be in the owner's unit, and the
-//! pid's start time must still be the one the row's id names; any of those
-//! failing is `gone`. Only then is the cached entry read for what argv and the
-//! environment said, which no later process can have changed for that pid
-//! and start time.
+//! **A transcript request re-checks identity when it arrives**, not from the
+//! cached list. The list can be a whole `RECONCILE_INTERVAL` old, and in that
+//! time the process may have exited and its pid been reused, or its resident
+//! may have stopped. So the owner's record must still be running, the pid
+//! must still be in the owner's unit, and the pid's start time must still
+//! equal the one in the row's id. If any check fails the answer is `gone`.
+//! Only then are the argv and environment values read from the cached entry,
+//! which no later process can have changed for that pid and start time.
 //!
-//! The answer is a [`CpToTun::Direct`] with `seq: 0`, as a read's is: one
-//! device, nothing stored. It runs on a worker slot because the lookup lists
-//! the harness's projects directory and the phone asks again every few
-//! seconds while the conversation is open.
+//! The answer is a [`CpToTun::Direct`] with `seq: 0`, like a read's: sent to
+//! one device and never stored. It runs on a worker slot because the lookup
+//! lists the harness's projects directory and the phone repeats the request
+//! every few seconds while the conversation is open.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -41,33 +40,32 @@ use crate::registry::ResidentState;
 use super::transcript::{found_page, open_found_transcript, PageCursor};
 use super::Cp;
 
-/// The environment variable a debug build reads a found-process scan cadence
-/// from, in milliseconds, on top of the sweep's own. Test-only, like the other
-/// `TUNEL_TEST_*` switches: a release build never reads it, so the shipped
-/// cadence is the sweep's whatever the environment says. It exists so the
-/// walkthrough can see a row appear and disappear without waiting out a
-/// whole `RECONCILE_INTERVAL` per step.
+/// The environment variable from which a debug build reads an additional
+/// found-process scan interval, in milliseconds, besides the sweep's own.
+/// Test-only, like the other `TUNEL_TEST_*` switches: a release build never
+/// reads it and scans only with the sweep. It lets the walkthrough observe a
+/// row appear and disappear without waiting a whole `RECONCILE_INTERVAL` per
+/// step.
 pub const TEST_ONLY_FOUND_SCAN_MS_ENV: &str = "TUNEL_TEST_ONLY_FOUND_SCAN_MS";
 
-/// The environment variable a debug build reads the harness's projects
-/// directory from, instead of `~/.claude/projects`. Test-only, for the same
-/// reason: a story must never read the operator's own transcripts.
+/// The environment variable from which a debug build reads the harness's
+/// projects directory instead of `~/.claude/projects`. Test-only, so that a
+/// story never reads the operator's own transcripts.
 pub const TEST_ONLY_CLAUDE_PROJECTS_ENV: &str = "TUNEL_TEST_ONLY_CLAUDE_PROJECTS_DIR";
 
 /// Where a found process is read from and where its transcript is looked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundScanConfig {
-    /// `/proc`, or a tree a test wrote in its shape.
+    /// `/proc`, or a tree with its layout written by a test.
     pub proc_root: PathBuf,
-    /// `~/.claude/projects`, the directory every default-location transcript
-    /// is filed under.
+    /// `~/.claude/projects`, the directory that holds every transcript saved
+    /// at the default location.
     pub projects_dir: PathBuf,
 }
 
 impl FoundScanConfig {
-    /// What a control plane uses: the real `/proc` and the operator's own
-    /// projects directory, which a debug build may move with
-    /// [`TEST_ONLY_CLAUDE_PROJECTS_ENV`].
+    /// The real `/proc` and the operator's projects directory, which a debug
+    /// build may relocate with [`TEST_ONLY_CLAUDE_PROJECTS_ENV`].
     pub(crate) fn for_control_plane(home: &Path) -> Self {
         Self {
             proc_root: PathBuf::from("/proc"),
@@ -81,8 +79,8 @@ impl FoundScanConfig {
 }
 
 /// `~/.claude/projects`, unless this is a debug build and `raw` (the value of
-/// [`TEST_ONLY_CLAUDE_PROJECTS_ENV`]) names an absolute path. Pure, so both
-/// builds' answers are testable from either.
+/// [`TEST_ONLY_CLAUDE_PROJECTS_ENV`]) names an absolute path. Takes the build
+/// kind as an argument, so a test in either build covers both results.
 pub fn projects_dir_for(debug_build: bool, raw: Option<&std::ffi::OsStr>, home: &Path) -> PathBuf {
     raw.filter(|_| debug_build)
         .map(PathBuf::from)
@@ -90,10 +88,10 @@ pub fn projects_dir_for(debug_build: bool, raw: Option<&std::ffi::OsStr>, home: 
         .unwrap_or_else(|| home.join(".claude/projects"))
 }
 
-/// The extra scan cadence a debug build runs at, or `None` for the sweep's
-/// own alone. `raw` is the value of [`TEST_ONLY_FOUND_SCAN_MS_ENV`]; anything
-/// but a positive whole number of milliseconds is ignored. Pure, for the
-/// reason [`projects_dir_for`] is.
+/// The additional scan interval of a debug build, or `None` when only the
+/// sweep scans. `raw` is the value of [`TEST_ONLY_FOUND_SCAN_MS_ENV`], and
+/// anything but a positive whole number of milliseconds is ignored. Takes the
+/// build kind as an argument for the same reason as [`projects_dir_for`].
 pub fn found_scan_every(debug_build: bool, raw: Option<&str>) -> Option<Duration> {
     if !debug_build {
         return None;
@@ -107,12 +105,12 @@ pub fn found_scan_every(debug_build: bool, raw: Option<&str>) -> Option<Duration
 ///
 /// [`crate::store::MAX_DELIVER_BYTES`] less the serialized size of the
 /// widest answer that carries no record: a `model_id` at
-/// [`crate::read::MAX_STAMPED_BYTES`], a nonce as wide as `tunneld` lets
-/// through (the same width), every offset at `u64::MAX`, wrapped in its frame
-/// with every envelope number at `u64::MAX` too. A page fills its budget
-/// counting each record's serialized length plus one for the separator, so a
-/// page that fits the budget is a frame that fits the link, whatever is
-/// stamped on it.
+/// [`crate::read::MAX_STAMPED_BYTES`], a nonce of the widest length `tunneld`
+/// accepts (the same width), every offset at `u64::MAX`, wrapped in its frame
+/// with every envelope number at `u64::MAX` too. A page counts each record's
+/// serialized length plus one for the separator against the budget, so a page
+/// within the budget always fits in one link frame, whatever identifiers it
+/// carries.
 pub(crate) fn found_record_budget() -> usize {
     let widest = "m".repeat(crate::read::MAX_STAMPED_BYTES);
     let empty = FoundTranscript {
@@ -142,14 +140,14 @@ pub(crate) fn found_record_budget() -> usize {
     crate::store::MAX_DELIVER_BYTES.saturating_sub(envelope)
 }
 
-/// The row a found process is drawn as, under the row of the resident whose
-/// unit it was found in.
+/// The row shown for a found process, under the row of the resident in whose
+/// unit it was found.
 ///
-/// Native-shaped, so the app's existing read-only drawing applies, and every
-/// capability false: there is no control a found process can be given. The
-/// workspace fields are the owner's, for grouping, as a native child's are;
-/// the name is the process's own working directory, and absent where that
-/// could not be read rather than guessed.
+/// Shaped like a native child's row, so the app's existing read-only rendering
+/// applies, with every capability false because a found process accepts no
+/// control. The workspace fields are copied from the owner for grouping, as
+/// for a native child. The name is the last component of the process's
+/// working directory, and absent when that could not be read.
 pub(crate) fn found_row(owner: &ModelRow, p: &FoundProcess) -> ModelRow {
     ModelRow {
         id: found_id(&owner.id, p),
@@ -173,8 +171,8 @@ pub(crate) fn found_row(owner: &ModelRow, p: &FoundProcess) -> ModelRow {
         execution_kind: Some(ExecutionKind::Native),
         execution_owner_id: Some(owner.id.clone()),
         authority_owner_id: Some(owner.id.clone()),
-        // No claim either way: the process was in the unit when it was seen,
-        // which is not the harness contract `owner-unit` is asserted from.
+        // Left unset: the process was in the unit when scanned, which is not
+        // the harness contract that `owner-unit` asserts.
         execution_scope: None,
         native_state: Some(NativeState::Running),
         native_task_label: None,
@@ -209,8 +207,8 @@ pub(crate) fn found_row(owner: &ModelRow, p: &FoundProcess) -> ModelRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FoundAsk {
     Page(PageCursor),
-    /// `before` and `after` together, or either one not a byte count: a
-    /// question with no single answer, refused without reading anything.
+    /// `before` and `after` together, or either one not a byte count. The
+    /// request has no single answer and is refused without reading anything.
     Malformed,
 }
 
@@ -229,7 +227,6 @@ impl FoundAsk {
     }
 }
 
-/// A found conversation's answer frame, page or refusal.
 pub(crate) fn found_transcript_frame(answer: FoundTranscript) -> Frame {
     let model_id = answer.model_id.clone();
     super::frame(
@@ -240,7 +237,7 @@ pub(crate) fn found_transcript_frame(answer: FoundTranscript) -> Frame {
     )
 }
 
-/// A refusal in one of `FOUND_TRANSCRIPT_REFUSALS`' words.
+/// A refusal whose word must be one of `FOUND_TRANSCRIPT_REFUSALS`.
 pub(crate) fn refused_found_transcript(
     model_id: &str,
     nonce: Option<&str>,
@@ -260,17 +257,17 @@ pub(crate) fn refused_found_transcript(
 }
 
 impl Cp {
-    /// Lists the Claude Code processes in every running resident's unit and
-    /// folds the list onto the activity map, publishing it when it changed.
-    /// Answers whether it changed.
+    /// Lists the Claude Code processes in every running resident's unit,
+    /// merges the list into the activity map and publishes the map when the
+    /// list changed. Returns whether it changed.
     ///
-    /// On the reconcile thread, after the sweep: it reads `/proc` for a
-    /// handful of pids per unit and asks the launcher once per resident, so it
-    /// keeps the sweep's cadence and never the heartbeat's. Its cost is one
+    /// Runs on the reconcile thread after the sweep, at the sweep's interval
+    /// and never the heartbeat's, because it reads `/proc` for a few pids per
+    /// unit and queries the launcher once per resident. That costs one
     /// `systemctl show` per running resident per pass, each bounded by the
-    /// launcher's `PEER_CHECK_DEADLINE`, all of it off the heartbeat thread. A unit the
-    /// launcher cannot describe shows no found rows, rather than holding on to
-    /// rows nothing has seen since.
+    /// launcher's `PEER_CHECK_DEADLINE`, all off the heartbeat thread. A unit
+    /// the launcher cannot describe shows no found rows, rather than keeping
+    /// rows no scan has confirmed since.
     pub(crate) fn refresh_found_processes(&self) -> bool {
         let owners = match self.registry.with(|registry| {
             Ok(registry
@@ -289,12 +286,7 @@ impl Cp {
                 return false;
             }
         };
-        let proc_root = self
-            .found_scan
-            .lock()
-            .expect("found scan")
-            .proc_root
-            .clone();
+        let proc_root = self.found_scan.proc_root.clone();
         let mut lists = BTreeMap::new();
         for owner in owners {
             let unit = crate::launcher::unit_for(&owner);
@@ -313,8 +305,8 @@ impl Cp {
         true
     }
 
-    /// Answers one `found_transcript` ask. Always exactly one direct answer,
-    /// refusals included: a screen the phone opened waits for it.
+    /// Answers one `found_transcript` request with exactly one direct frame,
+    /// refusals included, because the screen the phone opened waits for it.
     pub(crate) fn serve_found_transcript(
         &self,
         device_id: String,
@@ -342,8 +334,8 @@ impl Cp {
         let Some(entry) = self.live_found_entry(model_id) else {
             return refuse("gone");
         };
-        // A run that saves nothing has no transcript to name, so that is the
-        // truer answer than a missing session id.
+        // A run that saves no transcript is reported as `not_saved`, which is
+        // more accurate than a missing session id.
         if entry.mode != TranscriptMode::Default {
             return refuse("not_saved");
         }
@@ -353,12 +345,7 @@ impl Cp {
         let Some(cwd) = entry.cwd.as_deref() else {
             return refuse("unreadable");
         };
-        let projects = self
-            .found_scan
-            .lock()
-            .expect("found scan")
-            .projects_dir
-            .clone();
+        let projects = self.found_scan.projects_dir.clone();
         let file = match open_found_transcript(&projects, uuid) {
             Ok(Some(file)) => file,
             Ok(None) => return refuse("no_transcript_yet"),
@@ -386,11 +373,11 @@ impl Cp {
         }
     }
 
-    /// The cached entry for a found row's id, only if that process is still
-    /// the one the id names, read from the live system: the owner's record is
-    /// running, the pid is in the owner's unit, and its start time is the
-    /// id's. `None` for anything else. Its `cwd` is the process's working
-    /// directory as `/proc` reads it now, not as the scan read it.
+    /// The cached entry for a found row's id, returned only if the live system
+    /// shows the process is still the one the id names: the owner's record is
+    /// running, the pid is in the owner's unit, and its start time equals the
+    /// id's. Otherwise `None`. Its `cwd` is the process's working directory as
+    /// `/proc` reports it now, not as the scan read it.
     fn live_found_entry(&self, model_id: &str) -> Option<FoundProcess> {
         let (owner, pid, start) = parse_found_id(model_id)?;
         let running = self
@@ -411,22 +398,18 @@ impl Cp {
         if !pids.contains(&pid) {
             return None;
         }
-        let proc_root = self
-            .found_scan
-            .lock()
-            .expect("found scan")
-            .proc_root
-            .clone();
+        let proc_root = self.found_scan.proc_root.clone();
         if start_time(&proc_root, pid)? != start {
             return None;
         }
         let mut entry = self.trace.found_entry(owner, pid, start)?;
-        // The directory the transcript must have been started in is the
-        // process's own, read now rather than at the scan; one that cannot be
-        // read now is none, which answers `unreadable`.
+        // The transcript was started in the process's own working directory,
+        // read now rather than at the scan. If it cannot be read now it is
+        // `None`, and the request is answered `unreadable`.
         let cwd = std::fs::read_link(proc_root.join(pid.to_string()).join("cwd")).ok();
-        // Read after the start-time check, so confirm the pid still names the
-        // same process: a cwd read from a successor describes nothing here.
+        // The cwd was read after the first start-time check, so the check is
+        // repeated: a cwd read from a process that reused the pid is
+        // discarded.
         if start_time(&proc_root, pid)? != start {
             return None;
         }

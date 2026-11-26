@@ -1,49 +1,33 @@
-# systemd USER unit template for tunel-cp.
+# The installer renders this template with the install prefix, copies it to
+# `~operator/.config/systemd/user/tunel-cp.service`, and enables it as the
+# operator. DRY_RUN renders the file without installing or enabling it.
+# The PREFIX placeholder has two leading and trailing underscores. Do not
+# repeat the wrapped placeholder in explanatory text: sed substitutes every
+# occurrence, including comments.
 #
-# `install.sh` renders this into the prefix directory as `tunel-cp.service`
-# (substituting the PREFIX placeholder, written below in its wrapped form as
-# two leading/trailing underscores around PREFIX) and, outside DRY_RUN, copies
-# it to the operator's own user-unit directory
-# (~operator/.config/systemd/user/tunel-cp.service) and runs
-# `systemctl --user enable --now` as that account.
+# The control plane creates residents in the operator's systemd user manager,
+# which already owns those units. Launching, freezing, killing and thawing
+# them require no polkit rule, system-bus grant or root. User=/Group= are
+# absent because a user unit runs as its manager's user.
 #
-# NOTE: because substitution is a blind sed pass, this comment spells the
-# placeholder's name without its underscore wrapper — writing the wrapped
-# form here would itself get substituted away.
+# A system-unit service account with a unit-name-scoped manage-units grant
+# would be unsafe. StartTransientUnit is authorised without a `unit` detail,
+# and the caller chooses every property, including User=root and ExecStart.
+# A unit-name prefix constrains operations on existing units, not creation.
 #
-# This is a user unit on purpose, and it is the whole privilege model. A
-# resident is a transient unit that the control plane creates in this same
-# manager, which the operator already owns outright — so launching one, and
-# freezing/killing/thawing its cgroup to stop it, need no polkit rule, no
-# system-bus grant, and no root. There is deliberately no `User=`/`Group=`
-# here: a user unit runs as its manager's user by construction.
+# The operator's manager also provides access to `~/.claude` credentials and
+# the transcripts read by `--resume`.
 #
-# The rejected alternative was a system unit under a service account with
-# `org.freedesktop.systemd1.manage-units` authorised for `resident-*`. That
-# grant cannot be scoped: creating a transient unit is `StartTransientUnit`,
-# authorised without a `unit` detail, and every property of the unit being
-# created is chosen by the caller — so permission to create a `resident-*` unit
-# is permission to create one with `User=root` and any `ExecStart` at all. A
-# unit-name prefix bounds actions on units that already exist; it bounds
-# nothing about a unit being created.
-#
-# Running in the operator's manager is also what makes the harness work: the
-# credential and the session transcripts `--resume` reads live in that
-# account's ~/.claude and are reachable at no other path.
-#
-# The operator's account must be a member of the `tunel-link` group (install.sh
-# adds it) to reach __PREFIX__/state/cp.sock — that directory is 0710 owner
-# tunneld, group tunel-link, execute-only for the group — and must have
-# lingering enabled (`loginctl enable-linger`) so this manager, and therefore
-# the watch and stop path, survives logout and comes back on boot.
+# The operator must belong to `tunel-link` to traverse the tunneld-owned 0710
+# state directory and connect to cp.sock. The installer adds that membership
+# and enables lingering so the manager and the watch/stop path outlive logout
+# and start at boot.
 
-# The control plane: registry, trace store, and the stop path.
 [Unit]
 Description=tunel control plane
-# tunneld.service is a SYSTEM unit and nothing in a user manager can order
-# itself against it, so there is no After=/Wants= here. The dependency is real
-# but handled at runtime instead: Restart=on-failure covers a start that lands
-# before tunneld has bound its socket.
+# A user manager cannot order units against the system unit tunneld.service,
+# so After=/Wants= are absent. Runtime connection retries and
+# Restart=on-failure cover startup before tunneld binds its socket.
 
 [Service]
 Type=simple
@@ -51,54 +35,46 @@ ExecStart=/usr/local/bin/tunel-cp --config __PREFIX__/cp.toml serve
 Restart=on-failure
 RestartSec=2
 
-# There is deliberately no TimeoutStopSec here. On SIGTERM the control plane
-# stops its loops and then waits for the trace store's eviction queue — at most
-# one file rewrite per channel that has just overshot trace_cap_bytes — so that
-# a restart cannot leave a trace file over its ceiling with nothing left to
-# write to it. That is milliseconds in practice, and systemd's default stop
-# timeout of 90s stands over it as the ceiling. The handler is one-shot, so a
-# second SIGTERM ends the process outright.
+# Leave TimeoutStopSec unset. On SIGTERM the control plane stops its loops
+# and drains the trace eviction queue, with at most one file rewrite per
+# channel that has exceeded trace_cap_bytes. Otherwise a restart could leave
+# an oversized trace with no later write to trigger eviction. The drain is
+# expected to take milliseconds and is bounded by systemd's default stop
+# timeout (90s). A second SIGTERM bypasses the one-shot handler and exits.
 
-# Hardening. tunel-cp only needs to READ its config and READ-WRITE its own
-# state directory (registry, trace store, adapter.sock) — no network
-# capabilities beyond normal socket binds/connects. Stopping a resident is done
-# through this same user manager, not by touching the resident's files, so this
-# unit needs no broader filesystem reach than its own state.
+# The control plane reads its config and writes its own state (registry,
+# trace store and adapter socket). Resident stops use the user manager, not
+# writes to resident files. Ordinary socket operations need no capabilities.
 #
-# ProtectSystem/ProtectHome/PrivateTmp are deliberately absent: they are
-# mount-namespace restrictions, and a user manager can only build a mount
-# namespace where unprivileged user namespaces are permitted. Where they are
-# not, systemd reports the property on the unit and runs it unconfined — a
-# setting that looks like a boundary and is not. The settings kept below need
-# no namespace and hold unconditionally.
+# ProtectSystem, ProtectHome and PrivateTmp require mount namespaces. A user
+# manager needs permitted unprivileged user namespaces to apply them.
+# Otherwise systemd may report those properties while running without their
+# restrictions. The settings below require no namespace.
 NoNewPrivileges=true
 RestrictSUIDSGID=true
 RestrictRealtime=true
 LockPersonality=true
 
-# What keeps the kill switch answering while a resident is misbehaving.
+# Keep the stop path responsive under resident resource pressure.
+# Resident memory pressure can push the control plane into swap and delay
+# stop requests. MemoryLow asks the kernel to reclaim memory from other
+# cgroups before this one, without reserving RAM.
 #
-# MemoryLow is a reclaim floor, not a reservation: under pressure the kernel
-# takes pages from the residents in this slice before it takes them from here.
-# A model that swaps is what makes this process stop answering, and this
-# process is the one holding the stop.
+# The CPUWeight setting favours the control plane over lower-weight siblings
+# under CPU contention to help it answer stop requests. Residents default to
+# CPUWeight=50 inside tunel-residents.slice. Their weights divide CPU time
+# within that slice, rather than competing with this unit's weight.
 #
-# CPUWeight is the cheap other half. Residents are launched at a weight below
-# this one, and they are siblings in the same slice, so the ratio is what
-# decides who runs when the machine is busy.
-#
-# There is deliberately no OOMScoreAdjust here. A user unit may raise its own
-# score and may not lower it below its manager's, so this end cannot make
-# itself a less likely victim; the inversion is done from the other side, by
-# launching every resident at OOMScoreAdjust=1000.
+# A user unit cannot lower OOMScoreAdjust below its manager's score, so it
+# cannot protect itself that way. Residents instead launch with
+# OOMScoreAdjust=1000 to make them preferred OOM victims.
 MemoryLow=512M
 CPUWeight=200
 
-# The registry, the trace store and the adapter socket are as sensitive as the
-# traces they carry. Nothing else on the host has any business reading them,
-# and the state directory install.sh creates is 0700 for the same reason.
+# Keep registry, trace and adapter-socket data private to the operator.
+# The installer also creates the state directory at 0700 for that reason.
 UMask=0077
 
 [Install]
-# A user manager has no multi-user.target; default.target is its equivalent.
+# A user manager uses default.target rather than multi-user.target.
 WantedBy=default.target

@@ -1,55 +1,46 @@
-/** The model wheel at launch: a snapping scroller, like a phone's time picker,
- *  whose middle band is the choice. Built once and patched: `update` with the
- *  same rows touches no node, so a render never resets a half-turned wheel.
+/** The model wheel reuses unchanged rows so redraws do not reset a partially scrolled wheel.
+ *  Read `scrollTop` in `centredId` when launching, rather than caching the
+ *  choice at scroll end, so mid-scroll launches use the currently marked row.
  *
- *  The chosen model is read from `scrollTop` at the instant it is asked
- *  (`centredId`), never from a value stored when a scroll settles, so a launch
- *  tapped mid-turn sends the row the band shows at that moment.
- *
- *  The snap is CSS scroll-snap, and the wheel finishes it itself: when a turn
- *  ends off a row, the wheel is put on the nearest one, which is the row
- *  `centredId` already reports, so what a launch carries never changes.
- *  Measured in Playwright WebKit at iPhone metrics: after two arrow-key presses
- *  the wheel rested 5 to 7 px short of a row in 6 of 20 trials, and stayed
- *  there for 3 s until focus left it. */
+ *  Complete CSS snapping by aligning to the nearest row after scrolling ends.
+ *  This is already the row `centredId` reports, so alignment preserves the choice.
+ *  Measured in Playwright WebKit at iPhone metrics: after two arrow-key presses,
+ *  the wheel stopped 5 to 7px short of a row in 6 of 20 trials and remained
+ *  there for 3s until focus left it. */
 
 import type { WheelEntry } from '../model/launch-models.js';
 import { el } from './parts.js';
 
-/** One row's height, and so the scroll distance between two rows. Every row
- *  is a whole touch target of this height. */
+/** Row height and scroll increment in pixels. Each row is a full touch target. */
 export const WHEEL_ROW_PX = 44;
-/** Rows visible at once: the band and two either side of it. */
+/** The visible row count includes the selected row and equal numbers of rows above and below it. */
 export const WHEEL_VISIBLE_ROWS = 5;
-/** The tag at the right of an Ollama row. */
 export const PLACE_TAG = { local: 'local', cloud: 'cloud' } as const;
 
-/** Rows a row-shrink is counted over; beyond it every row is equally small. */
+/** Stop reducing scale beyond this distance from the centre, in rows. */
 const SHRINK_ROWS = 3;
 const SHRINK_PER_ROW = 0.06;
-/** Rows above the first and below the last, so either end can reach the band. */
+/** Padding lets the first and last rows reach the selection band. */
 const PAD_ROWS = (WHEEL_VISIBLE_ROWS - 1) / 2;
-/** Drawn frames without movement after which a wheel, in an engine that
- *  fires no `scrollend`, is taken to have stopped. Counted in frames, not
- *  time, so a page that draws nothing for a while is never read as at rest. */
+/** Without `scrollend`, count drawn frames without movement. Elapsed time
+ *  cannot establish that scrolling stopped while painting was suspended. */
 export const WHEEL_SETTLE_QUIET_FRAMES = 8;
 
 export interface WheelView {
   rows: readonly WheelEntry[];
-  /** How many of `rows`, from the top, are recently used. */
+  /** Recently used entries form a prefix of `rows`. */
   recentCount: number;
-  /** The row to centre when the wheel is drawn. */
+  /** Initial row id to centre. */
   opening?: string;
 }
 
 export interface Wheel {
   el: HTMLElement;
-  /** The row in the band now, read from the scroll position when called. */
+  /** Read the current scroll position, including during a gesture. */
   centredId(): string | undefined;
   update(view: WheelView): void;
 }
 
-/** Appends a wheel to `slot`, then centres `view.opening`. */
 export function mountWheel(slot: HTMLElement, view: WheelView): Wheel {
   const root = el('div', { className: 'model-wheel' });
   const band = el('div', { className: 'model-wheel-band' });
@@ -116,9 +107,8 @@ export function mountWheel(slot: HTMLElement, view: WheelView): Wheel {
     scroller.replaceChildren(pad(), ...buttons, pad());
   };
 
-  // A turn that has ended off a row is put on the nearest one: the row the
-  // band already marks. Set rather than animated, so it cannot itself come to
-  // rest off a row; the distance is at most half a row.
+  // Align immediately to the already marked row, at most half a row away.
+  // Animating could stop short again.
   const settle = (): void => {
     if (rows.length === 0) return;
     const target = indexAt() * WHEEL_ROW_PX;
@@ -127,10 +117,8 @@ export function mountWheel(slot: HTMLElement, view: WheelView): Wheel {
     paint();
   };
 
-  // Where the engine says when a scroll has ended, that is the moment.
-  // Elsewhere the wheel watches drawn frames and settles once it has not
-  // moved for `WHEEL_SETTLE_QUIET_FRAMES` of them, and never while a finger
-  // is on it: a held finger is not a turn that has ended.
+  // Prefer `scrollend`. The frame-based fallback must not settle while a
+  // finger remains on the wheel, even if the scroll position is unchanged.
   const endsItself = Reflect.has(scroller, 'onscrollend');
   scroller.addEventListener('scrollend', settle);
   let touches = 0;
@@ -201,7 +189,7 @@ function sameRows(a: readonly WheelEntry[], b: readonly WheelEntry[]): boolean {
     });
 }
 
-/** Two decimals, so a scale reads `0.94` rather than `0.9400000000000001`. */
+/** The rounding helper avoids floating-point artifacts in CSS scale values. */
 function round(n: number): number {
   return Math.round(n * 100) / 100;
 }

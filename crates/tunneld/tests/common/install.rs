@@ -1,4 +1,4 @@
-//! Installer inputs shared by tests that still render through the real installer.
+//! Installer inputs for tests that render configs through the real installer.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ pub fn executable(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// Only tunneld provisions real keys. The other programs are queried or copied.
+/// Only `tunneld` provisions real keys. Stub programs suffice for queries and copies.
 pub fn binaries() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {

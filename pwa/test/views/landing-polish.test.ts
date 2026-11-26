@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-// The landing and its edit mode as the operator approved them: box first,
-// name over meta, no sub-agent list, a one-row toolbar, the short
-// confirmation, one set of state words, no zero pills, the link as a dot, and
-// one dismiss control on every red and yellow line.
+// In landing edit mode, place checkboxes first, stack names above metadata,
+// omit descendant lists and count ticked roots in the single-row toolbar and
+// short confirmation. Use shared state words, hide zero-count indicators,
+// show the linked state as a dot and allow dismissal of red and yellow messages.
 import { test, expect, vi, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -59,15 +59,12 @@ function landing(bulk?: BulkRemovalState, extra: object = {}): HTMLElement {
 const meta = (root: HTMLElement, id: string) =>
   root.querySelector(`[data-resident-meta="${id}"]`)?.textContent;
 
-// ---- 2, 3: edit rows ----
-
 test('while selecting, the box is the row\'s first child and the bell is not drawn', () => {
   const root = landing(armed());
   for (const entry of Array.from(root.querySelectorAll('[data-resident]'))) {
     expect(entry.firstElementChild?.classList.contains('bulk-row-select'), entry.getAttribute('data-resident')!).toBe(true);
     expect(entry.querySelector('[data-bell]')).toBeNull();
   }
-  // Outside Edit the bell is where it was.
   expect(landing().querySelector('[data-resident="archivist"] [data-bell]')).not.toBeNull();
 });
 
@@ -88,10 +85,9 @@ test('a stopped root lists no descendants; its meta says how many go with it', (
   expect(root.querySelector('[data-bulk-select="explore"]')).toBeNull();
   expect(meta(root, 'reporter')).toBe('Claude Code · Coordinator · Stopped · removes 3 sub‑agents too');
   expect(meta(root, 'solo')).toBe('Claude Code · Stopped · removes 1 sub‑agent too');
-  // A non-breaking hyphen, so a narrow phone never breaks the line at "sub-".
+  // Use a nonbreaking hyphen so sub-agent cannot wrap after sub-.
   expect(meta(root, 'solo')).toContain('sub\u2011agent');
   expect(meta(root, 'archivist')).toBe('Codex · Stopped');
-  // Not outside Edit.
   expect(meta(landing(), 'reporter')).toBe('Claude Code · Coordinator · Stopped');
 });
 
@@ -107,7 +103,7 @@ test('a blocked root says why in visible warn-coloured text', () => {
   expect(box.type).toBe('checkbox');
   expect(box.disabled).toBe(true);
   expect(box.getAttribute('aria-label')).toBe('builder');
-  // The box is described by the visible line, and by nothing hidden besides.
+  // Use the visible blocker as the checkbox description, without hidden duplicates.
   expect(root.querySelector(`#${box.getAttribute('aria-describedby')}`)).toBe(line);
   expect(entry.querySelector('.vh')).toBeNull();
 });
@@ -126,10 +122,8 @@ test('a running root\'s meta says to stop it first', () => {
   expect(meta(landing(), 'planner')).toBe('Claude Code · Running');
 });
 
-// ---- 5: toolbar ----
-
 test('the toolbar reads Select all and Remove (N), N counting the ticked residents, with no separate count', () => {
-  // Two boxes ticked; the selection holds reporter's whole tree too.
+  // The selected set includes descendants, but the toolbar counts ticked roots.
   const two = toggleBulkSelection(toggleBulkSelection(armed(), 'reporter', rows), 'archivist', rows);
   expect(two.selected.size).toBe(5);
   const root = landing(two);
@@ -139,15 +133,12 @@ test('the toolbar reads Select all and Remove (N), N counting the ticked residen
   expect(bar.querySelector('.bulk-selection-count')).toBeNull();
   expect(bar.textContent).not.toMatch(/selected/);
   expect(APP_CSS).toMatch(/\.bulk-removal-toolbar\{[^}]*flex-wrap:nowrap/);
-  // The Spawned pane draws the same words.
   const scope = { kind: 'children' as const, parentId: 'reporter' };
   const pane = renderBulkRemovalControls(scope, rows, rows, armed(scope), h);
   expect(pane.querySelector('[data-select-all]')?.textContent).toBe('Select all');
-  // Nothing ticked: the same button reads Cancel, so the mode is never a
-  // dead end. (Operator: no new button; an existing one is Cancel until a
-  // resident is selected.)
+  // Reuse Remove as Cancel while selection is empty so the operator
+  // can exit without another button.
   expect(pane.querySelector('[data-forget-many]')?.textContent).toBe('Cancel');
-  // A ticked direct child counts once in the Spawned pane.
   const ticked = renderBulkRemovalControls(scope, rows, rows, { ...armed(scope), selected: new Set(['writer']) }, h);
   expect(ticked.querySelector('[data-forget-many]')?.textContent).toBe('Remove (1)');
 });
@@ -166,7 +157,6 @@ test('with nothing ticked the Remove button is Cancel and leaves the selection; 
     cancel.click();
     expect(onBulkExit).toHaveBeenCalledTimes(1);
     expect(onBulkConfirm).not.toHaveBeenCalled();
-    // The toolbar still holds exactly the buttons it held before.
     expect(empty.querySelectorAll('.bulk-removal-toolbar button')).toHaveLength(3);
   }
   const ticked = renderBulkRemovalControls({ kind: 'children', parentId: 'reporter' }, rows, rows,
@@ -178,8 +168,6 @@ test('with nothing ticked the Remove button is Cancel and leaves the selection; 
   expect(onBulkConfirm).toHaveBeenCalledTimes(1);
 });
 
-// ---- c: confirmation ----
-
 test('the confirmation asks only "Remove N residents?", N counting the ticked residents', () => {
   const picked = toggleBulkSelection(toggleBulkSelection(armed(), 'reporter', rows), 'archivist', rows);
   const root = landing({ ...picked, confirming: true });
@@ -188,14 +176,12 @@ test('the confirmation asks only "Remove N residents?", N counting the ticked re
   expect(panel.querySelector('[data-bulk-confirm-send]')?.textContent).toBe('Remove 2 residents');
   expect(panel.querySelector('[data-bulk-cancel]')?.textContent).toBe('Cancel');
 
-  // One root with three sub-agents is one resident.
+  // Count a selected root once even when its descendants will also be removed.
   const one = toggleBulkSelection(armed(), 'reporter', rows);
   const single = landing({ ...one, confirming: true });
   expect(single.querySelector('[data-bulk-confirmation] p')?.textContent).toBe('Remove 1 resident?');
   expect(single.querySelector('[data-bulk-confirm-send]')?.textContent).toBe('Remove 1 resident');
 });
-
-// ---- d: state words ----
 
 test('the meta line uses the shared state words on the landing', () => {
   const rs = [
@@ -212,16 +198,12 @@ test('the meta line uses the shared state words on the landing', () => {
   expect(meta(two, 'b')).toBe('Claude Code · Running');
 });
 
-// ---- e: zero pills ----
-
 test('an indicator whose count is zero is not drawn', () => {
   const root = document.createElement('div');
   renderWorkspaces(root, groupWorkspaces([row('a'), row('b', { state: 'stopped' })]), h, {});
   const pills = Array.from(root.querySelectorAll('[data-indicator]')).map((p) => p.getAttribute('data-indicator'));
   expect(pills).toEqual(['residents', 'stopped']);
 });
-
-// ---- f: link ----
 
 test('while linked the chip is a dot named Linked; a lost link keeps the red chip', () => {
   const root = landing();
@@ -240,8 +222,6 @@ test('while linked the chip is a dot named Linked; a lost link keeps the red chi
   expect(chip.hasAttribute('aria-label')).toBe(false);
 });
 
-// ---- a, j: landing banners ----
-
 function dismissOf(root: HTMLElement, sel: string): HTMLButtonElement {
   return root.querySelector(`${sel} [data-dismiss]`) as HTMLButtonElement;
 }
@@ -254,7 +234,7 @@ test('the frame-error and alerts banners read short and can be dismissed', () =>
   dismissOf(root, '[data-frame-error]').click();
   expect(root.querySelector('[data-frame-error]')).toBeNull();
   dismissOf(root, '[data-alerts-blocked]').click();
-  // Uncorrelated conditions stay hidden for the page's lifetime.
+  // Uncorrelated conditions stay dismissed for the page lifetime.
   const again = landing(undefined, { list });
   expect(again.querySelector('[data-frame-error]')).toBeNull();
   expect(again.querySelector('[data-alerts-blocked]')).toBeNull();
@@ -272,7 +252,7 @@ test('the removal outcome and the refusals block can be dismissed', () => {
   expect(root.querySelector('[data-forget-notice]')).toBeNull();
   const block = root.querySelector('[data-refusals]') as HTMLElement;
   expect(block.querySelectorAll('[data-dismiss]')).toHaveLength(1);
-  // A redraw keeps the same block, and does not add a second ×.
+  // Reuse the refusal block without accumulating dismiss controls.
   renderWorkspaces(root, groupWorkspaces(rows), h, { allModels: rows, list, now: 3 });
   expect(root.querySelector('[data-refusals]')).toBe(block);
   expect(block.querySelectorAll('[data-dismiss]')).toHaveLength(1);
@@ -280,7 +260,6 @@ test('the removal outcome and the refusals block can be dismissed', () => {
   expect(root.querySelector('[data-refusals]')).toBeNull();
   renderWorkspaces(root, groupWorkspaces(rows), h, { allModels: rows, list, now: 4 });
   expect(root.querySelector('[data-refusals]')).toBeNull();
-  // A new refusal is a new block.
   renderWorkspaces(root, groupWorkspaces(rows), h, {
     allModels: rows, now: 5,
     list: { ...list, refusals: [...list.refusals, { command: 'launch', because: 'missing_field', at: 4 }] },
@@ -288,8 +267,9 @@ test('the removal outcome and the refusals block can be dismissed', () => {
   expect(root.querySelector('[data-refusals]')).not.toBeNull();
 });
 
-// The grey lines carry no ×. The pending line shares its ask's nonce with the
-// refusal that follows it, so a × on "Removing…" would hide that refusal too.
+// Pending status and its later refusal share a nonce. A dismiss control
+// on the pending line could hide that refusal, so informational lines
+// must have no dismiss control.
 test('a pending or informational single removal draws no dismiss control, and cannot hide the refusal after it', () => {
   const base = { editing: false, confirming: null, notify: new Set<string>() };
   for (const forget of [
@@ -333,8 +313,6 @@ test('the empty landing says how to start', () => {
   expect(root.querySelector('.workspace-empty')?.textContent).toBe('No sessions yet. Tap + to start one.');
 });
 
-// ---- 1, a: launch notice ----
-
 test('a launch notice is a red dismissible banner with the warn icon, keyed by its nonce', () => {
   const root = landing(undefined, { notice: { text: 'reporter not started: folder missing', key: 'n-1' } });
   const banner = root.querySelector('[data-launch-notice]') as HTMLElement;
@@ -345,7 +323,7 @@ test('a launch notice is a red dismissible banner with the warn icon, keyed by i
   dismissOf(root, '[data-launch-notice]').click();
   expect(landing(undefined, { notice: { text: 'reporter not started: folder missing', key: 'n-1' } })
     .querySelector('[data-launch-notice]')).toBeNull();
-  // The same words from another launch come back.
+  // A different launch nonce must show even if its wording is identical.
   expect(landing(undefined, { notice: { text: 'reporter not started: folder missing', key: 'n-2' } })
     .querySelector('[data-launch-notice]')).not.toBeNull();
 });
@@ -356,8 +334,6 @@ test('a plain-string launch notice is keyed by its text', () => {
   dismissOf(root, '[data-launch-notice]').click();
   expect(landing(undefined, { notice: 'plain words' }).querySelector('[data-launch-notice]')).toBeNull();
 });
-
-// ---- c (with T4): the one bulk-outcome banner ----
 
 function settled(
   nonce: string, modelIds: string[], state: 'pending' | 'acknowledged' | 'unacknowledged',

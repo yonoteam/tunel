@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-/** One stored body from the 2026-10-20 capture fixture, by its `_shape`, with
- *  the naming key taken off so the reader sees exactly what the shim stored. */
+/** Remove the fixture's `_shape` label so the input matches the body stored
+ *  by the shim in the 2026-10-20 capture. */
 export function measured(shape: string): Record<string, unknown> {
   const path = join(__dirname, '../fixtures/harness-2026-10-20/trace-records.jsonl');
   for (const line of readFileSync(path, 'utf8').split('\n')) {

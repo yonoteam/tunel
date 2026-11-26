@@ -34,18 +34,16 @@ test('an incoming trace frame does not take the half-typed message with it', () 
   renderSession(root, 'm1', session({ frames: [trace(1, 'first'), trace(2, 'second')] }), noop);
 
   const after = root.querySelector('[data-chat]') as HTMLInputElement;
-  expect(after).toBe(input);                    // the same node, not a replacement
+  expect(after).toBe(input);
   expect(after.value).toBe('half a thou');
-  expect(document.activeElement).toBe(after);   // on iOS, losing this dismisses the keyboard
-  expect(root.textContent).toContain('second'); // and the tail still updated
+  expect(document.activeElement).toBe(after);   // Losing focus dismisses the iOS keyboard.
+  expect(root.textContent).toContain('second');
 });
 
-// A stop landing under the operator is the one moment the screen changes what
-// it offers, and it used to be the one moment the screen was rebuilt: two
-// views keyed on two different shell attributes, so the routing between them
-// found nothing to reuse. One shell across both modes means the composer is
-// never rebuilt at all — the typed text and the focus stay put because the
-// input node itself does, not because something remembered to copy them over.
+// Running and stopped views must reuse the same shell. Different shell
+// attributes prevent reuse when the session stops or resumes, rebuilding
+// the composer and losing focus. Preserve the input node rather than
+// copying its value into a replacement.
 test('typing survives the flip to a stopped session, keyboard and all', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -100,5 +98,5 @@ test('a listing frame does not take the half-typed folder name with it', () => {
   expect(after).toBe(input);
   expect(after.value).toBe('new_proj');
   expect(document.activeElement).toBe(after);
-  expect(root.querySelector('[data-dir="b"]')).toBeTruthy();  // and the entries still updated
+  expect(root.querySelector('[data-dir="b"]')).toBeTruthy();
 });

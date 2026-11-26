@@ -1,11 +1,10 @@
-//! Moved to `proto::lockfile`, and re-exported here so the callers in this
-//! crate keep naming it where they always have.
+//! Re-exports `proto::lockfile`, so callers in this crate keep the
+//! `crate::lockfile` path.
 //!
-//! It went to `proto` because the tunnel daemon's device registry has the same
-//! two-writer shape this crate's registry does — a daemon and a command-line
-//! process rewriting one JSON file — and a copy would have been two places
-//! carrying the same two gaps (no parent-directory fsync, no hook for
-//! restoring ownership after a root-run command), both of which are closed in
-//! the shared version.
+//! The module lives in `proto` because the tunnel daemon's device registry is
+//! written the same way as this crate's registry: a daemon and a command-line
+//! process both rewrite one JSON file. One shared copy carries the
+//! parent-directory fsync and the hook that restores file ownership after a
+//! command run as root, so neither copy can lack them.
 
 pub use proto::lockfile::*;

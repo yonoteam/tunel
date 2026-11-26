@@ -1,34 +1,20 @@
-//! The cross-process lock under `tunneld`'s device registry.
-//!
-//! Single-process concurrency proves nothing about this file. The registry is
-//! written by the daemon *and* by `tunneld issue-token` / `tunneld pair`,
-//! which are separate processes with no shared mutex between them; a test that
-//! cannot see across processes is green while the defect is live. So the
-//! writers here are real `tunneld` binaries, spawned against the same
-//! registry path, and the assertion is about what the file holds afterwards.
-//!
-//! Two failures are being pinned, and they are different failures. A *lost
-//! update* — two processes reading the same bytes and each renaming its own
-//! whole-file rewrite over the other's — costs an enrolment, a push
-//! subscription or a token. A *resurrection* is worse: an interleaving where a
-//! writer that read before a redeem writes after it puts a single-use
-//! enrollment token back into the file, and that token still enrols a device
-//! with full watch and stop rights over every resident.
+//! These tests use real `tunneld issue-token` processes against one registry because
+//! daemon and desk writers share no in-process mutex. Concurrent read-modify-rename
+//! operations can lose enrolments, subscriptions or tokens. A stale writer can also
+//! restore an already redeemed token, allowing another enrolment with watch and stop
+//! authority. Check the resulting file for lost updates and restored tokens.
 
 use std::process::Command;
 use tunneld::registry::Registry;
 
-/// How many `issue-token` processes race the in-process redeem. Enough that
-/// the interleaving the defect needs is hit within a handful of runs, few
-/// enough that the test stays a second or so on a loaded machine.
+/// The number of concurrent `issue-token` writers is sufficient to expose stale
+/// whole-file writes within a handful of runs, while keeping runtime around a second on
+/// a loaded machine.
 const WRITERS: usize = 8;
 
-/// A minimal, syntactically complete `tunneld.toml` naming `reg` as the
-/// registry. Every top-level key goes above the `[wg]` table: below it, TOML
-/// reads `registry_path` as `wg.registry_path` and the config fails to load.
-///
-/// The files these paths name are not created. `issue-token` loads the config
-/// and opens the registry; it touches none of the rest.
+/// Place top-level keys before `[wg]`, or TOML reads `registry_path` as `wg.registry_path`.
+/// The helper writes only the config. The test creates the registry before spawning
+/// writers, and `issue-token` opens no other configured path.
 fn write_minimal_config(dir: &std::path::Path, reg: &std::path::Path) -> std::path::PathBuf {
     let toml = format!(
         r#"
@@ -63,9 +49,8 @@ endpoint = "127.0.0.1:51820"
     path
 }
 
-/// Mutation that must fail this test: drop the `FileLock` field from
-/// `Registry` (or take the lock after the read rather than before it) and the
-/// `issue-token` writers go back to read-modify-rename over each other.
+/// Removing `Registry`’s `FileLock` or acquiring it after the read permits concurrent
+/// read-modify-rename operations to overwrite each other.
 #[test]
 fn a_redeemed_token_cannot_be_resurrected_by_a_concurrent_issue_token() {
     let dir = tempfile::tempdir().unwrap();
@@ -102,25 +87,16 @@ fn a_redeemed_token_cannot_be_resurrected_by_a_concurrent_issue_token() {
         r.redeem_token(&token).is_err(),
         "the redeemed token came back"
     );
-    // One redeem removed the first token; every writer that exited zero added
-    // one. Anything below `WRITERS` is a write that reported success and was
-    // then renamed away by another process.
+    // Every successful writer adds one token after the original token is redeemed. A count
+    // below `WRITERS` exposes a write overwritten by another process.
     assert_eq!(r.token_count(), WRITERS, "an issue-token's write was lost");
 }
 
-/// The lock file must never be left owned by root.
-///
-/// `install.sh` runs `tunneld pair` as root against a registry the daemon's
-/// own account owns, and `load_or_create` creates the lock file if it is
-/// missing. Created by root and left there, it is a 0600 root:root file the
-/// daemon can never open again — every later pairing, push subscription and
-/// notification choice then fails on a lock it cannot take, with the registry
-/// itself perfectly readable beside it. `save` already hands the data file
-/// back to its owner for exactly this reason; the lock needs the same rule.
-///
-/// Root-only, and it says so when it skips: handing a file to a uid that is
-/// not yours is the one thing the ordinary account cannot do, and a test that
-/// silently reported success without doing it would be reporting nothing.
+/// Root desk commands can create a missing lock file through `load_or_create`. Preserve the
+/// registry owner on that lock, or mode `0600` root ownership prevents the daemon from
+/// pairing or updating push preferences despite access to the data file. Data replacement
+/// needs the same rule. This test requires chown capability and reports a skip if it cannot
+/// assign a foreign uid.
 #[test]
 fn a_root_load_leaves_the_lock_file_owned_by_the_registrys_owner() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -131,9 +107,8 @@ fn a_root_load_leaves_the_lock_file_owned_by_the_registrys_owner() {
         let mut r = Registry::load_or_create(&reg).unwrap();
         r.issue_token(60_000).unwrap();
     }
-    // `nobody` on Debian and Ubuntu; any uid that is not this process's will
-    // do. The chown is also the capability probe — it is what root can do and
-    // nobody else can.
+    // The uid and gid are `nobody` on Debian and Ubuntu. Assigning a foreign uid also
+    // probes the capability required to reproduce a root desk command.
     let (uid, gid) = (65534, 65534);
     if std::os::unix::fs::chown(&reg, Some(uid), Some(gid)).is_err() {
         eprintln!(
@@ -155,8 +130,8 @@ fn a_root_load_leaves_the_lock_file_owned_by_the_registrys_owner() {
         (uid, gid),
         "a root load left the lock file where the daemon cannot open it"
     );
-    // Exactly 0600. "Writable by its owner" is satisfied by 0700 and by 0666
-    // alike, and only one of those is what this file is created as.
+    // Check exact mode `0600`. Owner-write permission alone also accepts unintended execute
+    // or world-write bits.
     assert_eq!(md.permissions().mode() & 0o777, 0o600);
     let data = std::fs::metadata(&reg).unwrap();
     assert_eq!(

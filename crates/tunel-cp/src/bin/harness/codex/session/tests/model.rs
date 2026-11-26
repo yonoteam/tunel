@@ -1,9 +1,8 @@
-//! which model this resident runs
+//! The AI model a Codex resident runs, and switching it.
 
 use super::*;
 
-/// The `HarnessModelState` messages in what the shim queued, as
-/// `(reported, offered)`.
+/// Returns the queued `HarnessModelState` messages as `(reported, offered)`.
 fn model_states(messages: &[ShimToCp]) -> Vec<(Option<String>, Vec<String>)> {
     messages
         .iter()
@@ -20,11 +19,11 @@ fn model_states(messages: &[ShimToCp]) -> Vec<(Option<String>, Vec<String>)> {
 
 #[test]
 fn a_chosen_model_is_carried_into_the_thread_this_resident_opens() {
-    // The launch argv is the only door a stored choice comes through: a
-    // relaunch has no session to send a message into, and a `/model` line
-    // injected as one would appear in the transcript on every pick-up.
-    // Asserted on the resume as well, because the pick-up is the path that
-    // runs unwatched.
+    // A stored choice reaches the harness only through the thread request's
+    // parameters. A relaunch has no session to send a message into, and an
+    // injected `/model` message would appear in the transcript on every
+    // pick-up. The resume is asserted as well, because a pick-up runs with
+    // no operator watching the launch.
     let (method, params) =
         thread_params(std::path::Path::new("/srv/p"), None, Some("gpt-5.6-terra"));
     assert_eq!(method, "thread/start");
@@ -41,10 +40,9 @@ fn a_chosen_model_is_carried_into_the_thread_this_resident_opens() {
 
 #[test]
 fn the_model_the_thread_reply_names_reaches_the_control_plane() {
-    // This harness names its model once, in the reply that opens the
-    // thread, and this file used to read that reply for its id alone — so
-    // until now a Codex session had never named its model anywhere and its
-    // row on the phone showed the folder and nothing else.
+    // Codex names its model only once, in the reply that opens the thread.
+    // If the shim reads only the thread id from that reply, the phone's row
+    // for a Codex session shows the folder and no model name.
     let s = a_session();
     s.on_reply_to_thread_start(json!({
         "thread": { "id": "t-1" },
@@ -60,9 +58,9 @@ fn the_model_the_thread_reply_names_reaches_the_control_plane() {
 
 #[test]
 fn a_model_this_harness_hides_is_never_offered_to_the_operator() {
-    // `hidden` is the harness saying a row is not a choice a person makes,
-    // and the `id` is what a turn takes as `model` — `displayName` is prose
-    // for a person and would be refused if it came back as a choice.
+    // A row with `hidden: true` is not offered as a choice. The `id` is the
+    // value `turn/start` accepts as `model`. The `displayName` is text for a
+    // person, and Codex would refuse it as a model.
     let s = a_session_with_no_running_turn("t-1");
     s.on_reply_to_model_list(json!({
         "data": [
@@ -82,17 +80,16 @@ fn a_model_this_harness_hides_is_never_offered_to_the_operator() {
 
 #[test]
 fn a_list_this_side_cannot_read_is_unreported_rather_than_empty() {
-    // Reported-and-empty and never-reported are different facts, and the
-    // control plane says a different sentence for each: the second is
-    // answered by restarting the session and the first is not. An empty
-    // `available` is the "never reported" of the two, so leaving the list
-    // unset is what keeps a broken answer from reading as a session that
-    // genuinely offers nothing.
+    // A list reported empty and a list never reported are different facts,
+    // and the control plane shows a different sentence for each. Restarting
+    // the session resolves the second and not the first. An unreadable
+    // reply therefore leaves the list unset and records a trace, so a
+    // malformed answer is not shown as a session that offers no models.
     let s = a_session_with_no_running_turn("t-1");
     s.on_reply_to_model_list(json!({ "models": [] }));
-    // Traces first: `drain_messages` takes everything queued, records
-    // included, so asking it first would leave nothing for `drain_traces`
-    // to find and the second assertion would fail on its own bookkeeping.
+    // Traces are drained first. The method `drain_messages` removes everything queued,
+    // trace records included, so calling it first would leave `drain_traces`
+    // empty and fail the trace assertion for a reason unrelated to the shim.
     assert!(
         s.drain_traces()
             .iter()
@@ -124,10 +121,10 @@ fn the_model_the_operator_chose_reaches_the_next_turn_this_side_starts() {
 
 #[test]
 fn a_switch_while_a_turn_is_running_is_taken_and_not_refused() {
-    // Deliberately unlike the Claude shim. Nothing is delivered into the
-    // harness here — the model is a parameter of a request this side has
-    // not made — so a `busy` would refuse an operation whose whole meaning
-    // is that it takes effect later.
+    // The Claude shim refuses a switch during a turn and this shim does
+    // not. Nothing is sent to the harness at the switch, because the model
+    // is a parameter of a `turn/start` not yet sent, so a `busy` would
+    // refuse an operation that by definition takes effect later.
     let s = a_session_with_a_running_turn("t-1", "turn-1");
     s.drain_messages();
     s.deliver(&CpToShim::SetHarnessModel {
@@ -151,15 +148,14 @@ fn a_switch_while_a_turn_is_running_is_taken_and_not_refused() {
         "the switch was refused, or answered more than once"
     );
 
-    // The words typed while that turn is running leave as `turn/steer`,
-    // whose params carry no model at all — which is why the wait for a
-    // switch to apply can outlast the next thing the operator says.
+    // Text typed during the running turn is sent as `turn/steer`, whose
+    // params carry no model, so the switch can apply later than the
+    // operator's next message.
     s.steer_or_start("in the meantime").expect("sent");
     let (method, params) = s.last_request();
     assert_eq!(method, "turn/steer");
     assert!(params.get("model").is_none(), "{params}");
 
-    // And the turn started after that one ends carries it.
     s.on_notification(
         "turn/completed",
         json!({ "threadId":"t-1", "turn": { "id": "turn-1" } }),
@@ -172,10 +168,10 @@ fn a_switch_while_a_turn_is_running_is_taken_and_not_refused() {
 
 #[test]
 fn a_turn_the_harness_accepted_under_the_new_model_is_reported_as_a_state() {
-    // The only confirmation this harness offers. It names its model in the
-    // thread reply and says nothing whatever after a switch, so the turn it
-    // accepted under the parameter is the whole of the evidence — a claim
-    // about the harness, never a claim that the tap worked.
+    // Codex names its model in the thread reply and sends nothing after a
+    // switch. A turn accepted with the new `model` parameter is therefore
+    // the only confirmation. The state reports that the harness took a turn
+    // under that parameter, not that the operator's tap succeeded.
     let s = a_session_with_no_running_turn("t-1");
     s.on_reply_to_model_list(json!({ "data": [{ "id": "gpt-5.6-terra" }] }));
     s.deliver(&CpToShim::SetHarnessModel {
@@ -200,10 +196,10 @@ fn a_turn_the_harness_accepted_under_the_new_model_is_reported_as_a_state() {
 
 #[test]
 fn a_turn_the_harness_refused_leaves_the_choice_owed_a_turn() {
-    // A refused `turn/start` never ran, so nothing about the switch is
-    // confirmed and nothing about it is spent. Reporting it would claim a
-    // turn that did not happen; dropping the choice would lose the
-    // operator's tap to a request the server threw away.
+    // A refused `turn/start` never ran, so the switch is neither confirmed
+    // nor cleared. Reporting it would claim a turn that did not happen.
+    // Clearing the choice would discard the operator's tap along with the
+    // refused request, so the next `turn/start` must still carry the model.
     let s = a_session_with_no_running_turn("t-1");
     s.deliver(&CpToShim::SetHarnessModel {
         harness_model: "gpt-5.6-terra".into(),

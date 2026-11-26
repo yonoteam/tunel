@@ -2,25 +2,25 @@
 //!
 //! Two checks use this: the weekly-limits check (`usage.rs`, where the reasons
 //! for every property below were measured and are written down) and the
-//! launch picker's Codex model list (`launch_models/codex.rs`). What they
-//! share is everything but the question:
+//! launch picker's Codex model list (`launch_models/codex.rs`). They share
+//! everything except the question:
 //!
 //! - **A folder made for the one check.** Each start runs in a folder created
 //!   here, owner-only and empty, inside a dedicated owner-only parent, and
 //!   removed once the harness's process group is gone ([`prepare_parent`],
 //!   [`in_fresh_folder`]). An empty folder has no project configuration for a
 //!   harness to find.
-//! - **A process group of its own, killed whatever happens** — on an answer,
-//!   on a refusal and at the deadline — so a child the harness forked does not
-//!   outlive it ([`converse`]). The deadline is read off a clock the caller
-//!   passes, so a test can move it rather than sleep it out.
-//! - **One in flight, and a cache** ([`once_cached`]): a caller arriving while
-//!   a check runs waits for it and shares its answer, and an answer younger
-//!   than the cache lifetime is answered from rather than starting the
-//!   harness again. So repeated asks cannot pile up processes.
+//! - **A process group of its own, killed on every exit** (an answer, a
+//!   refusal and the deadline), so a child the harness forked does not
+//!   outlive it ([`converse`]). The deadline is read from a clock the caller
+//!   passes, so a test can advance the clock instead of sleeping.
+//! - **One check in flight, and a cache** ([`once_cached`]). A caller arriving
+//!   while a check runs waits for it and shares its answer, and an answer
+//!   younger than the cache lifetime is returned without starting the harness
+//!   again. Repeated requests therefore cannot accumulate processes.
 //!
-//! The argv is the caller's. Both callers pass a lean one — no hooks, no
-//! plugins, no MCP servers — and neither has a fallback to a full start.
+//! The caller supplies the argv. Both callers pass a lean one (no hooks, no
+//! plugins, no MCP servers), and neither falls back to a full start.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -32,29 +32,30 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-/// How often a wait for a line looks at the clock. The clock is read, not
-/// slept on, so a test can move it past the deadline.
+/// How often a wait for a line reads the clock. The wait compares the clock
+/// against the deadline instead of sleeping until it, so a test can advance
+/// the clock past the deadline.
 const TICK: Duration = Duration::from_millis(100);
 
-/// The most a harness may write before it is cut off. Both answers are a few
-/// kilobytes; this bounds what one that streams without end can make the
-/// control plane hold.
+/// The most output read from a harness before reading stops. Both answers are
+/// a few kilobytes. The bound limits the memory the control plane holds for a
+/// harness that writes without end.
 const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Why a harness gave no answer, before any line of it was read. Each caller
-/// says it in its own words.
+/// Why a harness gave no answer. Each caller words the failure itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeFailure {
-    /// The binary is not there.
+    /// The binary was not found.
     NotInstalled,
-    /// It could not be started, or its folder could not be made.
+    /// The harness could not be started, or its folder could not be made.
     CouldNotStart,
-    /// It started, and did not answer before the deadline or closed its
-    /// output first.
+    /// The harness started, and closed its output or reached the deadline
+    /// without answering.
     DidNotAnswer,
 }
 
-/// The one check that may be running, and the last answer.
+/// Whether a check is running, and the last answer with the time it was
+/// stamped.
 pub struct Flight<T> {
     state: Mutex<FlightState<T>>,
     done: Condvar,
@@ -77,12 +78,12 @@ struct FlightState<T> {
     last: Option<(i64, T)>,
 }
 
-/// An answer from one younger than `cache_ms` if there is one, from the check
-/// already running if there is one, and otherwise from `run`, which this
-/// caller runs.
+/// Returns the last answer if it is younger than `cache_ms`, otherwise the
+/// answer of the check already running, and otherwise the answer of `run`,
+/// which this caller runs.
 ///
-/// `now` is the clock in unix milliseconds; it decides the cache's age and
-/// stamps the answer `run` returns.
+/// `now` is the clock in unix milliseconds. It measures the cached answer's
+/// age and stamps the answer `run` returns.
 pub fn once_cached<T: Clone>(
     flight: &Flight<T>,
     cache_ms: i64,
@@ -104,8 +105,9 @@ pub fn once_cached<T: Clone>(
         }
         state.running = true;
     }
-    // Released on every path out, a panic included, or every later caller
-    // would wait on a check that will never finish.
+    // The drop guard clears `running` on every exit, a panic included.
+    // Without it every later caller would wait for a check that never
+    // finishes.
     struct Landing<'a, T>(&'a Flight<T>, Option<(i64, T)>);
     impl<T> Drop for Landing<'_, T> {
         fn drop(&mut self) {
@@ -123,10 +125,10 @@ pub fn once_cached<T: Clone>(
     answer
 }
 
-/// Makes the dedicated parent exist as an owner-only directory. It is only
-/// ever a parent: no harness runs in it, so what is left in it — by a harness
-/// that wrote into its own folder and was killed before that folder could be
-/// removed, say — never stops a later check.
+/// Creates the dedicated parent as an owner-only directory, or resets the mode
+/// of an existing one. No harness runs in the parent itself, so a leftover
+/// folder in it (for example from a harness killed before its folder was
+/// removed) never blocks a later check.
 pub(crate) fn prepare_parent(dir: &Path) -> Result<&Path, ()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let made = std::fs::DirBuilder::new()
@@ -150,12 +152,12 @@ pub(crate) fn prepare_parent(dir: &Path) -> Result<&Path, ()> {
 
 /// Runs `ask` in a folder made for this one check, then removes it.
 ///
-/// The folder is created here, by this process, with a name nobody chose in
-/// advance and `create` refusing one that already exists — so it is empty and
-/// owner-only when the harness starts, and nothing can have been put in its
-/// place between the making and the spawn. It is removed after `ask` returns,
-/// which is after the harness's whole process group has been killed, together
-/// with anything the harness wrote into it.
+/// This process creates the folder with a random name, and `create` refuses a
+/// name that already exists. The folder is therefore empty and owner-only when
+/// the harness starts, and no other process can substitute a path between the
+/// creation and the spawn. The folder and everything the harness wrote into
+/// it are removed after `ask` returns, which is after the harness's whole
+/// process group has been killed.
 pub fn in_fresh_folder<T>(
     parent: &Result<&Path, ()>,
     tag: &str,
@@ -182,8 +184,9 @@ fn make_fresh_folder(parent: &Path, tag: &str) -> Option<PathBuf> {
         let dir = parent.join(format!("{tag}-{}", hex::encode(rand::random::<[u8; 8]>())));
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {
-                // The umask can only take bits away from 0700; set it whole
-                // all the same, so the claim does not rest on the umask.
+                // The umask can only clear bits from 0700. The mode is set
+                // explicitly anyway, so owner-only does not depend on the
+                // umask.
                 if let Err(e) =
                     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
                 {
@@ -213,13 +216,13 @@ pub fn send(stdin: &mut ChildStdin, message: &Value) -> std::io::Result<()> {
 }
 
 /// Starts one harness in a process group of its own, writes `opening`, and
-/// hands each line it prints to `step` until `step` has an answer, the
-/// harness goes quiet for good, or the deadline passes — then kills the whole
-/// group, whichever it was. A harness that gives no answer is `fail`'s to
-/// put into words.
+/// passes each JSON line it prints to `step` until `step` returns an answer,
+/// the harness closes its output, or the deadline passes. The whole group is
+/// then killed in every case. `fail` builds the result when the harness gives
+/// no answer.
 ///
-/// Stdin stays open until the kill: a harness whose stdin closes stops
-/// answering, which reads as a harness that never answered.
+/// Stdin stays open until the kill. A harness whose stdin closes stops
+/// answering, which would be reported as a harness that never answered.
 #[allow(clippy::too_many_arguments)]
 pub fn converse<T>(
     name: &str,
@@ -256,9 +259,10 @@ pub fn converse<T>(
         return fail(ProbeFailure::CouldNotStart);
     };
     let (tx, rx) = mpsc::channel::<String>();
-    // Detached, never joined: it ends when the pipe closes, which the group
-    // kill brings about — unless something escaped the group, and then a
-    // join here would be this check waiting on it.
+    // The reader thread is detached and never joined. It ends when the pipe
+    // closes, which the group kill causes. A process that left the group can
+    // keep the pipe open, and a join would then block this check on that
+    // process.
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout.take(MAX_OUTPUT_BYTES));
         let mut line = String::new();
@@ -313,9 +317,9 @@ struct GroupKill<'a>(&'a mut Child);
 
 impl Drop for GroupKill<'_> {
     fn drop(&mut self) {
-        // The group was made with the child as its leader, so its id is the
-        // child's pid. Signalled whether or not the leader has exited: a
-        // child it forked may still be in the group.
+        // The child is the group leader, so the group id is the child's pid.
+        // The group is signalled whether or not the leader has exited, because
+        // a process it forked may still be in the group.
         if let Ok(pgid) = libc::pid_t::try_from(self.0.id()) {
             // SAFETY: `kill` takes plain integers and has no memory effects;
             // a negative pid names the process group.

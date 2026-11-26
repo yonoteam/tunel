@@ -59,7 +59,7 @@ usage() {
     exit 2
 }
 
-# No arguments: the gate prints its usage. No lock, no state written.
+# Print gate usage before acquiring a lock or writing state.
 if [[ $# -eq 0 ]]; then
     exec "$script_dir/check.sh"
 fi
@@ -78,7 +78,7 @@ while [[ $# -gt 0 ]]; do
         --no-wait) no_wait=1; shift ;;
         --label) [[ $# -ge 2 ]] || usage; label=$2; shift 2 ;;
         -m) [[ $# -ge 2 ]] || usage; limit=$2; shift 2 ;;
-        # Decimal, no leading zero: bash reads 08 as a bad octal number.
+        # Reject leading zeros because Bash treats `08` as invalid octal.
         --load) [[ $# -ge 2 && $2 =~ ^[1-9][0-9]*$ ]] || usage; load=$2; shift 2 ;;
         --cpu) [[ $# -ge 2 && $2 =~ ^(0|[1-9][0-9]*)$ ]] || usage; load_cpu=$2; shift 2 ;;
         --io) [[ $# -ge 2 && $2 =~ ^(0|[1-9][0-9]*)$ ]] || usage; load_io=$2; shift 2 ;;
@@ -98,7 +98,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ ${#cmd[@]} -gt 0 || -n $logs ]] || usage
-# --cpu and --io shape a load; --load needs a command of its own.
+# The `--load` driver wraps a single command, so it cannot combine with a
+# gate mode. The `--cpu` and `--io` options only adjust a `--load` run.
 if [[ -n $load ]]; then
     [[ $mode == command ]] || usage
     mode=load
@@ -109,7 +110,7 @@ fi
 common_dir=$(git -C "$script_dir" rev-parse --path-format=absolute --git-common-dir) || exit 2
 RUN_DIR="$common_dir/tunel-run"
 
-# --logs: the newest directories first, by their UTC start in the name.
+# UTC timestamps in directory names sort chronologically.
 if [[ -n $logs ]]; then
     find "$RUN_DIR/logs" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -r | head -n "$logs" |
         while read -r dir; do
@@ -121,12 +122,11 @@ if [[ -n $logs ]]; then
 fi
 [[ -n $label ]] || label=$(basename "$(git -C "$script_dir" rev-parse --show-toplevel)")
 
-# Re-entry. A holder whose runner is gone is a stale variable, not a run, and
-# a holder for another repository is not this repository's run: either way
-# this run takes its own lock and scope.
+# Bypass the lock only for a live runner in this repository. A stale holder
+# variable or a holder for another repository requires a new lock and scope.
 if [[ -n ${TUNEL_RUN_HOLDER:-} ]] && kill -0 "${TUNEL_RUN_HOLDER##*:}" 2>/dev/null &&
     [[ ${TUNEL_RUN_HOLDER%:*} == "$common_dir" ]]; then
-    # The command runs directly, so no load would be started beside it.
+    # Direct execution would omit the requested load.
     if [[ $mode == load ]]; then
         printf 'run.sh: --load inside a run of this repository would run without its load; run it on its own\n' >&2
         exit 2
@@ -134,8 +134,9 @@ if [[ -n ${TUNEL_RUN_HOLDER:-} ]] && kill -0 "${TUNEL_RUN_HOLDER##*:}" 2>/dev/nu
     exec "${cmd[@]}"
 fi
 
-# How the command will be contained: a scope (capped) or a session of its own
-# (uncapped).
+# Run in a systemd user scope that enforces the memory cap. When explicitly
+# allowed without a user manager, use a `setsid` session whose leftovers are
+# reported without being stopped at command completion.
 if systemctl --user show-environment >/dev/null 2>&1; then
     containment=scope
 elif [[ ${TUNEL_RUN_ALLOW_UNCAPPED:-} == 1 ]]; then
@@ -148,8 +149,8 @@ fi
 
 mkdir -p "$RUN_DIR" || exit 2
 
-# Writable caches. Each substitution is announced once, on stderr. A cache
-# that is missing is replaced only when it could not be made where it is.
+# Substitute a missing cache only when its parent is not writable.
+# Report each substitution once per run on stderr.
 unwritable() {
     if [[ -e $1 ]]; then
         [[ ! -w $1 ]]
@@ -157,14 +158,14 @@ unwritable() {
         [[ ! -w $(dirname "$1") ]]
     fi
 }
-# cargo and npm fall back to the account's home directory when HOME is unset.
+# Cargo and npm use the account's home directory when `HOME` is unset.
 home=${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}
 cargo_home=${CARGO_HOME:-$home/.cargo}
 if unwritable "$cargo_home"; then
     substitute="$RUN_DIR/cargo-home"
     if [[ ! -d $substitute ]]; then
-        # Copied aside and renamed into place, so a concurrent or interrupted
-        # first use never leaves a half-copied home behind the final name.
+        # Copy before renaming so concurrent or interrupted initialization
+        # cannot publish an incomplete cache at the final path.
         partial="$RUN_DIR/cargo-home.partial.$$"
         mkdir -p "$partial"
         for part in registry git config.toml; do
@@ -183,7 +184,6 @@ if unwritable "$npm_cache"; then
     mkdir -p "$npm_config_cache"
     printf 'run.sh: %s is not writable; npm_config_cache=%s\n' "$npm_cache" "$npm_config_cache" >&2
 fi
-# Twelve jobs at most, and never more than the host has processors.
 if [[ -z ${CARGO_BUILD_JOBS:-} ]]; then
     jobs=12
     cpus=$(nproc 2>/dev/null)
@@ -193,11 +193,10 @@ if [[ -z ${CARGO_BUILD_JOBS:-} ]]; then
     export CARGO_BUILD_JOBS=$jobs
 fi
 
-# A gate run's selection and prerequisites, before waiting for the lock: a
-# run that cannot pass should not queue for it. A selection that fails (an
-# --affected run with nothing changed) exits with the gate's own message and
-# status. Its stderr is shown only then: on success it repeats what the gate
-# itself prints.
+# Check gate selection and prerequisites before waiting for the lock so an
+# invalid run does not queue. Preserve selection errors and exit status,
+# including `--affected` with no changes. On success, discard the selection's
+# stderr because the gate prints the same messages when it runs.
 gate_run=no
 if [[ $mode == everything || $mode == affected ]]; then
     gate_run=yes
@@ -212,7 +211,6 @@ if [[ $mode == everything || $mode == affected ]]; then
     "$script_dir/preflight.sh" $selection || exit $?
 fi
 
-# Signals. What an INT or TERM does depends on how far the run has got.
 phase=start
 interrupted=no
 signal_status=0
@@ -226,8 +224,8 @@ on_signal() {
         start)
             exit "$code" ;;
         waiting)
-            # The flock child shares our lock description: reap it, so it can
-            # never take the lock after we have gone.
+            # The `flock` child shares the open file description. Kill and
+            # reap it so it cannot acquire the lock after the runner exits.
             if [[ -n $flock_pid ]]; then
                 kill "$flock_pid" 2>/dev/null
                 wait "$flock_pid" 2>/dev/null
@@ -254,14 +252,16 @@ trap 'on_signal 129' HUP
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 
-# The lock. Descriptor 9 is the runner's alone; every other child is started
-# with it closed, so no leftover can hold the lock after the run.
 describe_holder() {
     local holder=()
     [[ -r $RUN_DIR/holder ]] && mapfile -t holder <"$RUN_DIR/holder"
     printf '%s (%s) since %s' "${holder[0]:-?}" "${holder[1]:-?}" "${holder[2]:-?}"
 }
 
+# Descriptor 9 holds the lock file's flock for the runner alone. Close it
+# when launching commands and helpers so leftover processes cannot hold the
+# lock after the run. The `flock` child must share the descriptor to acquire
+# the runner's lock.
 exec 9>>"$RUN_DIR/lock"
 wait_start=$EPOCHSECONDS
 if [[ $no_wait -eq 1 ]]; then
@@ -273,8 +273,8 @@ else
     announce=${TUNEL_RUN_WAIT_ANNOUNCE:-60}
     phase=waiting
     while :; do
-        # In the background and waited on, so a trapped signal is handled at
-        # once rather than after flock returns.
+        # Waiting on a background `flock` lets Bash run signal traps at once.
+        # A foreground `flock` would delay traps until it returns.
         flock -w "$announce" 9 &
         flock_pid=$!
         wait "$flock_pid"
@@ -289,31 +289,30 @@ else
             "$(describe_holder)" $(((EPOCHSECONDS - wait_start) / 60)) >&2
     done
 fi
-# The lock is held from here on: a signal now is not one during the wait.
+# After acquiring the lock, signals must use the `locked` handler.
 phase=locked
 
-# Holding the lock, no stack of this repository can legitimately be running:
-# one that is was left by an interrupted run, and would collide with this one.
+# A stack still running while this runner holds the lock was left by an
+# interrupted run and could collide with the gates this run is about to start.
 if [[ $gate_run == yes ]]; then
     "$script_dir/preflight.sh" --leftovers 9>&- || exit $?
 fi
 
 start=$EPOCHSECONDS
 lock_wait=$((start - wait_start))
-# One line, whatever the command holds: the holder is read line by line.
+# Quote embedded newlines so the line-based holder reader gets one command.
 command_line=$(printf '%q ' "${cmd[@]}")
 command_line=${command_line% }
 printf '%s\n%s\n%s\n' "$label" "$command_line" "$(date -Iseconds 9>&-)" >"$RUN_DIR/holder"
 export TUNEL_RUN_HOLDER="$common_dir:$$"
 
-# The log. What the command saw at its start: commit, base, dirty tree.
 top=$(git -C "$script_dir" rev-parse --show-toplevel 9>&-)
 commit=$(git -C "$top" rev-parse --short HEAD 9>&- 2>/dev/null)
 base=''
 if [[ $mode == affected ]]; then
     base=${cmd[2]:-$(git -C "$top" merge-base main HEAD 9>&- 2>/dev/null)}
-    # The commit, even through an annotated tag; what was typed, when it
-    # names nothing.
+    # Resolve annotated tags to commits. Retain the supplied base if commit
+    # resolution fails.
     resolved=$(git -C "$top" rev-parse --short "$base^{commit}" 9>&- 2>/dev/null) && base=$resolved
 fi
 dirty=no
@@ -323,19 +322,18 @@ mkdir -p "$log" || exit 2
 : >"$log/output.log"
 export TUNEL_RUN_MANIFEST="$log/manifest"
 
-# --load: run in place of the command, inside its containment, so the load
-# shares the command's scope and stops with it.
-#   load_driver RUNS CPUS IOS DIR TALLY <command>...
-# Each worker says it is up only after it has taken its name, so the first
-# run never starts beside a load that is not there yet. The workers are
-# stopped before the tally, so a run that ends normally leaves none behind.
-# TALLY holds "<passed> <failed>", rewritten after every run, so an
-# interrupted run still records how far it got.
+# Run load workers inside the command's containment so they stop with it.
+# Usage: load_driver RUNS CPUS IOS DIR TALLY <command>...
+# Workers signal readiness after setting their process names. Wait for every
+# signal before starting the first run so the requested load is present.
+# Stop workers before printing the tally so normal completion leaves none.
+# Rewrite TALLY as "<passed> <failed>" after each run to preserve progress
+# when interrupted.
 load_driver() {
     local runs=$1 cpus=$2 ios=$3 dir=$4 tally=$5 i
     shift 5
     local ready="$dir/ready-$$" workers=() passed=0 failed=0 started status result
-    # A writer stops on TERM by stopping its dd first, so no write outlives it.
+    # Stop `dd` before the writer exits on TERM so no write outlives it.
     local writer='trap '\''kill $! 2>/dev/null; wait; exit 0'\'' TERM
 echo >&3
 exec 3>&-
@@ -355,7 +353,8 @@ done'
         exec -a tunel-run-load-io bash -c "$writer" tunel-run-load-io "$dir/io-$i" &
         workers+=("$!")
     done
-    # A worker that dies before it signals leaves this wait to an interrupt.
+    # If a worker dies before signaling readiness, only an interrupt ends
+    # this wait.
     for ((i = 0; i < cpus + ios; i++)); do
         read -r _ <&3
     done
@@ -383,17 +382,16 @@ done'
     ((failed == 0))
 }
 
-# The command, in the background and waited on, so INT or TERM reaches the
-# trap at once instead of after the command ends. Its output goes straight to
-# the log, never through a pipe, so a leftover holding it open cannot stall
-# the run. In a scope, a wrapper reads the scope's memory peak after the
-# command exits, while it is still inside. It outlives a TERM to the scope
-# (the ceiling's OOM policy stops the scope, an interrupt signals it) long
-# enough to pass the command's own status on, so capped.sh can report a kill
-# at the ceiling; the trap does not reach the command, which starts with TERM
-# at its default.
-# No command substitution after the trap is set: bash parses one when it runs
-# it, and a trap that fires during that parse corrupts it.
+# Waiting on a background command lets Bash run INT and TERM traps at once.
+# Write output directly to the log so a leftover process cannot stall the
+# runner by holding a pipe open. The scope wrapper reads its memory peak
+# after the command exits, before the wrapper leaves the scope.
+# Ignore TERM in the wrapper long enough to return the command's exit status
+# so `capped.sh` can report a ceiling kill. The ceiling's OOM policy stops the
+# scope, whereas an interrupt signals it. The command starts with default
+# TERM handling and does not inherit the wrapper's trap.
+# Avoid command substitution after setting the wrapper's trap: a trap firing
+# while Bash parses a substitution can corrupt that parse.
 peak_wrapper='trap : TERM; "${@:2}"; s=$?; IFS=: read -r _ _ cg </proc/self/cgroup; cp "/sys/fs/cgroup$cg/memory.peak" "$1" 2>/dev/null; exit $s'
 run_cmd=("${cmd[@]}")
 if [[ $mode == load ]]; then
@@ -408,7 +406,6 @@ case $containment in
     uncapped) setsid "${run_cmd[@]}" >"$log/output.log" 2>&1 9>&- & ;;
 esac
 cmd_pid=$!
-# The terminal's view of the log; it ends when the command does.
 tail -n +1 -s 0.2 -f --pid="$cmd_pid" "$log/output.log" 9>&- &
 tail_pid=$!
 while :; do
@@ -419,7 +416,8 @@ while :; do
 done
 phase=cleanup
 
-# The command has ended (or been told to): name what is left and stop it.
+# After command completion or an interrupt, report leftover processes. In
+# scope mode, also stop the scope before releasing the lock.
 left=()
 case $containment in
     scope)
@@ -432,27 +430,29 @@ case $containment in
         done
         systemctl --user stop "$unit.scope" 9>&- 2>/dev/null ;;
     uncapped)
-        # Reported, not stopped: without a scope nothing bounds what to stop.
+        # Without a scope, report leftovers only. There is no scope boundary
+        # to restrict which processes to stop.
         mapfile -t left < <(pgrep -s "$cmd_pid" 9>&-)
         for pid in "${left[@]}"; do
             printf 'left behind: %s %s\n' "$pid" "$(cat "/proc/$pid/comm" 9>&- 2>/dev/null)" >&2
         done ;;
 esac
 if [[ $interrupted == yes ]]; then
-    # Reap the command now that its scope is stopped.
+    # In scope mode, reap the command only after stopping its scope because
+    # an interrupted command may still be running until then.
     wait "$cmd_pid" 2>/dev/null
     status=$signal_status
     printf 'run.sh: interrupted\n' >&2
 fi
-# The terminal has shown all of the output before the run's last lines. A
-# signal here interrupts the wait, not the tail, so wait until it is gone.
+# Wait for `tail` to finish displaying output before printing final status.
+# A signal interrupts `wait`, not `tail`, so resume waiting if it is alive.
 while :; do
     wait "$tail_pid" 2>/dev/null
     [[ $? -gt 128 ]] && kill -0 "$tail_pid" 2>/dev/null || break
 done
 duration=$((EPOCHSECONDS - start))
 
-# run.txt, written whole and renamed into place.
+# Publish `run.txt` by renaming a complete file so readers get all fields.
 selected=''
 gate_lines=()
 if [[ -r $log/manifest ]]; then

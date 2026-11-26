@@ -1,7 +1,6 @@
-//! `tunneld add-device` against real files: the real `DeskHost`, the real
-//! binary and the real Ctrl-C, with `wg` and `tunel-updated` as stub scripts
-//! and the daemon's `admin.sock` answered by the test. Nothing here runs the
-//! real `wg` or touches `/etc`.
+//! The command `tunneld add-device` uses `DeskHost`, real files, the built binary and
+//! SIGINT. Stub scripts replace `wg` and `tunel-updated`, and a test listener answers
+//! `admin.sock`. No real `wg` runs and no files under `/etc` change.
 
 #[path = "common/install.rs"]
 mod installer_fixture;
@@ -40,9 +39,8 @@ fn executable(path: &Path, body: &str) {
     std::fs::set_permissions(path, perms).unwrap();
 }
 
-/// A stub `wg`. `set` is recorded and succeeds; `show … latest-handshakes`
-/// reports a handshake for every peer in the config when `handshakes` is
-/// true, and none otherwise.
+/// The stub records successful `set` calls. With `handshakes` enabled, `show …
+/// latest-handshakes` reports a handshake for every configured peer.
 fn wg_stub(dir: &Path, conf: &Path, handshakes: bool) -> PathBuf {
     let stub = dir.join("wg-stub.sh");
     let show = if handshakes {
@@ -105,15 +103,13 @@ fn desk(handshakes: bool) -> Desk {
     }
 }
 
-/// The config with the trailing blank lines a removed block leaves behind
-/// (`proto::wg_conf::remove_peer_block` keeps the separator above it), which
-/// `wg-quick` reads exactly as it reads the file without them.
+/// The helper ignores trailing separators preserved by
+/// `proto::wg_conf::remove_peer_block`. They do not change how `wg-quick` reads the
+/// config.
 fn settled(text: &str) -> &str {
     text.trim_end()
 }
 
-/// Adding then removing a peer leaves `wg0.conf` as it was, takes
-/// that one key off the interface, and never touches the peer already there.
 #[test]
 fn a_peer_added_and_removed_by_key_leaves_the_config_as_it_was() {
     let d = desk(false);
@@ -137,8 +133,6 @@ fn a_peer_added_and_removed_by_key_leaves_the_config_as_it_was() {
     );
 }
 
-/// The finishing command names the key, the config, and a non-default
-/// `wg0.conf`, with `sudo`.
 #[test]
 fn the_finishing_command_names_the_key_and_the_files() {
     let d = desk(false);
@@ -152,7 +146,6 @@ fn the_finishing_command_names_the_key_and_the_files() {
     );
 }
 
-/// The handshake is read through `wg show`, for the exact key.
 #[test]
 fn the_handshake_is_read_through_wg_show() {
     let d = desk(true);
@@ -160,8 +153,7 @@ fn the_handshake_is_read_through_wg_show() {
     assert_eq!(d.host.latest_handshake("NOBODY=").unwrap(), 0);
 }
 
-/// The addresses come from the config, and an unspecified listen address is
-/// the server's own tunnel address.
+/// An unspecified HTTPS listen address resolves to the server’s tunnel address.
 #[test]
 fn the_addresses_come_from_the_config() {
     let mut d = desk(false);
@@ -171,7 +163,6 @@ fn the_addresses_come_from_the_config() {
     assert_eq!(d.host.app_url(), "https://10.7.0.1:8443");
 }
 
-/// The updater is run as a command; its refusal comes back in its own words.
 #[test]
 fn the_updater_is_asked_and_its_refusal_is_its_own_words() {
     let d = desk(false);
@@ -193,9 +184,8 @@ fn the_updater_is_asked_and_its_refusal_is_its_own_words() {
     assert!(missing.host.updater_list().is_err());
 }
 
-/// A second writer of `wg0.conf` waits for the first: an `add-device` whose
-/// step 2 starts while another holds the lock adds nothing until it is
-/// released, so two runs cannot hand out one address.
+/// The config lock must serialize address allocation, or concurrent `add-device` commands
+/// can assign one address twice.
 #[test]
 fn a_second_add_device_waits_for_the_lock() {
     let d = Arc::new(desk(false));
@@ -237,7 +227,6 @@ fn a_second_add_device_waits_for_the_lock() {
     assert_eq!(address, "10.7.0.3");
 }
 
-/// The binary, with output read as it arrives.
 struct Run {
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
@@ -245,7 +234,7 @@ struct Run {
     reader: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
-/// A run that fails its test must not outlive it.
+/// Kill and reap the child even when a test assertion fails.
 impl Drop for Run {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -258,9 +247,9 @@ impl Run {
         Run::start_with(d, &[])
     }
 
-    /// The command is the leader of a process group of its own, as a
-    /// command run at a terminal is, so `ctrl_c_to_group` reaches it and
-    /// every child left in its group exactly as a keypress would.
+    /// The command runs in a separate foreground process group so `ctrl_c_to_group`
+    /// simulates a terminal keypress for the command and any children left in its
+    /// group.
     fn start_with(d: &Desk, extra: &[&str]) -> Run {
         use std::os::unix::process::CommandExt as _;
         let mut child = Command::new(env!("CARGO_BIN_EXE_tunneld"))
@@ -320,13 +309,11 @@ impl Run {
         );
     }
 
-    /// End of input: the terminal closed.
     fn close_stdin(&mut self) {
         self.stdin = None;
     }
 
-    /// SIGINT to the whole process group, which is what Ctrl-C at a terminal
-    /// does: every process in the foreground group gets it.
+    /// A terminal Ctrl-C sends SIGINT to every process in the foreground group.
     fn ctrl_c_to_group(&self) {
         let rc = unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGINT) };
         assert_eq!(rc, 0);
@@ -381,8 +368,6 @@ impl Run {
     }
 }
 
-/// Ctrl-C while the command waits for the handshake: the real handler, the
-/// real removal, the config back as it was, and G8.
 #[test]
 fn ctrl_c_while_waiting_for_the_handshake_removes_the_new_peer() {
     let d = desk(false);
@@ -408,9 +393,8 @@ fn ctrl_c_while_waiting_for_the_handshake_removes_the_new_peer() {
     assert_eq!(added[1], format!("set wg0 peer {key} remove"));
 }
 
-/// Ctrl-C at the code, over the real `admin.sock` protocol: the session is
-/// opened with the new peer's address and the name, closed on the stop, and
-/// only then is the peer removed.
+/// The test exercises session closure before peer removal over the real `admin.sock`
+/// protocol, including the new peer’s address and name.
 #[test]
 fn ctrl_c_at_the_code_closes_the_session_over_the_socket_then_removes_the_peer() {
     let d = desk(true);
@@ -437,7 +421,7 @@ fn ctrl_c_at_the_code_closes_the_session_over_the_socket_then_removes_the_peer()
             let answer = if req.get("open_pairing").is_some() {
                 serde_json::json!({ "session": "s1" })
             } else {
-                // The peer must still be there when the session is closed.
+                // Closing the pairing session must precede removing its WireGuard peer.
                 let calls = std::fs::read_to_string(&calls_file).unwrap_or_default();
                 assert!(
                     !calls.contains("remove"),
@@ -482,11 +466,9 @@ fn ctrl_c_at_the_code_closes_the_session_over_the_socket_then_removes_the_peer()
     );
 }
 
-/// Ctrl-C reaches the whole foreground group, and the command's children must
-/// not be in it. Here the keypress lands while a slow `tunel-updated list` is
-/// running under `--key-only`. The list completes, and the stop is honoured
-/// as a stop at the next question. A child killed by the same keypress would
-/// read as the updater failing, and its words would be printed instead.
+/// The command’s children must run outside its foreground group. SIGINT during
+/// `tunel-updated list` should stop at the next question after the list completes. If
+/// SIGINT killed the child, the command would print an updater error instead.
 #[test]
 fn ctrl_c_during_a_child_command_is_a_stop_not_its_failure() {
     let d = desk(false);
@@ -494,8 +476,8 @@ fn ctrl_c_during_a_child_command_is_a_stop_not_its_failure() {
     let path = std::ffi::CString::new(fifo.display().to_string()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     let started = d.dir.join("list-started");
-    // The marker certifies the child has a readable FIFO descriptor, so the
-    // release can buffer before read.
+    // The marker is written after the FIFO descriptor opens, so the release can be buffered
+    // before the child reads it.
     executable(
         std::path::Path::new(&d.host.updated_command),
         &format!(
@@ -513,8 +495,8 @@ fn ctrl_c_during_a_child_command_is_a_stop_not_its_failure() {
         || Ok(started.exists().then_some(())),
     );
     run.ctrl_c_to_group();
-    // Release the list. A stub the keypress killed has no reader on the pipe,
-    // so the open is non-blocking and its failure is ignored.
+    // Use a nonblocking FIFO open because a child killed by SIGINT has no reader. Ignore
+    // that failure so the assertion reports the incorrect stop behavior.
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         if let Ok(mut w) = std::fs::OpenOptions::new()
@@ -533,9 +515,8 @@ fn ctrl_c_during_a_child_command_is_a_stop_not_its_failure() {
     );
 }
 
-/// Ctrl-C while the approve request is in flight, over the real socket. The
-/// approve answers a wrong code, and the stop is then honoured at the next
-/// question: the session is closed and the peer removed.
+/// SIGINT during an approve request is processed after its wrong-code response. The next
+/// question must close the session before removing the peer.
 #[test]
 fn ctrl_c_during_the_approve_call_is_honoured_after_it() {
     let d = desk(true);
@@ -560,7 +541,7 @@ fn ctrl_c_during_the_approve_call_is_honoured_after_it() {
             let answer = if req.get("open_pairing").is_some() {
                 serde_json::json!({ "session": "s1" })
             } else if req.get("approve_pairing").is_some() {
-                // The keypress lands while this request is being answered.
+                // Interrupt while approval is in progress to exercise the stop race.
                 let pid = target.load(std::sync::atomic::Ordering::SeqCst);
                 assert_eq!(unsafe { libc::kill(-pid, libc::SIGINT) }, 0);
                 serde_json::json!({ "refused": "wrong_code", "tries_left": 2 })
@@ -605,8 +586,6 @@ fn ctrl_c_during_the_approve_call_is_honoured_after_it() {
     );
 }
 
-/// End of input on the real terminal is a stop: the peer made in step 2 is
-/// removed and G8 printed.
 #[test]
 fn end_of_input_on_the_terminal_is_a_stop() {
     let d = desk(true);

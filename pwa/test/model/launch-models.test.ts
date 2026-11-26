@@ -1,11 +1,5 @@
-// The order of the launch wheel, and the row it opens on.
-//
-// The operator's words, verbatim:
-//   "shouldn't it be a spinning wheel (like the one shown when choosing a
-//    time in a phone)"
-//   "let's simplify it to just the wheel without the alphabet on the right
-//    but with the models most recently used at the top"
-//   "“this computer” could be replaced with “local” for simplicity"
+// The wheel lists recent models first and labels models on this computer
+// as local. It has no alphabet index.
 import { test, expect } from 'vitest';
 import { orderWheel, openingId, launchModelsView, type WheelEntry } from '../../src/model/launch-models.js';
 import { apply, initialState } from '../../src/model/app-model.js';
@@ -18,7 +12,7 @@ test('orderWheel puts the recent models first, newest first, and the rest alphab
   const { rows, recentCount } = orderWheel(models, ['d', 'a']);
   expect(rows.map((r) => r.id)).toEqual(['d', 'a', 'b', 'e', 'c']);
   expect(recentCount).toBe(2);
-  // Plain `<`, not a locale compare: upper case sorts before lower case.
+  // Use code-unit ordering, not locale collation: uppercase sorts first.
   expect(orderWheel([m('x', 'b'), m('y', 'B')], []).rows.map((r) => r.id)).toEqual(['y', 'x']);
 });
 
@@ -47,14 +41,13 @@ test('a settled ask becomes the view: an answer, a silence, or a refusal in the 
   expect(launchModelsView(row, { kind: 'launch-models-unanswered' })).toEqual({ row, state: 'unreachable' });
   expect(launchModelsView(row, { kind: 'launch-models-refused', because: 'stale' }))
     .toEqual({ row, state: 'refused', sentence: 'it was signed too long ago — send it again' });
-  // A word this app has no sentence for reads as the silence it would become.
+  // Unknown refusal words fall back to the `unreachable` view.
   expect(launchModelsView(row, { kind: 'launch-models-refused', because: 'no_such_word' }))
     .toEqual({ row, state: 'unreachable' });
 });
 
-// The ask in flight and what was last heard for its row are model state: a
-// newer ask always replaces an older one, and only the newest ask's answer,
-// silence or refusal becomes the list on screen.
+// Keep request correlation in model state so an older outcome cannot replace
+// the newest request's list, refusal or `unreachable` view.
 const codex = { harness: 'codex' } as const;
 const claude = { harness: 'claude-code' } as const;
 const answerFor = (nonce: string) => ({
@@ -78,7 +71,6 @@ test('only the newest ask settles the list, and settling retires its nonce', () 
   expect(settled.launchModels).toEqual({
     nonce: null, view: { row: claude, state: 'models', models: answerFor('new').models, recent: [] },
   });
-  // Once settled, a second outcome under the same nonce changes nothing.
   expect(apply(settled, { kind: 'launch-models-unanswered', nonce: 'new' }).state).toBe(settled);
   const silent = apply(s, { kind: 'launch-models-unanswered', nonce: 'new' }).state;
   expect(silent.launchModels).toEqual({ nonce: null, view: { row: claude, state: 'unreachable' } });

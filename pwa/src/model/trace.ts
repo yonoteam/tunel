@@ -10,7 +10,6 @@ export const initialTrace: TraceState = {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
-/** The owner whose unidentified channel this is, or nothing. */
 function unidentifiedOwner(channel: string): string | undefined {
   const prefix = 'native-unattributed/';
   if (!channel.startsWith(prefix)) return undefined;
@@ -18,8 +17,8 @@ function unidentifiedOwner(channel: string): string | undefined {
   return ownerId && !ownerId.includes('/') ? ownerId : undefined;
 }
 
-/** Typed coordinator provenance only. An unrecognized marker is not guessed
- *  into a trusted identity and stays out of the normalized projection. */
+/** The parser accepts only validated, versioned coordinator provenance. Unrecognized
+ * markers must not become trusted identities in the projection. */
 export function coordinatorOrigin(body: unknown): CoordinatorOrigin | undefined {
   if (!isRecord(body) || !isRecord(body.coordinator_origin)) return undefined;
   const origin = body.coordinator_origin;
@@ -67,10 +66,8 @@ function stageRank(stage: string): number {
   }
 }
 
-/** Whether a message already at `previous` keeps it when a record at
- *  `incoming` arrives: the stage only ever moves forward, and a final stage
- *  is never replaced. Exported for the conversation, which folds the stored
- *  records of one message into one row by the same rule. */
+/** The predicate preserves terminal stages and rejects unknown or regressive incoming stages.
+ * Conversation folding uses the same rule to combine records into one row. */
 export function preserveCoordinatorStage(previous: string, incoming: string): boolean {
   if (previous === incoming) return false;
   const previousRank = stageRank(previous);
@@ -82,14 +79,14 @@ export function preserveCoordinatorStage(previous: string, incoming: string): bo
 export interface ProjectionEvent {
   readonly channel: string;
   readonly revision: number;
-  /** `trace` for stored trace records; the other words are typed control
-   *  projection markers written by the control plane. */
+  /** Stored records use `trace`. Other values identify typed control
+   * projection markers from the control plane. */
   readonly type: string;
   readonly body: unknown;
 }
 
-/** Folds typed trace/control markers by their durable identity. Sequence is a
- *  per-channel revision: stale replay is ignored. */
+/** Fold by durable identity, treating sequence as a per-channel revision to
+ * ignore stale replay. */
 export function foldProjection(s: TraceState, event: ProjectionEvent): TraceState {
   if (!Number.isSafeInteger(event.revision) || event.revision < 0) return s;
   const previousRevision = s.projectionRevisions.get(event.channel);
@@ -97,12 +94,9 @@ export function foldProjection(s: TraceState, event: ProjectionEvent): TraceStat
 
   const revisions = new Map(s.projectionRevisions).set(event.channel, event.revision);
   let withRevision: TraceState = { ...s, projectionRevisions: revisions };
-  // Anything on an owner's unidentified channel puts the "Unidentified
-  // sub-agent" row in that owner's Spawned pane — except a heartbeat. One
-  // there is for a call of the owner's own that the shim could not key (and
-  // was routed there for every owner call before heartbeats went to their
-  // caller), so it is the owner's record, and the owner's conversation draws
-  // a heartbeat as nothing. A channel holding only those opened empty.
+  // Do not create an unidentified-child row for `tool_progress` alone. A
+  // heartbeat may be an unattributed owner call, and conversation rendering
+  // hides it, so a heartbeat-only channel would open as an empty conversation.
   const unidentified = unidentifiedOwner(event.channel);
   const heartbeat = event.type === 'trace' && isRecord(event.body) && event.body.type === 'tool_progress';
   if (unidentified !== undefined && !heartbeat && !s.unidentifiedOwners.has(unidentified)) {
@@ -121,13 +115,8 @@ export function foldProjection(s: TraceState, event: ProjectionEvent): TraceStat
   return withRevision;
 }
 
-/** Records the gap a `gap` connection event reported. Takes the gap's own
- *  fields rather than the `ConnEvent` arm, so a caller does not have to
- *  fabricate a `kind` discriminant this never reads.
- *
- *  A `Transition` — not state alone — because a later task may want this
- *  call site to act on the new gap; today it emits nothing, matching
- *  `app.ts`'s own handler, which only ever reassigned local state. */
+/** The transition accepts gap fields without requiring the caller to construct an unused
+ * `ConnEvent.kind` discriminator. */
 export function gapSeen(
   s: TraceState,
   g: { channel: string; from: number; to: number; count: number },
@@ -135,12 +124,6 @@ export function gapSeen(
   return { state: { ...s, gaps: new Map(s.gaps).set(g.channel, g) }, effects: [] };
 }
 
-/** The gap being tracked for one channel, or null.
- *
- *  Every reader of this state already wanted this question and asked it by
- *  hand — `gapClosed` below, `expandGap`, and the render in `app.ts`. Naming
- *  it once makes the storage an implementation detail, which is what lets the
- *  single slot below become a slot per channel without touching a caller. */
 export function gapFor(
   s: TraceState,
   channel: string,
@@ -148,11 +131,8 @@ export function gapFor(
   return s.gaps.get(channel) ?? null;
 }
 
-/** What a `gap-closed` event means: the tracked gap clears only if it is for
- *  the channel the event names. A gap for a different channel — or no gap at
- *  all — is returned unchanged, by reference, so a caller can tell "nothing
- *  changed" without a deep comparison. Records only what the event means, so
- *  it hands back state alone rather than a `Transition`. */
+/** The transition preserves state identity when the named channel has no gap, allowing
+ * callers to detect no change without a deep comparison. Other gaps remain. */
 export function gapClosed(s: TraceState, channel: string): TraceState {
   if (!s.gaps.has(channel)) return s;
   const gaps = new Map(s.gaps);
@@ -160,35 +140,21 @@ export function gapClosed(s: TraceState, channel: string): TraceState {
   return { ...s, gaps };
 }
 
-/** Unconditional clear, for the routes that leave or replace the open
- *  resident tree: opening a session or a workspace, and going back to the
- *  lists. Gaps are per channel and a tree's channels (parent, children) are
- *  all kept while it stays open, so moves inside it — the Spawned pane, a
- *  child and Back — do not call this. */
+/** Navigation clears gaps on leaving or replacing the resident tree, including session or
+ * workspace selection and return to lists. Retain parent and child gaps while
+ * navigating within the tree through Spawned, child conversations, and Back. */
 export function clearGap(s: TraceState): TraceState {
   return s.gaps.size === 0 ? s : { ...s, gaps: new Map() };
 }
 
-/** Starts a walk of the tracked gap, bounded by `limit` if one is given.
- *
- *  Emits two effects, in a fixed order that is the whole point of this
- *  function: `reserve-cache` before `expand-gap`. The cache evicts from the
- *  front and the walk fetches oldest-first, so a full ring discards each
- *  fetched page as the next arrives if the room is not made first — the
- *  reverse order delivers nothing to the view at all. Reserving happens once
- *  per request, not inside the walk, which is what bounds the growth: the
- *  walk asks for a page per reply, and reserving on each of those would raise
- *  the ceiling by the remaining span again every time.
- *
- *  The reserve is only for room this ask can actually bring back — the
- *  smaller of `limit` and what the gap still holds — so a tap meaning "a
- *  hundred more" does not raise the ceiling by a whole conversation.
- *
- *  `reserve-cache` is emitted only when the tracked gap matches the channel
- *  asked about; `expand-gap` is emitted regardless. That asymmetry is not
- *  incidental: a channel with no tracked gap here still has the connection
- *  ask (the gap may be known server-side even if this device missed the
- *  event announcing it), but there is nothing local to reserve room against. */
+/** Emit `reserve-cache` before `expand-gap`. Pagination fetches oldest-first,
+ * so front eviction could discard fetched pages as subsequent pages arrive.
+ * Reserve once per expansion, not per reply, to avoid repeatedly increasing
+ * capacity by the remaining span.
+ * Bound the reserve to the smaller of `limit` and the tracked gap count, so
+ * a page request cannot reserve an entire conversation.
+ * Request expansion even without a local gap: the server may have a gap whose
+ * announcement this device missed. Reserve only against tracked local gaps. */
 export function expandGap(s: TraceState, channel: string, limit?: number): Transition<TraceState> {
   const effects: Transition<TraceState>['effects'] = [];
   const tracked = s.gaps.get(channel);
@@ -199,15 +165,9 @@ export function expandGap(s: TraceState, channel: string, limit?: number): Trans
   return { state: s, effects };
 }
 
-/** The harness states its own model only on the `system`/`init` record it
- *  emits at the start of every turn — captured here on the way past, since
- *  the trace no longer shows that record at all. Kept outside `TraceCache`,
- *  which evicts old frames past its capacity and would otherwise lose the
- *  model once a long session's init record ages out.
- *
- *  Records what an event means rather than asking the shell to act, so this
- *  hands back state alone. Keyed by bare model id, stripped of the `trace/`
- *  prefix, matching how render looks it back up. */
+/** Capture the model from per-turn `system`/`init` records, which the
+ * conversation hides. Store it outside `TraceCache` so frame eviction cannot
+ * remove the session's model. Key by bare model id for render lookups. */
 export function noteHarnessModel(s: TraceState, channel: string, body: unknown): TraceState {
   if (!channel.startsWith('trace/')) return s;
   if (body === null || typeof body !== 'object') return s;

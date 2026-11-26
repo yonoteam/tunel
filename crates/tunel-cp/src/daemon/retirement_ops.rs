@@ -3,41 +3,37 @@ use std::path::Path;
 
 use proto::harness::Harness;
 
+use super::lifecycle_claims::LifecycleClaim;
+use super::messaging::{AdmissionGuard, MessageProjectionGuard};
+use super::natives::NativeProjectionGuard;
 use super::{coordinator, session_in_use, Cp, HolderRule};
 use crate::lifecycle;
 
 impl Cp {
-    /// Admits the currently leaf-most terminal native members of one signed
-    /// bulk request, then persists each durable phase as one snapshot. The
-    /// resulting records are the same records the ordinary per-resident phase
-    /// machine can resume after any interrupted boundary.
+    /// Admits the members of one signed bulk request that are native, in a
+    /// terminal state and currently have no children, then persists each
+    /// durable phase for all of them as one snapshot. The resulting records
+    /// are the same records the per-resident phase runner resumes after an
+    /// interruption at any phase boundary.
     pub(crate) fn prepare_native_retirement_batch(
         &self,
         model_ids: &[String],
     ) -> anyhow::Result<BTreeSet<String>> {
-        let (Some(native_store), Some(retirement_store)) =
-            (&self.native_store, &self.retirement_store)
-        else {
+        let Ok(daemon) = self.daemon() else {
             return Ok(BTreeSet::new());
         };
+        let (natives, retirements) = (daemon.natives(), daemon.retirement());
         let ids = model_ids.iter().cloned().collect::<BTreeSet<_>>();
-        let gates = ids.iter().map(|id| self.stop_gate(id)).collect::<Vec<_>>();
-        let _stopping = gates
+        let gates = self
+            .lifecycle
+            .gates(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        let stopping = gates.lock_all();
+        let claims = stopping
             .iter()
-            .map(|gate| gate.lock().expect("resident stop gate"))
-            .collect::<Vec<_>>();
-        let _lifecycle = ids
-            .iter()
-            .map(|id| self.resident_lifecycle_lock(id))
+            .map(|local| local.flock(&self.cfg.store_dir))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let _admission = self
-            .coordinator_admission_gate
-            .lock()
-            .expect("coordinator admission gate");
-        let _native = self
-            .native_projection_gate
-            .lock()
-            .expect("native projection gate");
+        let admission = daemon.messaging().admit();
+        let native_projection = natives.project();
         let rows = self
             .registry
             .with(|registry| Ok(registry.list().into_iter().cloned().collect::<Vec<_>>()))?;
@@ -60,7 +56,7 @@ impl Cp {
             {
                 continue;
             }
-            if retirement_store
+            if retirements
                 .lock()
                 .expect("retirement store")
                 .get(&model_id)?
@@ -76,7 +72,7 @@ impl Cp {
                 harness_session_id: binding.harness_session_id.clone(),
                 native_agent_id: binding.native_agent_id.clone(),
             };
-            let (outcome, stored) = native_store.lock().expect("native store").lookup(&key);
+            let (outcome, stored) = natives.lock().expect("native store").lookup(&key);
             let Some(stored) = stored else { continue };
             if outcome != crate::native::NativeStoreOutcome::Allowed
                 || stored.model_id != model_id
@@ -93,19 +89,17 @@ impl Cp {
             .iter()
             .map(|(model_id, _, _)| model_id.clone())
             .collect::<Vec<_>>();
-        self.message_journal
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("message journal unavailable"))?
-            .lock()
+        daemon
+            .messaging()
+            .lock_journal()
             .expect("message journal")
             .ensure_retirement_capacity_many(&prepared_ids, proto::frame::now_ms())?;
-        self.exchange_store
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("exchange registry unavailable"))?
-            .lock()
+        daemon
+            .messaging()
+            .lock_exchange()
             .expect("exchange registry")
             .ensure_forget_capacity_many(&prepared_ids)?;
-        retirement_store
+        retirements
             .lock()
             .expect("retirement store")
             .begin_retirements(&prepared_ids, proto::frame::now_ms())?;
@@ -113,37 +107,56 @@ impl Cp {
             .iter()
             .map(|(_, key, generation)| (key.clone(), *generation))
             .collect::<Vec<_>>();
-        native_store
-            .lock()
-            .expect("native store")
-            .retire_many(&bindings, proto::frame::now_ms())?;
-        self.complete_native_retirement_batch_locked(&prepared_ids)?;
+        natives.lock().expect("native store").retire_many(
+            &native_projection,
+            &bindings,
+            proto::frame::now_ms(),
+        )?;
+        self.complete_native_retirement_batch_locked(
+            &claims,
+            &admission,
+            &native_projection,
+            &prepared_ids,
+        )?;
         Ok(prepared_ids.into_iter().collect())
     }
 
-    fn complete_native_retirement_batch_locked(&self, model_ids: &[String]) -> anyhow::Result<()> {
+    /// Retires `model_ids`, the prepared subset of the residents whose
+    /// lifecycle `claims` the caller holds, under the admission and native
+    /// projection gates it also holds. Message projection is taken here,
+    /// after the durable retirement work.
+    fn complete_native_retirement_batch_locked(
+        &self,
+        claims: &[LifecycleClaim<'_>],
+        admission: &AdmissionGuard<'_>,
+        _native_projection: &NativeProjectionGuard<'_>,
+        model_ids: &[String],
+    ) -> anyhow::Result<()> {
+        debug_assert!(model_ids
+            .iter()
+            .all(|id| claims.iter().any(|claim| claim.model_id() == id)));
         if model_ids.is_empty() {
             return Ok(());
         }
         for model_id in model_ids {
             self.drop_pending_approvals(model_id);
         }
+        let daemon = self
+            .daemon()
+            .map_err(|not| not.saying("message journal unavailable"))?;
         let now = proto::frame::now_ms();
-        self.message_journal
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("message journal unavailable"))?
-            .lock()
+        daemon
+            .messaging()
+            .lock_journal()
             .expect("message journal")
-            .retire_participants(model_ids, now)?;
-        self.exchange_store
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("exchange registry unavailable"))?
-            .lock()
+            .retire_participants(admission, model_ids, now)?;
+        daemon
+            .messaging()
+            .lock_exchange()
             .expect("exchange registry")
-            .forget_participants(model_ids)?;
-        self.retirement_store
-            .as_ref()
-            .expect("retirement store")
+            .forget_participants(admission, model_ids)?;
+        daemon
+            .retirement()
             .lock()
             .expect("retirement store")
             .advance_many(
@@ -153,26 +166,18 @@ impl Cp {
             )?;
         #[cfg(feature = "testing")]
         for model_id in model_ids {
-            if self.take_coordinator_fault(
+            if self.test_hooks.take_coordinator_fault(
                 coordinator::CoordinatorFault::AfterRetirementControlRetired,
             ) {
                 anyhow::bail!("injected failure after durable control retirement for {model_id}");
             }
         }
-        let _projection = self
-            .message_projection_gate
-            .lock()
-            .expect("message projection gate");
+        let projection = daemon.messaging().project();
         for model_id in model_ids {
-            coordinator::project_retired_survivors_gated(self, model_id)?;
+            coordinator::project_retired_survivors_gated(self, &projection, model_id)?;
         }
         let evidence = {
-            let journal = self
-                .message_journal
-                .as_ref()
-                .expect("message journal")
-                .lock()
-                .expect("message journal");
+            let journal = daemon.messaging().lock_journal().expect("message journal");
             model_ids
                 .iter()
                 .map(|model_id| {
@@ -193,22 +198,21 @@ impl Cp {
         #[cfg(feature = "testing")]
         for model_id in model_ids {
             if self
+                .test_hooks
                 .take_coordinator_fault(coordinator::CoordinatorFault::AfterRetirementTraceDeletion)
             {
                 anyhow::bail!("injected failure after trace deletion for {model_id}");
             }
         }
-        self.retirement_store
-            .as_ref()
-            .expect("retirement store")
+        daemon
+            .retirement()
             .lock()
             .expect("retirement store")
             .advance_trace_deleted_many(&evidence, proto::frame::now_ms())?;
         self.registry
             .with(|registry| registry.remove_many(model_ids).map(|_| ()))?;
-        self.retirement_store
-            .as_ref()
-            .expect("retirement store")
+        daemon
+            .retirement()
             .lock()
             .expect("retirement store")
             .advance_many(
@@ -221,9 +225,8 @@ impl Cp {
             self.trace.forget_harness_model(model_id);
             self.trace.clear_settling(model_id);
         }
-        self.retirement_store
-            .as_ref()
-            .expect("retirement store")
+        daemon
+            .retirement()
             .lock()
             .expect("retirement store")
             .advance_many(
@@ -236,20 +239,23 @@ impl Cp {
 
     #[cfg(feature = "testing")]
     pub(crate) fn native_store_save_count_for_test(&self) -> usize {
-        self.native_store
-            .as_ref()
+        self.daemon()
+            .ok()
+            .map(super::DaemonParts::natives)
             .map_or(0, |store| store.lock().expect("native store").save_count())
     }
 
-    /// Continues every durable retirement before ordinary projection recovery
-    /// can observe its registry rows. Each record is serialized in the same
-    /// order as live message routing: resident stop, coordinator admission,
-    /// native projection, then message projection gates.
+    /// Completes every unfinished durable retirement before ordinary
+    /// projection recovery reads the registry rows. Each record takes its
+    /// locks in the same order as live message routing: the resident's
+    /// lifecycle gate and flock, coordinator admission, native projection,
+    /// then message projection.
     pub(crate) fn reconcile_retirements(&self) -> anyhow::Result<()> {
-        let Some(retirements) = &self.retirement_store else {
+        let Ok(daemon) = self.daemon() else {
             return Ok(());
         };
-        let pending = retirements
+        let pending = daemon
+            .retirement()
             .lock()
             .expect("retirement store")
             .records()
@@ -257,59 +263,62 @@ impl Cp {
             .filter(|record| record.phase != crate::retirement::RetirementPhase::Forgotten)
             .collect::<Vec<_>>();
         for record in pending {
-            let gate = self.stop_gate(&record.model_id);
-            let _stopping = gate.lock().expect("resident stop gate");
-            let _lifecycle = self.resident_lifecycle_lock(&record.model_id)?;
-            let _admission = self
-                .coordinator_admission_gate
-                .lock()
-                .expect("coordinator admission gate");
-            let _native = self
-                .native_projection_gate
-                .lock()
-                .expect("native projection gate");
-            let _projection = self
-                .message_projection_gate
-                .lock()
-                .expect("message projection gate");
-            self.complete_retirement_locked(&record.model_id)?;
+            let gate = self.lifecycle.gate(&record.model_id);
+            let stopping = gate.lock();
+            let claim = stopping.flock(&self.cfg.store_dir)?;
+            let admission = daemon.messaging().admit();
+            let _native = daemon.natives().project();
+            let projection = daemon.messaging().project();
+            self.complete_retirement_locked(&claim, &admission, &projection)?;
         }
         Ok(())
     }
 
-    /// Completes missing-record retirement cleanup for `stop_resident_locked`,
-    /// the sole caller. The caller must hold this resident's stop gate and
-    /// cross-process lifecycle claim; both callers of `stop_resident_locked`
-    /// (`stop_resident` and `handoff`) establish those claims. This exception
-    /// adds admission then message projection, with no native-projection gate.
+    /// Completes the retirement of a resident whose registry record is
+    /// missing, for `stop_resident_locked`, the sole caller. The caller must
+    /// hold this resident's lifecycle gate and cross-process flock, and both
+    /// callers of `stop_resident_locked` (`stop_resident` and `handoff`) take
+    /// them. This path adds coordinator admission, then message projection,
+    /// without the native projection gate. That is why
+    /// `complete_retirement_locked` takes no native projection guard and
+    /// retires the binding through `NativesLocked::retire`, which needs no
+    /// gate.
     pub(super) fn complete_retirement_after_missing_stop_record_with_stop_claims_held(
         &self,
-        model_id: &str,
+        claim: &LifecycleClaim<'_>,
     ) -> anyhow::Result<()> {
-        let _admission = self
-            .coordinator_admission_gate
-            .lock()
-            .expect("coordinator admission gate");
-        let _projection = self
-            .message_projection_gate
-            .lock()
-            .expect("message projection gate");
-        self.complete_retirement_locked(model_id)
+        // The only caller reaches this point after finding a retirement
+        // tombstone, and only the daemon holds the retirement store, so this
+        // `daemon()` call succeeds.
+        let messaging = self
+            .daemon()
+            .map_err(|not| not.saying("retirement store unavailable"))?
+            .messaging();
+        let admission = messaging.admit();
+        let projection = messaging.project();
+        self.complete_retirement_locked(claim, &admission, &projection)
     }
 
-    /// Runs the idempotent durable phases only for this module's operations,
-    /// with the claims and gate choreography recorded in retirement-call-map.md:
-    /// recovery takes stop, lifecycle, admission, native, then message; forget
-    /// retains stop/lifecycle while acquiring admission, native, then message;
-    /// missing-record Stop cleanup retains stop/lifecycle and adds admission then
-    /// message, without native projection.
-    fn complete_retirement_locked(&self, model_id: &str) -> anyhow::Result<()> {
+    /// Runs the idempotent durable retirement phases, for this module's
+    /// operations only. Each caller holds the resident's lifecycle gate and
+    /// flock. Recovery and forget then take coordinator admission, native
+    /// projection and message projection, in that order. The Stop path for a
+    /// missing record takes admission, then message projection, without
+    /// native projection.
+    fn complete_retirement_locked(
+        &self,
+        claim: &LifecycleClaim<'_>,
+        admission: &AdmissionGuard<'_>,
+        projection: &MessageProjectionGuard<'_>,
+    ) -> anyhow::Result<()> {
+        let model_id = claim.model_id();
         self.drop_pending_approvals(model_id);
+        let daemon = self
+            .daemon()
+            .map_err(|not| not.saying("retirement store unavailable"))?;
         loop {
-            let phase = self
-                .retirement_store
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("retirement store unavailable"))?
+            let phase = daemon
+                .retirement()
                 .lock()
                 .expect("retirement store")
                 .get(model_id)?
@@ -347,35 +356,27 @@ impl Cp {
                                 _ => Ok(None),
                             })?;
                     if let Some((key, generation)) = native_binding {
-                        self.native_store
-                            .as_ref()
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("native store unavailable during retirement")
-                            })?
-                            .lock()
-                            .expect("native store")
-                            .apply(
-                                &key,
-                                generation,
-                                crate::native::NativeLifecycleEvent::Retire,
-                                proto::frame::now_ms(),
-                            )?;
+                        // No native projection gate is taken: the Stop path
+                        // for a missing record reaches this point without it,
+                        // and no registry projection follows this write.
+                        daemon.natives().lock().expect("native store").retire(
+                            &key,
+                            generation,
+                            proto::frame::now_ms(),
+                        )?;
                     }
-                    self.message_journal
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("message journal unavailable"))?
-                        .lock()
+                    daemon
+                        .messaging()
+                        .lock_journal()
                         .expect("message journal")
-                        .retire_participant(model_id, proto::frame::now_ms())?;
-                    self.exchange_store
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("exchange registry unavailable"))?
-                        .lock()
+                        .retire_participant(admission, model_id, proto::frame::now_ms())?;
+                    daemon
+                        .messaging()
+                        .lock_exchange()
                         .expect("exchange registry")
-                        .forget_participant(model_id)?;
-                    self.retirement_store
-                        .as_ref()
-                        .expect("retirement store")
+                        .forget_participant(admission, model_id)?;
+                    daemon
+                        .retirement()
                         .lock()
                         .expect("retirement store")
                         .advance(
@@ -384,19 +385,17 @@ impl Cp {
                             proto::frame::now_ms(),
                         )?;
                     #[cfg(feature = "testing")]
-                    if self.take_coordinator_fault(
+                    if self.test_hooks.take_coordinator_fault(
                         coordinator::CoordinatorFault::AfterRetirementControlRetired,
                     ) {
                         anyhow::bail!("injected failure after durable control retirement");
                     }
                 }
                 crate::retirement::RetirementPhase::ControlRetired => {
-                    coordinator::project_retired_survivors_gated(self, model_id)?;
-                    let evidence = self
-                        .message_journal
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("message journal unavailable"))?
-                        .lock()
+                    coordinator::project_retired_survivors_gated(self, projection, model_id)?;
+                    let evidence = daemon
+                        .messaging()
+                        .lock_journal()
                         .expect("message journal")
                         .trace_deletion_ready(model_id)?
                         .ok_or_else(|| {
@@ -406,23 +405,21 @@ impl Cp {
                         })?;
                     self.store.remove_channel(&format!("trace/{model_id}"))?;
                     #[cfg(feature = "testing")]
-                    if self.take_coordinator_fault(
+                    if self.test_hooks.take_coordinator_fault(
                         coordinator::CoordinatorFault::AfterRetirementTraceDeletion,
                     ) {
                         anyhow::bail!("injected failure after trace deletion");
                     }
-                    self.retirement_store
-                        .as_ref()
-                        .expect("retirement store")
+                    daemon
+                        .retirement()
                         .lock()
                         .expect("retirement store")
                         .advance_trace_deleted(model_id, &evidence, proto::frame::now_ms())?;
                 }
                 crate::retirement::RetirementPhase::TraceDeleted => {
                     self.registry.with(|registry| registry.remove(model_id))?;
-                    self.retirement_store
-                        .as_ref()
-                        .expect("retirement store")
+                    daemon
+                        .retirement()
                         .lock()
                         .expect("retirement store")
                         .advance(
@@ -435,9 +432,8 @@ impl Cp {
                     self.trace.forget_context_usage(model_id);
                     self.trace.forget_harness_model(model_id);
                     self.trace.clear_settling(model_id);
-                    self.retirement_store
-                        .as_ref()
-                        .expect("retirement store")
+                    daemon
+                        .retirement()
                         .lock()
                         .expect("retirement store")
                         .advance(
@@ -451,18 +447,19 @@ impl Cp {
         }
     }
 
-    /// Removes a down resident's trace and registry record, never its working
-    /// directory. Recorded state decides whether a `HandedOff` or `Stopped`
-    /// record needs a process check before it can be removed — and only when
-    /// it carries a session id: with none, there is no transcript for a
-    /// terminal to hold, so removal proceeds unchecked. A connected shim
-    /// refuses regardless of what the record says. Any live writer found by
-    /// either check refuses the deletion, since it cannot be undone.
+    /// Removes a stopped resident's trace and registry record, never its
+    /// working directory. The recorded state decides whether a `HandedOff` or
+    /// `Stopped` record needs a process check before removal, and the check
+    /// runs only when the record carries a session id. Without one there is
+    /// no transcript a terminal could hold, so removal proceeds without the
+    /// check. A connected shim refuses removal whatever the record says. A
+    /// live writer found by either check refuses the deletion, because it
+    /// cannot be undone.
     pub(crate) fn forget_resident(&self, model_id: &str) -> anyhow::Result<&'static str> {
         let answer = self.forget_resident_record(model_id)?;
         // A forgotten resident is never launched again, and forget is
-        // allowed only for one that is down, so whatever its launches left
-        // in the store goes with it.
+        // allowed only for a stopped one, so the launch directories its
+        // launches left in the store are removed with it.
         if answer == "forgotten" {
             crate::sandbox_policy::remove_unit_launch_dirs_in(
                 self.launcher.private_tmp_base(),
@@ -475,35 +472,28 @@ impl Cp {
     }
 
     fn forget_resident_record(&self, model_id: &str) -> anyhow::Result<&'static str> {
-        // Serialize forget's read-delete-write sequence with lifecycle work.
-        let gate = self.stop_gate(model_id);
-        let _forgetting = gate.lock().expect("forget gate");
-        let _lifecycle = self.resident_lifecycle_lock(model_id)?;
+        // Serialises forget's read-delete-write sequence with other lifecycle
+        // operations on this resident.
+        let gate = self.lifecycle.gate(model_id);
+        let forgetting = gate.lock();
+        let claim = forgetting.flock(&self.cfg.store_dir)?;
 
         let rec = self
             .registry
             .with(|registry| Ok(registry.get(model_id).cloned()))?;
         if rec.is_none() {
-            if let Some(retirements) = &self.retirement_store {
-                let pending = retirements
+            if let Ok(daemon) = self.daemon() {
+                let pending = daemon
+                    .retirement()
                     .lock()
                     .expect("retirement store")
                     .get(model_id)?
                     .is_some();
                 if pending {
-                    let _admission = self
-                        .coordinator_admission_gate
-                        .lock()
-                        .expect("coordinator admission gate");
-                    let _native = self
-                        .native_projection_gate
-                        .lock()
-                        .expect("native projection gate");
-                    let _projection = self
-                        .message_projection_gate
-                        .lock()
-                        .expect("message projection gate");
-                    self.complete_retirement_locked(model_id)?;
+                    let admission = daemon.messaging().admit();
+                    let _native = daemon.natives().project();
+                    let projection = daemon.messaging().project();
+                    self.complete_retirement_locked(&claim, &admission, &projection)?;
                     return Ok("forgotten");
                 }
             }
@@ -511,38 +501,34 @@ impl Cp {
         }
         let rec = rec.expect("record checked above");
         let native = rec.execution.kind == proto::payload::ExecutionKind::Native;
-        // Once a durable tombstone exists, later evidence cannot undo the
-        // irreversible decision. Resume its phase machine before ordinary
-        // lifecycle checks can strand a partially retired record.
-        let retirement_already_started = if let Some(retirements) = &self.retirement_store {
-            retirements
-                .lock()
-                .expect("retirement store")
-                .get(model_id)?
-                .is_some()
-        } else {
-            false
+        // Once a durable tombstone exists, the removal is decided and later
+        // checks cannot reverse it. The phase runner resumes here, before the
+        // ordinary lifecycle checks below could refuse and leave a record
+        // partially retired.
+        let retirement_already_started = match self.daemon() {
+            Ok(daemon)
+                if daemon
+                    .retirement()
+                    .lock()
+                    .expect("retirement store")
+                    .get(model_id)?
+                    .is_some() =>
+            {
+                Some(daemon)
+            }
+            _ => None,
         };
-        if retirement_already_started {
-            let _admission = self
-                .coordinator_admission_gate
-                .lock()
-                .expect("coordinator admission gate");
-            let _native = self
-                .native_projection_gate
-                .lock()
-                .expect("native projection gate");
-            let _projection = self
-                .message_projection_gate
-                .lock()
-                .expect("message projection gate");
-            self.complete_retirement_locked(model_id)?;
+        if let Some(daemon) = retirement_already_started {
+            let admission = daemon.messaging().admit();
+            let _native = daemon.natives().project();
+            let projection = daemon.messaging().project();
+            self.complete_retirement_locked(&claim, &admission, &projection)?;
             return Ok("forgotten");
         }
         if native {
-            if self.retirement_store.is_none() {
-                // `Cp::open` is a one-shot CLI handle and cannot safely open
-                // the daemon's exclusive retirement journals.
+            if self.daemon().is_err() {
+                // A one-shot CLI handle from `Cp::open` cannot safely open the
+                // daemon's exclusive retirement journals.
                 return Ok("native");
             }
             match rec.execution.native_state {
@@ -556,55 +542,57 @@ impl Cp {
                 Some(proto::payload::NativeState::Unknown) | None => return Ok("unknown"),
             }
         }
-        // Durable state says whether evidence is needed; it never stands in for
-        // the evidence, so this cannot return before the check it was handed.
+        // The recorded state decides whether a process check is needed. It is
+        // never a substitute for the check, so a `NeedsFreeSession` verdict
+        // cannot return before the check runs.
         if !native {
             match lifecycle::verdict(rec.state, lifecycle::Action::Remove) {
                 lifecycle::Verdict::Refused(word) => return Ok(word),
                 lifecycle::Verdict::Allowed => {}
                 lifecycle::Verdict::NeedsFreeSession => {
-                    // A transcript with a live harness on it is one the operator is
-                    // working in, and this deletion cannot be undone. Unlike
-                    // `resume_resident`, a missing session id is not itself a
-                    // reason to refuse here: resume needs one to know what to pass
+                    // A transcript with a live harness attached is one the
+                    // operator is working in, and this deletion cannot be undone.
+                    // Unlike `resume_resident`, a missing session id is not a
+                    // reason to refuse here. Resume needs one to pass to
                     // `claude --resume`, but forget only asks whether a terminal
-                    // could be holding one — with none recorded, there is no
-                    // transcript for a terminal to hold, so there is nothing to
-                    // check and removal proceeds.
+                    // could hold the transcript, and with no session id recorded
+                    // there is no transcript to hold, so removal proceeds without
+                    // a check.
                     //
-                    // Wider than the pick-up's scan, and wrong in the cheap
-                    // direction on purpose. A Codex keyboard holder normally
-                    // reaches `codex resume` through its picker or with `--last`
-                    // and so names no thread in argv, which the narrow rule cannot
-                    // see at all; the wider rule also reads an untargeted `codex
-                    // resume` running in the resident's own directory as a holder.
-                    // That can be wrong — the picker may be open on nothing, or on
-                    // another thread — and a wrong refusal here costs the operator
-                    // a retry after closing a terminal they can see, where a wrong
-                    // "free" costs a trace nothing can put back. It narrows the
-                    // window on an irreversible deletion; it does not close it.
+                    // The check is deliberately wider than the pick-up's scan, so
+                    // its errors are refusals rather than deletions. A Codex
+                    // keyboard session normally reaches `codex resume` through
+                    // the picker or with `--last`, so it names no thread in argv,
+                    // and the narrow rule cannot detect it. The wide rule also
+                    // counts an untargeted `codex resume` running in the
+                    // resident's own directory as a holder. That can be wrong
+                    // (the picker may be open on nothing, or on another thread).
+                    // A wrong refusal costs the operator a retry after closing a
+                    // terminal they can see, while a wrong "free" deletes a trace
+                    // that cannot be restored. The wide rule narrows the window
+                    // for an irreversible deletion, and does not close it.
                     //
-                    // **Two scans, and the order is what the answer means.** The
-                    // narrow rule is asked first, and a match on it is a terminal
-                    // that named *this* transcript: `in-use`, the same definite
-                    // word a pick-up answers with, and the same exact sentence on
-                    // the phone. Only a resident whose narrow scan came back free
-                    // and whose wide scan did not gets `maybe-in-use`, which is
-                    // the hedge the wider clause actually earns — an untargeted
-                    // resume in this directory may be holding this transcript,
-                    // another one, or nothing at all. Neither scan invents a
-                    // holder; the second only reports a weaker fact than the
-                    // first, under a weaker word.
+                    // **There are two scans, and their order determines the
+                    // answer.** The narrow rule runs first, and a match means a
+                    // terminal named *this* transcript. The answer is `in-use`,
+                    // the same definite word a pick-up returns, with the same
+                    // sentence on the phone. Only a resident whose narrow scan
+                    // found no holder and whose wide scan found one gets
+                    // `maybe-in-use`, the hedged word that the wide rule
+                    // justifies: an untargeted resume in this directory may be
+                    // holding this transcript, another one, or none. Neither scan
+                    // reports a holder that does not exist. The second reports a
+                    // weaker fact than the first, under a weaker word.
                     //
-                    // **The wide scan runs for Codex only, and that guard is
-                    // load-bearing.** The untargeted-resume clause is additive and
-                    // never active for Claude, so for a Claude resident the two
-                    // rules are the same rule — a wide hit after a narrow miss
-                    // could then only be a process that appeared between the two
-                    // scans, and the hedged word would put a sentence about a
-                    // Codex session on a Claude one. Not running the second scan
-                    // is the whole of the guard, and it also spares every Claude
-                    // forget a second walk of `/proc`.
+                    // **The wide scan runs for Codex only, and that condition is
+                    // required.** The untargeted-resume clause applies only to
+                    // Codex, so for a Claude resident the two rules are the same
+                    // rule. A wide match after a narrow miss could then only be a
+                    // process that started between the two scans, and the hedged
+                    // word would show a sentence about a Codex session on a
+                    // Claude one. Skipping the second scan is the whole of the
+                    // condition, and it also saves every Claude forget a second
+                    // walk of `/proc`.
                     if let Some(session_id) = rec.session_id.as_deref() {
                         let harness_bin = Path::new(self.harness_bin(rec.harness));
                         if session_in_use(session_id, harness_bin, HolderRule::IdNamed) {
@@ -626,7 +614,8 @@ impl Cp {
                 }
             }
         }
-        // Acquire shims after releasing the registry to preserve lock order. A
+        // The shim table is read after the registry is released
+        // (`lock_order.rs` gives the connection table's place in the order). A
         // connected shim is a live writer whatever the record says.
         if !native && self.shims.is_connected(model_id) {
             tracing::warn!(
@@ -634,30 +623,27 @@ impl Cp {
                 state = ?rec.state,
                 "a forget was refused for a resident whose shim is still connected; its record is stale"
             );
-            // A word of its own, and not the one the lifecycle table answers
-            // with for a record that says `running`. Only `NeedsFreeSession`
-            // reaches this line, so the record here says `stopped` or
-            // `handed-off` — and answering `running` puts a refusal on the
-            // screen that contradicts the label beside it and sends the
-            // operator to a Stop they have already used. What is actually here
-            // is a process still attached to a session the record has written
-            // off, and the only thing to do about it is wait.
+            // This refusal has its own word, not the `running` word that the
+            // lifecycle table returns for a record in that state. Only a
+            // `NeedsFreeSession` verdict reaches this line, so the record says
+            // `stopped` or `handed-off`. Answering `running` would show a
+            // refusal that contradicts the label beside it and send the
+            // operator to a Stop they have already used. The actual state is a
+            // process still attached to a session the record marks as ended,
+            // and the only remedy is to wait for it to detach.
             return Ok("attached");
         }
 
         #[cfg(feature = "testing")]
-        self.pause_before_retirement_admission_for_test(model_id);
+        self.test_hooks.pause_before_retirement_admission(model_id);
 
-        let _admission = self.retirement_store.as_ref().map(|_| {
-            self.coordinator_admission_gate
-                .lock()
-                .expect("coordinator admission gate")
-        });
-        let _native = self.retirement_store.as_ref().map(|_| {
-            self.native_projection_gate
-                .lock()
-                .expect("native projection gate")
-        });
+        let admitted = self
+            .daemon()
+            .ok()
+            .map(|daemon| (daemon, daemon.messaging().admit()));
+        let _native = admitted
+            .as_ref()
+            .map(|(daemon, _)| daemon.natives().project());
         if native {
             let current = self
                 .registry
@@ -677,9 +663,9 @@ impl Cp {
                 native_agent_id: binding.native_agent_id.clone(),
             };
             let (admission, stored) = self
-                .native_store
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("native store unavailable during retirement"))?
+                .daemon()
+                .map_err(|not| not.saying("native store unavailable during retirement"))?
+                .natives()
                 .lock()
                 .expect("native store")
                 .lookup(&key);
@@ -716,40 +702,37 @@ impl Cp {
             return Ok("has-children");
         }
 
-        // Before the deletion, and not after it: a request left in the set
-        // would be swept eventually, and the expiry's own record would recreate
-        // the very channel file the removal is about to delete. Nothing can
-        // arrive to replace it — a connected shim refused this removal above.
-        if let Some(retirements) = &self.retirement_store {
-            // This durable tombstone is the point of no return. Every liveness,
-            // session-holder, and connected-shim check above precedes it.
-            self.message_journal
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("message journal unavailable"))?
-                .lock()
+        // Both branches drop the resident's pending approval requests before
+        // deleting its trace channel, not after. A request left in the pending
+        // set would eventually expire, and the expiry's trace record would
+        // recreate the channel file the removal deletes. No new request can
+        // arrive, because a connected shim refused this removal above.
+        if let Some((daemon, admission)) = &admitted {
+            // Writing the durable tombstone is the point of no return. Every
+            // liveness, session-holder and connected-shim check runs before it.
+            daemon
+                .messaging()
+                .lock_journal()
                 .expect("message journal")
                 .ensure_retirement_capacity(model_id, proto::frame::now_ms())?;
             #[cfg(feature = "testing")]
-            self.wait_after_retirement_capacity_preflight_for_test();
-            self.exchange_store
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("exchange registry unavailable"))?
-                .lock()
+            self.test_hooks.wait_after_retirement_capacity_preflight();
+            daemon
+                .messaging()
+                .lock_exchange()
                 .expect("exchange registry")
                 .ensure_forget_capacity(model_id)?;
-            retirements
+            daemon
+                .retirement()
                 .lock()
                 .expect("retirement store")
                 .begin_retirement(model_id, proto::frame::now_ms())?;
-            let _projection = self
-                .message_projection_gate
-                .lock()
-                .expect("message projection gate");
-            self.complete_retirement_locked(model_id)?;
+            let projection = daemon.messaging().project();
+            self.complete_retirement_locked(&claim, admission, &projection)?;
         } else {
-            // `Cp::open` is the one-shot, non-daemon handle and deliberately
-            // holds none of the daemon-owned coordinator stores. Production
-            // forget frames run through the bound daemon above.
+            // A one-shot handle from `Cp::open` deliberately holds none of the
+            // daemon's coordinator stores. Production forget frames take the
+            // daemon branch above.
             self.drop_pending_approvals(model_id);
             self.store.remove_channel(&format!("trace/{model_id}"))?;
             self.registry.with(|registry| registry.remove(model_id))?;
@@ -757,7 +740,8 @@ impl Cp {
             self.trace.forget_harness_model(model_id);
             self.trace.clear_settling(model_id);
         }
-        // The next activity fold clears any observation for the missing record.
+        // The next activity-map fold clears any observation for the removed
+        // record.
         Ok("forgotten")
     }
 }

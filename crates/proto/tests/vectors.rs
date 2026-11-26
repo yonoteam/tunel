@@ -1,48 +1,48 @@
 //! Conformance vectors for the wire shapes this crate owns, generated from the
 //! types and checked in beside this file.
 //!
-//! The format itself is documented once, in `tests/vectors/README.md`, because
-//! two more generators and one TypeScript reader are written against it. What
-//! follows is why this file exists at all and what it is careful about.
+//! The format is documented once, in `tests/vectors/README.md`, because other
+//! generators and a TypeScript reader are written against it. This comment
+//! explains why this file exists and which mistakes it guards against.
 //!
 //! ## Why vectors rather than generated types
 //!
-//! Rust is the source of truth for this protocol and TypeScript is the other
-//! half of it. A derive macro emitting TypeScript would put a proc-macro inside
-//! this crate's deliberately narrow, audit-visible dependency graph and would
-//! still yield only *types* — while every defect this round closed was a
-//! runtime one, a field of the wrong type read through a default and acted on.
-//! So the two languages keep their own hand-written parsers and are held
-//! together by exemplars: **this crate gains no dependency**, which is the
-//! whole reason the design is shaped this way.
+//! Rust is the source of truth for this protocol and TypeScript implements
+//! the other end. A derive macro emitting TypeScript would add a proc-macro to
+//! this crate's deliberately narrow, auditable dependency graph and would
+//! still produce only *types*, while the defects these vectors target are
+//! runtime ones: a field of the wrong type read through a default and acted
+//! on. So each language keeps its own hand-written parser, and shared
+//! exemplars check that they agree. **This crate gains no dependency**, which
+//! is the reason for this design.
 //!
 //! ## What is generated, and what is declared
 //!
 //! An exemplar is built by constructing the Rust value and serializing it, so
-//! it is the bytes a writer emits rather than a fixture somebody typed. Every
-//! must-reject case is then derived from an exemplar mechanically — drop a
-//! field, retype it, null it, empty it, add a field nobody asked for — at every
-//! path in it, and **the verdict is measured by running the real parser**,
-//! never asserted by hand. A field this crate stops requiring changes the
-//! verdict, the file changes, and the drift test goes red.
+//! it is the bytes a writer emits rather than a hand-typed fixture. Every
+//! must-reject case is then derived from an exemplar mechanically (drop a
+//! field, retype it, null it, empty it, add an unknown field) at every path in
+//! it, and **the verdict is computed by running the real parser**, never
+//! written by hand. If this crate stops requiring a field, the verdict and the
+//! file change, and the drift test fails.
 //!
-//! Two things are declared rather than derived, and both are small on purpose:
-//! a short list of *structural* faults per suite, which are not about any field
-//! (bytes that are not an object, a key written twice, a version too new); and
-//! the table of places the **client is not as strict as this crate**, which no
-//! Rust test can measure. Each entry in that table is a claim about the other
-//! language, and the TypeScript suite reading these files is what proves it —
-//! a wrong entry turns that suite red rather than passing quietly.
+//! Two things are declared rather than derived, and both are kept short: a
+//! list of *structural* faults per suite that concern no single field (bytes
+//! that are not an object, a key written twice, a version too new), and the
+//! table of places where the **client is less strict than this crate**, which
+//! no Rust test can measure. Each entry in that table is a claim about the
+//! other language, and the TypeScript suite reading these files checks it, so
+//! a wrong entry makes that suite fail.
 //!
-//! ## Writer and reader are not equally strict, and the file says so per side
+//! ## Writer and reader differ in strictness, and the file records it per side
 //!
-//! `Heartbeat::t` is required here and the client's `parseHeartbeat` cannot
-//! fail at all; `ChatAck::delivered` is strictly boolean here and the client's
-//! `parseAck` does not read it. Those are deliberate — a reader that refused a
-//! beat would take the "kill switch may be down" warning down with it and
-//! nothing would go red — so a must-reject exemplar **belongs to a side**. Every
-//! case therefore carries a verdict per side, and a single shared reject list
-//! would have forced somebody to weaken one side to make the gate pass.
+//! `Heartbeat::t` is required here, while the client's `parseHeartbeat` cannot
+//! fail. `ChatAck::delivered` is strictly boolean here, while the client's
+//! `parseAck` does not read it. Both differences are deliberate: a client that
+//! refused a heartbeat would also suppress the "kill switch may be down"
+//! warning, with no test failing. A must-reject exemplar therefore **belongs
+//! to a side**, and every case carries a verdict per side. A single shared
+//! reject list would force one side to be weakened to pass the gate.
 //!
 //! ## Regenerating
 //!
@@ -51,7 +51,7 @@
 //! ```
 //!
 //! Then read the diff. A change to it is a change to the protocol, and the
-//! point of checking the files in is that the diff is what review sees.
+//! files are checked in so that review sees that diff.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -61,6 +61,7 @@ use proto::action::{
     ApprovalResponse, ApprovalTargetKind, CancelNative, Compact, Deploy, DeployEnroll,
     DictateBegin, Forget, ForgetMany, Launch, LaunchModels, OpenApp, Preview, Resume, RevokeDevice,
     RootDecision, RootResponse, SetHarnessModel, SignedAction, Stop, StopMode, UsageLimits,
+    WriteFile,
 };
 use proto::app::AppRefusal;
 use proto::dictation::{
@@ -81,6 +82,7 @@ use proto::payload::{
     AppReady, AppRefused, CloseApp, RenameDevice, RenameRefusal, RenameRefused, RequestRefused,
     CLOSE_APP, RENAME_DEVICE,
 };
+use proto::payload::{FileWrite, WriteOutcome, WriteRefusal};
 use proto::payload::{
     FinishedChildEntry, FinishedChildRow, FinishedChildrenAnswer, ResolvePaths, ResolvePathsAnswer,
     ResolvedPath, MAX_NONCE_BYTES, MAX_RESOLVE_CANDIDATES, MAX_RESOLVE_CANDIDATE_BYTES,
@@ -96,17 +98,16 @@ use serde_json::{json, Value};
 /// reading these files; see `tests/vectors/README.md`.
 const FORMAT: &str = "tunel-vectors/1";
 
-/// Which generator wrote the files, recorded in each one so that a reader
-/// holding a file knows where its shape is decided.
+/// The generator that wrote the files. Each file records it, so a reader can
+/// find the code that defines the file's shape.
 const GENERATOR: &str = "crates/proto/tests/vectors.rs";
 
-/// The directory this generator owns, under `tests/vectors/`. One directory per
-/// generator: a second generator in another crate writes its own and neither
-/// has to know the other's file list.
+/// The directory this generator owns under `tests/vectors/`. Each generator
+/// writes its own directory, so no generator needs another's file list.
 const OWNED_DIR: &str = "proto";
 
-/// The field an unknown-field case adds. One spelling everywhere, so a reader
-/// can recognise the case without parsing its id.
+/// The field an unknown-field case adds. Every case uses this spelling, so a
+/// reader can recognise the case without parsing its id.
 const SURPLUS_FIELD: &str = "a_field_from_a_later_server";
 
 // ---------------------------------------------------------------- the format
@@ -117,17 +118,18 @@ struct Suite {
     suite: &'static str,
     generator: &'static str,
     surface: &'static str,
-    /// `json` — the case's `input.json` is the artefact a parser is handed.
-    /// `text` — `input.text` is, verbatim, because the bytes themselves carry
-    /// meaning the value does not (a signature covers a string, and a key
-    /// written twice survives in bytes and not in a value).
+    /// `json` means a parser receives the case's `input.json`. `text` means
+    /// it receives `input.text` verbatim, because the bytes carry meaning the
+    /// value does not: a signature covers a string, and a key written twice
+    /// remains in the bytes but not in a parsed value.
     subject: &'static str,
     signed: bool,
-    /// The strictness table, per surface rather than per protocol.
+    /// Whether unknown fields are refused, set per surface rather than for
+    /// the whole protocol.
     unknown_fields: &'static str,
-    /// The languages that assert this suite. A side appears here only where it
-    /// has a reader for the surface; adding one is a table entry and a
-    /// regeneration.
+    /// The languages that check this suite. A side is listed only where it
+    /// has a reader for the surface. Adding a side means adding a table entry
+    /// and regenerating.
     sides: Vec<&'static str>,
     /// Where the sides deliberately disagree, and why.
     asymmetries: Vec<Asymmetry>,
@@ -139,8 +141,8 @@ struct Suite {
 struct Asymmetry {
     shape: &'static str,
     /// A JSON pointer into the shape, a pointer ending in `/*` for that
-    /// pointer and everything below it, or `*` for the whole shape. See
-    /// [`Leniency::path`], which this is written from.
+    /// pointer and everything below it, or `*` for the whole shape. Copied
+    /// from [`Leniency::path`].
     path: &'static str,
     rejected_by: Vec<&'static str>,
     accepted_by: Vec<&'static str>,
@@ -189,8 +191,9 @@ struct Input {
 #[derive(Serialize, PartialEq, Eq, Debug)]
 struct Verdict {
     outcome: &'static str,
-    /// The refusal class, in the refusing side's own closed vocabulary.
-    /// Measured, never asserted; a side without such a vocabulary omits it.
+    /// The refusal class, in the refusing side's own closed vocabulary. It is
+    /// computed by running the parser, never written by hand. A side without
+    /// such a vocabulary omits it.
     #[serde(skip_serializing_if = "Option::is_none")]
     fault: Option<&'static str>,
 }
@@ -234,13 +237,13 @@ fn reject(fault: &'static str) -> Verdict {
 
 // ---------------------------------------------------- the shapes and probes
 
-/// What a shape is: how to build one, how to read one, and where its bytes come
-/// from on the wire.
-/// A real parser, as the derivation reaches it. `None` is an accepted
-/// artefact; `Some(word)` is the refusal class from the refusing side's own
+/// A real parser, as the derivation calls it. `None` means the input was
+/// accepted, and `Some(word)` is the refusal class in the refusing side's own
 /// closed vocabulary.
 type Probe = Box<dyn Fn(&Input) -> Option<&'static str>>;
 
+// A shape: how to build one, how to read one, and which frame kinds carry
+// its bytes on the wire.
 struct ShapeSpec {
     name: &'static str,
     kinds: Vec<&'static str>,
@@ -248,7 +251,7 @@ struct ShapeSpec {
     /// Named exemplars, each the serialization of a constructed Rust value.
     exemplars: Vec<(&'static str, Value)>,
     probe: Probe,
-    /// Faults that are not about any field of any exemplar.
+    /// Faults that concern no single field of any exemplar.
     structural: Vec<(&'static str, Input)>,
 }
 
@@ -302,26 +305,24 @@ fn body_of<P: ServerPayload>(value: P) -> Value {
 /// One exemplar per refusal word and one per refused command, named after the
 /// pair it carries.
 ///
-/// **Why the two vocabularies need exemplars at all**: the phone draws a
-/// refusal from two tables of its own — `REFUSED_COMMAND` and
-/// `REFUSAL_REASON` in `pwa/src/trace.ts`, and `COMMAND_WORDS` and
-/// `REASON_WORDS` in `pwa/src/model/refusals.ts` — and nothing held them
-/// against the enums here. Both tables fall back rather than refuse, so a word
-/// missing from one costs the operator the sentence and nothing goes red. An
-/// exemplar per word is what the TypeScript walk checks the tables against.
+/// **Why the two vocabularies need exemplars**: the phone renders a refusal
+/// from its own tables, `REFUSED_COMMAND` and `REFUSAL_REASON` in
+/// `pwa/src/trace.ts`, and `COMMAND_WORDS` and `REASON_WORDS` in
+/// `pwa/src/model/refusals.ts`. Both tables fall back rather than refuse, so a
+/// word missing from one loses the operator's sentence and no test fails. The
+/// TypeScript walk checks the tables against one exemplar per word.
 ///
-/// **Zipped rather than crossed.** Thirteen commands against eight reasons is
-/// a hundred and four bodies, each deriving a mutant per field, and not one of
-/// them says anything the zip does not: what is pinned is the vocabulary, and
-/// no reader on either side treats a pair as more than its two words. The walk
-/// is as long as the longer list, so every word of both appears whichever list
-/// grows past the other.
+/// **Zipped rather than crossed.** Crossing every command with every reason
+/// would produce their product of bodies, each deriving a mutant per field,
+/// and none would test anything the zip does not: the vocabulary is what is
+/// pinned, and no reader on either side treats a pair as more than its two
+/// words. The walk is as long as the longer list, so every word of both lists
+/// appears whichever list is longer.
 ///
 /// The lists are [`RefusedCommand::ALL`] and [`RefusalReason::ALL`], pinned by
-/// `the_refusal_vocabularies_are_closed_lists` below: a variant added to
-/// either enum and left out of its list fails that test **to compile**, and
-/// one added to both arrives here as an exemplar with nobody having to
-/// remember to write one.
+/// `the_refusal_vocabularies_are_closed_lists` below. A variant added to
+/// either enum but not to its list makes that test **fail to compile**, and a
+/// variant added to both becomes an exemplar here without further code.
 fn refusal_pairs() -> Vec<(&'static str, RefusedCommand, RefusalReason)> {
     let commands = RefusedCommand::ALL;
     let reasons = RefusalReason::ALL;
@@ -329,10 +330,10 @@ fn refusal_pairs() -> Vec<(&'static str, RefusedCommand, RefusalReason)> {
         .map(|i| {
             let command = commands[i % commands.len()];
             let because = reasons[i % reasons.len()];
-            // An exemplar name is `&'static str` everywhere in this file, and
-            // one built from two wire words has to be made to live that long.
-            // Leaked rather than widening that type on every literal in two
-            // generators: this is a generator that runs once and exits.
+            // Exemplar names are `&'static str` throughout this file, so a
+            // name built from two wire words is leaked to get that lifetime.
+            // Leaking is acceptable in a generator that runs once and exits,
+            // and avoids widening the type on every literal in two generators.
             let name: &'static str =
                 Box::leak(format!("{}_{}", command.as_wire(), because.as_wire()).into_boxed_str());
             (name, command, because)
@@ -340,9 +341,9 @@ fn refusal_pairs() -> Vec<(&'static str, RefusedCommand, RefusalReason)> {
         .collect()
 }
 
-/// A whole page, a page that stepped over a line too large to send, and one
-/// refusal per word of [`FOUND_TRANSCRIPT_REFUSALS`]: the app's sentence table
-/// is walked against the words minted here, in both directions.
+/// A whole page, a page that skipped a line too large to send, and one
+/// refusal per word of [`FOUND_TRANSCRIPT_REFUSALS`]. The app's sentence table
+/// is checked against these words in both directions.
 fn found_transcript_exemplars() -> Vec<(&'static str, Value)> {
     let id = "found/tunel-a1b2/4242-987654";
     let mut out = vec![
@@ -381,7 +382,8 @@ fn found_transcript_exemplars() -> Vec<(&'static str, Value)> {
         ),
     ];
     for word in FOUND_TRANSCRIPT_REFUSALS {
-        // Named after the word; leaked for `refusal_pairs`'s reason.
+        // Named after the word, and leaked for the reason given in
+        // `refusal_pairs`.
         let name: &'static str = Box::leak(format!("refused_{word}").into_boxed_str());
         out.push((
             name,
@@ -467,9 +469,9 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         model_id: "tunel-a1b2".into(),
                         nonce: "n1".into(),
                         delivered: true,
-                        // Written as an explicit null rather than omitted: the
-                        // field is part of the shape even where there is
-                        // nothing to say.
+                        // Serialized as an explicit null rather than omitted:
+                        // the field is part of the shape even when there is
+                        // no reason to give.
                         reason: None,
                     }),
                 ),
@@ -511,8 +513,9 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                 ),
             ]
             .into_iter()
-            // One per closed launch refusal word, named `refused_<word>`: the
-            // phone holds a sentence for each and is walked against these.
+            // One exemplar per closed launch refusal word, named
+            // `refused_<word>`. The phone has a sentence for each word and is
+            // checked against these.
             .chain(LaunchRefusal::ALL.iter().map(|word| {
                 let name: &'static str =
                     Box::leak(format!("refused_{}", word.as_wire()).into_boxed_str());
@@ -600,6 +603,48 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                 ),
             ],
             probe: payload_probe::<LaunchModelsAnswer>(),
+            structural: vec![],
+        },
+        ShapeSpec {
+            name: "file_write",
+            kinds: FileWrite::KINDS.to_vec(),
+            note: "what became of one part of a save: held for the rest of the upload, the whole \
+                   text written, nothing written because the file changed on disk, or refused \
+                   with one of a closed set of words; a hash only on saved and changed, a reason \
+                   only on refused",
+            exemplars: [
+                ("received", WriteOutcome::Received, None, None),
+                ("saved", WriteOutcome::Saved, Some("a".repeat(64)), None),
+                ("changed", WriteOutcome::Changed, Some("b".repeat(64)), None),
+            ]
+            .into_iter()
+            .chain(WriteRefusal::ALL.into_iter().map(|word| {
+                let name: &'static str = Box::leak(
+                    format!(
+                        "refused_{}",
+                        serde_json::to_value(word).unwrap().as_str().unwrap()
+                    )
+                    .into_boxed_str(),
+                );
+                (name, WriteOutcome::Refused, None, Some(word))
+            }))
+            .map(|(name, outcome, sha256, reason)| {
+                (
+                    name,
+                    body_of(FileWrite {
+                        model_id: "tunel-a1b2".into(),
+                        path: "src/main.rs".into(),
+                        upload_id: "0a1b2c".into(),
+                        part: 2,
+                        outcome,
+                        sha256,
+                        reason,
+                        nonce: "n1".into(),
+                    }),
+                )
+            })
+            .collect(),
+            probe: payload_probe::<FileWrite>(),
             structural: vec![],
         },
         ShapeSpec {
@@ -757,9 +802,9 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                 (
                     "root",
                     body_of(Listing {
-                        // The root has no parent, written as an explicit null
-                        // so the app knows to offer no way up without
-                        // computing containment itself.
+                        // The root has no parent, serialized as an explicit
+                        // null, so the app offers no way up without computing
+                        // containment itself.
                         path: "/srv/work".into(),
                         parent: None,
                         root: Some("/srv/work".into()),
@@ -774,7 +819,7 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                     body_of(Listing {
                         path: "/srv/work/gone".into(),
                         parent: None,
-                        // The failure arm omits both outright, so a type
+                        // The failure arm omits both fields, so a type
                         // requiring either would refuse every browse failure.
                         root: None,
                         here_sessions: None,
@@ -812,8 +857,8 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         models: vec![
                             ModelRow {
                                 id: "tunel-a1b2".into(),
-                                // Kebab-case: the lifecycle's own wire words,
-                                // not the snake_case of the record subtypes.
+                                // The lifecycle's wire words are kebab-case,
+                                // unlike the snake_case record subtypes.
                                 state: "handed-off".into(),
                                 last_activity: 1_700_000_000_000,
                                 dir: "/srv/work/a".into(),
@@ -878,11 +923,10 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                                 harness_model: None,
                                 harness_models: None,
                                 provider: None,
-                                // A stop this control plane ordered and has
-                                // not yet seen through, with the one
-                                // observation that can hold one up. Carried on
-                                // an exemplar so the derived cases cover both
-                                // fields on a row that has them.
+                                // A stop the control plane ordered that has
+                                // not completed, with the note naming what
+                                // delays it. An exemplar carries both fields
+                                // so the derived cases cover them.
                                 stopping: true,
                                 stopping_note: Some("waiting for a child process to exit".into()),
                                 finished_children: 4,
@@ -943,10 +987,10 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                 (
                     "found",
                     // A Claude Code process a resident started with a shell
-                    // command. `origin: found` is the whole of what tells it
-                    // apart: it carries no `native_task_label`, whose
-                    // `[a-z0-9_-]` alphabet cannot hold the label the app
-                    // draws, and every capability is off.
+                    // command. Only `origin: found` distinguishes it. It
+                    // carries no `native_task_label`, whose `[a-z0-9_-]`
+                    // alphabet cannot hold the label the app draws, and every
+                    // capability is off.
                     body_of(Activity {
                         warnings: vec![],
                         models: vec![ModelRow {
@@ -1078,9 +1122,9 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                 (
                     "closed",
                     body_of(ResidentExited {
-                        // The shim path reports no code at all, as an explicit
-                        // null: 0 is the one number that would say the
-                        // opposite.
+                        // The shim path reports no exit code, as an explicit
+                        // null. Zero would claim a clean exit that nobody
+                        // observed.
                         model_id: "tunel-a1b2".into(),
                         code: None,
                     }),
@@ -1128,15 +1172,15 @@ fn payload_shapes() -> Vec<ShapeSpec> {
             note: "a command turned away that had no session to be recorded against, so it rides \
                    control instead of a trace; one exemplar per word of each of the two closed \
                    sets it is minted from, because the phone reads both through tables of its own",
-            // Minted from the two closed sets it crosses the internal link as,
-            // never from free text: on a surplus field a parser's account of
-            // what was wrong is the sender's own bytes.
+            // Built from the two closed sets it is carried as on the internal
+            // link, never from free text: for a surplus field, the parser's
+            // error message contains text the sender chose.
             exemplars: refusal_pairs()
                 .into_iter()
                 .map(|(name, command, because)| (name, body_of(Refused::new(command, because))))
-                // And one carrying the refused command's nonce, which a
-                // refusal of a payload that read keeps so the asking device
-                // can match it.
+                // One more exemplar carries the refused command's nonce. A
+                // refusal of a payload that parsed keeps the nonce so the
+                // requesting device can match the refusal to its request.
                 .chain([(
                     "launch_models_stale_with_nonce",
                     body_of(
@@ -1159,9 +1203,9 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                     body_of(FileListing {
                         model_id: "tunel-a1b2".into(),
                         native: None,
-                        // Relative to the session root, so nothing above the
-                        // resident's own directory is nameable in what the
-                        // phone holds.
+                        // The path is relative to the session root, so no
+                        // path the phone holds can name anything above the
+                        // resident's own directory.
                         path: "src".into(),
                         entries: vec![FileEntry {
                             name: "main.rs".into(),
@@ -1186,8 +1230,9 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                             size: 4096,
                             modified: 1_700_000_000_000,
                         }],
-                        // Omitted when nothing was left out, so the ordinary
-                        // listing is not every reader's special case.
+                        // `truncated` is omitted when nothing was left out,
+                        // so readers need no special case for an ordinary
+                        // listing.
                         truncated: Some(3_141),
                         error: None,
                         nonce: Some("n1".into()),
@@ -1234,9 +1279,9 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                     "uncounted",
                     body_of(FileWindow {
                         // Above the line-count ceiling the server does not
-                        // count lines and the reader shows a percentage; the
+                        // count lines, and the reader shows a percentage. The
                         // key is absent rather than zero, because a 1-based
-                        // number has no value meaning "unknown".
+                        // line number has no value meaning "unknown".
                         model_id: "tunel-a1b2".into(),
                         native: None,
                         path: "vendor/bundle.js".into(),
@@ -1260,8 +1305,8 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         length: 0,
                         first_line: None,
                         text: String::new(),
-                        // Set instead of the text: `not_text`, `unreadable` or
-                        // `too_large`.
+                        // Set in place of the text: `not_text`, `unreadable`
+                        // or `too_large`.
                         refused: Some("not_text".into()),
                         nonce: Some("n1".into()),
                     }),
@@ -1297,11 +1342,11 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                 }),
             )],
             probe: payload_probe::<PreviewReady>(),
-            // What a server sent while a preview could also be a page: the
-            // exemplar this shape used to carry, kept as a body both parsers
-            // now refuse. Structural rather than an exemplar, because an
-            // exemplar is a body the writer builds and every mutant is derived
-            // from one; this is a whole body that is itself the fault.
+            // A body an earlier server sent when a preview could also be a
+            // page, which both parsers now refuse. It is structural rather
+            // than an exemplar, because an exemplar is a body the writer
+            // builds and mutants are derived from it, while this whole body is
+            // the fault.
             structural: vec![(
                 "kind_html",
                 Input::json(body_of(PreviewReady {
@@ -1392,19 +1437,18 @@ fn payload_shapes() -> Vec<ShapeSpec> {
             note: "every phone enrolled on this server, as the phone that asked reads it; each \
                    row says what this server can do about that device and nothing on the phone \
                    can work any of it out",
-            // One exemplar carrying all three kinds of row, because the rows
-            // are told apart by their fields and not by the body they arrive
-            // in: a listing really does mix the phone in hand, a phone that
-            // can be revoked from here, and one that has to be removed at the
-            // desk.
+            // One exemplar carries all three kinds of row, because rows are
+            // distinguished by their fields, not by the body they arrive in. A
+            // real listing mixes the phone in hand, a phone revocable from the
+            // app, and one that must be removed at the desk.
             exemplars: vec![(
                 "listing",
                 body_of(DeviceList {
                     devices: vec![
-                        // The phone in the operator's hand. Never offered a
-                        // revoke control — absent, not disabled — and there is
-                        // nothing to say instead, so `note` is an explicit
-                        // null.
+                        // The phone in the operator's hand. It is never
+                        // offered a revoke control (the control is absent, not
+                        // disabled), and no note replaces it, so `note` is an
+                        // explicit null.
                         DeviceRow {
                             device_id: "d-1111111111111111".into(),
                             name: "the phone in hand".into(),
@@ -1415,8 +1459,8 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                             note: None,
                             last_seen_at: 1_700_000_300_000,
                         },
-                        // A tunnel address is on record, so a slide on this
-                        // row can take the whole of its access away.
+                        // A tunnel address is on record, so the slider on
+                        // this row can revoke all of the device's access.
                         DeviceRow {
                             device_id: "d-2222222222222222".into(),
                             name: "the old phone".into(),
@@ -1427,9 +1471,10 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                             note: None,
                             last_seen_at: 1_700_000_300_000,
                         },
-                        // Enrolled before an address was ever recorded, so no
-                        // peer of its has been positively removed and the desk
-                        // is where it goes. The sentence is the row's own.
+                        // Enrolled before addresses were recorded, so none of
+                        // its peers has been positively removed, and it must
+                        // be removed at the desk. The row carries its own
+                        // sentence.
                         DeviceRow {
                             device_id: "d-3333333333333333".into(),
                             name: "august".into(),
@@ -1440,7 +1485,7 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                             note: Some(
                                 "remove at the desk: tunneld revoke 3333333333333333".into(),
                             ),
-                            // Never connected since the field existed.
+                            // Not connected since `last_seen_at` was added.
                             last_seen_at: 0,
                         },
                     ],
@@ -1489,9 +1534,9 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         nonce: "n1".into(),
                         device_id: "d-2222222222222222".into(),
                         ok: true,
-                        // Written as an explicit null rather than omitted:
-                        // there is nothing to say and the field is still part
-                        // of the shape.
+                        // Serialized as an explicit null rather than omitted:
+                        // there is no reason to give, and the field is still
+                        // part of the shape.
                         reason: None,
                     }),
                 ),
@@ -1501,8 +1546,7 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         nonce: "n2".into(),
                         device_id: "d-3333333333333333".into(),
                         ok: false,
-                        // This server's own closed word, from
-                        // `tunneld::revoke`.
+                        // A closed word from this server's `tunneld::revoke`.
                         reason: Some("registry".into()),
                     }),
                 ),
@@ -1513,11 +1557,10 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         device_id: "d-2222222222222222".into(),
                         ok: false,
                         // The root helper's word, carried verbatim rather than
-                        // translated into this server's vocabulary — its
-                        // refusals are about the tunnel and this server's are
-                        // about itself. Spelled out here because this crate
-                        // does not depend on the helper, which is the same
-                        // separation the word itself argues for.
+                        // translated into this server's vocabulary, because the
+                        // helper's refusals concern the tunnel and this
+                        // server's concern itself. It is a literal because this
+                        // crate does not depend on the helper.
                         reason: Some("wg-failed".into()),
                     }),
                 ),
@@ -1527,9 +1570,9 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         nonce: "n4".into(),
                         device_id: "d-2222222222222222".into(),
                         ok: false,
-                        // The failure that must never be reported as success:
-                        // the device is off the tunnel and its record is still
-                        // here.
+                        // The device is removed from the tunnel but its record
+                        // remains on the server. This must never be reported as
+                        // success.
                         reason: Some("identity-not-removed".into()),
                     }),
                 ),
@@ -1544,9 +1587,10 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                    one device that asked and never stored; a window absent is one the harness did \
                    not report, and a harness with no number carries the sentence saying why",
             exemplars: vec![
-                // Both readings, the way the free probe measured them: Claude
-                // Code reports a weekly and a 5-hour window, Codex on that
-                // plan the weekly one only.
+                // Both harnesses report numbers, in the shape the
+                // non-spending probe measured: Claude Code reports a weekly
+                // and a 5-hour window, and Codex on that plan reports only the
+                // weekly one.
                 (
                     "both",
                     body_of(UsageLimitsBody {
@@ -1573,8 +1617,8 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         },
                     }),
                 ),
-                // A harness that gave no number: no window, and the sentence
-                // the operator reads instead. Never a stale number.
+                // A harness that gave no number has no window and carries the
+                // sentence the operator reads instead, never a stale number.
                 (
                     "one_failed",
                     body_of(UsageLimitsBody {
@@ -1605,8 +1649,8 @@ fn payload_shapes() -> Vec<ShapeSpec> {
 /// The instant every signed exemplar claims to have been signed at.
 ///
 /// A fixed literal rather than the clock, because these files are checked in
-/// and a generated one would rewrite every vector on every run. Non-zero,
-/// because zero is what an app older than the field leaves behind and an
+/// and a clock value would rewrite every vector on every run. It is non-zero
+/// because zero is what an app built before `issued_at` sends, and an
 /// exemplar is what a current writer emits.
 const EXEMPLAR_ISSUED_AT: u64 = 1_757_000_000_000;
 
@@ -1665,18 +1709,18 @@ fn action_shapes() -> Vec<ShapeSpec> {
                 (
                     // Reading signed bytes through a value keeps the last of
                     // two identical keys and discards the first, so two
-                    // different targets under one signature would resolve
-                    // silently to one of them.
+                    // different targets under one signature would resolve to
+                    // one of them without an error.
                     "duplicate_key",
                     Input::text(
                         r#"{"action":"stop","model_id":"tunel-a1b2","model_id":"tunel-c3d4","nonce":"n1"}"#,
                     ),
                 ),
                 (
-                    // Refused rather than rounded up to the stronger stop: a
-                    // client asking for a mode this server does not have has
-                    // said something it cannot honour, and killing the
-                    // resident outright is not the safe reading of that.
+                    // Refused rather than treated as the stronger stop. The
+                    // server cannot honour a mode it does not have, and
+                    // killing the resident outright is not a safe
+                    // interpretation of that request.
                     "unknown_mode",
                     Input::text(
                         r#"{"action":"stop","model_id":"tunel-a1b2","mode":"pause","nonce":"n1"}"#,
@@ -1712,22 +1756,22 @@ fn action_shapes() -> Vec<ShapeSpec> {
                         decision: "answer".into(),
                         reply: Some("the second one".into()),
                         note: None,
-                        // Carried back unread: the control plane forwards only
-                        // an offer equal to one the request itself made, and
-                        // comparing it means holding the shape that was sent.
+                        // Kept as unparsed JSON. The control plane forwards it
+                        // only when it equals an offer the request itself
+                        // made, and that comparison needs the exact shape sent.
                         suggestion: Some(json!({"type": "rule", "rule": "Bash(ls:*)"})),
                         nonce: "n1".into(),
                         issued_at: EXEMPLAR_ISSUED_AT,
                     })),
                 ),
                 (
-                    // A card that asked more than one question, answered with
-                    // the labels that were tapped and a note about the card as
-                    // a whole. The note has a field of its own because `reply`
-                    // is taken apart at `", "` by the adapters that decide
-                    // which tapped label answered which question — a sentence
-                    // carried in there is cut at its commas, and a fragment
-                    // equal to an option's label becomes a choice nobody made.
+                    // A card with several questions, answered with the tapped
+                    // labels and a note about the whole card. The note has its
+                    // own field because the adapters split `reply` at `", "`
+                    // to match each tapped label to its question. A sentence
+                    // in `reply` would be split at its commas, and a fragment
+                    // equal to an option's label would become a choice nobody
+                    // made.
                     "answer_with_a_note",
                     signed(&SignedAction::ApprovalResponse(ApprovalResponse {
                         model_id: "tunel-a1b2".into(),
@@ -1877,15 +1921,14 @@ fn action_shapes() -> Vec<ShapeSpec> {
             )],
             probe: Box::new(action_probe),
             structural: vec![(
-                // The same property `stop`'s own duplicate_key case pins:
-                // reading signed bytes through a value keeps the last of two
-                // identical keys and discards the first, which for a deploy
-                // approval would let a claimed hash or serial be silently
-                // replaced in transit. `deploy_inner_string`'s own inner
-                // signature is what actually binds the approval to a specific
-                // staged build; this outer duplicate-key case is the same
-                // defence `SignedAction::from_payload_str` gives every other
-                // signed action, checked here too rather than assumed.
+                // The property `stop`'s duplicate_key case pins: reading
+                // signed bytes through a value keeps the last of two identical
+                // keys and discards the first, which for a deploy approval
+                // would let a claimed hash or serial be replaced in transit
+                // without an error. The inner signature over
+                // `deploy_inner_string` binds the approval to one staged build.
+                // This outer case checks that `SignedAction::from_payload_str`
+                // refuses duplicate keys here as for every other signed action.
                 "duplicate_key",
                 Input::text(
                     r#"{"action":"deploy","request_id":"r1","request_id":"r2","bundle_sha256":"c","serial":3,"deploy_sig":"sig","nonce":"n1"}"#,
@@ -1940,7 +1983,7 @@ fn action_shapes() -> Vec<ShapeSpec> {
             structural: vec![(
                 // `stop`'s duplicate_key case, for the one action that mints a
                 // bearer capability: two paths under one signature would
-                // resolve silently to the last, and the URL that came back
+                // resolve to the last without an error, and the returned URL
                 // would name a file the operator never signed for.
                 "duplicate_key",
                 Input::text(
@@ -2060,6 +2103,49 @@ fn action_shapes() -> Vec<ShapeSpec> {
             structural: vec![],
         },
         ShapeSpec {
+            name: "write_file",
+            kinds: vec![],
+            note: "one part of a whole-file save into a resident's working directory; signed \
+                   because it changes a file the operator owns, so every field comes from inside \
+                   the signature and the nonce is required and refused empty; the part must be \
+                   below the part count, the upload id 1 to 64 lower-case hex characters and the \
+                   base hash 64",
+            exemplars: vec![
+                (
+                    "first_of_three",
+                    signed(&SignedAction::WriteFile(WriteFile {
+                        model_id: "tunel-a1b2".into(),
+                        path: "src/main.rs".into(),
+                        upload_id: "0123456789abcdef0123456789abcdef".into(),
+                        part: 0,
+                        parts: 3,
+                        base_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                            .into(),
+                        text: "fn main() {\r\n".into(),
+                        nonce: "n1".into(),
+                        issued_at: EXEMPLAR_ISSUED_AT,
+                    })),
+                ),
+                (
+                    "an_empty_file",
+                    signed(&SignedAction::WriteFile(WriteFile {
+                        model_id: "tunel-a1b2".into(),
+                        path: "notes.md".into(),
+                        upload_id: "ab".into(),
+                        part: 0,
+                        parts: 1,
+                        base_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                            .into(),
+                        text: String::new(),
+                        nonce: "n2".into(),
+                        issued_at: EXEMPLAR_ISSUED_AT,
+                    })),
+                ),
+            ],
+            probe: Box::new(action_probe),
+            structural: vec![],
+        },
+        ShapeSpec {
             name: "compact",
             kinds: vec![],
             note: "ask a resident's harness to summarise its conversation and carry on from the \
@@ -2111,7 +2197,7 @@ fn action_shapes() -> Vec<ShapeSpec> {
     ]
 }
 
-/// Faults of the signed bytes themselves, which belong to no one action.
+/// Faults of the signed bytes themselves, which belong to no single action.
 fn action_structurals() -> Vec<(&'static str, Input)> {
     vec![
         ("not_an_object", Input::text("\"stop\"")),
@@ -2158,9 +2244,9 @@ fn envelope_shapes() -> Vec<ShapeSpec> {
             ),
             (
                 "piece",
-                // One piece of a split record: the pieces share the record's
-                // sequence and are told apart by `part`, which is why a reader
-                // walking history carries `(seq, part)` rather than `seq`.
+                // One piece of a split record. The pieces share the record's
+                // sequence number and are distinguished by `part`, so a reader
+                // walking history tracks `(seq, part)` rather than `seq`.
                 frame_value(&Frame {
                     v: PROTO_V,
                     channel: "trace/tunel-a1b2".into(),
@@ -2178,8 +2264,8 @@ fn envelope_shapes() -> Vec<ShapeSpec> {
         ],
         probe: Box::new(frame_probe),
         structural: vec![(
-            // The greeting is what refuses a stale client; this is the
-            // envelope's own floor under that.
+            // The greeting refuses a stale client. The envelope's version
+            // check is a second refusal beneath it.
             "version_too_new",
             Input::json(json!({
                 "v": PROTO_V + 1,
@@ -2195,43 +2281,42 @@ fn envelope_shapes() -> Vec<ShapeSpec> {
 
 // ---------------------------------------- where the client is not as strict
 
-/// The places the **client's** reader is deliberately more lenient than this
-/// crate's writer, so that a case refused here is one TypeScript must accept.
+/// The places where the **client's** reader is deliberately more lenient than
+/// this crate's writer, so that a case refused here must be accepted by
+/// TypeScript.
 ///
-/// This is the one table no Rust test can measure, and it is kept to the fields
-/// where the leniency is a decision with a reason rather than an oversight. The
-/// TypeScript suite reading these files is what proves each entry: a wrong one
-/// turns that suite red.
+/// No Rust test can measure this table, and it lists only fields where the
+/// leniency is a decision with a reason rather than an oversight. The
+/// TypeScript suite reading these files checks each entry, so a wrong entry
+/// makes that suite fail.
 struct Leniency {
     shape: &'static str,
     /// Where the leniency applies, in one of three forms: a JSON pointer into
     /// the shape, a pointer ending in [`PATH_PREFIX`] for that pointer and
     /// everything below it, or `*` for the whole shape.
     ///
-    /// The prefix form exists because the derivation mints a case per member
-    /// of every array, so an exemplar carrying three rows of seven fields
-    /// derives dozens of paths that all argue the same thing — and a table
-    /// with a line per path is a table nobody reads and one nobody notices a
-    /// gap in. It says what the leniency is *about*: not this field or that
-    /// one, but anything inside a row.
+    /// The prefix form exists because the derivation creates a case per
+    /// member of every array, so an exemplar with three rows of seven fields
+    /// derives dozens of paths for the same decision. A table with a line per
+    /// path is too long to read and hides gaps. The prefix states what the
+    /// leniency covers: anything inside a row, not one particular field.
     path: &'static str,
     why: &'static str,
 }
 
 /// The suffix that turns a pointer into "this and everything below it".
 ///
-/// A pointer cannot contain an unescaped `/` inside a token — `escape` writes
-/// `~1` for one — so a path ending in `/*` is unambiguously the prefix form
-/// and never a member literally called `*`.
+/// A pointer cannot contain an unescaped `/` inside a token (`escape` writes
+/// `~1` for one), so a path ending in `/*` is always the prefix form, never a
+/// member named `*`.
 const PATH_PREFIX: &str = "/*";
 
 /// Whether an entry's path covers a case's.
 ///
-/// `*` is the whole shape and matches every case of it, including the ones
-/// carrying no path at all. A prefix covers the pointer it names and anything
-/// below it, so `/devices/*` reaches `/devices/0` and `/devices/0/name` alike
-/// while leaving `/devices` itself — the field that *is* the payload, which
-/// both sides refuse — outside it.
+/// `*` is the whole shape and matches every case of it, including cases with
+/// no path. A prefix covers everything below the pointer it names, so
+/// `/devices/*` covers `/devices/0` and `/devices/0/name` but not `/devices`
+/// itself, the field that is the whole payload, which both sides refuse.
 fn path_covers(entry: &str, path: Option<&str>) -> bool {
     if entry == "*" {
         return true;
@@ -2271,8 +2356,8 @@ const CLIENT_DOES_NOT_READ: &[Leniency] = &[
         why: "a launch ack is read by the shared parseAck, which names only the fields every ack \
               has",
     },
-    // Declared once, over everything inside a row, rather than per field: the
-    // decision is about the row and not about any field of it.
+    // Declared once for everything inside a row rather than per field,
+    // because the decision concerns the row, not any one of its fields.
     Leniency {
         shape: "device_list",
         path: "/devices/*",
@@ -2284,8 +2369,9 @@ const CLIENT_DOES_NOT_READ: &[Leniency] = &[
     },
 ];
 
-/// The table as it appears in a file, with the sides named — filled in here so
-/// that a suite no side but this one asserts cannot claim a disagreement.
+/// The leniency table as written into a file, with the sides named. A suite
+/// that only the `rust` side checks gets no entries, so it cannot claim a
+/// disagreement.
 fn asymmetries_for(
     sides: &[&'static str],
     shapes: &BTreeMap<&'static str, ShapeInfo>,
@@ -2306,8 +2392,8 @@ fn asymmetries_for(
         .collect()
 }
 
-/// Whether the client reads this field at all. A field it does not read cannot
-/// be refused by it, whatever this crate does with the same bytes.
+/// Whether the client reads this field at all. The client cannot refuse a
+/// field it does not read, whatever this crate does with the same bytes.
 fn client_reads(shape: &str, path: Option<&str>) -> bool {
     !CLIENT_DOES_NOT_READ
         .iter()
@@ -2318,7 +2404,7 @@ fn client_reads(shape: &str, path: Option<&str>) -> bool {
 
 /// Keeps a case unless an earlier exemplar of the same shape already produced
 /// the same artefact. Two exemplars that differ in one field derive the same
-/// mutant of another, and one case per artefact is what the file states.
+/// mutant of another field, and the file holds one case per artefact.
 fn push(case: Case, seen: &mut BTreeSet<String>, cases: &mut Vec<Case>) {
     if seen.insert(case.input.key()) {
         cases.push(case);
@@ -2333,9 +2419,9 @@ struct SuiteSpec {
     unknown_fields: &'static str,
     sides: Vec<&'static str>,
     shapes: Vec<ShapeSpec>,
-    /// Faults of the artefact itself, belonging to no shape.
+    /// Faults of the artefact itself that belong to no shape.
     structural: Vec<(&'static str, Input)>,
-    /// The probe for those, where there are any.
+    /// The probe for the structural faults, when there are any.
     probe: Option<Probe>,
 }
 
@@ -2353,10 +2439,10 @@ fn build(spec: SuiteSpec) -> Suite {
         );
         let mut seen: BTreeSet<String> = BTreeSet::new();
         // Every exemplar first, then every mutant. A shape can carry two
-        // exemplars where one is the other with a field nulled — a resident
-        // that ended with no code to report is exactly that — and a mutant is
-        // dropped in favour of the exemplar rather than the other way round,
-        // so a shape the writer really builds is never filed under a fault.
+        // exemplars where one is the other with a field nulled (a resident that
+        // ended with no exit code is one), and the mutant is the one dropped as
+        // a duplicate, so a shape the writer builds is never recorded as a
+        // fault.
         for (exemplar, value) in &shape.exemplars {
             push(
                 verdict_case(
@@ -2389,10 +2475,9 @@ fn build(spec: SuiteSpec) -> Suite {
                 if !at.is_null() {
                     derived.push(("null", with(value, pointer, Value::Null)));
                 }
-                // Emptiness is a value rather than a type, and the two are
-                // different faults: a token that exists to be matched against
-                // something matches nothing when it is empty, or everything,
-                // depending on how a reader looks it up.
+                // An empty string is a wrong value, not a wrong type, and the
+                // two are different faults. An empty token matches either
+                // nothing or everything, depending on how a reader looks it up.
                 if at.as_str().is_some_and(|s| !s.is_empty()) {
                     derived.push(("empty", with(value, pointer, json!(""))));
                 }
@@ -2445,9 +2530,9 @@ fn build(spec: SuiteSpec) -> Suite {
             }
         }
 
-        // Every shape is asked what it does with bytes that are not an object
-        // at all, derived rather than listed: it is the one fault every parser
-        // has to answer and the one nobody writes down.
+        // Every shape is tested with input that is not an object, derived
+        // here rather than listed per shape, because every parser must handle
+        // this fault and it is easy to leave out of a hand-written list.
         if spec.subject == "json" && !shape.exemplars.is_empty() {
             push(
                 verdict_case(
@@ -2541,8 +2626,8 @@ fn build(spec: SuiteSpec) -> Suite {
 fn artefact(subject: &str, value: Value) -> Input {
     match subject {
         "json" => Input::json(value),
-        // The signed bytes are what a signature covers, so a case carries them
-        // as bytes and a reader must not re-serialize a value in their place.
+        // A signature covers the signed bytes, so a case carries them as bytes
+        // and a reader must not substitute a re-serialized value.
         "text" => Input::text(serde_json::to_string(&value).expect("a value serializes")),
         other => unreachable!("unknown subject {other}"),
     }
@@ -2564,8 +2649,8 @@ fn verdict_case(
     for side in sides {
         let outcome = match (measured, *side) {
             (None, _) => ACCEPT,
-            // The client's own leniency, where it has been decided
-            // deliberately: a field it does not read cannot refuse a body.
+            // The client's deliberate leniency: a field it does not read
+            // cannot make it refuse a body.
             (Some(_), "ts") if !client_reads(shape.name, path) => ACCEPT,
             (Some(fault), "rust") => reject(fault),
             (Some(_), _) => Verdict {
@@ -2586,8 +2671,9 @@ fn verdict_case(
     }
 }
 
-/// Bodies the device sends and no signature covers. The reader is this crate,
-/// and the writer is the phone, which has no reader of its own to assert with.
+/// Bodies the device sends that no signature covers. This crate is the
+/// reader, and the phone is the writer, with no reader of its own to check
+/// against these vectors.
 fn device_payload_shapes() -> Vec<ShapeSpec> {
     vec![
         ShapeSpec {
@@ -2856,8 +2942,8 @@ fn suites() -> Vec<(&'static str, Suite)> {
                 subject: "json",
                 signed: false,
                 unknown_fields: "tolerated",
-                // The phone writes these and has no reader to assert with; a
-                // TypeScript side is added with a reader, and a regeneration.
+                // The phone writes these and has no reader to check. Adding a
+                // TypeScript side needs a reader and a regeneration.
                 sides: vec!["rust"],
                 shapes: device_payload_shapes(),
                 structural: vec![],
@@ -2872,9 +2958,9 @@ fn suites() -> Vec<(&'static str, Suite)> {
                 subject: "json",
                 signed: false,
                 unknown_fields: "tolerated",
-                // No side but this one has an envelope reader: the client casts
-                // what it parses and validates per body instead. Asserting a
-                // side that only ever accepts would be a vacuous pass.
+                // Only the `rust` side has an envelope reader. The client casts
+                // what it parses and validates each body instead, so a `ts`
+                // side would accept every case and check nothing.
                 sides: vec!["rust"],
                 shapes: envelope_shapes(),
                 structural: vec![],
@@ -2889,12 +2975,12 @@ fn suites() -> Vec<(&'static str, Suite)> {
                 subject: "text",
                 signed: true,
                 // A field the signer wrote and the server ignored changes the
-                // meaning of what was signed. This is the only surface that is
-                // closed.
+                // meaning of what was signed. This is the only suite in this
+                // file that refuses unknown fields.
                 unknown_fields: "rejected",
-                // The client is the *writer* here and has no reader to assert
-                // with. A TypeScript validator over these would be a new
-                // reader, and adding it means adding the side and regenerating.
+                // The client is the *writer* here and has no reader to check.
+                // A TypeScript validator for these would be a new reader, and
+                // adding it means adding the side and regenerating.
                 sides: vec!["rust"],
                 shapes: action_shapes(),
                 structural: action_structurals(),
@@ -2933,12 +3019,11 @@ fn rendered(suite: &Suite) -> String {
     text
 }
 
-/// The drift gate.
+/// The drift check.
 ///
-/// A vector file that is never compared is a third hand-maintained copy of the
-/// protocol, which is the thing this round exists to delete. This is what makes
-/// the checked-in bytes an artefact of the types rather than a document beside
-/// them.
+/// A vector file that is never compared becomes a third hand-maintained copy
+/// of the protocol. This test makes the checked-in bytes an output of the
+/// types rather than a separate document.
 #[test]
 fn the_checked_in_vectors_are_what_the_types_generate() {
     let dir = vectors_dir();
@@ -2965,8 +3050,8 @@ fn the_checked_in_vectors_are_what_the_types_generate() {
         }
     }
 
-    // A suite that was renamed or removed leaves a file behind, and a stale
-    // file is read by the other suites exactly as if it were current.
+    // A renamed or removed suite leaves its file behind, and readers would
+    // treat that stale file as current.
     let expected: BTreeSet<&str> = built.iter().map(|(name, _)| *name).collect();
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries.flatten() {
@@ -2988,17 +3073,17 @@ fn the_checked_in_vectors_are_what_the_types_generate() {
 
 // --------------------------------------------- what the vectors have to say
 
-/// The two refusal vocabularies are closed here, and `ALL` has to be the whole
-/// of each: everything that walks the words walks it, the exemplars in both
-/// conformance generators included, so a variant missing from a list is a word
-/// the phone's tables are never held against.
+/// The two refusal vocabularies are closed here, and each `ALL` must list
+/// every variant. Every walk over the words, including the exemplars in both
+/// conformance generators, iterates `ALL`, so a variant missing from a list is
+/// a word the phone's tables are never checked against.
 ///
-/// The matches below have no catch-all on purpose. A variant added to either
-/// enum without being added to its list makes this test fail **to compile** —
-/// the same device `lifecycle::next` uses so that a seventh resident state
-/// cannot be introduced silently. Asserting a length instead would say
-/// nothing: the length of a fixed-size array does not move when a variant is
-/// added beside it.
+/// The matches below deliberately have no catch-all arm. A variant added to
+/// either enum but not to its list makes this test **fail to compile**, the
+/// same technique `lifecycle::next` in `tunel-cp` uses so that a new resident
+/// state cannot be added unnoticed. Asserting a length would check nothing,
+/// because a fixed-size array's length does not change when a variant is
+/// added to the enum.
 #[test]
 fn the_refusal_vocabularies_are_closed_lists() {
     fn command_is_listed(command: RefusedCommand) -> bool {
@@ -3022,7 +3107,8 @@ fn the_refusal_vocabularies_are_closed_lists() {
             | RefusedCommand::UsageLimits
             | RefusedCommand::LaunchModels
             | RefusedCommand::OpenApp
-            | RefusedCommand::RootResponse => RefusedCommand::ALL.contains(&command),
+            | RefusedCommand::RootResponse
+            | RefusedCommand::WriteFile => RefusedCommand::ALL.contains(&command),
         }
     }
     fn reason_is_listed(reason: RefusalReason) -> bool {
@@ -3097,13 +3183,14 @@ fn the_refusal_vocabularies_are_closed_lists() {
     }
 }
 
-/// Every word of both vocabularies reaches the checked-in file, which is the
-/// only thing the phone's half of this gate can read.
+/// Every word of both vocabularies appears in the checked-in file, which is
+/// the only input the phone's half of this check can read.
 ///
 /// `refusal_pairs` zips two lists of different lengths and the derivation
 /// deduplicates by artefact, so "the lists are complete" and "the file names
-/// every word" are two claims and this is the second. It is asserted against
-/// the exemplars alone: a mutant carrying a word is bytes nothing writes.
+/// every word" are separate claims, and this test checks the second. It looks
+/// only at exemplars, because a mutant carrying a word is bytes no writer
+/// produces.
 #[test]
 fn the_refused_exemplars_name_every_word_of_both_vocabularies() {
     let (_, suite) = suites()
@@ -3141,8 +3228,9 @@ fn the_refused_exemplars_name_every_word_of_both_vocabularies() {
     );
 }
 
-/// A vector set with nothing to refuse proves nothing. Asserted per shape
-/// rather than in total, because a total stays true while one shape empties.
+/// A vector set with no refused case checks nothing. The test runs per shape
+/// rather than over the total, because a total stays true while one shape
+/// loses all its cases.
 #[test]
 fn every_shape_carries_both_an_accepted_and_a_refused_exemplar() {
     for (name, suite) in suites() {
@@ -3163,10 +3251,10 @@ fn every_shape_carries_both_an_accepted_and_a_refused_exemplar() {
 
 /// An id names one case.
 ///
-/// A reader reports a failure by id and a review argues about one by id, so two
-/// cases under one name is a conversation about the wrong bytes. Deduplication
-/// is by artefact and cannot catch this: two different artefacts can be reached
-/// by two paths that produce the same name.
+/// Readers report failures by id and reviews cite cases by id, so two cases
+/// with one name would make a report point at the wrong bytes. Deduplication
+/// is by artefact and cannot catch this, because two different artefacts can
+/// be reached by paths that produce the same name.
 #[test]
 fn no_two_cases_answer_to_the_same_name() {
     for (name, suite) in suites() {
@@ -3181,13 +3269,13 @@ fn no_two_cases_answer_to_the_same_name() {
     }
 }
 
-/// Every shape the writer really builds is a case in its own right.
+/// Every shape the writer builds is a case of its own.
 ///
-/// A derived mutant can land on the same artefact as an exemplar — a resident
-/// that ended with no code to report is the `coded` exemplar with its code
-/// nulled — and only one of the two is kept. If the mutant wins, a shape this
-/// server writes every day is filed in the vectors as a fault, and every other
-/// assertion here stays green while it happens.
+/// A derived mutant can produce the same artefact as an exemplar (a resident
+/// that ended with no exit code is the `coded` exemplar with its code nulled),
+/// and only one of the two is kept. If the mutant were kept, a shape this
+/// server writes routinely would be recorded as a fault, and every other
+/// assertion here would still pass.
 #[test]
 fn every_exemplar_the_writer_builds_is_a_case_in_its_own_right() {
     for (shapes, file) in [
@@ -3220,12 +3308,12 @@ fn every_exemplar_the_writer_builds_is_a_case_in_its_own_right() {
     }
 }
 
-/// One case per field, per mutation, at every path — the rule the design states
-/// as what bounds how far equivalence between the two languages reaches.
+/// One case per field, per mutation, at every path. This coverage defines
+/// how far the vectors establish that the two languages agree.
 ///
-/// Asserted by walking the exemplars again and demanding the case exist, rather
-/// than by counting: a count stays true when one field's cases are replaced by
-/// another's.
+/// The test walks the exemplars again and requires each case to exist,
+/// rather than counting, because a count stays true when one field's cases
+/// are replaced by another's.
 #[test]
 fn every_field_of_every_exemplar_has_a_case_per_mutation() {
     for (name, suite) in suites() {
@@ -3256,10 +3344,10 @@ fn every_field_of_every_exemplar_has_a_case_per_mutation() {
                 }
                 for op in ops {
                     let want = format!("{}.{op}.{}", case.id, label(&pointer));
-                    // A derived case can collide with one an earlier exemplar
-                    // of the same shape already produced, and is dropped as a
-                    // duplicate rather than written twice; the artefact is
-                    // still covered.
+                    // A derived case can produce the same artefact as one an
+                    // earlier exemplar of the same shape produced. It is then
+                    // dropped as a duplicate, and the artefact is still
+                    // covered.
                     let produced = artefact(
                         suite.subject,
                         match op {
@@ -3295,10 +3383,10 @@ fn every_field_of_every_exemplar_has_a_case_per_mutation() {
     }
 }
 
-/// The strictness table, asserted through the cases rather than through the
-/// header that claims it. A surface's leniency is what lets the protocol grow
-/// additively without a version bump, and a bump is a phone that shows nothing
-/// until it is force-closed.
+/// Checks each suite's `unknown_fields` declaration against its cases rather
+/// than trusting the header. Tolerating unknown fields is the operator's
+/// chosen policy: it lets the protocol add fields without a version bump, and
+/// a bump leaves a phone showing nothing until the app is force-closed.
 #[test]
 fn unknown_fields_are_refused_in_a_signed_payload_and_nowhere_else() {
     for (name, suite) in suites() {
@@ -3312,9 +3400,9 @@ fn unknown_fields_are_refused_in_a_signed_payload_and_nowhere_else() {
             let Some(mutation) = &case.mutation else {
                 continue;
             };
-            // Only at the top of a payload: what a signed payload closes is
-            // its own field set, and a value it carries opaquely — an
-            // approval's suggestion — is not part of it.
+            // Only at the top level of a payload. A signed payload refuses
+            // unknown fields in its own field set, and a value it carries
+            // unparsed, such as an approval's suggestion, is not part of it.
             if mutation.op != "unknown_field" || mutation.path.as_deref() != Some("") {
                 continue;
             }
@@ -3339,18 +3427,17 @@ fn unknown_fields_are_refused_in_a_signed_payload_and_nowhere_else() {
 
 /// The sides disagree exactly where the table says they do, and nowhere else.
 ///
-/// Asserted in **both directions** rather than as a count: a fourth
-/// disagreement appearing while a third one vanished would leave a count true.
-/// A disagreement no line here covers is a divergence nobody argued for, and a
-/// line here covering no disagreement is a claim that has stopped being true.
+/// Checked in **both directions** rather than as a count, because a new
+/// disagreement appearing while another vanished would leave a count
+/// unchanged. A disagreement no line here covers is an undeclared divergence,
+/// and a line covering no disagreement is a claim that is no longer true.
 ///
-/// The lines are written in the same path vocabulary the leniency table uses —
-/// [`path_covers`] is the one matcher — so a prefix line stands for everything
-/// below the pointer it names. That is the point of the form: the paths under
-/// it are derived, one per member of every array, and a list of them would be
-/// a list nobody reads and nobody notices a gap in. It costs granularity
-/// *inside* a declared prefix and nothing outside one, which is exactly what
-/// declaring the prefix says.
+/// The lines use the leniency table's path forms, with [`path_covers`] as the
+/// one matcher, so a prefix line covers everything below the pointer it names.
+/// The paths under a prefix are derived, one per member of every array, and a
+/// list of them would be too long to review for gaps. The prefix loses
+/// granularity only inside the declared prefix, which is what declaring it
+/// means.
 #[test]
 fn the_two_sides_disagree_exactly_where_the_writer_and_the_reader_do() {
     let mut found: BTreeSet<(&str, String)> = BTreeSet::new();
@@ -3371,15 +3458,15 @@ fn the_two_sides_disagree_exactly_where_the_writer_and_the_reader_do() {
         }
     }
     let want: &[(&str, &str)] = &[
-        // The whole shape: the reader on the one path where refusing is
-        // catastrophic, so every refusal here is one it must not make.
+        // The whole shape. A client that refused a heartbeat would hide the
+        // kill-switch warning, so the client must accept every case here.
         ("heartbeat", "*"),
         ("heartbeat", "/t"),
         ("chat_ack", "/delivered"),
         ("chat_ack", "/reason"),
         ("launch_ack", "/reason"),
-        // Anything inside a row of a device listing: the reader drops the row
-        // and draws the rest, this crate refuses the body.
+        // Anything inside a row of a device listing. The client drops the row
+        // and draws the rest, while this crate refuses the body.
         ("device_list", "/devices/*"),
     ];
 
@@ -3413,8 +3500,9 @@ fn the_two_sides_disagree_exactly_where_the_writer_and_the_reader_do() {
     );
 }
 
-/// A refusal class is read back out of a durable trace months later, so a case
-/// filed under the wrong one describes a fault that did not happen.
+/// A refusal class is read back from a durable trace long after the event,
+/// so a case recorded under the wrong class describes a fault that did not
+/// happen.
 #[test]
 fn a_signed_refusal_reports_the_class_the_operator_will_read() {
     let suite = suites()
@@ -3440,18 +3528,17 @@ fn a_signed_refusal_reports_the_class_the_operator_will_read() {
         Some("unknown_action")
     );
     assert_eq!(fault("any.structural.not_an_object"), Some("malformed"));
-    // A mode this server does not have and an action it does not have are
-    // reported by `serde` in identical words; filing the first as the second
-    // would describe a fault about the wrong field entirely.
+    // `serde` reports an unknown mode and an unknown action in identical
+    // words. Recording the first as the second would name the wrong field.
     assert_ne!(
         fault("stop.structural.unknown_mode"),
         fault("any.structural.unknown_action"),
     );
 }
 
-/// The envelope's leniency is the reason the strict layer sits above it, and it
-/// is pinned here as well as in `frame.rs`'s own test because these files are
-/// what another language reads.
+/// The envelope tolerates unknown fields, which is why the strict per-kind
+/// layer sits above it. This is pinned here as well as in `frame.rs`'s own
+/// test because another language reads these files.
 #[test]
 fn the_envelope_tolerates_what_it_does_not_know_and_refuses_a_version_it_cannot_speak() {
     let suite = suites()
@@ -3471,7 +3558,8 @@ fn the_envelope_tolerates_what_it_does_not_know_and_refuses_a_version_it_cannot_
         case("frame.structural.version_too_new").verdict["rust"],
         reject("version"),
     );
-    // A piece of a split record is a frame like any other. The kind-level types
-    // refuse one by name, and that refusal is the *body* layer's, not this one.
+    // The envelope accepts a piece of a split record like any other frame.
+    // The kind-level body types refuse a piece by name, and that refusal
+    // belongs to the body layer, not the envelope.
     assert_eq!(case("frame.piece").verdict["rust"], ACCEPT);
 }

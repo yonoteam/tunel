@@ -1,33 +1,28 @@
 #!/usr/bin/env bash
-# Would this machine's tunneld accept its own control plane once the peer
-# check is enforced?
+# Check whether tunneld's peer check would accept the running control plane.
 #
-# The check is on unless tunneld.toml says `cp_peer_check = false`, so a
-# server updated to a build carrying that default starts enforcing it without
-# anyone editing a config file. A wrong answer is not subtle: every connection
-# on cp.sock is refused, the phone loses the control plane, and there is no
-# refusal shape on the wire that would say why. So the answer is worth having
-# BEFORE the deploy, not after.
+# The daemon enables the check unless tunneld.toml sets `cp_peer_check = false`.
+# Deploying that default needs no config edit. Check before deploying: a
+# mismatch refuses every cp.sock connection, disconnects the phone from the
+# control plane, and sends no refusal explaining why.
 #
-# This reproduces `cgroup_names_unit` (crates/tunneld/src/cplink.rs) exactly:
+# Match `cgroup_names_unit` in crates/tunneld/src/cplink.rs:
 # the unit name must appear as a whole `/`-separated segment of a line of
 # /proc/<pid>/cgroup, after the last colon. Segment equality, never substring
-# containment — `resident-tunel-cp.service-x.service` contains the unit name
-# and names a different unit.
+# containment. The segment `resident-tunel-cp.service-x.service` names a
+# different unit despite containing the required name.
 #
 #   scripts/preflight-cp-peer-check.sh                  # the default unit
 #   scripts/preflight-cp-peer-check.sh some-other.service
 #
 # Needs no root and changes nothing. Exit 0 if the running control plane would
-# be accepted, 1 if it would be refused, 2 if the question could not be
-# answered (which is not the same as a refusal and must not be read as one).
+# be accepted, 1 if refused, or 2 if its cgroup could not be checked. An
+# unknown result must not be treated as either acceptance or refusal.
 set -euo pipefail
 
-# `${1-...}`, not `${1:-...}`: the second substitutes the default for an
-# explicitly empty argument too, which would silently answer a different
-# question than the one asked. An empty unit is a real mistake with a real
-# consequence — it matches the leading empty segment of every cgroup path and
-# so accepts every peer — so it has to reach the guard below.
+# Preserve an explicitly empty argument so the guard rejects it. Using
+# `${1:-...}` would silently substitute the default. An empty unit would
+# match the leading empty segment of every cgroup path and accept every peer.
 UNIT="${1-tunel-cp.service}"
 
 if [ -z "$UNIT" ]; then
@@ -37,9 +32,8 @@ fi
 
 echo "-- unit to require: $UNIT"
 
-# The control plane is a *user* unit, in the operator's own manager. Ask
-# systemd for its MainPID rather than pgrep: a pattern match would also find
-# this script, an editor holding the file open, or a stale process.
+# Query MainPID in the operator's user manager. A pgrep pattern could also
+# match this script, an editor's command line, or a stale process.
 pid="$(systemctl --user show -p MainPID --value tunel-cp.service 2>/dev/null || true)"
 if [ -z "$pid" ] || [ "$pid" = "0" ]; then
     echo "?? tunel-cp.service is not running in this user manager, so there is no"
@@ -59,8 +53,7 @@ cgroup="$(cat "/proc/$pid/cgroup")"
 echo "-- its cgroup:"
 printf '%s\n' "$cgroup" | sed 's/^/     /'
 
-# Whole-segment match, mirroring cgroup_names_unit: take the text after the
-# last colon on each line, split on '/', compare each segment for equality.
+# Keep segment equality consistent with cgroup_names_unit.
 if printf '%s\n' "$cgroup" | awk -v unit="$UNIT" '
     {
         path = $0

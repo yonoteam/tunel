@@ -1,16 +1,7 @@
-//! What the real harnesses send to tunel's MCP bridge, replayed through it.
-//!
-//! The lines are the captures themselves, recorded, with paths and account
-//! details replaced, into
-//! `tests/fixtures/mcp-envelopes/` (its README names where they came from).
-//! Every `tools/call` and every `tools/list` in those
-//! captures is pushed through the real `tunel-resident --mcp-bridge` against a
-//! fake relay socket, and the test asserts what reaches the relay — the same
-//! place a coordinator's message would leave the bridge in production.
-//!
-//! The second half covers the harness probe that decides whether a resident
-//! gets the tunel tools at all, exercised through the shim's own launch path
-//! (inside the unit) rather than only through the daemon's call.
+//! Replay captured tools/call and tools/list envelopes through the real tunel-resident MCP
+//! bridge to a fake relay. Fixtures under tests/fixtures/mcp-envelopes replace account and
+//! path details. Its README records capture provenance. Also exercise the compatibility probe
+//! through the shim launch path inside the unit, as well as daemon admission.
 
 use proto::testing::{try_wait, wait_past, PROCESS_START};
 use serde_json::{json, Value};
@@ -81,7 +72,8 @@ fn line_envelope(harness: &str, mode: &str, history: bool) -> (Vec<Value>, Vec<V
             Ok(shim.try_wait().map_err(|e| e.to_string())?.map(drop))
         },
     );
-    // Independent cleanup applies to RED too, and cannot target the test group.
+    // Clean up fixture pids even when the negative case fails, without signalling the test
+    // process group.
     let pids: Vec<i32> = std::fs::read_to_string(dir.path().join("pids"))
         .unwrap_or_default()
         .split_whitespace()
@@ -104,8 +96,8 @@ fn line_envelope(harness: &str, mode: &str, history: bool) -> (Vec<Value>, Vec<V
     }
     let _ = shim.kill();
     let _ = shim.wait();
-    // A failed startup can precede the adapter connection. Release accept in
-    // that RED case as well; the empty connection immediately reaches EOF.
+    // Release listener accept after startup failure too. An empty connection reaches EOF
+    // immediately.
     let _ = std::os::unix::net::UnixStream::connect(&socket);
     receiver.join().unwrap();
     messages.extend(rx.try_iter());
@@ -339,9 +331,7 @@ fn capture_dir() -> PathBuf {
     ))
 }
 
-/// Every `requests.jsonl` in the fixture directory, as `(run, lines)`. A
-/// missing directory fails the test rather than skipping it: a replay that
-/// silently replays nothing would read as a pass.
+/// Fail on a missing capture directory or absent harness runs so an empty replay cannot pass.
 fn captured_runs() -> Vec<(String, Vec<Value>)> {
     let dir = capture_dir();
     let mut runs = Vec::new();
@@ -364,8 +354,8 @@ fn captured_runs() -> Vec<(String, Vec<Value>)> {
             .lines()
             .filter(|line| !line.trim().is_empty())
             .map(|line| {
-                // The capture stub wrapped each received line verbatim as
-                // `{"line": "<what the harness wrote>"}`.
+                // The capture stub stores each harness line inside a line string field. Parse
+                // both JSON layers.
                 let wrapper: Value = serde_json::from_str(line).unwrap();
                 serde_json::from_str(wrapper["line"].as_str().unwrap()).unwrap()
             })
@@ -382,8 +372,7 @@ fn captured_runs() -> Vec<(String, Vec<Value>)> {
     runs
 }
 
-/// A relay that answers every connection with one reply and records what it
-/// was asked, in order.
+/// The relay records relay requests in arrival order while answering one request per connection.
 fn fake_relay(socket: &Path) -> Arc<Mutex<Vec<McpRequest>>> {
     let listener = UnixListener::bind(socket).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -423,8 +412,8 @@ fn fake_relay(socket: &Path) -> Arc<Mutex<Vec<McpRequest>>> {
     seen
 }
 
-/// What a captured `tools/call` must become at the relay, worked out from the
-/// captured arguments by hand rather than by the bridge's own decoder.
+/// Derive expected relay requests independently from captured arguments rather than reusing
+/// the bridge decoder.
 fn expected_request(name: &str, arguments: &Value) -> McpRequest {
     let text = |key: &str| arguments[key].as_str().unwrap().to_owned();
     match name {
@@ -466,19 +455,17 @@ fn every_captured_harness_envelope_reaches_the_relay_as_the_request_it_names() {
 
         for mut message in lines {
             let method = message["method"].as_str().unwrap_or_default().to_owned();
-            // Claude probes `server/discover` before `initialize` and copes
-            // with the bridge's -32601; nothing about that answer is changing,
-            // so it is not replayed here.
+            // Skip server/discover because Claude accepts the bridge's method-not-found
+            // response and this case tests subsequent MCP envelopes.
             if method == "server/discover" {
                 continue;
             }
             if method == "tools/call" {
                 let params = message["params"].as_object_mut().unwrap();
                 if params["name"] == "reply_message" {
-                    // The capture stub declared `reply_message` with an
-                    // argument named `message_id`; the real tool takes
-                    // `exchange_id`. The envelope is what was measured, so the
-                    // argument is renamed here and its value kept.
+                    // Rename the stub's message_id argument to the real tool's exchange_id
+                    // while preserving its captured value. Envelope structure remains the
+                    // captured input.
                     let arguments = params["arguments"].as_object_mut().unwrap();
                     if let Some(value) = arguments.remove("message_id") {
                         arguments.insert("exchange_id".into(), value);
@@ -520,8 +507,8 @@ fn every_captured_harness_envelope_reaches_the_relay_as_the_request_it_names() {
     );
 }
 
-/// The capture is only worth replaying if it still carries what made the
-/// bridge refuse it: `_meta` on Codex's `tools/list` and on every `tools/call`.
+/// The tools/call and Codex tools/list captures retain _meta because those fields reproduce the
+/// bridge rejection.
 #[test]
 fn the_captures_still_carry_the_meta_the_bridge_once_refused() {
     let runs = captured_runs();
@@ -537,8 +524,8 @@ fn the_captures_still_carry_the_meta_the_bridge_once_refused() {
     }
 }
 
-/// Runs the shim (not the bridge) against a fake Claude whose `--version`
-/// prints `version_output`, and returns the argv it was then launched with.
+/// The helper exercises the shim launch path with a selected version response and inspects the actual
+/// harness argv.
 fn shim_launch_argv(version_output: &str) -> Vec<String> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -579,8 +566,8 @@ fn shim_launch_argv(version_output: &str) -> Vec<String> {
         hold();
         Ok(argv_file.exists().then_some(()))
     });
-    // The fake harness has exited by now, so the shim follows; a stuck one is
-    // killed rather than left behind.
+    // Bound the wait for shim exit after its short-lived harness, then kill and reap any stuck
+    // shim.
     let _ = try_wait("the shim to follow its harness out", || {
         hold();
         Ok(child.try_wait().map_err(|e| e.to_string())?.map(drop))
@@ -623,8 +610,8 @@ fn the_shim_withholds_tools_from_a_binary_that_does_not_name_claude_first() {
     }
 }
 
-/// The daemon's call — coordinator admission and the tool list — on the same
-/// rule the shim applies.
+/// Daemon coordinator admission and tool discovery apply the first-line harness recognition
+/// rule consistently.
 #[test]
 fn the_daemon_admits_claude_by_its_first_line_not_its_version() {
     use std::os::unix::fs::PermissionsExt;

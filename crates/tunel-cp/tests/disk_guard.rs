@@ -411,7 +411,7 @@ fn capacity_bounded_thresholds_and_equality_use_operator_available_blocks() {
                 usize::from(level == DiskLevel::Emergency)
             );
         }
-        // Re-admission is strictly above E, even while warning remains through W.
+        // Re-admission requires free space strictly above E. Warning persists through W.
         let state = guard
             .sample(
                 &scope(&["/"], &[]),

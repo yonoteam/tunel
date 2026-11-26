@@ -1,30 +1,22 @@
 #!/usr/bin/env bash
-# Updates an already-provisioned tunel install in place: new binaries, new web
-# app, and any config keys the build has grown since.
+# Update binaries, web assets and required config keys on a provisioned server.
 #
-# Deliberately NOT install.sh. That is the whole-host provisioning path; it
-# preserves an existing server identity unless REPROVISION is set, but also
-# renders and installs services and configuration outside a bounded code
-# update. Nothing here touches the CA, WireGuard keys, VAPID key, or
+# Whole-host provisioning belongs to install.sh. It preserves identity unless
+# REPROVISION is set but also installs services and configuration beyond a
+# code update. This script preserves the CA, WireGuard keys, VAPID key and
 # /etc/tunel/state.
 #
-# Run as root (via prompt_pswd), with OPERATOR naming the account that runs
-# tunel-cp (SUDO_USER when it is not set). The tunel-cp user unit is NOT restarted here:
-# it lives in the operator's own systemd manager and must be restarted from
-# that account, which the caller does afterwards.
+# Run as root via prompt_pswd. Set OPERATOR to the control-plane account or
+# inherit SUDO_USER. The caller must then restart the tunel-cp user unit
+# from that account's systemd manager.
 #
-# Does NOT touch tunel-updated, matching the phone bundle's exclusion of the
-# root updater from its own deploy set. An incremental update through this
-# script therefore leaves tunel-updated on whatever version was last installed
-# separately. If that daemon is running and this script updates
-# tunneld/tunel-cp/tunel-resident instead, the two are now on different code
-# from the same deploy.
+# The updater requires a separate install, as it does for phone deploys.
+# Updating tunneld, tunel-cp and tunel-resident here can leave tunel-updated
+# running a different version.
 #
-# DRY_RUN=1 renders and edits config only: no binary is installed, no web app
-# is staged, nothing is restarted. It is what the install_dryrun tests drive,
-# the same way install.sh's own DRY_RUN is -- config editing is the part of
-# this script that has a wrong answer, and it is the part that needs no
-# privilege to exercise. ROOT and PREFIX are overridable for the same reason.
+# Use DRY_RUN=1 for unprivileged config-editing tests without installing
+# binaries, staging web assets or restarting daemons. The ROOT and PREFIX
+# overrides let those tests use fixtures.
 set -uo pipefail
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib/config-keys.sh"
@@ -32,9 +24,9 @@ set -uo pipefail
 ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 PREFIX="${PREFIX:-/etc/tunel}"
 
-# The account that runs tunel-cp: the installed sandbox is readable by its
-# primary group alone, and is checked by running it as this account. Same rule
-# as install-updater.sh: from the environment, else SUDO_USER, never root.
+# Validate the sandbox as the non-root control-plane account. Its primary
+# group gets read and execute access to the root-owned sandbox binary.
+# Mode 0750 denies access to accounts outside that group unless privileged.
 OPERATOR="${OPERATOR:-${SUDO_USER:-}}"
 if [ -z "$OPERATOR" ]; then
     echo "REFUSING: OPERATOR is not set and \$SUDO_USER is empty. Run: sudo OPERATOR=<account> $0" >&2
@@ -48,11 +40,10 @@ fi
 UPDATER_STORE="${UPDATER_STORE:-/var/lib/tunel-updated}"
 refuse_if_deploy_pending "$UPDATER_STORE"
 
-# The preview handoff socket, held as ONE value and written into both configs
-# below: tunneld binds it, tunel-cp dials it with an open file descriptor, and
-# two literals that drift render fine and fail only at runtime. The same value
-# install.sh renders -- under state/, the one directory tunneld.service grants
-# with ReadWritePaths= and the one made traversable by group tunel-link.
+# Use one preview-socket value for both configs to avoid paths that parse but
+# differ at runtime. The tunnel binds it and the control plane passes an open
+# file descriptor over it. Match install.sh's state/ location: tunneld.service
+# grants writes there and group tunel-link can traverse it.
 PREVIEW_SOCKET="$PREFIX/state/preview.sock"
 
 if [ -z "${DRY_RUN:-}" ]; then
@@ -71,10 +62,8 @@ die() {
 
 config_keys_preflight "$PREFIX"
 
-# The sandbox goes in first, before the new tunel-cp is on disk and long before
-# anything is restarted: the new tunel-cp starts every resident and app through
-# it, and a failure here must leave the running daemons and their binaries as
-# they were.
+# Install the required sandbox before replacing tunel-cp or restarting daemons.
+# A sandbox failure must leave daemon processes and binaries unchanged.
 if [ -n "${DRY_RUN:-}" ]; then
     OPERATOR="$OPERATOR" PREFIX="$PREFIX" CP_BIN="$ROOT/target/release/tunel-cp" DRY_RUN=1 "$ROOT/scripts/install-sandbox.sh" ||
         die "the sandbox could not be installed. Nothing has been restarted."
@@ -105,9 +94,8 @@ fi
 
 echo
 echo "== web app =="
-# dist/ does not carry vapid-pub.txt — the notification key the install
-# provisioned — so copying dist over the directory leaves it in place. Do not
-# replace the directory wholesale.
+# Copy into the existing directory to preserve the provisioned notification
+# key, vapid-pub.txt, which dist/ does not contain.
 cp -R "$ROOT/pwa/dist/." "$PREFIX/pwa/"
 chown -R root:root "$PREFIX/pwa"
 find "$PREFIX/pwa" -type f -exec chmod 644 {} +
@@ -125,10 +113,9 @@ systemctl restart tunneld
 sleep 2
 systemctl is-active tunneld
 
-# This script restarts tunneld only. The control plane is a user unit and the
-# running one still holds the interface it was started with: until it is
-# restarted, a changed sandbox interface means every launch is refused with
-# "The sandbox on the server is missing or out of date".
+# The running tunel-cp retains its compiled sandbox interface until restarted.
+# If that interface differs from the newly installed sandbox, every launch
+# refuses with "The sandbox on the server is missing or out of date".
 echo
 echo "== now restart the control plane =="
 echo "   Run, as $OPERATOR (not root): systemctl --user restart tunel-cp"

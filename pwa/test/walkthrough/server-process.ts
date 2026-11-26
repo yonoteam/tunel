@@ -1,9 +1,9 @@
 import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
 
-/** Starts a fixture command while holding the product's shared disk-admission
- * lease. A periodic publisher can therefore finish before the command starts,
- * but cannot begin in the gap between a readiness check and admission. The
- * descriptor is close-on-exec so a launched resident cannot retain the lease. */
+/** The launcher holds the product's shared disk-admission lease during command admission.
+ * A periodic publisher may finish before the command starts, but cannot start
+ * between readiness and admission. Close the descriptor on exec so the
+ * resident cannot retain the lease. */
 export function spawnWithDiskAdmissionLease(
   adapterSocket: string,
   command: string,
@@ -15,16 +15,16 @@ export function spawnWithDiskAdmissionLease(
   ], options);
 }
 
-/** Read under the actual disk SH lease: visible bytes alone do not prove the
- * publisher has completed sync_all and released EX. `flock` and `cat` run to
- * completion without inheriting a resident pipe. No product admission changes. */
+/** Read under the shared disk lease. Visible bytes can precede the publisher's
+ * `sync_all` and exclusive-lease release. Run `flock` and `cat` to completion
+ * without inheriting a resident pipe or changing product admission. */
 export function diskObservationPublished(adapterSocket: string, pid: number): boolean {
   const result = spawnSync('flock', [
     '--shared', '--nonblock', '--conflict-exit-code', '75',
     `${adapterSocket}.disk-admission.lock`, 'cat', `${adapterSocket}.pid`,
   ], { encoding: 'utf8', timeout: 1000, maxBuffer: 64 * 1024 });
   if (result.error) throw result.error;
-  if (result.status === 75 || result.status === 1) return false; // publishing or no proof yet
+  if (result.status === 75 || result.status === 1) return false; // publication is active or its proof is absent
   if (result.status !== 0) throw new Error(`could not read disk publication: ${result.stderr}`);
   let proof: { pid?: number; disk?: unknown };
   try { proof = JSON.parse(result.stdout); }
@@ -78,12 +78,9 @@ export function residentModelId(proc: ChildProcess, timeoutMs = 15_000): Promise
   });
 }
 
-/** Sends one stop signal and resolves only on the child's `exit` event.
- *
- * A stop request is not a process-exit boundary: callers that mutate durable
- * state after it must wait until the process has actually stopped. The
- * callback is injectable so the boundary can be exercised without starting a
- * subprocess. */
+/** Wait for the child's `exit` event before callers mutate durable state.
+ * Sending a stop signal does not establish that the process has exited.
+ * The injected callback allows testing the ordering without a subprocess. */
 export function killAndWaitForExit(
   child: ChildProcess,
   kill: () => void = () => { child.kill('SIGKILL'); },
@@ -110,9 +107,8 @@ export function killAndWaitForExit(
     timer = setTimeout(() => {
       settle(() => reject(new Error(`child process did not exit within ${timeoutMs}ms`)));
     }, timeoutMs);
-    // Register before the second status read. A child may exit in the gap
-    // after the initial check; the event catches a later exit, while the
-    // status recheck closes the earlier-exit-before-registration race.
+    // Register before rechecking status so an exit between the initial status
+    // check and listener registration is detected by either the event or the recheck.
     child.once('exit', onExit);
     if (settled || child.exitCode !== null || child.signalCode !== null) {
       onExit();

@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 #
-# check.sh --everything        every gate; required before a merge to main
+# check.sh --everything        every gate, required before a merge to main
 #                              and before staging a deploy
 # check.sh --affected [BASE]   only the gates the changed files can affect
-#                              (BASE defaults to the merge base with main);
+#                              (BASE defaults to the merge base with main),
 #                              stops at the first stage with a failure
 # check.sh --list-selected --everything | --affected [BASE] | --paths
 #                              the gates a run would select, one per line,
-#                              running nothing; --paths reads the changed
+#                              without running them. --paths reads the changed
 #                              paths from stdin
 #
-# When TUNEL_RUN_MANIFEST names a file (scripts/run.sh sets it), the file gets
-# `selected: <gates>` before the first gate, then each PASS, FAIL and NOT-RUN
-# line as it is decided, and nothing else.
+# The file named by `TUNEL_RUN_MANIFEST` (set by `scripts/run.sh`) contains
+# `selected: <gates>` before the first gate, then only each PASS, FAIL and
+# NOT-RUN result as it becomes available.
 
 set -uo pipefail
 
@@ -23,11 +23,9 @@ cargo_target_dir=${CARGO_TARGET_DIR:-target}
 TUNEL_CARGO_DEBUG_DIR=$(realpath -m -- "$cargo_target_dir")/debug
 export TUNEL_CARGO_DEBUG_DIR
 
-# `cargo audit` keeps its advisory database under $CARGO_HOME. A resident runs
-# with ProtectHome=read-only, so that write fails and this gate could not run at
-# all under one — which meant advisories went unchecked on every branch a
-# resident built. Redirect the database to a writable path only when the usual
-# one is not writable; otherwise the shared cache is used and nothing changes.
+# The advisory database defaults to `$CARGO_HOME`, which is read-only under
+# a resident's `ProtectHome=read-only`. Redirect it only when that directory
+# is not writable so the audit can run. Otherwise retain the shared cache.
 cargo_audit_db_env() {
     local home="${CARGO_HOME:-$HOME/.cargo}"
     if [ -w "$home" ]; then
@@ -39,18 +37,17 @@ cargo_audit_db_env() {
         CARGO_AUDIT_DB="$db" "$@"
     fi
 }
-# Each gate runs through `bash -c`, which does not inherit shell functions.
+# Gates run through `bash -c`, which inherits only exported shell functions.
 export -f cargo_audit_db_env
 
-# A silent fallback to `cargo test` would bring back the flakes that come from
-# sibling tests sharing one process, so a missing nextest fails the gate.
+# Require nextest: falling back to `cargo test` would let sibling tests share
+# a process and cause intermittent failures.
 cargo_test='cargo nextest --version >/dev/null 2>&1 || { echo "cargo-nextest is required: cargo install cargo-nextest --locked" >&2; exit 1; }; cargo nextest run --workspace --show-progress=none && cargo test --doc --workspace'
 
-# Name, then command, in run order: the cheap static checks first, so a
-# failure there is reported in seconds. `stack-build` builds the daemons the
-# PWA test gates boot: the walkthrough and the pairing integration test (a
-# unit-gate test) check only that the daemons exist, so without it a PWA-only
-# run would boot stale ones.
+# Run cheap static checks first to report their failures in seconds.
+# The `stack-build` gate rebuilds daemons before PWA tests start them. The
+# walkthrough and the pairing integration test in `pwa-unit` check only that
+# the binaries exist, so a PWA-only run could otherwise test stale daemons.
 gates=(
     cargo-fmt            'cargo fmt --check'
     cargo-clippy         'cargo clippy --workspace --all-targets -- -D warnings'
@@ -73,7 +70,7 @@ gates=(
     cargo-audit          'cargo_audit_db_env node scripts/check-rust-advisories.mjs'
 )
 
-# Each gate's stage. The stages run in the order of `gates` above.
+# Execution follows `gates` order, not this table's order.
 declare -A stages=(
     [cargo-fmt]=static [cargo-clippy]=static [cargo-clippy-default]=static
     [pwa-typecheck]=static [model-purity]=static [registry-closures]=static
@@ -84,8 +81,8 @@ declare -A stages=(
     [pwa-targets]=browser [pwa-device]=browser
     [npm-audit]=external [cargo-audit]=external
 )
-# A stage that needs another one's output: when that stage has a failure,
-# its gates are NOT-RUN, since they would test stale daemons or an old bundle.
+# A failed build prevents app and browser tests from testing stale daemons
+# or an old bundle. Record those gates as NOT-RUN.
 declare -A stage_needs=([app]=build [browser]=build)
 
 declare -A selected=()
@@ -94,26 +91,27 @@ select_everything() {
     for ((i = 0; i < ${#gates[@]}; i += 2)); do selected[${gates[$i]}]=1; done
 }
 
-# The PWA unit tests read Rust sources and proto's vectors, and the pairing
-# integration test among them boots the daemons, so a Rust change selects both
-# PWA test gates. The device suite is left to the full gate: it is the slowest
-# and the least deterministic, and the loop says that it was not selected.
+# PWA unit tests read the generated constants files and the proto vectors (never
+# Rust source), and their pairing integration test starts daemons, so Rust
+# changes select both PWA test gates.
+# For Rust-only changes, leave the slowest, least deterministic device suite
+# to the full gate and report its omission.
 rust_row=(cargo-fmt cargo-clippy cargo-clippy-default cargo-test registry-closures pwa-unit pwa-walkthrough test-waits)
 pwa_row=(pwa-typecheck pwa-unit pwa-walkthrough pwa-build pwa-targets pwa-device test-waits)
 
-# Every pattern a path matches contributes (`;;&` falls through); a path that
-# matches none selects every gate.
-# A test file can change only its own gate, so a change that touches tests
-# alone does not pay for the stacks it cannot affect. Anything the stacks or
-# the PWA's vector walk read (proto's vectors, shared test support, the
-# device screen the walkthrough imports, the Rust fake harness the pairing
-# test spawns) falls through to the full rows. So does a unit test kept under
-# a crate's `src/`, whatever directory there is named `tests`: it is compiled
-# into the crate it tests.
+# Select only a test file's own gates unless other suites read or import it,
+# avoiding stacks a test-only change cannot affect. For proto vectors, the
+# tunel-cp constants file, shared
+# support, the device screen imported by the walkthrough and the fake harness
+# started by the pairing test, return 1 so `select_for_path` applies its general
+# rules, including `rust_row` and `pwa_row` selections. Also return 1 for tests
+# under a crate's `src/` because they compile into the crate, even when their
+# directory is named `tests`.
 select_for_test_path() {
     case $1 in
         crates/*/src/*) return 1 ;;
         crates/proto/tests/* | crates/tunel-cp/tests/fixtures/fake-claude.sh) return 1 ;;
+        crates/tunel-cp/tests/constants.json) return 1 ;;
         crates/*/tests/*) select_gates cargo-fmt cargo-clippy cargo-test test-waits ;;
         pwa/test/device/*.test.ts) select_gates pwa-typecheck pwa-build pwa-device test-waits ;;
         pwa/test/walkthrough/fixtures/*) return 1 ;;
@@ -125,6 +123,8 @@ select_for_test_path() {
     esac
 }
 
+# Combine every matching rule (`;;&` continues matching). An unmatched path
+# selects every gate.
 select_for_path() {
     select_for_test_path "$1" && return
     local matched=0
@@ -153,8 +153,8 @@ select_for_path() {
     ((matched)) || select_everything
 }
 
-# Each changed path on stdin selects its gates. A PWA gate that boots the
-# daemons without cargo-test, which builds them, also gets stack-build.
+# PWA tests that start daemons need `stack-build` unless `cargo-test` is
+# selected to build the daemons.
 select_for_paths() {
     local path
     while IFS= read -r path; do
@@ -184,8 +184,8 @@ case $mode in
         ;;
     --affected)
         base=${2:-$(git merge-base main HEAD)} || exit 2
-        # Without --no-renames a rename shows only its new name, and the gates
-        # the old one selects would be missed.
+        # Include both names of a renamed path so gates selected by its old
+        # name also run.
         changed=$({ git diff --no-renames --name-only "$base" -- && git ls-files --others --exclude-standard; } | sort -u) || exit 2
         if [[ -z $changed ]]; then
             printf 'nothing changed against %s; run make check-everything\n' "$base" >&2
@@ -225,9 +225,9 @@ record() {
     [[ -z $live ]] || printf '%s\n' "$1" >>"$live"
 }
 
-# Under --everything a failure stops only the stages that need the failed
-# one's output; under --affected, the working loop, the first stage with a
-# failure is the last stage to run, so its report comes in minutes.
+# Under `--everything`, skip only stages that depend on a failed stage.
+# Under `--affected`, finish the first failing stage and skip later stages
+# to report failures sooner.
 manifest=()
 failed=0
 first_failed_stage=''
